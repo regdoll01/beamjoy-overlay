@@ -46,4 +46,5 @@ jobs:
           luajit tests/football_leaderboard_grid_integration.lua
           luajit tests/escort_leaderboard_regression.lua
           luajit tests/avalanche_lifecycle_regression.lua
+          # Covers two active sessions, session-scoped goals, owner leave, and isolated cleanup.
           luajit tests/football_multisession_regression.lua
