@@ -1,5 +1,5 @@
 # Текущий статус
 
 - Issue #6: stacked PR #13 добавляет workflow, но GitHub не показывает runs/checks; Node/LuaJIT результат не подтверждён. Issues #7 и #8 проверены статически в stacked PRs #14/#15, тесты и игровое поведение не подтверждены.
-- Issue #9: Football допускает матчи на разных arenaId с блокировкой занятой арены; добавлен изоляционный regression test. Avalanche оставлен single-session из-за общего server/client runtime и prefab в одной физической позиции; задача не закрыта полностью.
+- Issue #9: Football допускает матчи на разных arenaId с блокировкой занятой арены; regression test запускает обе сессии в PLAY и проверяет отдельные goals/score, wrong sessionId, owner leave и очистку. Avalanche оставлен single-session из-за общего server/client runtime и prefab в одной физической позиции; задача не закрыта полностью. Тесты ещё не запускались.
 - Следующий шаг — после восстановления/подтверждения CI и проверки стека определить безопасную пространственную модель Avalanche; затем Issue #10 остаётся последней задачей по обновлению базы.
