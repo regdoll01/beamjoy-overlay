@@ -1,5 +1,5 @@
 # Текущий статус
 
-- Issue #6 остаётся без фактических CI-запусков в PR #13; результаты не подтверждены. Issue #7 прошла review в stacked PR #14, но ещё не слита в main.
-- Issue #8: исправлен host leave/disconnect во время COUNTDOWN/ACTIVE; добавлен lifecycle regression test. LuaJIT и проверка в BeamNG/BeamMP не запускались.
-- Следующий шаг — независимое review stacked PR по Issue #8; затем Issue #9.
+- Issue #6: stacked PR #13 добавляет workflow, но GitHub не показывает runs/checks; Node/LuaJIT результат не подтверждён. Issues #7 и #8 проверены статически в stacked PRs #14/#15, тесты и игровое поведение не подтверждены.
+- Issue #9: Football допускает матчи на разных arenaId с блокировкой занятой арены; добавлен изоляционный regression test. Avalanche оставлен single-session из-за общего server/client runtime и prefab в одной физической позиции; задача не закрыта полностью.
+- Следующий шаг — после восстановления/подтверждения CI и проверки стека определить безопасную пространственную модель Avalanche; затем Issue #10 остаётся последней задачей по обновлению базы.
