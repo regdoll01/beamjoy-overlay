@@ -1,0 +1,113 @@
+-- Avalanche server lifecycle regressions. Run from the repository root:
+--   luajit tests/avalanche_lifecycle_regression.lua
+local scheduled, sent, players = {}, {}, {}
+local nextUUID = 0
+
+table.deepcopy = table.deepcopy or function(value, seen)
+    if type(value) ~= "table" then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+    local out = {}
+    seen[value] = out
+    for key, item in pairs(value) do out[table.deepcopy(key, seen)] = table.deepcopy(item, seen) end
+    return setmetatable(out, getmetatable(value))
+end
+
+services_core = { getCurrentMap = function() return "west_coast_usa" end }
+dao_activity = { get = function() return nil end }
+services_players = {
+    players = {
+        find = function(_, predicate)
+            for _, player in ipairs(players) do if predicate(player) then return player end end
+        end,
+    },
+}
+communications_tx = {
+    ALL_PLAYERS = "all",
+    sendToPlayer = function(target, event, payload)
+        sent[#sent + 1] = { target = target, event = event, payload = payload }
+    end,
+}
+communications_rx = { addHandler = function() end }
+services_permissions = { hasAllPermissions = function() return true end }
+BJ_PERMISSIONS = { EditAvalancheArenas = "EditAvalancheArenas" }
+utils_async = { delayTask = function(callback) scheduled[#scheduled + 1] = callback end }
+UUID = function() nextUUID = nextUUID + 1; return "avalanche-test-" .. nextUUID end
+
+for id = 1, 4 do
+    players[#players + 1] = {
+        playerID = id,
+        vehicles = { [100 + id] = { vehicleID = 100 + id, jbeam = "pickup" } },
+    }
+end
+
+local scriptPath = debug.getinfo(1, "S").source:sub(2)
+local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
+local servicePath = testsDir .. "/../BeamJoyServer/services/avalanche.lua"
+local service, err = loadfile(servicePath)
+assert(service, err)
+service = service()
+
+local function context(id)
+    return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
+end
+local function state()
+    for i = #sent, 1, -1 do
+        if sent[i].event == "avalancheState" then return sent[i].payload end
+    end
+end
+local function check(label, condition)
+    assert(condition, "FAIL " .. label)
+    print("PASS " .. label)
+end
+local function playerStatus(snapshot, id)
+    for _, participant in ipairs(snapshot.participants or {}) do
+        if participant.playerID == id then return participant.status end
+    end
+end
+local function startRound(id, sessionId)
+    service.avalancheStart(context(id))
+    local snapshot = state()
+    check("host starts countdown", snapshot.phase == "COUNTDOWN")
+    service.avalanchePropsReady(context(id), sessionId, snapshot.round, true)
+    scheduled[#scheduled]()
+    return state().round
+end
+
+service.onInit()
+service.avalancheCreate(context(1), "Bumps")
+local sessionId = state().sessionId
+service.avalancheJoin(context(2), sessionId)
+startRound(1, sessionId)
+check("round becomes active", state().phase == "ACTIVE")
+service.avalancheLeave(context(1))
+local afterLeave = state()
+check("host leave during active round returns to lobby", afterLeave.phase == "LOBBY")
+check("host leave promotes remaining participant", afterLeave.hostID == 2)
+check("host leave releases prop ownership", afterLeave.propOwnerID == false and not afterLeave.propsReady)
+check("host leave resets participant state", playerStatus(afterLeave, 2) == "WAITING")
+check("left host removed from lobby", playerStatus(afterLeave, 1) == nil)
+
+startRound(2, sessionId)
+check("promoted host can start next round", state().phase == "ACTIVE")
+service.avalancheFinish(context(2), sessionId, 1200)
+check("finish records winner and results", state().phase == "RESULTS"
+    and state().winner and state().winner.playerID == 2 and state().winnerTimeMs == 1200)
+service.avalancheLeave(context(2))
+check("last participant leave clears session", state().active == false and state().phase == "INACTIVE")
+
+service.avalancheCreate(context(3), "Straight Up")
+local disconnectSession = state().sessionId
+service.avalancheJoin(context(4), disconnectSession)
+startRound(3, disconnectSession)
+check("disconnect scenario reaches active round", state().phase == "ACTIVE")
+service.onPlayerDisconnect(3)
+local afterDisconnect = state()
+check("host disconnect during active round returns to lobby", afterDisconnect.phase == "LOBBY")
+check("disconnect promotes remaining participant", afterDisconnect.hostID == 4)
+check("disconnect resets props and racer state", afterDisconnect.propOwnerID == false
+    and not afterDisconnect.propsReady and playerStatus(afterDisconnect, 4) == "WAITING")
+
+service.onMapChanged()
+check("map change clears session", state().active == false and state().phase == "INACTIVE")
+print("All Avalanche lifecycle regression checks passed.")
