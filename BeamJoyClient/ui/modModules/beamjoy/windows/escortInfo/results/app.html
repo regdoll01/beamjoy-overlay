@@ -1,0 +1,44 @@
+<style>
+    bj-escort-info-results {
+        display: block;
+        height: 100%;
+        overflow: auto;
+    }
+    bj-escort-info-results .escort-result-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 1em;
+        padding: 0.4em 0;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    bj-escort-info-results .escort-result-row .label {
+        opacity: 0.7;
+    }
+    bj-escort-info-results .escort-result-row .value {
+        font-weight: bold;
+        text-align: right;
+    }
+    bj-escort-info-results .escort-result-winner .value {
+        color: #ffc768;
+    }
+</style>
+
+<div ng-if="!$ctrl.active" class="opacity-70 p-2">
+    {{'beamjoy.window.main.tabs.escort.results.none' | translate}}
+</div>
+
+<div ng-if="$ctrl.active">
+    <div class="mb-2">
+        <b ng-if="$ctrl.title">{{$ctrl.title}}</b>
+        <span class="opacity-70" ng-if="!$ctrl.finished"> · {{'beamjoy.window.main.tabs.escort.results.stillRunning' | translate}}</span>
+    </div>
+    <div class="escort-result-row escort-result-winner" ng-if="$ctrl.finished">
+        <span class="label">{{'beamjoy.window.main.tabs.escort.results.winner' | translate}}</span>
+        <span class="value">{{$ctrl.winnerLabel()}}</span>
+    </div>
+    <div class="escort-result-row" ng-if="$ctrl.finished && $ctrl.winReason">
+        <span class="label">{{'beamjoy.window.main.tabs.escort.results.reason' | translate}}</span>
+        <span class="value">{{$ctrl.reasonLabel()}}</span>
+    </div>
+</div>

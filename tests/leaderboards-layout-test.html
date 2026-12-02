@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>layout test</title>
+<body style="margin:0">
+<iframe id="w380" src="/leaderboards-layout-harness.html" style="width:380px;height:300px;border:0"></iframe>
+<iframe id="w768" src="/leaderboards-layout-harness.html" style="width:768px;height:300px;border:0"></iframe>
+<iframe id="w1200" src="/leaderboards-layout-harness.html" style="width:1200px;height:300px;border:0"></iframe>
+<script>
+function measure(id) {
+  const f = document.getElementById(id);
+  const d = f.contentDocument;
+  const root = d.querySelector('bj-main-leaderboards');
+  const seg = d.querySelector('.lbx-seg');
+  const buttons = [...d.querySelectorAll('.lbx-seg button')].map(b => b.getBoundingClientRect());
+  const rows = [...new Set(buttons.map(r => Math.round(r.top)))].length;
+  const rootStyle = getComputedStyle(root);
+  const segStyle = getComputedStyle(seg);
+  return {
+    width: f.clientWidth,
+    rootCols: rootStyle.gridTemplateColumns,
+    rootRows: rootStyle.gridTemplateRows,
+    segCols: segStyle.gridTemplateColumns,
+    buttonRows: rows,
+    buttonCount: buttons.length,
+    segWidth: Math.round(seg.getBoundingClientRect().width),
+    segRight: Math.round(seg.getBoundingClientRect().right),
+    rootRight: Math.round(root.getBoundingClientRect().right),
+    overflow: seg.getBoundingClientRect().right > root.getBoundingClientRect().right + 1
+  };
+}
+window.__results = {};
+for (const id of ['w380','w768','w1200']) {
+  const f = document.getElementById(id);
+  f.addEventListener('load', () => { window.__results[id] = measure(id); });
+}
+</script>
+</body>

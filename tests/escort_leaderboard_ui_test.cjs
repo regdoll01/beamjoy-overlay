@@ -1,0 +1,36 @@
+// Exercises the real Escort leaderboard controller without a game/CEF process.
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+const source = fs.readFileSync(path.join(__dirname, "..", "BeamJoyClient/ui/modModules/beamjoy/windows/escortLeaderboard/app.js"), "utf8");
+const html = fs.readFileSync(path.join(__dirname, "..", "BeamJoyClient/ui/modModules/beamjoy/windows/escortLeaderboard/app.html"), "utf8");
+let component;
+const angular = { module: () => ({ component: (_, value) => { component = value; } }) };
+vm.runInNewContext(source, { angular, Date, Number, Array, Math });
+const handlers = {};
+const rootScope = { $on: (name, callback) => { handlers[name] = callback; return () => {}; } };
+const scopeHandlers = {};
+const scope = { $on: (name, callback) => { scopeHandlers[name] = callback; } };
+const sends = [];
+const store = { send: (name, args) => sends.push({ name, args }) };
+const interval = () => 1;
+interval.cancel = () => {};
+const filter = () => (key) => key;
+const controller = {};
+component.controller.call(controller, rootScope, scope, interval, filter, store);
+controller.$onInit();
+function check(label, ok) { if (!ok) throw new Error(`FAIL ${label}`); console.log(`PASS ${label}`); }
+check("initial request selects wins and page one", sends[0].name === "BJEscortLeaderboardRequest" && sends[0].args[0] === 1 && sends[0].args[1] === "wins");
+controller.setSort("rate");
+check("sort change requests rate from first page", controller.sort === "rate" && controller.page === 1 && sends.at(-1).args[1] === "rate");
+controller.go(2);
+check("page navigation retains sort", controller.page === 2 && sends.at(-1).args[0] === 2 && sends.at(-1).args[1] === "rate");
+handlers.BJEscortLeaderboard({}, { page: 2, sort: "wins", rows: [] });
+check("stale response ignored", controller.board === null);
+handlers.BJEscortLeaderboard({}, { page: 2, sort: "rate", rows: [], pages: 2 });
+check("matching response accepted", controller.board && controller.board.sort === "rate");
+check("win rate formats absent history as em dash", controller.rateLabel(null) === "—");
+check("win rate formats fraction as percent", controller.rateLabel(0.625) === "63%");
+check("template has only approved outcome metrics and sort controls", ["wins", "games", "rate"].every((x) => html.includes(`'${x}'`)) && !/cargo|wreck|goal|score/i.test(html));
+check("template exposes native focusable sort and pager buttons", (html.match(/<button/g) || []).length >= 3 && html.includes("type=\"button\""));
+console.log("PASS Escort leaderboard UI controller/static checks");

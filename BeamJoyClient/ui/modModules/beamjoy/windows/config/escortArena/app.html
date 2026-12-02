@@ -1,0 +1,435 @@
+<style>
+    /* Same pinned-header/scrollable-panel split as hunterArena and races/editor : the enable
+       toggle + save button + section tabs + the point-list gizmo toolbar stay fixed, while each
+       section scrolls on its own. */
+    bj-config-escort-arena {
+        display: block;
+        height: 100%;
+        overflow: hidden;
+    }
+    bj-config-escort-arena .editor-root {
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+    }
+    bj-config-escort-arena .editor-pinned {
+        flex-shrink: 0;
+    }
+    bj-config-escort-arena .section-panel {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+    }
+    bj-config-escort-arena .section-bar {
+        border-bottom: thin solid gray;
+    }
+    bj-config-escort-arena .section-tab {
+        padding: 0.3em 0.6em;
+        border: thin solid gray;
+        border-radius: 0.3em;
+        border-bottom-left-radius: unset;
+        border-bottom-right-radius: unset;
+        background-color: rgba(0, 0, 0, 0.1);
+        transition: all 0.2s ease-in-out;
+    }
+    bj-config-escort-arena .section-tab.active {
+        background-color: rgba(230, 92, 0, 0.44);
+    }
+    bj-config-escort-arena .section-tab:hover {
+        color: rgb(241 255 164);
+    }
+    bj-config-escort-arena .route-warning {
+        color: #ffca28;
+    }
+    /* Race picker + "Manage races" shortcut : the select takes the free width, the button keeps
+       its intrinsic size. */
+    bj-config-escort-arena .route-row {
+        display: flex;
+        gap: 0.5em;
+        align-items: center;
+        justify-content: flex-end;
+    }
+    bj-config-escort-arena .route-row bj-select {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+</style>
+
+<div class="editor-root">
+    <div class="editor-pinned">
+        <div class="d-flex gap-1 mb-2 align-center">
+            <span class="flex-grow-1"></span>
+            <span title="{{'beamjoy.window.config.tabs.escortArena.enabled.tooltip' | translate}}" class="d-flex align-center gap-1">
+                {{'beamjoy.window.config.tabs.escortArena.enabled' | translate}}
+                <bj-toggle ng-model="$ctrl.enabled"></bj-toggle>
+            </span>
+            <button
+                class="btn success"
+                ng-click="$ctrl.save($event)"
+                ng-disabled="!$ctrl.dirty"
+                title="{{'beamjoy.common.save' | translate}}"
+            >
+                <icon name="save"></icon>
+            </button>
+        </div>
+
+        <div class="section-bar d-flex flex-wrap">
+            <div
+                class="section-tab cursor-pointer"
+                ng-repeat="section in $ctrl.SECTIONS"
+                ng-class="{active: $ctrl.activeSection === section}"
+                ng-click="$ctrl.changeSection($event, section)"
+            >
+                {{('beamjoy.window.config.tabs.escortArena.sections.' + section) | translate}}
+            </div>
+        </div>
+        <bj-point-list-editor-toolbar
+            ng-if="$ctrl.activeSection === 'spawns' || $ctrl.activeSection === 'finish'"
+            events="$ctrl.pointListEvents"
+        ></bj-point-list-editor-toolbar>
+    </div>
+
+    <div class="section-panel" ng-if="$ctrl.activeSection === 'spawns'">
+        <bj-point-list-editor lists="$ctrl.spawnPointLists" events="$ctrl.pointListEvents"></bj-point-list-editor>
+    </div>
+
+    <div class="section-panel" ng-if="$ctrl.activeSection === 'finish'">
+        <div
+            class="opacity-70 small mb-2 route-warning"
+            ng-if="$ctrl.defaults.winCondition !== 'route'"
+        >
+            {{'beamjoy.window.config.tabs.escortArena.finishGates.notRoute' | translate}}
+        </div>
+        <div class="opacity-70 small mb-2">
+            {{'beamjoy.window.config.tabs.escortArena.finishGates.hint' | translate}}
+        </div>
+        <bj-point-list-editor lists="$ctrl.finishPointLists" events="$ctrl.pointListEvents"></bj-point-list-editor>
+    </div>
+
+    <div class="section-panel" ng-if="$ctrl.activeSection === 'settings'">
+        <div
+            class="opacity-70 small mb-2 route-warning"
+            ng-if="$ctrl.enabled && ($ctrl.deliverySpawnCount < 2 || $ctrl.interceptionSpawnCount < 2)"
+        >
+            {{'beamjoy.window.config.tabs.escortArena.spawns.required' | translate}}
+        </div>
+
+        <div
+            class="opacity-70 small mb-2 route-warning"
+            ng-if="$ctrl.enabled && $ctrl.defaults.winCondition === 'route' && !$ctrl.finishGateCount && !$ctrl.finishPos && !$ctrl.raceId"
+        >
+            {{'beamjoy.window.config.tabs.escortArena.route.required' | translate}}
+        </div>
+
+        <bj-accordion id="escort-arena-wincondition" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.escortArena.sections.winCondition' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.winCondition.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.winCondition' | translate}}
+                        </td>
+                        <td>
+                            <div class="d-flex gap-1 flex-wrap">
+                                <button
+                                    class="btn info"
+                                    ng-repeat="mode in ['timed', 'route']"
+                                    ng-class="{success: $ctrl.defaults.winCondition === mode}"
+                                    ng-click="$ctrl.defaults.winCondition = mode"
+                                >
+                                    {{('beamjoy.window.config.tabs.escortArena.winCondition.options.' + mode) | translate}}
+                                </button>
+                            </div>
+                        </td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="escort-arena-route" no-border-bottom="true" ng-if="$ctrl.defaults.winCondition === 'route'">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.escortArena.sections.route' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.route.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.route' | translate}}
+                        </td>
+                        <td>
+                            <div class="route-row">
+                                <bj-select ng-model="$ctrl.raceId" options="$ctrl.raceOptions"></bj-select>
+                                <button
+                                    class="btn info"
+                                    ng-click="$ctrl.openRaces($event)"
+                                    title="{{'beamjoy.window.config.tabs.escortArena.route.manage.tooltip' | translate}}"
+                                >
+                                    {{'beamjoy.window.config.tabs.escortArena.route.manage' | translate}}
+                                </button>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.finish.manual.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.finish.manual' | translate}}
+                        </td>
+                        <td>
+                            <div class="d-flex gap-1 align-center flex-wrap">
+                                <button
+                                    class="btn info"
+                                    ng-click="$ctrl.changeSection($event, 'finish')"
+                                >
+                                    {{'beamjoy.window.config.tabs.escortArena.finish.manage' | translate}}
+                                </button>
+                                <span class="small" ng-class="{'opacity-70': !$ctrl.finishGateCount}">
+                                    {{$ctrl.finishGateCount
+                                        ? (('beamjoy.window.config.tabs.escortArena.finish.count' | translate) + ' ' + $ctrl.finishGateCount)
+                                        : ('beamjoy.window.config.tabs.escortArena.finish.notSet' | translate)}}
+                                </span>
+                            </div>
+                        </td>
+                    </tr>
+                    <!-- legacy arena.finishPos (saved before finishGates existed) : it still resolves
+                         a route finish when no gate is placed, so it can only be cleared here -->
+                    <tr ng-if="$ctrl.finishPos">
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.finish.legacy.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.finish.legacy' | translate}}
+                        </td>
+                        <td>
+                            <button class="btn warning" ng-click="$ctrl.clearFinish($event)">
+                                {{'beamjoy.window.config.tabs.escortArena.finish.clear' | translate}}
+                            </button>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.finishRadius.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.finishRadius' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.finishRadius" min="5" max="200" hard-max="200" step="5"></bj-slider></td>
+                    </tr>
+                    <!-- route mode spawn anchor : the cargo starts at a random delivery spawn at
+                         least this far from the finish (fallback : the farthest one) -->
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.spawnFinishClearanceM.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.spawnFinishClearanceM' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.spawnFinishClearanceM" min="0" max="2000" hard-max="2000" step="50"></bj-slider></td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="escort-arena-teams" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.escortArena.sections.teams' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.teamAssignMode.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.teamAssignMode' | translate}}
+                        </td>
+                        <td>
+                            <div class="d-flex gap-1 flex-wrap">
+                                <button
+                                    class="btn info"
+                                    ng-repeat="mode in ['random', 'favorDelivery', 'favorInterception']"
+                                    ng-class="{success: $ctrl.defaults.teamAssignMode === mode}"
+                                    ng-click="$ctrl.defaults.teamAssignMode = mode"
+                                >
+                                    {{('beamjoy.window.config.tabs.escortArena.teamAssignMode.options.' + mode) | translate}}
+                                </button>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.minSpeed.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.minSpeed' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.minSpeed" min="1" max="120" hard-max="200" step="1"></bj-slider></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.speedTimeoutSec.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.speedTimeoutSec' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.speedTimeoutSec" min="1" max="60" hard-max="120" step="1"></bj-slider></td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="escort-arena-vehicles" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.escortArena.sections.vehicles' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.cargoVehiclePool.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.cargoVehiclePool' | translate}}
+                        </td>
+                        <td><bj-select ng-model="$ctrl.defaults.cargoVehiclePresetId" options="$ctrl.vehiclePresetOptions"></bj-select></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.deliveryVehiclePool.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.deliveryVehiclePool' | translate}}
+                        </td>
+                        <td><bj-select ng-model="$ctrl.defaults.deliveryVehiclePresetId" options="$ctrl.vehiclePresetOptions"></bj-select></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.interceptionVehiclePool.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.interceptionVehiclePool' | translate}}
+                        </td>
+                        <td><bj-select ng-model="$ctrl.defaults.interceptionVehiclePresetId" options="$ctrl.vehiclePresetOptions"></bj-select></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.cargoVehiclePresetId || $ctrl.defaults.deliveryVehiclePresetId || $ctrl.defaults.interceptionVehiclePresetId">
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.randomizeVehiclePool.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.randomizeVehiclePool' | translate}}
+                        </td>
+                        <td><bj-toggle ng-model="$ctrl.defaults.randomizeVehiclePool"></bj-toggle></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.usePredefinedSpawns.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.usePredefinedSpawns' | translate}}
+                        </td>
+                        <td><bj-toggle ng-model="$ctrl.defaults.usePredefinedSpawns"></bj-toggle></td>
+                    </tr>
+                    <tr>
+                        <td></td>
+                        <td>
+                            <button class="btn info" ng-click="$ctrl.openVehiclePresets($event)">
+                                {{'beamjoy.window.config.tabs.escortArena.manageVehiclePresets' | translate}}
+                            </button>
+                        </td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="escort-arena-respawns" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.escortArena.sections.respawns' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.escortArena.deliveryRespawn' | translate}}</td>
+                        <td><bj-toggle ng-model="$ctrl.defaults.deliveryRespawnEnabled"></bj-toggle></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.deliveryRespawnEnabled">
+                        <td class="text-right">{{'beamjoy.window.config.tabs.escortArena.deliveryRespawnDelaySec' | translate}}</td>
+                        <td><bj-slider ng-model="$ctrl.defaults.deliveryRespawnDelaySec" min="0" max="60" hard-max="120" step="1"></bj-slider></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.deliveryRespawnEnabled">
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.respawnLimit.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.deliveryRespawnLimit' | translate}}
+                        </td>
+                        <td><bj-select ng-model="$ctrl.defaults.deliveryRespawnLimit" options="$ctrl.respawnLimitOptions"></bj-select></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.escortArena.interceptionRespawn' | translate}}</td>
+                        <td><bj-toggle ng-model="$ctrl.defaults.interceptionRespawnEnabled"></bj-toggle></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.interceptionRespawnEnabled">
+                        <td class="text-right">{{'beamjoy.window.config.tabs.escortArena.interceptionRespawnDelaySec' | translate}}</td>
+                        <td><bj-slider ng-model="$ctrl.defaults.interceptionRespawnDelaySec" min="0" max="60" hard-max="120" step="1"></bj-slider></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.interceptionRespawnEnabled">
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.respawnLimit.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.interceptionRespawnLimit' | translate}}
+                        </td>
+                        <td><bj-select ng-model="$ctrl.defaults.interceptionRespawnLimit" options="$ctrl.respawnLimitOptions"></bj-select></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.cargoRespawnEnabled.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.cargoRespawnEnabled' | translate}}
+                        </td>
+                        <td><bj-toggle ng-model="$ctrl.defaults.cargoRespawnEnabled"></bj-toggle></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.cargoRespawnEnabled">
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.cargoRespawnLimit.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.cargoRespawnLimit' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.cargoRespawnLimit" min="0" max="10" hard-max="20" step="1"></bj-slider></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.cargoRespawnEnabled">
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.cargoRespawnFreezeSec.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.cargoRespawnFreezeSec' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.cargoRespawnFreezeSec" min="0" max="60" hard-max="120" step="1"></bj-slider></td>
+                    </tr>
+                    <tr ng-if="$ctrl.defaults.cargoRespawnEnabled">
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.cargoRespawnBlockDistanceM.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.cargoRespawnBlockDistanceM' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.cargoRespawnBlockDistanceM" min="0" max="1000" hard-max="2000" step="10"></bj-slider></td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="escort-arena-overtime" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.escortArena.sections.overtime' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.overtimeDistanceM.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.overtimeDistanceM' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.overtimeDistanceM" min="0" max="2000" hard-max="5000" step="50"></bj-slider></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.overtimeDurationSec.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.overtimeDurationSec' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.overtimeDurationSec" min="5" max="300" hard-max="600" step="5"></bj-slider></td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="escort-arena-lobby" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.escortArena.sections.lobby' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.roundDurationSec.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.roundDurationSec' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.roundDurationSec" min="60" max="1800" hard-max="1800" step="30"></bj-slider></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.gridTimeout.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.gridTimeout' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.gridTimeout" min="10" max="600" hard-max="1800" step="10"></bj-slider></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.gridReadyTimeout.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.gridReadyTimeout' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.gridReadyTimeout" min="0" max="60" hard-max="300" step="5"></bj-slider></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.countdown.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.countdown' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.countdown" min="0" max="60" hard-max="600" step="1"></bj-slider></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right" title="{{'beamjoy.window.config.tabs.escortArena.vehicleConfirmTimeout.tooltip' | translate}}">
+                            {{'beamjoy.window.config.tabs.escortArena.vehicleConfirmTimeout' | translate}}
+                        </td>
+                        <td><bj-slider ng-model="$ctrl.defaults.vehicleConfirmTimeout" min="3" max="120" hard-max="600" step="1"></bj-slider></td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+    </div>
+</div>

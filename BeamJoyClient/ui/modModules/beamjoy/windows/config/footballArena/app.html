@@ -1,0 +1,266 @@
+<style>
+    bj-config-football-arena {
+        display: block;
+        height: 100%;
+        overflow: hidden;
+    }
+    bj-config-football-arena .editor-root {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+    }
+    bj-config-football-arena .editor-pinned {
+        flex: 0 0 auto;
+    }
+    bj-config-football-arena .section-panel {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+    }
+    bj-config-football-arena .section-bar {
+        border-bottom: thin solid gray;
+    }
+    bj-config-football-arena .section-tab {
+        padding: 0.3em 0.6em;
+        border: thin solid gray;
+        border-radius: 0.3em 0.3em 0 0;
+        background-color: rgba(0, 0, 0, 0.1);
+        cursor: pointer;
+        transition: all 0.2s ease-in-out;
+    }
+    bj-config-football-arena .section-tab.active {
+        background-color: rgba(230, 92, 0, 0.44);
+    }
+    bj-config-football-arena .section-tab:hover {
+        color: rgb(241 255 164);
+    }
+    bj-config-football-arena .preset-row,
+    bj-config-football-arena .setting-row {
+        display: flex;
+        align-items: center;
+        gap: 0.5em;
+    }
+    bj-config-football-arena .preset-row bj-select,
+    bj-config-football-arena .setting-row > *:last-child {
+        flex: 1 1 auto;
+        min-width: 0;
+    }
+    bj-config-football-arena .warning {
+        color: #ffca28;
+    }
+</style>
+
+<div class="editor-root">
+    <div class="editor-pinned">
+        <div class="d-flex align-center gap-1 mb-2">
+            <label class="flex-grow-1 mb-0" ng-if="$ctrl.arenaOptions.length > 0">
+                {{'beamjoy.window.config.tabs.footballArena.selectArena' | translate}}
+                <bj-select ng-model="$ctrl.meta.id" options="$ctrl.arenaOptions"
+                    ng-change="$ctrl.selectArena(value)" ng-disabled="$ctrl.dirty"></bj-select>
+            </label>
+            <span class="flex-grow-1 bjr-muted" ng-if="$ctrl.arenaOptions.length === 0">
+                {{'beamjoy.window.config.tabs.footballArena.noSavedArenas' | translate}}
+            </span>
+            <button class="btn info" ng-click="$ctrl.newArena()" ng-disabled="$ctrl.dirty"
+                title="{{'beamjoy.window.config.tabs.footballArena.newArena.tooltip' | translate}}">
+                {{'beamjoy.window.config.tabs.footballArena.newArena' | translate}}
+            </button>
+        </div>
+        <div class="d-flex gap-1 mb-2 align-center">
+            <label class="flex-grow-1 mb-0">
+                {{'beamjoy.window.config.tabs.footballArena.name' | translate}}
+                <input class="form-control" ng-model="$ctrl.meta.name" ng-change="$ctrl.setName()" maxlength="40">
+            </label>
+            <span class="d-flex align-center gap-1"
+                title="{{'beamjoy.window.config.tabs.footballArena.enabled.tooltip' | translate}}">
+                {{'beamjoy.window.config.tabs.footballArena.enabled' | translate}}
+                <bj-toggle ng-model="$ctrl.meta.enabled"></bj-toggle>
+            </span>
+            <button class="btn success" ng-click="$ctrl.save()" ng-disabled="!$ctrl.dirty"
+                title="{{'beamjoy.common.save' | translate}}">
+                <icon name="save"></icon>
+            </button>
+            <button class="btn danger" ng-if="$ctrl.meta.exists" ng-click="$ctrl.deleteArena()"
+                ng-disabled="$ctrl.dirty"
+                title="{{'beamjoy.common.delete' | translate}}">
+                {{'beamjoy.common.delete' | translate}}
+            </button>
+        </div>
+
+        <div class="section-bar d-flex flex-wrap">
+            <div class="section-tab" ng-repeat="section in $ctrl.SECTIONS"
+                ng-class="{active: $ctrl.activeSection === section}"
+                ng-click="$ctrl.changeSection($event, section)">
+                {{('beamjoy.window.config.tabs.footballArena.sections.' + section) | translate}}
+            </div>
+        </div>
+
+        <bj-point-list-editor-toolbar ng-if="$ctrl.activeSection === 'spawns'"
+            events="$ctrl.pointEvents"></bj-point-list-editor-toolbar>
+    </div>
+
+    <div class="section-panel" ng-if="$ctrl.activeSection === 'settings'">
+        <div class="small opacity-70 warning my-2" ng-if="$ctrl.meta.enabled && !$ctrl.meta.vehiclePresetId">
+            {{'beamjoy.window.config.tabs.footballArena.required.vehiclePreset' | translate}}
+        </div>
+        <div class="small opacity-70 warning mb-2" ng-if="$ctrl.meta.enabled &&
+            (!$ctrl.meta.team1SpawnCount || !$ctrl.meta.team2SpawnCount || !$ctrl.meta.ballSpawnCount ||
+             !$ctrl.meta.goal1Count || !$ctrl.meta.goal2Count)">
+            {{'beamjoy.window.config.tabs.footballArena.required.points' | translate}}
+        </div>
+
+        <bj-accordion id="football-arena-vehicles" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.footballArena.sections.vehicles' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <div class="small opacity-70 mb-2">
+                    {{'beamjoy.window.config.tabs.footballArena.vehiclePreset.help' | translate}}
+                </div>
+                <div class="preset-row">
+                    <bj-select ng-model="$ctrl.meta.vehiclePresetId" options="$ctrl.vehiclePresetOptions"
+                        ng-change="$ctrl.setVehiclePreset(value)"></bj-select>
+                    <button class="btn info" ng-click="$ctrl.openVehiclePresets($event)"
+                        title="{{'beamjoy.window.config.tabs.footballArena.openVehiclePresets.tooltip' | translate}}">
+                        {{'beamjoy.window.config.tabs.footballArena.openVehiclePresets' | translate}}
+                    </button>
+                </div>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="football-arena-goals" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.footballArena.sections.goals' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <div class="small opacity-70 mb-2">
+                    {{'beamjoy.window.config.tabs.footballArena.goals.help' | translate}}
+                </div>
+                <table class="w-100">
+                    <tr ng-repeat="team in [0, 1]">
+                        <td class="text-right">{{('beamjoy.window.config.tabs.footballArena.goal' + (team + 1)) | translate}}</td>
+                        <td>
+                            <div class="setting-row flex-wrap">
+                                <label class="mb-0">{{'beamjoy.window.config.tabs.footballArena.width' | translate}}
+                                    <input type="number" min="1" max="100" ng-model="$ctrl.meta.goalSizes[team].width"
+                                        ng-change="$ctrl.setSizes()">
+                                </label>
+                                <label class="mb-0">{{'beamjoy.window.config.tabs.footballArena.height' | translate}}
+                                    <input type="number" min="1" max="50" ng-model="$ctrl.meta.goalSizes[team].height"
+                                        ng-change="$ctrl.setSizes()">
+                                </label>
+                                <label class="mb-0">{{'beamjoy.window.config.tabs.footballArena.depth' | translate}}
+                                    <input type="number" min="0.5" max="30" step="0.5"
+                                        ng-model="$ctrl.meta.goalSizes[team].depth" ng-change="$ctrl.setSizes()">
+                                </label>
+                            </div>
+                        </td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="football-arena-match" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.footballArena.sections.match' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.duration' | translate}}</td>
+                        <td><input type="number" min="60" max="3600" ng-model="$ctrl.meta.defaults.matchDurationSec" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.scoreLimit' | translate}}</td>
+                        <td><input type="number" min="1" max="99" ng-model="$ctrl.meta.defaults.scoreLimit" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.gridReadyTimeout' | translate}}</td>
+                        <td><input type="number" min="0" max="120" ng-model="$ctrl.meta.defaults.gridReadyTimeout" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.gridTimeout' | translate}}</td>
+                        <td><input type="number" min="10" max="600" ng-model="$ctrl.meta.defaults.gridTimeout" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.countdown' | translate}}</td>
+                        <td><input type="number" min="3" max="60" ng-model="$ctrl.meta.defaults.countdown" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.resetDelay' | translate}}</td>
+                        <td><input type="number" min="0" max="30" step="0.5" ng-model="$ctrl.meta.defaults.goalResetDelaySec" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.freeze' | translate}}</td>
+                        <td><input type="number" min="0" max="15" step="0.5" ng-model="$ctrl.meta.defaults.kickoffFreezeSec" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.respawnFreeze' | translate}}</td>
+                        <td><input type="number" min="0" max="15" step="1" ng-model="$ctrl.meta.defaults.respawnFreezeSec" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.joinInProgress' | translate}}</td>
+                        <td><bj-toggle ng-model="$ctrl.meta.defaults.allowJoinInProgress"></bj-toggle></td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+
+        <bj-accordion id="football-arena-advanced" no-border-bottom="true">
+            <accordion-title>
+                <h5>{{'beamjoy.window.config.tabs.footballArena.sections.advanced' | translate}}</h5>
+            </accordion-title>
+            <accordion-content>
+                <table class="w-100">
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.touchCooldown' | translate}}</td>
+                        <td><input type="number" min="50" max="2000" step="50" ng-model="$ctrl.meta.defaults.touchCooldownMs" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                    <tr>
+                        <td class="text-right">{{'beamjoy.window.config.tabs.footballArena.defaults.goalDebounce' | translate}}</td>
+                        <td><input type="number" min="0.5" max="10" step="0.5" ng-model="$ctrl.meta.defaults.goalDebounceSec" ng-change="$ctrl.setDefaults()"></td>
+                    </tr>
+                </table>
+            </accordion-content>
+        </bj-accordion>
+    </div>
+
+    <div class="section-panel" ng-if="$ctrl.activeSection === 'spawns'">
+        <div class="small opacity-70 my-2">
+            {{'beamjoy.window.config.tabs.footballArena.spawns.help' | translate}}
+        </div>
+        <bj-point-list-editor lists="$ctrl.points" events="$ctrl.pointEvents"></bj-point-list-editor>
+    </div>
+    <div class="section-panel p-2" ng-if="$ctrl.activeSection === 'boundary'">
+        <p>{{'beamjoy.window.config.tabs.footballArena.boundary.help' | translate}}</p>
+        <p class="small opacity-70">{{'beamjoy.window.config.tabs.footballArena.boundary.clearance' | translate}}</p>
+        <button class="btn info" ng-click="$ctrl.createBounds()">
+            {{'beamjoy.window.config.tabs.footballArena.boundary.fromVehicle' | translate}}
+        </button>
+        <button class="btn danger" ng-if="$ctrl.meta.bounds" ng-click="$ctrl.removeBounds()">
+            {{'beamjoy.window.config.tabs.footballArena.boundary.remove' | translate}}
+        </button>
+        <div ng-if="$ctrl.meta.bounds">
+            <p class="small">{{'beamjoy.window.config.tabs.footballArena.boundary.preview' | translate}}</p>
+            <div class="setting-row flex-wrap">
+                <label ng-repeat="axis in ['x', 'y', 'z']">{{'beamjoy.window.config.tabs.footballArena.boundary.center' | translate}} {{axis | uppercase}}
+                    <input type="number" step="0.5" ng-model="$ctrl.meta.bounds.center[axis]" ng-change="$ctrl.setBounds()">
+                </label>
+            </div>
+            <div class="setting-row flex-wrap">
+                <label>{{'beamjoy.window.config.tabs.footballArena.boundary.width' | translate}}
+                    <input type="number" min="2" max="2000" step="1" ng-model="$ctrl.meta.bounds.width" ng-change="$ctrl.setBounds()">
+                </label>
+                <label>{{'beamjoy.window.config.tabs.footballArena.boundary.length' | translate}}
+                    <input type="number" min="2" max="2000" step="1" ng-model="$ctrl.meta.bounds.length" ng-change="$ctrl.setBounds()">
+                </label>
+                <label>{{'beamjoy.window.config.tabs.footballArena.boundary.height' | translate}}
+                    <input type="number" min="2" max="500" step="1" ng-model="$ctrl.meta.bounds.height" ng-change="$ctrl.setBounds()">
+                </label>
+                <label>{{'beamjoy.window.config.tabs.footballArena.boundary.yaw' | translate}}
+                    <input type="number" min="-36000" max="36000" step="1" ng-model="$ctrl.meta.bounds.yaw" ng-change="$ctrl.setBounds()">
+                </label>
+            </div>
+        </div>
+    </div>
+</div>

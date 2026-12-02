@@ -1,0 +1,69 @@
+<style>
+    bj-football-info-results { display: block; height: 100%; overflow-y: auto; }
+    bj-football-info-results .football-result-head { text-align: center; padding: 0.6em 0 1em; }
+    bj-football-info-results .football-result-arena { opacity: 0.7; overflow-wrap: anywhere; }
+    bj-football-info-results .football-result-score {
+        font-family: "Overpass", sans-serif; font-size: 2.4em; font-weight: 800;
+        font-variant-numeric: tabular-nums;
+    }
+    bj-football-info-results .team-1 { color: #42a5f5; }
+    bj-football-info-results .team-2 { color: #ef5350; }
+    bj-football-info-results .football-result-winner { font-weight: bold; color: #ffc768; }
+    bj-football-info-results .football-result-reason { opacity: 0.7; margin-top: 0.25em; }
+    bj-football-info-results .football-result-team { margin: 0.8em 0 0.4em; }
+    bj-football-info-results .football-result-table { width: 100%; border-collapse: collapse; }
+    bj-football-info-results .football-result-table th,
+    bj-football-info-results .football-result-table td {
+        border-bottom: 1px solid rgba(255,255,255,0.1); padding: 0.45em 0.35em;
+    }
+    bj-football-info-results .football-result-table th { font-size: 0.78em; font-weight: 600; opacity: 0.7; }
+    bj-football-info-results .football-result-table th:first-child,
+    bj-football-info-results .football-result-table td:first-child { text-align: left; overflow-wrap: anywhere; }
+    bj-football-info-results .football-result-table th:not(:first-child),
+    bj-football-info-results .football-result-table td:not(:first-child) {
+        text-align: right; font-variant-numeric: tabular-nums;
+    }
+    bj-football-info-results .football-result-left { opacity: 0.65; font-size: 0.78em; }
+</style>
+
+<p ng-if="!$ctrl.result" class="opacity-70 p-2">
+    {{'beamjoy.window.main.tabs.football.results.none' | translate}}
+</p>
+<div ng-if="$ctrl.result">
+    <header class="football-result-head">
+        <div class="football-result-arena">{{$ctrl.result.arenaName}}</div>
+        <div class="football-result-score">
+            <span class="team-1">{{$ctrl.result.score[0]}}</span> :
+            <span class="team-2">{{$ctrl.result.score[1]}}</span>
+        </div>
+        <div class="football-result-winner" ng-if="$ctrl.result.winner">
+            {{$ctrl.winner() | translate}}
+        </div>
+        <div class="football-result-reason" ng-if="$ctrl.result.winReason">
+            {{$ctrl.reason() | translate}}
+        </div>
+    </header>
+    <section ng-repeat="team in [1, 2] track by team">
+        <h4 class="football-result-team" ng-class="'team-' + team">{{$ctrl.team(team) | translate}}</h4>
+        <table class="football-result-table">
+            <thead><tr>
+                <th scope="col">{{'beamjoy.window.main.tabs.football.results.player' | translate}}</th>
+                <th scope="col">{{'beamjoy.window.main.tabs.football.results.goals' | translate}}</th>
+                <th scope="col">{{'beamjoy.window.main.tabs.football.results.ownGoals' | translate}}</th>
+                <th scope="col">{{'beamjoy.window.main.tabs.football.results.touches' | translate}}</th>
+            </tr></thead>
+            <tbody><tr ng-repeat="p in $ctrl.playersFor(team) track by p.resultKey">
+                <td>{{p.name}} <span class="football-result-left" ng-if="p.left">({{'beamjoy.window.main.tabs.football.results.left' | translate}})</span></td>
+                <td>{{p.goals}}</td><td>{{p.ownGoals}}</td><td>{{p.touches}}</td>
+            </tr></tbody>
+        </table>
+    </section>
+    <section ng-if="$ctrl.playersFor(null).length">
+        <h4 class="football-result-team">{{'beamjoy.window.main.tabs.football.results.unassigned' | translate}}</h4>
+        <table class="football-result-table"><tbody>
+            <tr ng-repeat="p in $ctrl.playersFor(null) track by p.resultKey">
+                <td>{{p.name}}</td><td>{{p.goals}}</td><td>{{p.ownGoals}}</td><td>{{p.touches}}</td>
+            </tr>
+        </tbody></table>
+    </section>
+</div>

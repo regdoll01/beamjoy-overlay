@@ -1,0 +1,54 @@
+// Static regression checks for Football UI source (no browser runtime, not a game test).
+// Run: node escort-overlay/tests/football_ui_static_test.cjs
+const fs = require("fs");
+const path = require("path");
+const root = path.resolve(__dirname, "..", "BeamJoyClient");
+const read = (p) => fs.readFileSync(path.join(root, p), "utf8");
+let passed = 0;
+let failed = 0;
+function check(name, cond, detail) {
+    if (cond) { passed++; console.log("PASS  " + name); }
+    else { failed++; console.log("FAIL  " + name + (detail ? "  -> " + detail : "")); }
+}
+const fgl = read("ui/modModules/beamjoy/windows/footballGoalsLeaderboard/app.html");
+const lb = read("ui/modModules/beamjoy/windows/main/leaderboards/app.html");
+const act = read("ui/modModules/beamjoy/windows/main/football/app.html");
+const cfg = read("ui/modModules/beamjoy/windows/config/footballArena/app.html");
+const cfgJs = read("ui/modModules/beamjoy/windows/config/footballArena/app.js");
+const en = JSON.parse(read("beamjoy_locales/en-US.json").split(/\r?\n/).filter((l) => !/^\s*\/\//.test(l)).join("\n"));
+const ru = JSON.parse(read("beamjoy_locales/ru_RU.json").split(/\r?\n/).filter((l) => !/^\s*\/\//.test(l)).join("\n"));
+
+check("leaderboard chip uses the shared drivers key", /leaderboard\.drivers/.test(fgl));
+check("leaderboard no longer renders the all-time chip", !/leaderboard\.football\.allTime/.test(fgl));
+check("sidebar no longer renders the all-time line", !/leaderboard\.football\.allTime/.test(lb));
+check("leaderboard keeps the Driver column", /leaderboard\.col\.driver/.test(fgl));
+check("leaderboard uses the Derby board classes", /dlb-grid lbx-head football/.test(fgl) && /dlb-grid lbx-row football/.test(fgl));
+check("leaderboard keeps scoreGoals column", /leaderboard\.football\.goals/.test(fgl));
+check("leaderboard exposes four native sort choices", ["goals", "wins", "games", "rate"].every((s) =>
+    fgl.includes(`setSort('${s}')`) && fgl.includes(`sort === '${s}'`)));
+check("legacy rows without match history display an em dash", /row\.rate === null[\s\S]*—/.test(fgl));
+check("football stats labels are paired in EN/RU", ["wins", "games", "rate"].every((k) =>
+    !!en[`beamjoy.leaderboard.football.${k}`] && !!ru[`beamjoy.leaderboard.football.${k}`]));
+check("leaderboard has a native empty state", /lbx-empty/.test(fgl));
+check("leaderboard pager uses the native segmented control", /fgl-pager[\s\S]*lbx-seg/.test(fgl));
+check("no literal 'players' football counter left", !/\{\{\$ctrl\.board\.players\}\}\s*\{\{'beamjoy\.leaderboard\.football\.players'/.test(fgl));
+check("drivers locale present in both locales", !!en["beamjoy.leaderboard.drivers"] && !!ru["beamjoy.leaderboard.drivers"]);
+check("EN drivers label is a count", /\{n\} drivers/.test(en["beamjoy.leaderboard.drivers"]));
+
+check("activities arena rows use the Races card layout", /class="bjr-card fball-card"/.test(act) && /class="top"/.test(act) && /class="info"/.test(act));
+check("arena name and spawn metadata are inside .info", /class="name">\{\{arena\.name\}\}/.test(act) && /teamSpawns[\s\S]*team1SpawnCount/.test(act));
+check("Create match button sits in the row action slot", /class="bjr-btn primary"[\s\S]*football\.start/.test(act));
+check("disabled arena keeps a chip", /bjr-chip" ng-if="!arena\.enabled"/.test(act));
+check("editor button is retained", /canEditArena\(\)/.test(act));
+check("long-name wrapping rule exists", /\.fball-card \.info[\s\S]*min-width: 0[\s\S]*overflow-wrap/.test(act));
+check("old d-flex arena row removed", !/bjr-card session-row d-flex/.test(act));
+
+check("config no longer has the Ball accordion", !/football-arena-ball/.test(cfg));
+check("config no longer has a ball model selector", !/meta\.ballModel/.test(cfg) && !/ballModelOptions/.test(cfg));
+check("config no longer has a ball config selector", !/meta\.ballConfig/.test(cfg) && !/ballConfigOptions/.test(cfg));
+check("config keeps the ball spawn point editor", /key: "ballSpawn"/.test(cfgJs));
+check("config keeps goal and boundary editors", /key: "goal1"/.test(cfgJs) && /activeSection === 'boundary'/.test(cfg));
+check("config JS no longer sends ball setters", !/SetBallModel|SetBallConfig/.test(cfgJs));
+
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed === 0 ? 0 : 1);

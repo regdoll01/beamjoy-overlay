@@ -1,0 +1,985 @@
+<style>
+    /* the board fills the full window's body (.full-body.fill, windows/main/app.html) ; its lists
+       scroll inside (the .lbx-* look comes from windows/raceLeaderboard/app.html) */
+    bj-main-leaderboards {
+        display: grid;
+        grid-template-columns: 20em minmax(0, 1fr);
+        /* one row, exactly the height available : the lists inside scroll, not the page */
+        grid-template-rows: minmax(0, 1fr);
+        gap: 1.5em;
+        flex: 1 1 auto;
+        min-height: 0;
+    }
+    bj-main-leaderboards .lb-side,
+    bj-main-leaderboards .lb-main {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+        min-width: 0;
+    }
+    bj-main-leaderboards .lb-side {
+        gap: 0.75em;
+    }
+    bj-main-leaderboards .lb-find {
+        position: relative;
+    }
+    bj-main-leaderboards .lb-find svg {
+        position: absolute;
+        left: 0.7em;
+        top: 50%;
+        transform: translateY(-50%);
+    }
+    bj-main-leaderboards .lb-find input {
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 2.3em;
+        padding: 0 0.75em 0 2.1em;
+        border: 0;
+        border-radius: 0.25em;
+        background: #282b33;
+        color: #ebebeb;
+        font: inherit;
+        font-size: 0.88em;
+    }
+    bj-main-leaderboards .lb-find input::placeholder {
+        color: #979dad;
+    }
+    bj-main-leaderboards .lb-colhead {
+        display: flex;
+        justify-content: space-between;
+        padding: 0.25em 0.75em 0;
+        font-size: 0.75em;
+        color: #979dad;
+    }
+    bj-main-leaderboards .lb-pick {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        align-items: center;
+        column-gap: 0.6em;
+        width: 100%;
+        padding: 0.5em 0.6em 0.5em 0.75em;
+        border: 0;
+        border-top: 1px solid rgba(255, 255, 255, 0.07);
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+        cursor: pointer;
+    }
+    bj-main-leaderboards .lb-pick:hover {
+        background: rgba(255, 255, 255, 0.04);
+    }
+    bj-main-leaderboards .lb-pick.on {
+        background: rgba(255, 102, 0, 0.1);
+        box-shadow: inset 3px 0 0 #ff6600;
+    }
+    bj-main-leaderboards .lb-pick b {
+        display: block;
+        font-weight: 600;
+        font-size: 0.88em;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    bj-main-leaderboards .lb-pick small {
+        display: block;
+        font-size: 0.78em;
+        color: #a7aebf;
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    bj-main-leaderboards .lb-pick .none {
+        font-size: 0.75em;
+        color: #979dad;
+    }
+    bj-main-leaderboards .lb-totals {
+        margin-top: 0.5em;
+        padding: 0.75em;
+        background: rgba(255, 255, 255, 0.04);
+        border-radius: 0.4em;
+    }
+    bj-main-leaderboards .lb-totals dl {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        row-gap: 0.4em;
+        margin: 0.5em 0 0;
+        font-size: 0.82em;
+        font-variant-numeric: tabular-nums;
+    }
+    bj-main-leaderboards .lb-totals dt {
+        color: #a7aebf;
+    }
+    bj-main-leaderboards .lb-totals dd {
+        margin: 0;
+        text-align: right;
+    }
+    bj-main-leaderboards .lb-race {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+    }
+
+    /* your stats for the picked delivery board */
+    bj-main-leaderboards .dlb-stats {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 1px;
+        margin-bottom: 0.9em;
+        background: rgba(255, 255, 255, 0.07);
+        border-radius: 0.4em;
+        overflow: hidden;
+    }
+    bj-main-leaderboards .dlb-stat {
+        min-width: 0;
+        padding: 0.55em 0.9em;
+        background: #15171c;
+    }
+    bj-main-leaderboards .dlb-stat span {
+        display: block;
+        font-size: 0.75em;
+        color: #a7aebf;
+    }
+    bj-main-leaderboards .dlb-stat b {
+        display: block;
+        margin-top: 0.1em;
+        font-family: "Overpass", "Noto Sans", sans-serif;
+        font-weight: 800;
+        font-style: italic;
+        font-size: 1.15em;
+        line-height: 1.25;
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    bj-main-leaderboards .dlb-stat small {
+        font-family: "Noto Sans", sans-serif;
+        font-style: normal;
+        font-weight: 400;
+        font-size: 0.65em;
+        color: #a7aebf;
+    }
+    bj-main-leaderboards .dlb-grid {
+        display: grid;
+        align-items: center;
+        column-gap: 0.65em;
+    }
+    /* Real bug (direct report, the drag board's headers out of line with their columns) : the
+       columns are sized in em, and em is each element's own font size. The header's text (0.75em)
+       is smaller than the rows' (0.85em), so every header column came out narrower than the ones
+       under it. Both grids are the rows' size now, the header's labels shrunk inside their cells.
+       The rows scroll too : the header, the rows and the pinned row all keep the scrollbar's
+       gutter, so a scrollbar never narrows the rows alone */
+    bj-main-leaderboards .dlb-grid.lbx-head {
+        font-size: 0.85em;
+    }
+    bj-main-leaderboards .dlb-grid.lbx-head > * {
+        font-size: 0.8824em;
+    }
+    bj-main-leaderboards .dlb-grid.lbx-head,
+    bj-main-leaderboards .dlb-grid.lbx-pinned {
+        overflow: hidden;
+        scrollbar-gutter: stable;
+    }
+    bj-main-leaderboards .lbx-scroll {
+        scrollbar-gutter: stable;
+    }
+    bj-main-leaderboards .dlb-grid.packages {
+        grid-template-columns: 3em minmax(0, 1.2fr) 3.6em 7em 5.6em 3.8em minmax(0, 1fr) 5.6em;
+    }
+    bj-main-leaderboards .dlb-grid.vehicles {
+        grid-template-columns: 3em minmax(0, 1.4fr) 4.5em 8em 6.5em 6em;
+    }
+    bj-main-leaderboards .lbx-head button {
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        cursor: pointer;
+    }
+    bj-main-leaderboards .lbx-head button:hover {
+        color: #ebebeb;
+    }
+    bj-main-leaderboards .lbx-head button.on {
+        color: #ebebeb;
+        font-weight: 600;
+    }
+    bj-main-leaderboards .lbx-head button.on::after {
+        content: "";
+        display: inline-block;
+        margin-left: 0.35em;
+        vertical-align: 0.15em;
+        border-left: 0.28em solid transparent;
+        border-right: 0.28em solid transparent;
+        border-top: 0.33em solid #ff8955;
+    }
+    bj-main-leaderboards .dlb-rate {
+        display: grid;
+        grid-template-columns: 2.4em minmax(0, 1fr);
+        align-items: center;
+        column-gap: 0.5em;
+    }
+    bj-main-leaderboards .dlb-meter {
+        position: relative;
+        height: 0.5em;
+        transform: skewX(-10deg);
+        background: rgba(255, 255, 255, 0.07);
+        border-radius: 1px;
+        overflow: hidden;
+    }
+    bj-main-leaderboards .dlb-meter i {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        background: #6b7180;
+    }
+    bj-main-leaderboards .dlb-meter.low i {
+        background: #ffc768;
+    }
+    bj-main-leaderboards .dlb-meter.me i {
+        background: #ff6600;
+    }
+    bj-main-leaderboards .dlb-low {
+        color: #ffc768;
+    }
+    bj-main-leaderboards .dlb-pts {
+        font-weight: 600;
+    }
+
+    /* derby : the ranked-by column reads brighter, and each row splits its wrecks into dealt
+       (filled) and taken (the rest of the bar) */
+    bj-main-leaderboards .dlb-grid.derby {
+        grid-template-columns: 3em minmax(0, 1.3fr) 3.6em 3.8em 7.2em 10em 5.4em;
+    }
+    /* football : the same native board grid as derby, three columns (pos / driver / goals) */
+    bj-main-leaderboards .dlb-grid.football {
+        grid-template-columns: 3em minmax(0, 1fr) 7em;
+    }
+    bj-main-leaderboards .drb-on {
+        color: #fff;
+        font-weight: 600;
+    }
+    bj-main-leaderboards .drb-split {
+        display: grid;
+        grid-template-columns: 4.4em minmax(0, 1fr);
+        align-items: center;
+        column-gap: 0.5em;
+    }
+    bj-main-leaderboards .drb-split small {
+        color: #979dad;
+        font-size: 0.85em;
+    }
+    bj-main-leaderboards .drb-bar {
+        position: relative;
+        height: 0.5em;
+        transform: skewX(-10deg);
+        background: rgba(255, 255, 255, 0.07);
+        border-radius: 1px;
+        overflow: hidden;
+    }
+    bj-main-leaderboards .drb-bar i {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        background: #9a6a4f;
+    }
+    bj-main-leaderboards .drb-bar.me i {
+        background: #ff6600;
+    }
+    /* Keep all six sections inside the sidebar. The shared .lbx-seg defaults to inline-flex
+       with nowrap buttons, which made the new Football tab push the row past the panel edge. */
+    bj-main-leaderboards .lb-side > .lbx-seg {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        width: 100%;
+        box-sizing: border-box;
+    }
+    bj-main-leaderboards .lb-side > .lbx-seg button {
+        min-width: 0;
+        padding: 0.4em 0.3em;
+        white-space: normal;
+        line-height: 1.2;
+        overflow-wrap: anywhere;
+    }
+    @media (max-width: 760px) {
+        bj-main-leaderboards {
+            grid-template-columns: minmax(0, 1fr);
+            grid-template-rows: auto minmax(0, 1fr);
+        }
+    }
+
+    /* drift and drag : the game setting that's off, offered right where it matters */
+    bj-main-leaderboards .ch-off {
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 0.6em;
+        padding: 0.75em;
+        background: rgba(255, 199, 104, 0.08);
+        box-shadow: inset 3px 0 0 #ffc768;
+        border-radius: 0 0.4em 0.4em 0;
+    }
+    bj-main-leaderboards .ch-off p {
+        margin: 0;
+        font-size: 0.82em;
+        line-height: 1.5;
+        color: #d9dde6;
+    }
+    bj-main-leaderboards .ch-off button {
+        min-height: 2em;
+        padding: 0 0.9em;
+        border: 0;
+        border-radius: 0.25em;
+        background: #ff6600;
+        color: #fff;
+        font: inherit;
+        font-size: 0.85em;
+        font-weight: 600;
+        cursor: pointer;
+    }
+    bj-main-leaderboards .ch-off button:hover {
+        background: #ff7a22;
+    }
+    bj-main-leaderboards button:focus-visible {
+        outline: 2px solid #ffbca0;
+        outline-offset: 1px;
+    }
+
+    /* drift : the spot's own photo heads its board */
+    bj-main-leaderboards .ch-hero {
+        position: relative;
+        flex-shrink: 0;
+        height: 8.5em;
+        margin-bottom: 0.9em;
+        border-radius: 0.4em;
+        overflow: hidden;
+        background: #282b33;
+    }
+    bj-main-leaderboards .ch-hero img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+    }
+    bj-main-leaderboards .ch-hero::after {
+        content: "";
+        position: absolute;
+        inset: 0;
+        background: linear-gradient(to top, rgba(21, 23, 28, 0.92), rgba(21, 23, 28, 0) 65%);
+    }
+    bj-main-leaderboards .ch-hero .lbx-bar {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 1;
+        padding: 0 0.9em 0.75em;
+    }
+    bj-main-leaderboards .ch-hero .lbx-title {
+        font-size: 1.9em;
+        text-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+    }
+
+    /* the spot's targets, in the game's own medal order */
+    bj-main-leaderboards .ch-medal {
+        display: inline-block;
+        width: 0.6em;
+        height: 0.6em;
+        margin-right: 0.35em;
+        transform: skewX(-10deg);
+        border-radius: 1px;
+        background: #4a4f5c;
+    }
+    bj-main-leaderboards .ch-medal.bronze { background: #c9895f; }
+    bj-main-leaderboards .ch-medal.silver { background: #c3c9d4; }
+    bj-main-leaderboards .ch-medal.gold { background: #f2c45a; }
+    bj-main-leaderboards .ch-legend {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.9em;
+        padding: 0 0.75em 0.5em;
+        font-size: 0.75em;
+        color: #a7aebf;
+        font-variant-numeric: tabular-nums;
+    }
+    bj-main-leaderboards .dlb-grid.drift {
+        grid-template-columns: 3em minmax(0, 1.2fr) minmax(9em, 1.4fr) minmax(0, 1fr) 3.4em 6em;
+    }
+    bj-main-leaderboards .ch-score {
+        display: grid;
+        grid-template-columns: 4.6em minmax(0, 1fr);
+        align-items: center;
+        column-gap: 0.6em;
+    }
+    bj-main-leaderboards .ch-track {
+        position: relative;
+        height: 0.5em;
+        transform: skewX(-10deg);
+        background: rgba(255, 255, 255, 0.07);
+        border-radius: 1px;
+    }
+    bj-main-leaderboards .ch-track > i {
+        position: absolute;
+        left: 0;
+        top: 0;
+        bottom: 0;
+        background: #6b7180;
+    }
+    bj-main-leaderboards .ch-track.bronze > i { background: #9a6a4f; }
+    bj-main-leaderboards .ch-track.silver > i { background: #8f96a3; }
+    bj-main-leaderboards .ch-track.gold > i { background: #c99d3c; }
+    bj-main-leaderboards .ch-track.me > i { background: #ff6600; }
+    bj-main-leaderboards .ch-track > b {
+        position: absolute;
+        top: -0.2em;
+        bottom: -0.2em;
+        width: 2px;
+        margin-left: -1px;
+    }
+    bj-main-leaderboards .ch-track > b.bronze { background: #c9895f; }
+    bj-main-leaderboards .ch-track > b.silver { background: #c3c9d4; }
+    bj-main-leaderboards .ch-track > b.gold { background: #f2c45a; }
+
+    /* drag : the strip's time leads, a red-light start reads red */
+    /* Pos and Driver (capped, so a wide window doesn't push the car to the middle), the car right
+       after it taking the rest, then the four times together on the right, Runs last */
+    bj-main-leaderboards .dlb-grid.drag {
+        grid-template-columns: 3em minmax(0, 13em) minmax(0, 1fr) 6em 6em 6em 7.5em 4em;
+        column-gap: 1em;
+    }
+    bj-main-leaderboards .ch-red {
+        color: #ff6b6b;
+    }
+    bj-main-leaderboards .drb-note {
+        margin: 0.25em 0.75em 0;
+        font-size: 0.78em;
+        line-height: 1.5;
+        color: #979dad;
+    }
+</style>
+
+<aside class="lb-side">
+    <div class="lbx-seg" role="group">
+        <button type="button" ng-class="{on: $ctrl.section === 'races'}" aria-pressed="{{$ctrl.section === 'races'}}" ng-click="$ctrl.setSection('races')">
+            {{'beamjoy.leaderboard.races' | translate}}
+        </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'deliveries'}" aria-pressed="{{$ctrl.section === 'deliveries'}}" ng-click="$ctrl.setSection('deliveries')">
+            {{'beamjoy.leaderboard.deliveries' | translate}}
+        </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'derby'}" aria-pressed="{{$ctrl.section === 'derby'}}" ng-click="$ctrl.setSection('derby')">
+            {{'beamjoy.leaderboard.derby' | translate}}
+        </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'football'}" aria-pressed="{{$ctrl.section === 'football'}}" ng-click="$ctrl.setSection('football')">
+            {{'beamjoy.leaderboard.football' | translate}}
+        </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'escort'}" aria-pressed="{{$ctrl.section === 'escort'}}" ng-click="$ctrl.section = 'escort'">
+            {{'beamjoy.leaderboard.escort' | translate}}
+        </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'drift'}" aria-pressed="{{$ctrl.section === 'drift'}}" ng-click="$ctrl.setSection('drift')">
+            {{'beamjoy.leaderboard.drift' | translate}}
+        </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'drag'}" aria-pressed="{{$ctrl.section === 'drag'}}" ng-click="$ctrl.setSection('drag')">
+            {{'beamjoy.leaderboard.drag' | translate}}
+        </button>
+    </div>
+
+    <!-- RACES : every race, its record and your place -->
+    <div class="lb-find" ng-if="$ctrl.section === 'races' && $ctrl.races.length > 6">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="#979dad" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.5"></circle><path d="M10.5 10.5l3.5 3.5"></path></svg>
+        <input type="search" ng-model="$ctrl.query" placeholder="{{'beamjoy.leaderboard.findRace' | translate}}" aria-label="{{'beamjoy.leaderboard.findRace' | translate}}">
+    </div>
+    <p class="bjr-muted" ng-if="$ctrl.section === 'races' && $ctrl.races.length === 0">{{'beamjoy.window.main.tabs.races.empty' | translate}}</p>
+    <div class="lb-colhead" ng-if="$ctrl.section === 'races' && $ctrl.races.length > 0">
+        <span>{{'beamjoy.leaderboard.race.listHead' | translate}}</span><span>{{'beamjoy.leaderboard.you' | translate}}</span>
+    </div>
+    <div class="lbx-scroll" ng-if="$ctrl.section === 'races'">
+        <button type="button" class="lb-pick" ng-repeat="race in $ctrl.shownRaces() track by race.id"
+            ng-class="{on: $ctrl.raceId === race.id}" aria-pressed="{{$ctrl.raceId === race.id}}" ng-click="$ctrl.pickRace(race)">
+            <span style="min-width: 0"><b>{{race.name}}</b><small>{{$ctrl.raceLine(race)}}</small></span>
+            <span class="lbx-plate" ng-if="$ctrl.myRank(race)" ng-class="$ctrl.myRank(race) === 1 ? 'rec' : 'me'"><span>{{$ctrl.myRank(race)}}</span></span>
+            <span class="none" ng-if="!$ctrl.myRank(race)">{{'beamjoy.leaderboard.race.noTime' | translate}}</span>
+        </button>
+    </div>
+
+    <!-- DELIVERIES : the two boards, then your totals across both -->
+    <div class="lb-colhead" ng-if="$ctrl.section === 'deliveries'">
+        <span>{{'beamjoy.leaderboard.delivery.listHead' | translate}}</span><span>{{'beamjoy.leaderboard.you' | translate}}</span>
+    </div>
+    <div ng-if="$ctrl.section === 'deliveries'">
+        <button type="button" class="lb-pick" ng-repeat="k in $ctrl.KINDS" ng-class="{on: $ctrl.kind === k}" aria-pressed="{{$ctrl.kind === k}}" ng-click="$ctrl.pickKind(k)">
+            <span style="min-width: 0"><b>{{('beamjoy.delivery.kindLong.' + k) | translate}}</b><small>{{$ctrl.kindLine(k)}}</small></span>
+            <span class="lbx-plate" ng-if="$ctrl.kindRank(k)" ng-class="$ctrl.kindRank(k) === 1 ? 'rec' : 'me'"><span>{{$ctrl.kindRank(k)}}</span></span>
+            <span class="none" ng-if="!$ctrl.kindRank(k)">-</span>
+        </button>
+    </div>
+    <section class="lb-totals" ng-if="!!($ctrl.section === 'deliveries' && $ctrl.allMine())">
+        <h3 class="lbx-title" style="font-size: 0.95em">{{'beamjoy.leaderboard.delivery.allYours' | translate}}</h3>
+        <dl>
+            <dt>{{'beamjoy.leaderboard.delivery.stat.count' | translate}}</dt><dd>{{$ctrl.allMine().count}}</dd>
+            <dt>{{'beamjoy.leaderboard.delivery.stat.rate' | translate}}</dt><dd>{{$ctrl.allMine().rate}}</dd>
+            <dt>{{'beamjoy.leaderboard.delivery.stat.meters' | translate}}</dt><dd>{{$ctrl.allMine().meters}}</dd>
+            <dt>{{'beamjoy.leaderboard.delivery.stat.total' | translate}}</dt><dd>{{$ctrl.allMine().total}}</dd>
+        </dl>
+    </section>
+
+    <!-- DERBY : every ranking, its leader and your place -->
+    <div class="lb-colhead" ng-if="$ctrl.section === 'derby'">
+        <span>{{'beamjoy.leaderboard.derby.listHead' | translate}}</span><span>{{'beamjoy.leaderboard.you' | translate}}</span>
+    </div>
+    <div ng-if="$ctrl.section === 'derby'">
+        <button type="button" class="lb-pick" ng-repeat="s in $ctrl.DERBY_SORTS" ng-class="{on: $ctrl.dsort === s}" aria-pressed="{{$ctrl.dsort === s}}" ng-click="$ctrl.setDerbySort(s)">
+            <span style="min-width: 0"><b>{{('beamjoy.leaderboard.derby.by.' + s) | translate}}</b><small>{{$ctrl.rankingLine(s)}}</small></span>
+            <span class="lbx-plate" ng-if="$ctrl.rankingRank(s)" ng-class="$ctrl.rankingRank(s) === 1 ? 'rec' : 'me'"><span>{{$ctrl.rankingRank(s)}}</span></span>
+            <span class="none" ng-if="!$ctrl.rankingRank(s)">-</span>
+        </button>
+    </div>
+    <p class="drb-note" ng-if="$ctrl.section === 'derby'">{{'beamjoy.leaderboard.derby.creditNote' | translate}}</p>
+    <!-- DRIFT / DRAG : this map's spots or strips, their record and your place -->
+    <div class="ch-off" ng-if="!!($ctrl.isChallenge() && !$ctrl.ch().enabled)">
+        <p>{{('beamjoy.leaderboard.' + $ctrl.section + '.off') | translate}}</p>
+        <button type="button" ng-click="$ctrl.enableChallenge()">{{('beamjoy.leaderboard.' + $ctrl.section + '.turnOn') | translate}}</button>
+    </div>
+    <p class="bjr-muted" ng-if="!!($ctrl.isChallenge() && $ctrl.ch().spots && $ctrl.ch().spots.length === 0)">
+        {{('beamjoy.leaderboard.' + $ctrl.section + '.noneOnMap') | translate}}
+    </p>
+    <div class="lb-colhead" ng-if="!!($ctrl.isChallenge() && $ctrl.ch().spots.length > 0)">
+        <span>{{('beamjoy.leaderboard.' + $ctrl.section + '.listHead') | translate}}</span><span>{{'beamjoy.leaderboard.you' | translate}}</span>
+    </div>
+    <div class="lbx-scroll" ng-if="!!($ctrl.isChallenge() && $ctrl.ch().spots.length > 0)">
+        <button type="button" class="lb-pick" ng-repeat="spot in $ctrl.ch().spots track by spot.id"
+            ng-class="{on: $ctrl.ch().spotId === spot.id}" aria-pressed="{{$ctrl.ch().spotId === spot.id}}" ng-click="$ctrl.pickSpot(spot)">
+            <span style="min-width: 0"><b>{{spot.name}}</b><small>{{$ctrl.spotLine(spot)}}</small></span>
+            <span class="lbx-plate" ng-if="$ctrl.spotRank(spot)" ng-class="$ctrl.spotRank(spot) === 1 ? 'rec' : 'me'"><span>{{$ctrl.spotRank(spot)}}</span></span>
+            <span class="none" ng-if="!$ctrl.spotRank(spot)">-</span>
+        </button>
+    </div>
+</aside>
+
+<main class="lb-main" ng-if="$ctrl.section === 'football'">
+    <bj-football-goals-leaderboard></bj-football-goals-leaderboard>
+</main>
+
+<main class="lb-main" ng-if="$ctrl.section === 'escort'">
+    <bj-escort-leaderboard></bj-escort-leaderboard>
+</main>
+
+<!-- RACES : the picked race's board -->
+<main class="lb-main" ng-if="$ctrl.section === 'races'">
+    <h2 class="lbx-title" style="font-size: 1.6em; padding-bottom: 0.3em" ng-if="!!($ctrl.race())">{{$ctrl.race().name}}</h2>
+    <!-- remounted per race : bj-race-leaderboard reads its race id once, on init -->
+    <div class="lb-race" ng-repeat="id in [$ctrl.raceId] track by id" ng-if="$ctrl.raceId !== null">
+        <bj-race-leaderboard race-id="{{id}}"></bj-race-leaderboard>
+    </div>
+</main>
+
+<!-- DELIVERIES : the picked board -->
+<main class="lb-main" ng-if="$ctrl.section === 'deliveries'">
+    <div class="lbx-bar">
+        <div style="display: flex; flex-direction: column; gap: 0.4em; min-width: 0">
+            <h2 class="lbx-title" style="font-size: 1.6em">{{('beamjoy.delivery.kindLong.' + $ctrl.kind) | translate}}</h2>
+            <div class="lbx-chips">
+                <span class="lbx-chip">{{$ctrl.rankedBy()}}</span>
+                <span class="lbx-chip" ng-if="$ctrl.board">{{$ctrl.driversText()}}</span>
+            </div>
+        </div>
+        <div class="lbx-seg" role="group" ng-if="!!($ctrl.nearUseful())">
+            <button type="button" ng-class="{on: !$ctrl.near}" aria-pressed="{{!$ctrl.near}}" ng-click="$ctrl.near = false">
+                {{'beamjoy.leaderboard.top100' | translate}}
+            </button>
+            <button type="button" ng-class="{on: $ctrl.near}" aria-pressed="{{$ctrl.near}}" ng-click="$ctrl.near = true">
+                {{'beamjoy.leaderboard.aroundYou' | translate}}
+            </button>
+        </div>
+    </div>
+
+    <p class="lbx-muted" ng-if="!$ctrl.board" style="margin: 0; font-size: 0.88em">
+        {{'beamjoy.window.main.tabs.races.leaderboard.loading' | translate}}
+    </p>
+    <div class="lbx-empty" ng-if="!!($ctrl.board && $ctrl.lb().rows.length === 0)">
+        <p>{{('beamjoy.delivery.jobs.lbEmpty.' + $ctrl.kind) | translate}}</p>
+    </div>
+
+    <div class="lbx-cards" ng-if="!!($ctrl.leader())">
+        <div class="lbx-card rec">
+            <span class="lbx-plate big rec"><span>1</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.delivery.leader' | translate}}</span>
+                <b>{{$ctrl.leader().name}}</b>
+                <small>{{$ctrl.leader().line}}</small>
+            </div>
+            <span class="lbx-big" style="color: #ba68f8">{{$ctrl.leader().value}}<small>{{$ctrl.unit()}}</small></span>
+        </div>
+        <div class="lbx-card me" ng-if="!!($ctrl.mine())">
+            <span class="lbx-plate big" ng-class="$ctrl.mine().rank === 1 ? 'rec' : 'me'"><span>{{$ctrl.mine().rank}}</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.you' | translate}}</span>
+                <b>{{$ctrl.lb().mine.name}}</b>
+                <small>{{$ctrl.mine().behind}}</small>
+            </div>
+            <span class="lbx-big" style="color: #ffbca0">{{$ctrl.mine().value}}<small>{{$ctrl.unit()}}</small></span>
+        </div>
+        <div class="lbx-card" ng-if="!!(!$ctrl.mine())">
+            <span class="lbx-plate big"><span>-</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.you' | translate}}</span>
+                <small style="white-space: normal">{{('beamjoy.delivery.jobs.lbNone.' + $ctrl.kind) | translate}}</small>
+            </div>
+        </div>
+    </div>
+
+    <div class="dlb-stats" ng-if="!!($ctrl.mine())">
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.delivery.stat.rate' | translate}}</span>
+            <b>{{$ctrl.mine().rate}} <small>{{$ctrl.mine().failed}}</small></b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.delivery.stat.meters' | translate}}</span>
+            <b>{{$ctrl.mine().meters}}</b>
+        </div>
+        <div class="dlb-stat" ng-if="$ctrl.kind === 'packages'">
+            <span>{{'beamjoy.leaderboard.delivery.stat.resets' | translate}}</span>
+            <b>{{$ctrl.mine().resets}} <small>{{$ctrl.mine().perJob}}</small></b>
+        </div>
+        <div class="dlb-stat" ng-if="$ctrl.kind === 'packages'">
+            <span>{{'beamjoy.leaderboard.delivery.stat.vehicle' | translate}}</span>
+            <b>{{$ctrl.mine().vehicle}}</b>
+        </div>
+        <div class="dlb-stat" ng-if="$ctrl.kind === 'vehicles'">
+            <span>{{'beamjoy.leaderboard.delivery.stat.count' | translate}}</span>
+            <b>{{$ctrl.mine().count}}</b>
+        </div>
+        <div class="dlb-stat" ng-if="$ctrl.kind === 'vehicles'">
+            <span>{{'beamjoy.leaderboard.delivery.stat.total' | translate}}</span>
+            <b>{{$ctrl.mine().total}}</b>
+        </div>
+    </div>
+
+    <div class="dlb-grid lbx-head {{$ctrl.kind}}" ng-if="!!($ctrl.lb().rows.length > 0)">
+        <span style="text-align: center">{{'beamjoy.leaderboard.col.pos' | translate}}</span>
+        <span>{{'beamjoy.leaderboard.col.driver' | translate}}</span>
+        <span ng-repeat="col in $ctrl.COLUMNS[$ctrl.kind]" ng-class="{'lbx-r': col !== 'rate' && col !== 'vehicle'}">
+            <button type="button" ng-if="$ctrl.sortable(col)" ng-class="{on: $ctrl.sort === col}" aria-pressed="{{$ctrl.sort === col}}" ng-click="$ctrl.setSort(col)">
+                {{('beamjoy.leaderboard.delivery.col.' + col) | translate}}
+            </button>
+            <span ng-if="!$ctrl.sortable(col)">{{('beamjoy.leaderboard.delivery.col.' + col) | translate}}</span>
+        </span>
+    </div>
+    <div class="lbx-scroll" ng-if="!!($ctrl.lb().rows.length > 0)">
+        <div ng-repeat="r in $ctrl.rows() track by r.key">
+            <span class="lbx-cut" ng-if="r.cut">{{r.text}}</span>
+            <div class="dlb-grid lbx-row {{$ctrl.kind}}" ng-if="!r.cut" ng-class="{me: r.you}">
+                <span class="lbx-pos"><span class="lbx-plate" ng-class="{rec: r.rank === 1, me: r.rank !== 1 && r.you}"><span>{{r.rank}}</span></span></span>
+                <span class="lbx-name">{{r.name}}</span>
+                <span class="lbx-r">{{r.count}}</span>
+                <span class="dlb-rate">
+                    <span class="lbx-r" ng-class="{'dlb-low': r.low}">{{r.rate}}</span>
+                    <span class="dlb-meter" ng-class="{me: r.you, low: !r.you && r.low}"><i ng-style="{width: r.ratePct + '%'}"></i></span>
+                </span>
+                <span class="lbx-r">{{r.meters}}</span>
+                <span class="lbx-r lbx-muted" ng-if="$ctrl.kind === 'packages'">{{r.resets}}</span>
+                <span class="lbx-dim" ng-if="$ctrl.kind === 'packages'">{{r.vehicle}}</span>
+                <span class="lbx-r dlb-pts" ng-class="{'lbx-fast': r.rank === 1 && $ctrl.sort === 'total'}">{{r.total}}</span>
+            </div>
+        </div>
+    </div>
+    <div class="dlb-grid lbx-row me lbx-pinned {{$ctrl.kind}}" ng-if="!!($ctrl.pinMine())">
+        <span class="lbx-pos"><span class="lbx-plate me"><span>{{$ctrl.mineRow().rank}}</span></span></span>
+        <span class="lbx-name">{{$ctrl.mineRow().name}}</span>
+        <span class="lbx-r">{{$ctrl.mineRow().count}}</span>
+        <span class="dlb-rate">
+            <span class="lbx-r" ng-class="{'dlb-low': $ctrl.mineRow().low}">{{$ctrl.mineRow().rate}}</span>
+            <span class="dlb-meter me"><i ng-style="{width: $ctrl.mineRow().ratePct + '%'}"></i></span>
+        </span>
+        <span class="lbx-r">{{$ctrl.mineRow().meters}}</span>
+        <span class="lbx-r lbx-muted" ng-if="$ctrl.kind === 'packages'">{{$ctrl.mineRow().resets}}</span>
+        <span class="lbx-dim" ng-if="$ctrl.kind === 'packages'">{{$ctrl.mineRow().vehicle}}</span>
+        <span class="lbx-r dlb-pts">{{$ctrl.mineRow().total}}</span>
+    </div>
+</main>
+
+<!-- DERBY : the board, ranked by the picked ranking -->
+<main class="lb-main" ng-if="$ctrl.section === 'derby'">
+    <div class="lbx-bar">
+        <div style="display: flex; flex-direction: column; gap: 0.4em; min-width: 0">
+            <h2 class="lbx-title" style="font-size: 1.6em">{{('beamjoy.leaderboard.derby.by.' + $ctrl.dsort) | translate}}</h2>
+            <div class="lbx-chips">
+                <span class="lbx-chip" ng-if="$ctrl.dboard">{{$ctrl.dDriversText()}}</span>
+            </div>
+        </div>
+        <div class="lbx-seg" role="group" ng-if="!!($ctrl.dNearUseful())">
+            <button type="button" ng-class="{on: !$ctrl.dnear}" aria-pressed="{{!$ctrl.dnear}}" ng-click="$ctrl.dnear = false">
+                {{$ctrl.topText()}}
+            </button>
+            <button type="button" ng-class="{on: $ctrl.dnear}" aria-pressed="{{$ctrl.dnear}}" ng-click="$ctrl.dnear = true">
+                {{'beamjoy.leaderboard.aroundYou' | translate}}
+            </button>
+        </div>
+    </div>
+
+    <p class="lbx-muted" ng-if="!$ctrl.dboard" style="margin: 0; font-size: 0.88em">
+        {{'beamjoy.window.main.tabs.races.leaderboard.loading' | translate}}
+    </p>
+    <div class="lbx-empty" ng-if="!!($ctrl.dboard && $ctrl.dlb().rows.length === 0)">
+        <p>{{'beamjoy.leaderboard.derby.none' | translate}}</p>
+    </div>
+
+    <div class="lbx-cards" ng-if="!!($ctrl.dLeader())">
+        <div class="lbx-card rec">
+            <span class="lbx-plate big rec"><span>1</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.delivery.leader' | translate}}</span>
+                <b>{{$ctrl.dLeader().name}}</b>
+                <small>{{$ctrl.dLeader().line}}</small>
+            </div>
+            <span class="lbx-big" style="color: #ba68f8">{{$ctrl.dLeader().value}}<small>{{$ctrl.dunit()}}</small></span>
+        </div>
+        <div class="lbx-card me" ng-if="!!($ctrl.dMine())">
+            <span class="lbx-plate big" ng-class="$ctrl.dMine().rank === 1 ? 'rec' : 'me'"><span>{{$ctrl.dMine().rank}}</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.you' | translate}}</span>
+                <b>{{$ctrl.dlb().mine.name}}</b>
+                <small>{{$ctrl.dMine().behind}}</small>
+            </div>
+            <span class="lbx-big" style="color: #ffbca0">{{$ctrl.dMine().value}}<small>{{$ctrl.dunit()}}</small></span>
+        </div>
+        <div class="lbx-card" ng-if="!!(!$ctrl.dMine())">
+            <span class="lbx-plate big"><span>-</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.you' | translate}}</span>
+                <small style="white-space: normal">{{'beamjoy.leaderboard.derby.none' | translate}}</small>
+            </div>
+        </div>
+    </div>
+
+    <div class="dlb-stats" ng-if="!!($ctrl.dMine())">
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.derby.stat.rate' | translate}}</span>
+            <b>{{$ctrl.dMine().rate}} <small>{{$ctrl.dMine().rateOf}}</small></b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.derby.stat.wrecks' | translate}}</span>
+            <b>{{$ctrl.dMine().wrecks}} <small>{{$ctrl.dMine().wrecksPer}}</small></b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.derby.stat.deaths' | translate}}</span>
+            <b>{{$ctrl.dMine().deaths}} <small>{{$ctrl.dMine().deathsPer}}</small></b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.derby.stat.damage' | translate}}</span>
+            <b>{{$ctrl.dMine().damage}} <small>{{$ctrl.dMine().damagePer}}</small></b>
+        </div>
+    </div>
+
+    <div class="dlb-grid lbx-head derby" ng-if="!!($ctrl.dlb().rows.length > 0)">
+        <span style="text-align: center">{{'beamjoy.leaderboard.col.pos' | translate}}</span>
+        <span>{{'beamjoy.leaderboard.col.driver' | translate}}</span>
+        <span class="lbx-r"><button type="button" ng-class="{on: $ctrl.dsort === 'wins'}" aria-pressed="{{$ctrl.dsort === 'wins'}}" ng-click="$ctrl.setDerbySort('wins')">{{'beamjoy.leaderboard.derby.col.wins' | translate}}</button></span>
+        <span class="lbx-r"><button type="button" ng-class="{on: $ctrl.dsort === 'games'}" aria-pressed="{{$ctrl.dsort === 'games'}}" ng-click="$ctrl.setDerbySort('games')">{{'beamjoy.leaderboard.derby.col.games' | translate}}</button></span>
+        <span><button type="button" ng-class="{on: $ctrl.dsort === 'rate'}" aria-pressed="{{$ctrl.dsort === 'rate'}}" ng-click="$ctrl.setDerbySort('rate')">{{'beamjoy.leaderboard.derby.col.rate' | translate}}</button></span>
+        <span><button type="button" ng-class="{on: $ctrl.dsort === 'wrecks'}" aria-pressed="{{$ctrl.dsort === 'wrecks'}}" ng-click="$ctrl.setDerbySort('wrecks')">{{'beamjoy.leaderboard.derby.col.wrecks' | translate}}</button></span>
+        <span class="lbx-r"><button type="button" ng-class="{on: $ctrl.dsort === 'damage'}" aria-pressed="{{$ctrl.dsort === 'damage'}}" ng-click="$ctrl.setDerbySort('damage')">{{'beamjoy.leaderboard.derby.col.damage' | translate}}</button></span>
+    </div>
+    <div class="lbx-scroll" ng-if="!!($ctrl.dlb().rows.length > 0)">
+        <div ng-repeat="r in $ctrl.dRows() track by r.key">
+            <span class="lbx-cut" ng-if="r.cut">{{r.text}}</span>
+            <div class="dlb-grid lbx-row derby" ng-if="!r.cut" ng-class="{me: r.you}">
+                <span class="lbx-pos"><span class="lbx-plate" ng-class="{rec: r.rank === 1, me: r.rank !== 1 && r.you}"><span>{{r.rank}}</span></span></span>
+                <span class="lbx-name">{{r.name}}</span>
+                <span class="lbx-r" ng-class="{'drb-on': $ctrl.dsort === 'wins'}">{{r.wins}}</span>
+                <span class="lbx-r" ng-class="{'drb-on': $ctrl.dsort === 'games'}">{{r.games}}</span>
+                <span class="dlb-rate">
+                    <span class="lbx-r" ng-class="{'drb-on': $ctrl.dsort === 'rate'}">{{r.rate}}</span>
+                    <span class="dlb-meter" ng-class="{me: r.you}"><i ng-style="{width: r.ratePct + '%'}"></i></span>
+                </span>
+                <span class="drb-split" title="{{r.split}}">
+                    <span class="lbx-r" ng-class="{'drb-on': $ctrl.dsort === 'wrecks'}">{{r.wrecks}}<small> / {{r.deaths}}</small></span>
+                    <span class="drb-bar" ng-class="{me: r.you}"><i ng-style="{width: r.dealtPct + '%'}"></i></span>
+                </span>
+                <span class="lbx-r" ng-class="{'drb-on': $ctrl.dsort === 'damage'}">{{r.damage}}</span>
+            </div>
+        </div>
+    </div>
+    <div class="dlb-grid lbx-row me lbx-pinned derby" ng-if="!!($ctrl.dPinMine())">
+        <span class="lbx-pos"><span class="lbx-plate me"><span>{{$ctrl.dMineRow().rank}}</span></span></span>
+        <span class="lbx-name">{{$ctrl.dMineRow().name}}</span>
+        <span class="lbx-r">{{$ctrl.dMineRow().wins}}</span>
+        <span class="lbx-r">{{$ctrl.dMineRow().games}}</span>
+        <span class="dlb-rate">
+            <span class="lbx-r">{{$ctrl.dMineRow().rate}}</span>
+            <span class="dlb-meter me"><i ng-style="{width: $ctrl.dMineRow().ratePct + '%'}"></i></span>
+        </span>
+        <span class="drb-split" title="{{$ctrl.dMineRow().split}}">
+            <span class="lbx-r">{{$ctrl.dMineRow().wrecks}}<small> / {{$ctrl.dMineRow().deaths}}</small></span>
+            <span class="drb-bar me"><i ng-style="{width: $ctrl.dMineRow().dealtPct + '%'}"></i></span>
+        </span>
+        <span class="lbx-r">{{$ctrl.dMineRow().damage}}</span>
+    </div>
+</main>
+
+<!-- DRIFT / DRAG : the picked spot's or strip's board -->
+<main class="lb-main" ng-if="!!($ctrl.isChallenge() && $ctrl.spot())">
+    <!-- drift : the spot's photo, its name over it -->
+    <div class="ch-hero" ng-if="!!($ctrl.section === 'drift' && $ctrl.spot().preview)">
+        <img ng-src="{{$ctrl.spot().preview}}" alt="">
+        <div class="lbx-bar">
+            <h2 class="lbx-title">{{$ctrl.spot().name}}</h2>
+            <div class="lbx-chips"><span class="lbx-chip" ng-if="!!($ctrl.ch().board)">{{$ctrl.cDriversText()}}</span></div>
+        </div>
+    </div>
+    <div class="lbx-bar" ng-if="!!($ctrl.section === 'drag' || !$ctrl.spot().preview)">
+        <div style="display: flex; flex-direction: column; gap: 0.4em; min-width: 0">
+            <h2 class="lbx-title" style="font-size: 1.6em">{{$ctrl.spot().name}}</h2>
+            <div class="lbx-chips">
+                <span class="lbx-chip" ng-if="$ctrl.section === 'drag'">{{$ctrl.rankedByText()}}</span>
+                <span class="lbx-chip" ng-if="!!($ctrl.ch().board)">{{$ctrl.cDriversText()}}</span>
+            </div>
+        </div>
+    </div>
+
+    <div class="lbx-bar" style="padding-bottom: 0.6em" ng-if="!!($ctrl.cNearUseful())">
+        <span></span>
+        <div class="lbx-seg" role="group">
+            <button type="button" ng-class="{on: !$ctrl.ch().near}" aria-pressed="{{!$ctrl.ch().near}}" ng-click="$ctrl.ch().near = false">{{$ctrl.cTopText()}}</button>
+            <button type="button" ng-class="{on: $ctrl.ch().near}" aria-pressed="{{$ctrl.ch().near}}" ng-click="$ctrl.ch().near = true">{{'beamjoy.leaderboard.aroundYou' | translate}}</button>
+        </div>
+    </div>
+
+    <p class="lbx-muted" ng-if="!!(!$ctrl.ch().board)" style="margin: 0; font-size: 0.88em">
+        {{'beamjoy.window.main.tabs.races.leaderboard.loading' | translate}}
+    </p>
+    <div class="lbx-empty" ng-if="!!($ctrl.ch().board && $ctrl.chb().rows.length === 0)">
+        <p>{{('beamjoy.leaderboard.' + $ctrl.section + '.empty') | translate}}</p>
+    </div>
+
+    <div class="lbx-cards" ng-if="!!($ctrl.cLeader())">
+        <div class="lbx-card rec">
+            <span class="lbx-plate big rec"><span>1</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.delivery.leader' | translate}}</span>
+                <b>{{$ctrl.cLeader().name}}</b>
+                <small>{{$ctrl.cLeader().line}}</small>
+            </div>
+            <span class="lbx-big" style="color: #ba68f8">{{$ctrl.cLeader().value}}<small>{{$ctrl.cUnit()}}</small></span>
+        </div>
+        <div class="lbx-card me" ng-if="!!($ctrl.cMine())">
+            <span class="lbx-plate big" ng-class="$ctrl.cMine().rank === 1 ? 'rec' : 'me'"><span>{{$ctrl.cMine().rank}}</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.you' | translate}}</span>
+                <b>{{$ctrl.chb().mine.name}}</b>
+                <small>{{$ctrl.cMine().behind}}</small>
+            </div>
+            <span class="lbx-big" style="color: #ffbca0">{{$ctrl.cMine().value}}<small>{{$ctrl.cUnit()}}</small></span>
+        </div>
+        <div class="lbx-card" ng-if="!!(!$ctrl.cMine())">
+            <span class="lbx-plate big"><span>-</span></span>
+            <div class="who">
+                <span class="lbl">{{'beamjoy.leaderboard.you' | translate}}</span>
+                <small style="white-space: normal">{{('beamjoy.leaderboard.' + $ctrl.section + '.none') | translate}}</small>
+            </div>
+        </div>
+    </div>
+
+    <div class="dlb-stats" ng-if="!!($ctrl.cMine() && $ctrl.section === 'drift')">
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.drift.stat.medal' | translate}}</span>
+            <b><i class="ch-medal" ng-class="$ctrl.cMine().medal"></i>{{$ctrl.cMine().medalText}}</b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.challenge.stat.runs' | translate}}</span>
+            <b>{{$ctrl.cMine().runs}}</b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.challenge.stat.vehicle' | translate}}</span>
+            <b>{{$ctrl.cMine().vehicle}}</b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.challenge.stat.set' | translate}}</span>
+            <b>{{$ctrl.cMine().when}}</b>
+        </div>
+    </div>
+    <div class="dlb-stats" ng-if="!!($ctrl.cMine() && $ctrl.section === 'drag')">
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.drag.stat.reaction' | translate}}</span>
+            <b ng-class="{'ch-red': $ctrl.cMine().redLight}">{{$ctrl.cMine().reaction}} <small>s</small></b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.drag.stat.sixty' | translate}}</span>
+            <b>{{$ctrl.cMine().sixty}} <small>s</small></b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.drag.stat.trap' | translate}}</span>
+            <b>{{$ctrl.cMine().trap}}</b>
+        </div>
+        <div class="dlb-stat">
+            <span>{{'beamjoy.leaderboard.challenge.stat.vehicle' | translate}}</span>
+            <b>{{$ctrl.cMine().vehicle}}</b>
+        </div>
+    </div>
+
+    <!-- drift : the spot's targets, as marked on every score bar -->
+    <div class="ch-legend" ng-if="!!($ctrl.section === 'drift' && $ctrl.chb().rows.length > 0 && $ctrl.ticks().length > 0)">
+        <span ng-repeat="t in $ctrl.ticks() track by t.medal"><i class="ch-medal" ng-class="t.medal"></i>{{('beamjoy.leaderboard.drift.medal.' + t.medal) | translate}} {{t.score}}</span>
+    </div>
+
+    <div class="dlb-grid lbx-head {{$ctrl.section}}" ng-if="!!($ctrl.chb().rows.length > 0)">
+        <span style="text-align: center">{{'beamjoy.leaderboard.col.pos' | translate}}</span>
+        <span>{{'beamjoy.leaderboard.col.driver' | translate}}</span>
+        <span ng-if="$ctrl.section === 'drift'">{{'beamjoy.leaderboard.drift.col.score' | translate}}</span>
+        <!-- drag : the car beside the driver, the times together on the right -->
+        <span ng-if="$ctrl.section === 'drag'">{{'beamjoy.leaderboard.challenge.col.vehicle' | translate}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drag'">{{'beamjoy.leaderboard.drag.col.et' | translate}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drag'">{{'beamjoy.leaderboard.drag.col.reaction' | translate}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drag'">{{'beamjoy.leaderboard.drag.col.sixty' | translate}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drag'">{{'beamjoy.leaderboard.drag.col.trap' | translate}}</span>
+        <span ng-if="$ctrl.section === 'drift'">{{'beamjoy.leaderboard.challenge.col.vehicle' | translate}}</span>
+        <span class="lbx-r">{{'beamjoy.leaderboard.challenge.col.runs' | translate}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drift'">{{'beamjoy.leaderboard.challenge.col.set' | translate}}</span>
+    </div>
+    <div class="lbx-scroll" ng-if="!!($ctrl.chb().rows.length > 0)">
+        <div ng-repeat="r in $ctrl.cRows() track by r.key">
+            <span class="lbx-cut" ng-if="r.cut">{{r.text}}</span>
+            <div class="dlb-grid lbx-row {{$ctrl.section}}" ng-if="!r.cut" ng-class="{me: r.you}">
+                <span class="lbx-pos"><span class="lbx-plate" ng-class="{rec: r.rank === 1, me: r.rank !== 1 && r.you}"><span>{{r.rank}}</span></span></span>
+                <span class="lbx-name">{{r.name}}</span>
+                <span class="ch-score" ng-if="$ctrl.section === 'drift'">
+                    <span class="lbx-r" ng-class="{'lbx-fast': r.rank === 1}" style="font-weight: 600">{{r.value}}</span>
+                    <span class="ch-track" ng-class="r.you ? 'me' : r.medal">
+                        <i ng-style="{width: r.pct + '%'}"></i>
+                        <b ng-repeat="t in $ctrl.ticks() track by t.medal" ng-class="t.medal" ng-style="{left: t.at + '%'}"></b>
+                    </span>
+                </span>
+                <span class="lbx-dim" ng-if="$ctrl.section === 'drag'">{{r.vehicle}}</span>
+                <span class="lbx-r" ng-if="$ctrl.section === 'drag'" ng-class="{'lbx-fast': r.rank === 1}" style="font-weight: 600">{{r.value}}</span>
+                <span class="lbx-r" ng-if="$ctrl.section === 'drag'" ng-class="{'ch-red': r.redLight, 'lbx-muted': !r.redLight}">{{r.reaction}}</span>
+                <span class="lbx-r lbx-muted" ng-if="$ctrl.section === 'drag'">{{r.sixty}}</span>
+                <span class="lbx-r" ng-if="$ctrl.section === 'drag'">{{r.trap}}</span>
+                <span class="lbx-dim" ng-if="$ctrl.section === 'drift'">{{r.vehicle}}</span>
+                <span class="lbx-r lbx-muted">{{r.runs}}</span>
+                <span class="lbx-when" ng-if="$ctrl.section === 'drift'">{{r.when}}</span>
+            </div>
+        </div>
+    </div>
+    <div class="dlb-grid lbx-row me lbx-pinned {{$ctrl.section}}" ng-if="!!($ctrl.cPinMine())">
+        <span class="lbx-pos"><span class="lbx-plate me"><span>{{$ctrl.cMineRow().rank}}</span></span></span>
+        <span class="lbx-name">{{$ctrl.cMineRow().name}}</span>
+        <span class="ch-score" ng-if="$ctrl.section === 'drift'">
+            <span class="lbx-r" style="font-weight: 600">{{$ctrl.cMineRow().value}}</span>
+            <span class="ch-track me"><i ng-style="{width: $ctrl.cMineRow().pct + '%'}"></i></span>
+        </span>
+        <span class="lbx-dim" ng-if="$ctrl.section === 'drag'">{{$ctrl.cMineRow().vehicle}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drag'" style="font-weight: 600">{{$ctrl.cMineRow().value}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drag'" ng-class="{'ch-red': $ctrl.cMineRow().redLight}">{{$ctrl.cMineRow().reaction}}</span>
+        <span class="lbx-r lbx-muted" ng-if="$ctrl.section === 'drag'">{{$ctrl.cMineRow().sixty}}</span>
+        <span class="lbx-r" ng-if="$ctrl.section === 'drag'">{{$ctrl.cMineRow().trap}}</span>
+        <span class="lbx-dim" ng-if="$ctrl.section === 'drift'">{{$ctrl.cMineRow().vehicle}}</span>
+        <span class="lbx-r lbx-muted">{{$ctrl.cMineRow().runs}}</span>
+        <span class="lbx-when" ng-if="$ctrl.section === 'drift'">{{$ctrl.cMineRow().when}}</span>
+    </div>
+</main>

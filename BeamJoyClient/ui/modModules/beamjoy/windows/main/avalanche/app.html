@@ -1,0 +1,102 @@
+<style>
+    bj-main-avalanche { display: block; }
+    bj-main-avalanche .avalanche-free { display: flex; flex-direction: column; gap: 0.4em; }
+    bj-main-avalanche .avalanche-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5em; }
+    bj-main-avalanche .avalanche-card { transition: background-color 0.2s ease-in-out; }
+    bj-main-avalanche .avalanche-card:hover { background: rgba(0, 0, 0, 0.15); }
+    bj-main-avalanche .avalanche-card .top { display: flex; align-items: flex-start; gap: 0.5em; }
+    bj-main-avalanche .avalanche-card .info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.35em; }
+    bj-main-avalanche .avalanche-card .name { font-size: 0.95em; font-weight: 600; }
+    bj-main-avalanche .avalanche-roster { margin-top: 0.5em; }
+    bj-main-avalanche .avalanche-winner { color: #ffca28; font-weight: 600; }
+    bj-main-avalanche .avalanche-error { color: #ffb0a8; }
+</style>
+
+<!-- Active session: reuse the shared native lobby, slot and control styles used by Football/Escort. -->
+<section class="bjr-lobby" ng-if="$ctrl.state.sessionId"
+    aria-label="{{'beamjoy.window.main.tabs.avalanche.title' | translate}}">
+    <header class="lobby-head">
+        <div>
+            <h3 class="bjr-title">{{'beamjoy.window.main.tabs.avalanche.title' | translate}}</h3>
+            <span class="bjr-muted">
+                {{$ctrl.state.map}} · {{$ctrl.state.trackId}} · {{$ctrl.state.participants.length}}
+                <span ng-if="$ctrl.state.maxParticipants">/ {{$ctrl.state.maxParticipants}}</span>
+                {{'beamjoy.window.main.tabs.avalanche.players' | translate}}
+            </span>
+        </div>
+        <div class="lobby-timer">
+            <span class="bjr-muted">{{('beamjoy.window.main.tabs.avalanche.phase.' + $ctrl.state.phase) | translate}}</span>
+            <span class="value" ng-if="$ctrl.countdown() !== null">{{$ctrl.countdown()}}</span>
+        </div>
+    </header>
+
+    <p class="avalanche-error note" ng-if="$ctrl.state.runtimeErrorCode || $ctrl.state.errorCode">
+        {{('beamjoy.window.main.tabs.avalanche.errors.' + ($ctrl.state.runtimeErrorCode || $ctrl.state.errorCode)) | translate}}
+    </p>
+
+    <div class="chips">
+        <span class="bjr-chip">{{'beamjoy.window.main.tabs.avalanche.round' | translate}} {{$ctrl.state.round || 1}}</span>
+        <span class="bjr-chip" ng-if="$ctrl.state.winner">
+            {{'beamjoy.window.main.tabs.avalanche.winner' | translate}}: {{$ctrl.state.winner.playerName}}
+            <span class="bjr-muted">({{$ctrl.state.winnerTimeMs / 1000 | number:1}}s)</span>
+        </span>
+    </div>
+
+    <div class="bjr-card" ng-if="$ctrl.state.phase === 'LOBBY' && $ctrl.isHost()">
+        <div class="bjr-field">
+            <span class="name">{{'beamjoy.window.main.tabs.avalanche.trackId' | translate}}</span>
+            <bj-select ng-model="$ctrl.selectedTrack" options="$ctrl.trackOptions"
+                ng-change="$ctrl.selectTrack(value)"></bj-select>
+        </div>
+    </div>
+
+    <ol class="slots" ng-if="$ctrl.state.participants.length">
+        <li ng-repeat="player in $ctrl.state.participants track by player.playerID">
+            <span class="num">{{$index + 1}}</span>
+            <span class="who">
+                <span class="n">{{player.playerName}}</span>
+                <span class="bjr-muted" ng-if="player.playerID === $ctrl.state.hostID">
+                    {{'beamjoy.window.main.tabs.avalanche.host' | translate}}
+                </span>
+            </span>
+            <span class="bjr-chip" ng-if="player.status === 'FINISHED'">
+                {{'beamjoy.window.main.tabs.avalanche.finished' | translate}}
+            </span>
+        </li>
+    </ol>
+
+    <div class="controls">
+        <button type="button" class="bjr-btn info" data-pad-a
+            ng-if="!$ctrl.me() && $ctrl.state.phase === 'LOBBY' && $ctrl.state.map === $ctrl.state.clientMap"
+            ng-click="$ctrl.join()">{{'beamjoy.window.main.tabs.avalanche.join' | translate}}</button>
+        <button type="button" class="bjr-btn primary" data-pad-a
+            ng-if="$ctrl.me() && $ctrl.isHost() && ($ctrl.state.phase === 'LOBBY' || $ctrl.state.phase === 'RESULTS')"
+            ng-click="$ctrl.start()">{{'beamjoy.window.main.tabs.avalanche.start' | translate}}</button>
+        <button type="button" class="bjr-btn danger" data-pad-b ng-if="$ctrl.me()"
+            ng-click="$ctrl.leave()">{{'beamjoy.window.main.tabs.avalanche.leave' | translate}}</button>
+    </div>
+</section>
+
+<!-- No session: same compact heading/card/action pattern as Football's free Activities view. -->
+<div ng-if="!$ctrl.state.sessionId" class="avalanche-free">
+    <div class="avalanche-head">
+        <h5 class="flex-grow-1 mb-0">{{'beamjoy.window.main.tabs.avalanche.title' | translate}}</h5>
+        <span class="bjr-chip">{{('beamjoy.window.main.tabs.avalanche.phase.' + ($ctrl.state.phase || 'INACTIVE')) | translate}}</span>
+    </div>
+    <p class="bjr-muted" ng-if="$ctrl.state.settings && !$ctrl.state.settings.enabled" style="margin: 0.3em 0">
+        {{'beamjoy.window.main.tabs.avalanche.disabled' | translate}}
+    </p>
+    <div class="bjr-card avalanche-card" ng-if="!$ctrl.state.settings || $ctrl.state.settings.enabled">
+        <div class="top">
+            <span class="info">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.chooseTrack' | translate}}</span>
+                <span class="bjr-muted">{{$ctrl.state.map || $ctrl.state.currentMap}}</span>
+                <bj-select ng-model="$ctrl.trackId" options="$ctrl.trackOptions"></bj-select>
+            </span>
+            <button type="button" class="bjr-btn primary" data-pad-a ng-click="$ctrl.create()"
+                ng-disabled="!$ctrl.trackOptions.length">
+                {{'beamjoy.window.main.tabs.avalanche.create' | translate}}
+            </button>
+        </div>
+    </div>
+</div>

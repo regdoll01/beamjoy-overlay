@@ -1,0 +1,22 @@
+# Build output and local runtime data
+build/
+dist/
+coverage/
+node_modules/
+*.log
+*.tmp
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials/
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

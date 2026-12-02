@@ -1,0 +1,38 @@
+{
+  "bjFootballGoalBlue": {
+    "class": "Material",
+    "name": "bjFootballGoalBlue",
+    "mapTo": "bjFootballGoalBlue",
+    "Stages": [
+      {
+        "colorMap": "core/art/white.color.dds",
+        "diffuseColor": [0.055, 0.34, 0.94, 1]
+      },
+      {},
+      {},
+      {}
+    ],
+    "specularPower": "32",
+    "specular": "0.35 0.35 0.35 1",
+    "materialTag0": "beamng",
+    "version": 1.5
+  },
+  "bjFootballGoalRed": {
+    "class": "Material",
+    "name": "bjFootballGoalRed",
+    "mapTo": "bjFootballGoalRed",
+    "Stages": [
+      {
+        "colorMap": "core/art/white.color.dds",
+        "diffuseColor": [0.92, 0.065, 0.055, 1]
+      },
+      {},
+      {},
+      {}
+    ],
+    "specularPower": "32",
+    "specular": "0.35 0.35 0.35 1",
+    "materialTag0": "beamng",
+    "version": 1.5
+  }
+}

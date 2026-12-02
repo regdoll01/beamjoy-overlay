@@ -1,0 +1,160 @@
+<style>
+    #beamjoy-football-hud {
+        position: fixed;
+        top: clamp(68px, 8vh, 100px);
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 4;
+        width: min(390px, calc(100vw - 32px));
+        min-width: 0;
+        box-sizing: border-box;
+        padding: 0.55em 1em;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        border-radius: 0.55em;
+        background: rgba(8, 12, 20, 0.82);
+        color: white;
+        text-align: center;
+        font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
+        text-shadow: 1px 2px 3px rgba(0, 0, 0, 0.75);
+        pointer-events: none;
+    }
+
+    #beamjoy-football-hud .football-hud-header {
+        display: flex;
+        justify-content: space-between;
+        gap: 0.75em;
+        opacity: 0.8;
+        font-size: 0.75em;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+    }
+
+    #beamjoy-football-hud .football-hud-header span:last-child {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    #beamjoy-football-hud .football-hud-score {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        gap: 0.75em;
+        margin: 0.1em 0;
+        font-size: 1.8em;
+        line-height: 1.15;
+        font-weight: 800;
+        font-variant-numeric: tabular-nums;
+    }
+
+    #beamjoy-football-hud .football-hud-score .team-blue,
+    #beamjoy-football-hud .football-hud-score .team-red {
+        min-width: 0;
+        overflow-wrap: anywhere;
+    }
+
+    @media (max-width: 600px) {
+        #beamjoy-football-hud {
+            top: 68px;
+            padding: 0.45em 0.65em;
+        }
+
+        #beamjoy-football-hud .football-hud-score {
+            gap: 0.4em;
+            font-size: 1.45em;
+        }
+    }
+
+    #beamjoy-football-hud .team-blue { color: #42a5f5; }
+    #beamjoy-football-hud .team-red { color: #ef5350; }
+    #beamjoy-football-hud .football-hud-state { font-size: 0.8em; opacity: 0.9; }
+    #beamjoy-football-hud .football-hud-countdown {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.55em;
+        margin-top: 0.25em;
+        color: #ffe082;
+        font-size: 0.9em;
+    }
+    #beamjoy-football-hud .football-hud-countdown strong {
+        min-width: 1.1em;
+        font-size: 2.4em;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+    }
+    #beamjoy-football-hud .football-hud-clock {
+        margin-top: 0.1em;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+    }
+    #beamjoy-football-hud .football-hud-note {
+        margin-top: 0.2em;
+        color: #ffe082;
+        font-size: 0.78em;
+    }
+    #beamjoy-football-hud .football-hud-goal {
+        margin-top: 0.25em;
+        font-size: 0.78em;
+        color: #b9f6ca;
+    }
+</style>
+
+<div id="beamjoy-football-hud" ng-if="$ctrl.data.active">
+    <div class="football-hud-header">
+        <span>{{'beamjoy.window.footballHud.title' | translate}}</span>
+        <span ng-if="$ctrl.data.arenaName">{{$ctrl.data.arenaName}}</span>
+    </div>
+
+    <div class="football-hud-score" ng-if="$ctrl.data.state === 'PLAY' || $ctrl.data.state === 'FINISHED'">
+        <span class="team-blue">{{'beamjoy.window.main.tabs.football.team.1' | translate}}
+            {{$ctrl.data.score[0] || 0}}</span>
+        <span>:</span>
+        <span class="team-red">{{$ctrl.data.score[1] || 0}}
+            {{'beamjoy.window.main.tabs.football.team.2' | translate}}</span>
+    </div>
+
+    <div class="football-hud-state" ng-if="$ctrl.data.state !== 'COUNTDOWN'">
+        {{('beamjoy.window.footballHud.state.' + $ctrl.data.state) | translate}}
+        <span ng-if="$ctrl.data.state === 'LOBBY'">
+            · {{$ctrl.data.readyCount || 0}}/{{$ctrl.data.participantCount || 0}}
+        </span>
+    </div>
+    <div class="football-hud-countdown" role="timer" ng-if="$ctrl.data.state === 'COUNTDOWN'">
+        <span>{{'beamjoy.window.footballHud.state.COUNTDOWN' | translate}}</span>
+        <strong>{{$ctrl.data.countdownSecondsLeft || 0}}</strong>
+    </div>
+
+    <div class="football-hud-clock" ng-if="$ctrl.data.state === 'PLAY' && $ctrl.data.matchSecondsLeft != null">
+        {{$ctrl.formatTime($ctrl.data.matchSecondsLeft)}}
+    </div>
+    <div class="football-hud-clock" ng-if="$ctrl.data.state === 'FINISHED' && $ctrl.data.winner">
+        {{'beamjoy.window.footballHud.winner' | translate}}
+        <span ng-if="$ctrl.data.winner === 'draw'">{{'beamjoy.window.main.tabs.football.winner.draw' | translate}}</span>
+        <span ng-if="$ctrl.data.winner !== 'draw'">
+            {{('beamjoy.window.main.tabs.football.team.' + $ctrl.data.winner) | translate}}
+        </span>
+    </div>
+
+    <div class="football-hud-note" ng-if="$ctrl.data.goalResetSecondsLeft > 0 && $ctrl.data.resetReason === 'outOfBounds'">
+        {{'beamjoy.window.footballHud.outOfBounds' | translate:{seconds: $ctrl.data.goalResetSecondsLeft} }}
+    </div>
+    <div class="football-hud-note" ng-if="$ctrl.data.goalResetSecondsLeft > 0 && $ctrl.data.resetReason !== 'outOfBounds'">
+        {{'beamjoy.window.footballHud.goalReset' | translate}}
+        {{$ctrl.data.goalResetSecondsLeft}}
+    </div>
+    <div class="football-hud-note" ng-if="$ctrl.data.kickoffFreezeSecondsLeft > 0">
+        {{'beamjoy.window.footballHud.kickoffFreeze' | translate}}
+        {{$ctrl.data.kickoffFreezeSecondsLeft}}
+    </div>
+    <div class="football-hud-note" ng-if="$ctrl.data.respawnSecondsLeft > 0">
+        {{'beamjoy.window.footballHud.respawn' | translate}}
+        {{$ctrl.data.respawnSecondsLeft}}
+    </div>
+    <div class="football-hud-goal" ng-if="$ctrl.data.lastGoal && $ctrl.data.lastGoal.scorerName">
+        {{'beamjoy.window.footballHud.lastGoal' | translate}}
+        {{$ctrl.data.lastGoal.scorerName}}
+        <span ng-if="$ctrl.data.lastGoal.ownGoal">({{'beamjoy.window.footballHud.ownGoal' | translate}})</span>
+    </div>
+</div>

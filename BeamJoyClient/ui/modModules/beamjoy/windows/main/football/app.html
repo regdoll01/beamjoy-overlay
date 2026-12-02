@@ -1,0 +1,319 @@
+<style>
+    bj-main-football {
+        display: block;
+    }
+    bj-main-football .session-row {
+        transition: background-color 0.2s ease-in-out;
+    }
+    bj-main-football .session-row:hover {
+        background-color: rgba(0, 0, 0, 0.15);
+    }
+    bj-main-football .slots .team-1,
+    bj-main-football .chips .team-1 {
+        color: #42a5f5;
+    }
+    bj-main-football .slots .team-2,
+    bj-main-football .chips .team-2 {
+        color: #ef5350;
+    }
+    bj-main-football .edit-arena-btn {
+        padding: 0.05em 0.3em;
+        vertical-align: middle;
+        margin-left: 0.2em;
+    }
+    bj-main-football .score-line {
+        font-weight: bold;
+        letter-spacing: 0.03em;
+    }
+    bj-main-football .goal-note {
+        color: #ffca28;
+    }
+    /* FREE view : the same full-width rows Races uses (name + metadata left, action right) */
+    bj-main-football .fball-free {
+        display: flex;
+        flex-direction: column;
+        gap: 0.4em;
+    }
+    bj-main-football .fball-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5em;
+    }
+    bj-main-football .fball-choose {
+        margin: 0.2em 0 0;
+    }
+    bj-main-football .fball-arenas {
+        display: flex;
+        flex-direction: column;
+        gap: 0.4em;
+    }
+    bj-main-football .fball-card {
+        transition: background-color 0.2s ease-in-out;
+    }
+    bj-main-football .fball-card:hover {
+        background: rgba(0, 0, 0, 0.15);
+    }
+    /* a flex child's min-width defaults to auto : without this a long arena name pushed the row
+       wider than the panel instead of wrapping */
+    bj-main-football .fball-card .top {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.5em;
+    }
+    bj-main-football .fball-card .info {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.15em;
+        overflow-wrap: anywhere;
+    }
+bj-main-football .fball-card .name {
+        font-size: 0.95em;
+        font-weight: 600;
+    }
+    bj-main-football .fball-settings { display: flex; flex-direction: column; gap: 0.65em; }
+    bj-main-football .start-actions { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.35em; }
+</style>
+
+<!-- IN A FOOTBALL SESSION : lobby, countdown, match or the short results window -->
+<section class="bjr-lobby" ng-if="$ctrl.status" aria-label="{{'beamjoy.window.main.tabs.football.title' | translate}}">
+    <header class="lobby-head">
+        <div>
+            <h3 class="bjr-title">{{'beamjoy.window.main.tabs.football.title' | translate}}</h3>
+            <span class="bjr-muted">
+                {{$ctrl.status.arenaName}} ·
+                {{$ctrl.status.participantCount || 0}}/{{$ctrl.status.maxParticipants || 0}}
+                {{'beamjoy.window.main.tabs.football.joined' | translate}}
+            </span>
+        </div>
+        <div class="lobby-timer" role="timer" ng-if="$ctrl.lobbyTimer()">
+            <span class="bjr-muted">{{$ctrl.lobbyTimer().label | translate}}</span>
+            <span class="value">{{$ctrl.lobbyTimer().value}}</span>
+        </div>
+        <div class="lobby-timer" ng-if="!$ctrl.lobbyTimer()">
+            <span class="bjr-muted">{{('beamjoy.window.main.tabs.football.states.' + $ctrl.status.state) | translate}}</span>
+        </div>
+    </header>
+
+    <div class="chips">
+        <span class="bjr-chip score-line" ng-if="$ctrl.status.state === 'PLAY' || $ctrl.status.state === 'FINISHED'">
+            {{$ctrl.scoreLine()}}
+        </span>
+        <span class="bjr-chip" ng-if="$ctrl.me() && $ctrl.me().team"
+            ng-class="'team-' + $ctrl.me().team">
+            {{'beamjoy.window.main.tabs.football.yourTeam' | translate}}
+            {{$ctrl.teamLabel($ctrl.me().team)}}
+        </span>
+        <span class="bjr-chip" ng-if="!$ctrl.me() || !$ctrl.me().team">
+            {{'beamjoy.window.main.tabs.football.teamUndecided' | translate}}
+        </span>
+    </div>
+
+    <p class="note goal-note" ng-if="$ctrl.status.state === 'PLAY' && $ctrl.goalResetSeconds() > 0">
+        {{'beamjoy.window.main.tabs.football.goalResetIn' | translate:{seconds: $ctrl.goalResetSeconds()} }}
+    </p>
+    <p class="note" ng-if="$ctrl.status.state === 'PLAY' && $ctrl.status.kickoffFrozen">
+        {{'beamjoy.window.main.tabs.football.kickoffFreeze' | translate}}
+    </p>
+    <p class="note" ng-if="$ctrl.status.state === 'FINISHED' && $ctrl.status.winner">
+        <b>
+            {{($ctrl.status.winner === 'draw'
+                ? 'beamjoy.window.main.tabs.football.winner.draw'
+                : ('beamjoy.window.main.tabs.football.winner.' + $ctrl.status.winner)) | translate}}
+        </b>
+        <span class="bjr-muted" ng-if="$ctrl.status.winReason">
+            — {{('beamjoy.window.main.tabs.football.reason.' + $ctrl.status.winReason) | translate}}
+        </span>
+    </p>
+
+    <ol class="slots" ng-if="$ctrl.status.state !== 'FINISHED'">
+        <li ng-repeat="slot in $ctrl.slots track by slot.key" ng-class="{open: slot.open}">
+            <span class="num">{{slot.num}}</span>
+            <span class="who" ng-if="!slot.open">
+                <span class="n" ng-class="slot.player.team ? ('team-' + slot.player.team) : ''">
+                    {{$ctrl.playerName(slot.player)}}
+                </span>
+                <span class="bjr-muted" ng-if="$ctrl.slotDetail(slot.player)">
+                    {{$ctrl.slotDetail(slot.player)}}
+                </span>
+            </span>
+            <span class="who" ng-if="slot.open">
+                <span class="n">{{'beamjoy.window.main.tabs.races.openSlot' | translate}}</span>
+                <span class="bjr-muted">{{'beamjoy.window.main.tabs.races.openSlotDetail' | translate}}</span>
+            </span>
+            <span class="bjr-chip" ng-if="!slot.open && $ctrl.status.state === 'LOBBY'"
+                ng-style="slot.player.ready ? {background: 'rgba(73, 182, 114, 0.16)', color: '#73eb9d'} : {}">
+                {{(slot.player.ready
+                    ? 'beamjoy.window.main.tabs.football.readyOn'
+                    : 'beamjoy.window.main.tabs.football.readyOff') | translate}}
+            </span>
+            <span class="bjr-chip" ng-if="!slot.open && $ctrl.status.state !== 'LOBBY' && $ctrl.status.state !== 'COUNTDOWN'">
+                {{slot.player.goals || 0}}
+                <span class="bjr-muted" ng-if="slot.player.ownGoals">({{slot.player.ownGoals}} {{'beamjoy.window.main.tabs.football.ownGoalsShort' | translate}})</span>
+            </span>
+            <span class="bjr-chip" ng-if="slot.open" style="background: transparent">{{'beamjoy.window.main.tabs.races.open' | translate}}</span>
+        </li>
+    </ol>
+
+    <!-- FINISHED keeps a compact scoreboard instead of the slot list -->
+    <ol class="slots" ng-if="$ctrl.status.state === 'FINISHED'">
+        <li ng-repeat="p in $ctrl.resultRows track by p.key">
+            <span class="num">{{$index + 1}}</span>
+            <span class="who">
+                <span class="n" ng-class="p.team ? ('team-' + p.team) : ''">{{$ctrl.playerName(p)}}</span>
+                <span class="bjr-muted" ng-if="p.team">{{$ctrl.teamLabel(p.team)}}</span>
+            </span>
+            <span class="bjr-chip">{{p.goals || 0}} {{'beamjoy.window.main.tabs.football.goalsShort' | translate}}</span>
+        </li>
+    </ol>
+
+    <div class="controls" aria-label="{{'beamjoy.delivery.controls' | translate}}">
+        <button type="button" class="bjr-btn ghost" ng-if="$ctrl.lastResult" ng-click="$ctrl.openResults($event)">
+            {{'beamjoy.window.main.tabs.football.results.last' | translate}}
+        </button>
+        <button type="button" class="bjr-btn primary" data-pad-a data-pad-ready
+            ng-if="$ctrl.status.state === 'LOBBY' && $ctrl.me()"
+            ng-click="$ctrl.setReady($event)">
+            {{(($ctrl.me().ready)
+                ? 'beamjoy.window.main.tabs.football.readyOff'
+                : 'beamjoy.window.main.tabs.football.readyOn') | translate}}
+        </button>
+        <button type="button" class="bjr-btn danger" ng-if="$ctrl.isStarter()" ng-click="$ctrl.cancelSession($event)">
+            {{'beamjoy.common.cancel' | translate}}
+        </button>
+        <button type="button" class="bjr-btn ghost" ng-click="$ctrl.leaveSession($event)">
+            {{'beamjoy.window.main.tabs.football.leave' | translate}}
+        </button>
+    </div>
+
+    <div class="extras" ng-if="$ctrl.status.settings">
+        <button type="button" class="bjr-btn small ghost" ng-click="$ctrl.toggleSettings($event)" aria-expanded="{{$ctrl.showSettings}}">
+            {{'beamjoy.window.main.tabs.football.sessionSettings' | translate}} {{$ctrl.showSettings ? '▲' : '▼'}}
+        </button>
+    </div>
+    <div class="bjr-card" ng-if="$ctrl.showSettings && $ctrl.status.settings">
+        <div class="bjr-toggle-row">
+            <span class="bjr-muted">{{'beamjoy.window.main.tabs.football.settings.ball' | translate}}</span>
+            <span>{{$ctrl.status.arena.ballModel || '—'}}<span ng-if="$ctrl.status.arena.ballConfig"> / {{$ctrl.status.arena.ballConfig}}</span></span>
+        </div>
+        <div class="bjr-toggle-row">
+            <span class="bjr-muted">{{'beamjoy.window.main.tabs.football.settings.duration' | translate}}</span>
+            <span>{{$ctrl.status.settings.matchDurationSec}}s</span>
+        </div>
+        <div class="bjr-toggle-row">
+            <span class="bjr-muted">{{'beamjoy.window.main.tabs.football.settings.scoreLimit' | translate}}</span>
+            <span>{{$ctrl.status.settings.scoreLimit}}</span>
+        </div>
+        <div class="bjr-toggle-row">
+            <span class="bjr-muted">{{'beamjoy.window.main.tabs.football.settings.countdown' | translate}}</span>
+            <span>{{$ctrl.status.settings.countdown}}s</span>
+        </div>
+        <div class="bjr-toggle-row">
+            <span class="bjr-muted">{{'beamjoy.window.main.tabs.football.settings.resetDelay' | translate}}</span>
+            <span>{{$ctrl.status.settings.goalResetDelaySec}}s</span>
+        </div>
+        <div class="bjr-toggle-row">
+            <span class="bjr-muted">{{'beamjoy.window.main.tabs.football.settings.freeze' | translate}}</span>
+            <span>{{$ctrl.status.settings.kickoffFreezeSec}}s</span>
+        </div>
+        <div class="bjr-toggle-row">
+            <span class="bjr-muted">{{'beamjoy.window.main.tabs.football.settings.joinInProgress' | translate}}</span>
+            <span>{{(($ctrl.status.settings.allowJoinInProgress ? 'beamjoy.common.enabled' : 'beamjoy.common.disabled')) | translate}}</span>
+        </div>
+    </div>
+</section>
+
+<!-- FREE : the map's arena, then the open lobbies -->
+<div ng-if="!$ctrl.status" class="fball-free">
+    <div class="fball-head">
+        <h5 class="flex-grow-1 mb-0">{{'beamjoy.window.main.tabs.football.title' | translate}}</h5>
+        <button type="button" class="bjr-btn ghost" ng-if="$ctrl.lastResult" ng-click="$ctrl.openResults($event)">
+            {{'beamjoy.window.main.tabs.football.results.last' | translate}}
+        </button>
+        <button type="button" class="btn info edit-arena-btn" ng-if="$ctrl.canEditArena()" ng-click="$ctrl.openArenaEditor($event)"
+            title="{{'beamjoy.window.main.tabs.football.editArena.tooltip' | translate}}">
+            <icon name="settings"></icon>
+        </button>
+    </div>
+
+    <p class="bjr-muted" ng-if="!$ctrl.arena.enabled" style="margin: 0.3em 0">
+        {{'beamjoy.window.main.tabs.football.notAvailable' | translate}}
+    </p>
+
+    <div ng-if="$ctrl.arenas.length > 0" class="fball-arenas">
+        <span class="bjr-muted fball-choose">{{'beamjoy.window.main.tabs.football.chooseArena' | translate}}</span>
+        <div class="bjr-card fball-card" ng-repeat="arena in $ctrl.arenas track by arena.id">
+            <div class="top">
+                <span class="info">
+                    <span class="name">{{arena.name}}</span>
+                    <span class="bjr-muted">
+                        {{'beamjoy.window.main.tabs.football.teamSpawns' | translate}}:
+                        {{arena.team1SpawnCount || 0}} / {{arena.team2SpawnCount || 0}}
+                    </span>
+                </span>
+                <button type="button" class="bjr-btn primary" ng-if="arena.enabled && !$ctrl.startingArena"
+                    ng-click="$ctrl.start($event, arena)">
+                    {{'beamjoy.window.main.tabs.football.start' | translate}}
+                </button>
+                <span class="bjr-chip" ng-if="!arena.enabled">
+                    {{'beamjoy.window.main.tabs.football.arenaDisabled' | translate}}
+                </span>
+            </div>
+        <div class="fball-settings" ng-if="$ctrl.startingArena === arena && $ctrl.startOptions">
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.football.settings.vehiclePreset' | translate}}</span>
+                <bj-select ng-model="$ctrl.startOptions.vehiclePresetId" options="$ctrl.vehiclePresetOptions"></bj-select>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.football.settings.duration' | translate}}</span>
+                <bj-slider ng-model="$ctrl.startOptions.matchDurationSec" min="60" max="3600" hard-max="3600" step="60"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.football.settings.scoreLimit' | translate}}</span>
+                <bj-slider ng-model="$ctrl.startOptions.scoreLimit" min="1" max="30" hard-max="99" step="1"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.football.settings.countdown' | translate}}</span>
+                <bj-slider ng-model="$ctrl.startOptions.countdown" min="3" max="30" hard-max="60" step="1"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.football.settings.resetDelay' | translate}}</span>
+                <bj-slider ng-model="$ctrl.startOptions.goalResetDelaySec" min="0" max="10" hard-max="30" step="0.5"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.football.settings.freeze' | translate}}</span>
+                <bj-slider ng-model="$ctrl.startOptions.kickoffFreezeSec" min="0" max="10" hard-max="15" step="1"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.football.settings.respawnFreeze' | translate}}</span>
+                <bj-slider ng-model="$ctrl.startOptions.respawnFreezeSec" min="0" max="10" hard-max="15" step="1"></bj-slider>
+            </div>
+            <div class="bjr-toggle-row">
+                <span>{{'beamjoy.window.main.tabs.football.settings.joinInProgress' | translate}}</span>
+                <bj-toggle ng-model="$ctrl.startOptions.allowJoinInProgress"></bj-toggle>
+            </div>
+            <div class="start-actions">
+                <button type="button" class="bjr-btn ghost" data-pad-b ng-click="$ctrl.cancelStart($event)">{{'beamjoy.common.cancel' | translate}}</button>
+                <button type="button" class="bjr-btn primary" data-pad-x ng-click="$ctrl.confirmStart($event)">{{'beamjoy.window.main.tabs.football.start' | translate}}</button>
+            </div>
+        </div>
+        </div>
+    </div>
+
+    <div ng-if="$ctrl.sessions.length > 0" class="mt-2">
+        <h5>{{'beamjoy.window.main.tabs.football.openLobbies' | translate}}</h5>
+        <div class="session-row d-flex align-center gap-1 p-1" ng-repeat="session in $ctrl.sessions track by session.id">
+            <span class="flex-grow-1">
+                {{session.starterName}} ({{session.participantCount}}/{{session.maxParticipants}})
+                <span class="bjr-muted small">
+                    {{session.arenaName}} · {{('beamjoy.window.main.tabs.football.states.' + session.state) | translate}}
+                </span>
+            </span>
+            <button type="button" class="bjr-btn primary" ng-if="session.joinable" ng-click="$ctrl.joinSession($event, session)">
+                {{'beamjoy.window.main.tabs.football.join' | translate}}
+            </button>
+        </div>
+    </div>
+</div>

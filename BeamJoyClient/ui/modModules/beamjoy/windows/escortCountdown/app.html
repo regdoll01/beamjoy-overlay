@@ -1,0 +1,69 @@
+<style>
+    #beamjoy-escort-countdown {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100vw;
+        height: 100vh;
+        z-index: 5;
+    }
+
+    #beamjoy-escort-countdown .escort-countdown-number {
+        font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
+        font-size: 6em;
+        font-weight: bold;
+        line-height: 1;
+        color: white;
+        text-shadow: 4px 4px 8px rgba(0, 0, 0, 0.6);
+    }
+
+    #beamjoy-escort-countdown .escort-countdown-number.go {
+        color: #4caf50;
+    }
+
+    #beamjoy-escort-countdown .escort-countdown-waiting {
+        font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
+        font-size: 1.6em;
+        font-weight: bold;
+        color: white;
+        text-shadow: 3px 3px 6px rgba(0, 0, 0, 0.6);
+    }
+
+    #beamjoy-escort-countdown .escort-countdown-label {
+        font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
+        font-size: 1.6em;
+        font-weight: bold;
+        color: #ffca28;
+        text-shadow: 3px 3px 6px rgba(0, 0, 0, 0.6);
+        margin-bottom: 0.2em;
+    }
+
+    #beamjoy-escort-countdown .escort-countdown-finished {
+        font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
+        font-size: 3em;
+        font-weight: bold;
+        line-height: 1;
+        color: #ffca28;
+        text-align: center;
+        text-shadow: 4px 4px 8px rgba(0, 0, 0, 0.6);
+    }
+</style>
+
+<div id="beamjoy-escort-countdown" class="pointer-events-none d-flex flex-column align-center justify-center" ng-if="$ctrl.active">
+    <div class="escort-countdown-finished" ng-if="$ctrl.finished">
+        {{('beamjoy.window.main.tabs.escort.winner.' + $ctrl.winner) | translate}}
+    </div>
+    <div class="escort-countdown-waiting" ng-if="!$ctrl.finished && $ctrl.choosingOwn">
+        {{'beamjoy.window.escortCountdown.chooseVehicle' | translate}}
+    </div>
+    <div class="escort-countdown-waiting" ng-if="!$ctrl.finished && !$ctrl.respawn && $ctrl.waiting && !$ctrl.choosingOwn">
+        {{'beamjoy.window.escortCountdown.waitingForVehicles' | translate}}
+    </div>
+    <div class="escort-countdown-label" ng-if="!$ctrl.finished && $ctrl.respawn">
+        {{'beamjoy.window.escortCountdown.respawnIn' | translate}}
+    </div>
+    <div class="escort-countdown-number" ng-if="!$ctrl.finished && !$ctrl.waiting && !$ctrl.choosingOwn"
+        ng-class="{go: !$ctrl.respawn && $ctrl.seconds === 0}">
+        {{(!$ctrl.respawn && $ctrl.seconds === 0) ? ('beamjoy.race.go' | translate) : $ctrl.seconds}}
+    </div>
+</div>

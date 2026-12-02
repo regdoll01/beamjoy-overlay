@@ -1,0 +1,54 @@
+<style>
+    bj-football-goals-leaderboard { display: flex; flex: 1 1 auto; flex-direction: column; min-height: 0; min-width: 0; }
+    bj-football-goals-leaderboard .dlb-grid.football { grid-template-columns: 2.6em minmax(0, 1fr) repeat(3, minmax(3.1em, 4.2em)) minmax(4.4em, 5.2em); }
+    bj-football-goals-leaderboard .fgl-sort { border: 0; padding: 0; color: inherit; background: transparent; font: inherit; cursor: pointer; }
+    bj-football-goals-leaderboard .fgl-sort.on { color: #fff; font-weight: 700; }
+    bj-football-goals-leaderboard .fgl-pager { padding-bottom: 0; margin-top: 0.6em; }
+    bj-football-goals-leaderboard .fgl-pager .lbx-seg button:disabled { opacity: 0.4; cursor: default; }
+</style>
+<!-- The controller formats beamjoy.leaderboard.drivers.{one,few,many} with the count. -->
+<div class="lbx-bar">
+    <div style="display: flex; flex-direction: column; gap: 0.4em; min-width: 0">
+        <h2 class="lbx-title" style="font-size: 1.6em">{{'beamjoy.leaderboard.football.title' | translate}}</h2>
+        <div class="lbx-chips" ng-if="$ctrl.board">
+            <span class="lbx-chip">{{$ctrl.driversLabel($ctrl.board.players)}}</span>
+        </div>
+    </div>
+</div>
+<p class="lbx-muted" ng-if="!$ctrl.board" style="margin: 0; font-size: 0.88em">{{'beamjoy.window.main.tabs.races.leaderboard.loading' | translate}}</p>
+<div class="lbx-empty" ng-if="$ctrl.board && !$ctrl.board.players">
+    <p>{{'beamjoy.leaderboard.football.empty' | translate}}</p>
+</div>
+<div class="dlb-grid lbx-head football" ng-if="$ctrl.board && $ctrl.board.rows.length">
+    <span style="text-align: center">{{'beamjoy.leaderboard.col.pos' | translate}}</span>
+    <span>{{'beamjoy.leaderboard.col.driver' | translate}}</span>
+    <span class="lbx-r"><button class="fgl-sort" ng-class="{on: $ctrl.sort === 'goals'}" aria-pressed="{{$ctrl.sort === 'goals'}}" ng-click="$ctrl.setSort('goals')">{{'beamjoy.leaderboard.football.goals' | translate}}</button></span>
+    <span class="lbx-r"><button class="fgl-sort" ng-class="{on: $ctrl.sort === 'wins'}" aria-pressed="{{$ctrl.sort === 'wins'}}" ng-click="$ctrl.setSort('wins')">{{'beamjoy.leaderboard.football.wins' | translate}}</button></span>
+    <span class="lbx-r"><button class="fgl-sort" ng-class="{on: $ctrl.sort === 'games'}" aria-pressed="{{$ctrl.sort === 'games'}}" ng-click="$ctrl.setSort('games')">{{'beamjoy.leaderboard.football.games' | translate}}</button></span>
+    <span class="lbx-r"><button class="fgl-sort" ng-class="{on: $ctrl.sort === 'rate'}" aria-pressed="{{$ctrl.sort === 'rate'}}" ng-click="$ctrl.setSort('rate')">{{'beamjoy.leaderboard.football.rate' | translate}}</button></span>
+</div>
+<div class="lbx-scroll" ng-if="$ctrl.board && $ctrl.board.rows.length">
+    <div class="dlb-grid lbx-row football" ng-repeat="row in $ctrl.board.rows track by row.rank" ng-class="{me: row.you}">
+        <span class="lbx-pos"><span class="lbx-plate" ng-class="{rec: row.rank === 1, me: row.you && row.rank !== 1}"><span>{{row.rank}}</span></span></span>
+        <span class="lbx-name">{{row.name}}</span>
+        <span class="lbx-r" ng-class="{'lbx-fast': row.rank === 1 && $ctrl.sort === 'goals'}">{{row.goals | number:0}}</span>
+        <span class="lbx-r" ng-class="{'lbx-fast': row.rank === 1 && $ctrl.sort === 'wins'}">{{row.wins | number:0}}</span>
+        <span class="lbx-r" ng-class="{'lbx-fast': row.rank === 1 && $ctrl.sort === 'games'}">{{row.games | number:0}}</span>
+        <span class="lbx-r" ng-class="{'lbx-fast': row.rank === 1 && $ctrl.sort === 'rate'}">{{row.rate === null || row.rate === undefined ? '—' : ((row.rate * 100) | number:0) + '%'}}</span>
+    </div>
+</div>
+<div class="dlb-grid lbx-row me lbx-pinned football" ng-if="$ctrl.board && $ctrl.board.mine && ($ctrl.board.mine.rank < (($ctrl.page - 1) * $ctrl.board.size + 1) || $ctrl.board.mine.rank > $ctrl.page * $ctrl.board.size)">
+    <span class="lbx-pos"><span class="lbx-plate me"><span>{{$ctrl.board.mine.rank}}</span></span></span>
+    <span class="lbx-name">{{$ctrl.board.mine.name}}</span>
+    <span class="lbx-r">{{$ctrl.board.mine.goals | number:0}}</span>
+    <span class="lbx-r">{{$ctrl.board.mine.wins | number:0}}</span>
+    <span class="lbx-r">{{$ctrl.board.mine.games | number:0}}</span>
+    <span class="lbx-r">{{$ctrl.board.mine.rate === null || $ctrl.board.mine.rate === undefined ? '—' : (($ctrl.board.mine.rate * 100) | number:0) + '%'}}</span>
+</div>
+<div class="lbx-bar fgl-pager" ng-if="$ctrl.board && $ctrl.board.pages > 1">
+    <span class="lbx-chip">{{$ctrl.page}} / {{$ctrl.board.pages}}</span>
+    <div class="lbx-seg" role="group">
+        <button type="button" ng-click="$ctrl.go($ctrl.page - 1)" ng-disabled="$ctrl.page === 1" aria-label="{{'beamjoy.leaderboard.football.previous' | translate}}">&larr;</button>
+        <button type="button" ng-click="$ctrl.go($ctrl.page + 1)" ng-disabled="$ctrl.page >= $ctrl.board.pages" aria-label="{{'beamjoy.leaderboard.football.next' | translate}}">&rarr;</button>
+    </div>
+</div>

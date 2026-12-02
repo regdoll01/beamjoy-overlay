@@ -1,0 +1,248 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Football UI layout harness (not a game test)</title>
+<!-- Layout harness only: reproduces the shipped component CSS/markup in a plain browser to measure
+     widths, wrapping and overflow. It is NOT an in-game test. -->
+<style>
+    :root {
+        --bjr-muted: #a7aebf;
+        --bjr-text: #ebebeb;
+        --bjr-soft: #c8cedc;
+        --bjr-button: #282b33;
+        --bjr-primary: #ff6600;
+        --bjr-orange: #ff6600;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #15171c; color: var(--bjr-text); font: 16px Arial, sans-serif; }
+    .bjr h5 { margin: 0; font-size: 0.92em; font-weight: 600; color: var(--bjr-soft); }
+    .bjr .bjr-card { display: flex; flex-direction: column; gap: 0.4em; padding: 0.7em 0.8em; background: rgba(255, 255, 255, 0.04); border-radius: 0 0.375em 0.375em 0; }
+    .bjr .bjr-muted { font-size: 0.82em; color: var(--bjr-muted); white-space: normal; }
+    .bjr .bjr-chip { display: inline-flex; align-items: center; padding: 0.15em 0.55em; border-radius: 0.25em; background: #282b33; color: var(--bjr-soft); font-size: 0.78em; white-space: nowrap; }
+    .bjr .bjr-btn { display: inline-flex; align-items: center; justify-content: center; gap: 0.45em; min-height: 2.3em; padding: 0 0.8em; background: var(--bjr-button); border: 0; border-radius: 0.25em; color: var(--bjr-text); font-size: 0.88em; font-weight: 600; cursor: pointer; }
+    .bjr .bjr-btn.primary { background: var(--bjr-primary); color: #fff; }
+    .bjr .bjr-btn.ghost { background: transparent; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16); }
+    .bjr .btn { min-height: 2.1em; padding: 0 0.75em; border: 0; border-radius: 0.25em; background: var(--bjr-button); color: var(--bjr-text); font-size: 0.88em; font-weight: 600; }
+    .bjr .btn.info { background: var(--bjr-button); }
+    /* === base focus ring (cmps/beamjoy-style) === */
+    beamjoy .focus-visible:not(input):not(textarea):not(md-select),
+    beamjoy :focus-visible:not(input):not(textarea):not(md-select) {
+        outline: 2px solid #ffffff;
+        outline-offset: 3px;
+        box-shadow: 0 0 0 3px rgba(10, 11, 14, 0.85);
+    }
+
+    /* === copied verbatim from windows/main/football/app.html === */
+    bj-main-football {
+        display: block;
+    }
+    bj-main-football .session-row {
+        transition: background-color 0.2s ease-in-out;
+    }
+    bj-main-football .session-row:hover {
+        background-color: rgba(0, 0, 0, 0.15);
+    }
+    bj-main-football .edit-arena-btn {
+        padding: 0.05em 0.3em;
+        vertical-align: middle;
+        margin-left: 0.2em;
+    }
+    /* FREE view : the same full-width rows Races uses (name + metadata left, action right) */
+    bj-main-football .fball-free {
+        display: flex;
+        flex-direction: column;
+        gap: 0.4em;
+    }
+    bj-main-football .fball-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5em;
+    }
+    bj-main-football .fball-choose {
+        margin: 0.2em 0 0;
+    }
+    bj-main-football .fball-arenas {
+        display: flex;
+        flex-direction: column;
+        gap: 0.4em;
+    }
+    bj-main-football .fball-card {
+        transition: background-color 0.2s ease-in-out;
+    }
+    bj-main-football .fball-card:hover {
+        background: rgba(0, 0, 0, 0.15);
+    }
+    /* a flex child's min-width defaults to auto : without this a long arena name pushed the row
+       wider than the panel instead of wrapping */
+    bj-main-football .fball-card .top {
+        display: flex;
+        align-items: flex-start;
+        gap: 0.5em;
+    }
+    bj-main-football .fball-card .info {
+        flex: 1 1 auto;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.15em;
+        overflow-wrap: anywhere;
+    }
+    bj-main-football .fball-card .name {
+        font-size: 0.95em;
+        font-weight: 600;
+    }
+</style>
+
+<beamjoy>
+<div id="en" class="bjr locale" style="padding: 8px">
+    <bj-main-football>
+        <div class="fball-free">
+            <div class="fball-head">
+                <h5 class="flex-grow-1 mb-0">Football</h5>
+                <button type="button" class="bjr-btn ghost">Last result</button>
+                <button type="button" class="btn info edit-arena-btn">⚙</button>
+            </div>
+            <div class="fball-arenas">
+                <span class="bjr-muted fball-choose">Choose an arena</span>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">Derby</span><span class="bjr-muted">Team spawns: 4 / 4</span></span>
+                        <button type="button" class="bjr-btn primary">Create match</button>
+                    </div>
+                </div>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">Parking</span><span class="bjr-muted">Team spawns: 3 / 3</span></span>
+                        <button type="button" class="bjr-btn primary">Create match</button>
+                    </div>
+                </div>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">Dock</span><span class="bjr-muted">Team spawns: 3 / 3</span></span>
+                        <span class="bjr-chip">Arena disabled</span>
+                    </div>
+                </div>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">West Coast Industrial Superleague Arena</span><span class="bjr-muted">Team spawns: 12 / 12</span></span>
+                        <button type="button" class="bjr-btn primary">Create match</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </bj-main-football>
+</div>
+
+<div id="ru" class="bjr locale" style="padding: 8px">
+    <bj-main-football>
+        <div class="fball-free">
+            <div class="fball-head">
+                <h5 class="flex-grow-1 mb-0">Футбол</h5>
+                <button type="button" class="bjr-btn ghost">Последний результат</button>
+                <button type="button" class="btn info edit-arena-btn">⚙</button>
+            </div>
+            <div class="fball-arenas">
+                <span class="bjr-muted fball-choose">Выберите арену</span>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">Дерби</span><span class="bjr-muted">Точки появления команд: 4 / 4</span></span>
+                        <button type="button" class="bjr-btn primary">Создать матч</button>
+                    </div>
+                </div>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">Парковка</span><span class="bjr-muted">Точки появления команд: 3 / 3</span></span>
+                        <button type="button" class="bjr-btn primary">Создать матч</button>
+                    </div>
+                </div>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">Док</span><span class="bjr-muted">Точки появления команд: 3 / 3</span></span>
+                        <span class="bjr-chip">Арена отключена</span>
+                    </div>
+                </div>
+                <div class="bjr-card fball-card">
+                    <div class="top">
+                        <span class="info"><span class="name">Промышленная суперлига Западного побережья</span><span class="bjr-muted">Точки появления команд: 12 / 12</span></span>
+                        <button type="button" class="bjr-btn primary">Создать матч</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </bj-main-football>
+</div>
+
+<div id="empty" class="bjr locale" style="padding: 8px">
+    <bj-main-football>
+        <div class="fball-free">
+            <div class="fball-head"><h5>Football</h5></div>
+            <p class="bjr-muted">Football isn't available on this map.</p>
+        </div>
+    </bj-main-football>
+</div>
+</beamjoy>
+
+<script>
+    window.__focusMeasure = function () {
+        const btn = document.querySelector('#en .fball-card .bjr-btn.primary');
+        btn.focus();
+        const afterFocus = getComputedStyle(btn);
+        const keyboard = {
+            active: document.activeElement === btn,
+            matchesFocusVisible: btn.matches(':focus-visible'),
+            outlineWidth: afterFocus.outlineWidth,
+            outlineStyle: afterFocus.outlineStyle,
+        };
+        btn.blur();
+        // BeamJoy's own pad cursor marks the focused element with this class (base CSS handles it).
+        btn.classList.add('focus-visible');
+        const pad = getComputedStyle(btn);
+        const gamepad = { outlineWidth: pad.outlineWidth, outlineStyle: pad.outlineStyle, boxShadow: pad.boxShadow };
+        btn.classList.remove('focus-visible');
+        return { keyboard, gamepad };
+    };
+    window.__measure = function () {
+        const out = {};
+        for (const id of ['en', 'ru']) {
+            const section = document.getElementById(id);
+            const root = section.querySelector('bj-main-football');
+            const rootRect = root.getBoundingClientRect();
+            const cards = [...root.querySelectorAll('.fball-card')];
+            const rows = cards.map((card) => {
+                const top = card.querySelector('.top');
+                const info = card.querySelector('.info');
+                const action = card.querySelector('.bjr-btn, .bjr-chip');
+                const cardRect = card.getBoundingClientRect();
+                const infoRect = info.getBoundingClientRect();
+                const actionRect = action.getBoundingClientRect();
+                return {
+                    cardRight: Math.round(cardRect.right),
+                    cardWidth: Math.round(cardRect.width),
+                    infoLeft: Math.round(infoRect.left),
+                    infoRight: Math.round(infoRect.right),
+                    actionLeft: Math.round(actionRect.left),
+                    actionRight: Math.round(actionRect.right),
+                    actionBelowInfo: actionRect.top > infoRect.bottom - 1,
+                    actionOnRight: actionRect.left >= infoRect.right - 1,
+                    topHeight: Math.round(top.getBoundingClientRect().height),
+                };
+            });
+            out[id] = {
+                rootRight: Math.round(rootRect.right),
+                rootWidth: Math.round(rootRect.width),
+                rows,
+                overflow: rows.some((r) => r.cardRight > Math.round(rootRect.right) + 1) ||
+                    root.scrollWidth > root.clientWidth + 1,
+                headerOverflow: section.querySelector('.fball-head').scrollWidth >
+                    section.querySelector('.fball-head').clientWidth + 1,
+            };
+        }
+        const empty = document.getElementById('empty');
+        const emptyRoot = empty.querySelector('bj-main-football');
+        out.empty = {
+            overflow: emptyRoot.scrollWidth > emptyRoot.clientWidth + 1,
+            hasNoArenaList: !empty.querySelector('.fball-arenas'),
+        };
+        return out;
+    };
+</script>

@@ -1,0 +1,141 @@
+<style>
+    #beamjoy-escort-hud {
+        position: fixed; top: clamp(68px, 8vh, 100px); left: 50%; transform: translateX(-50%);
+        z-index: 4; width: min(390px, calc(100vw - 32px)); min-width: 0; box-sizing: border-box;
+        padding: 0.55em 1em; border: 1px solid rgba(255,255,255,.18); border-radius: .55em;
+        background: rgba(8,12,20,.82); color: white; text-align: center;
+        font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
+        text-shadow: 1px 2px 3px rgba(0,0,0,.75); pointer-events: none;
+    }
+    #beamjoy-escort-hud .hud-header {
+        display: flex; justify-content: space-between; align-items: baseline; gap: .75em;
+        margin-bottom: .25em; opacity: .85; font-size: .75em; font-weight: bold;
+        text-transform: uppercase; letter-spacing: .08em;
+    }
+    #beamjoy-escort-hud .hud-header span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #beamjoy-escort-hud .hud-state { font-size: .78em; opacity: .85; }
+
+    #beamjoy-escort-hud .hud-role.cargo { color: #ffa726; }
+    #beamjoy-escort-hud .hud-role.delivery { color: #64b5f6; }
+    #beamjoy-escort-hud .hud-role.interception { color: #ff5252; }
+
+    #beamjoy-escort-hud .hud-spectating {
+        font-size: 0.78em;
+        font-style: italic;
+        opacity: 0.8;
+        margin-bottom: 0.25em;
+        color: #ffd54f;
+    }
+
+    #beamjoy-escort-hud .hud-timer {
+        font-variant-numeric: tabular-nums;
+        font-weight: bold;
+        font-size: 1.55em;
+        line-height: 1.1;
+        margin-bottom: 0.2em;
+    }
+
+    #beamjoy-escort-hud .hud-row {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.82em;
+        opacity: 0.85;
+        margin-bottom: 0.1em;
+        font-variant-numeric: tabular-nums;
+    }
+
+    #beamjoy-escort-hud .hud-row.warning {
+        color: #ff5252;
+        font-weight: bold;
+        opacity: 1;
+    }
+
+    #beamjoy-escort-hud .hud-row.overtime {
+        color: #ffb74d;
+        font-weight: bold;
+        opacity: 1;
+    }
+
+    #beamjoy-escort-hud .hud-alert {
+        font-weight: bold;
+        color: #ff5252;
+        text-align: center;
+        margin-top: 0.2em;
+        animation: beamjoy-escort-blink 1.2s infinite;
+    }
+
+    #beamjoy-escort-hud .hud-result {
+        font-size: 0.85em;
+        margin-bottom: 0.2em;
+        text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
+    }
+
+    #beamjoy-escort-hud .hud-result span {
+        opacity: 0.75;
+    }
+
+    @keyframes beamjoy-escort-blink {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+    }
+    @media (max-width: 600px) {
+        #beamjoy-escort-hud { top: 68px; padding: .45em .65em; }
+        #beamjoy-escort-hud .hud-timer { font-size: 1.35em; }
+    }
+</style>
+
+<div id="beamjoy-escort-hud" ng-if="$ctrl.active">
+    <div class="hud-header">
+        <span>{{'beamjoy.window.escortHud.title' | translate}}</span>
+        <span class="hud-role" ng-class="$ctrl.role" ng-if="$ctrl.role">
+            {{('beamjoy.window.escortHud.role.' + $ctrl.role) | translate}}
+        </span>
+    </div>
+    <div class="hud-state" ng-if="$ctrl.state">{{('beamjoy.window.main.tabs.escort.states.' + $ctrl.state) | translate}}</div>
+
+    <div class="hud-spectating" ng-if="$ctrl.spectatingCargoName">
+        {{'beamjoy.window.escortHud.spectating' | translate}} {{$ctrl.spectatingCargoName}}
+    </div>
+
+    <!-- Round result : winner + reason, mirrors the Activities tab wording -->
+    <div class="hud-result" ng-if="$ctrl.winner">
+        <b>{{('beamjoy.window.main.tabs.escort.winner.' + $ctrl.winner) | translate}}</b>
+        <span ng-if="$ctrl.winReason">
+            — {{('beamjoy.window.main.tabs.escort.reason.' + $ctrl.winReason) | translate}}
+        </span>
+    </div>
+
+    <div class="hud-timer" role="timer" ng-if="$ctrl.roundSecondsLeft != null">
+        {{'beamjoy.window.escortHud.timeLeft' | translate}} {{$ctrl.formatTime($ctrl.roundSecondsLeft * 1000)}}
+    </div>
+    <div class="hud-timer" role="timer" ng-if="$ctrl.state === 'ESCORT' && $ctrl.roundSecondsLeft == null">
+        {{'beamjoy.window.escortHud.elapsed' | translate}} {{$ctrl.formatTime($ctrl.escortElapsedMs)}}
+    </div>
+
+    <!-- CARGO only : speed (red if below min) -->
+    <div class="hud-row" ng-class="{warning: $ctrl.cargoSpeedLow}" ng-if="$ctrl.isCargo">
+        <span>{{'beamjoy.window.escortHud.speed' | translate}}</span>
+        <span>{{$ctrl.cargoSpeedKmh | number:0}} km/h (min {{$ctrl.cargoMinSpeed}})</span>
+    </div>
+    <div class="hud-alert" ng-if="$ctrl.isCargo && $ctrl.cargoSpeedLow">
+        {{'beamjoy.window.escortHud.speedLow' | translate}}
+    </div>
+
+    <!-- INTERCEPTION only : distance from you to the cargo -->
+    <div class="hud-row" ng-if="$ctrl.role === 'interception' && $ctrl.myDistToCargo != null">
+        <span>{{'beamjoy.window.escortHud.distToCargo' | translate}}</span>
+        <span>{{$ctrl.myDistToCargo | number:0}} m</span>
+    </div>
+
+    <!-- OVERTIME countdown, shown to everyone while armed -->
+    <div class="hud-row overtime" ng-if="$ctrl.overtimeSecondsLeft != null">
+        <span>{{'beamjoy.window.escortHud.overtime' | translate}}</span>
+        <span>{{$ctrl.formatTime($ctrl.overtimeSecondsLeft * 1000)}}</span>
+    </div>
+
+    <!-- Non-cargo participants : who's carrying the flag -->
+    <div class="hud-row" ng-if="!$ctrl.isCargo && $ctrl.cargoDisplayName">
+        <span>{{'beamjoy.window.escortHud.cargo' | translate}}</span>
+        <span>{{$ctrl.cargoDisplayName}}</span>
+    </div>
+</div>

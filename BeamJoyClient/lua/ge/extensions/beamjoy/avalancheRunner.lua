@@ -1,0 +1,669 @@
+local M = {}
+local current
+-- Adapted from BeamJoy footballRunner's network-PROP lifecycle (BeamMP wraps
+-- core_vehicles.spawnNewVehicle). Avalanche reset semantics originate in
+-- https://github.com/SaltySnail/BeamMP-Avalanche/tree/b9b61ec2f624ae19a9d7e4eac651bdd0b701c1ed
+-- (Client/lua/ge/extensions/Avalanche.lua: reset whitelist + recovery.loadHome trigger).
+-- Upstream contains no automatic prop spawn scheduler; this bounded pool is the approved adaptation.
+local PROP_MODEL, PROP_CONFIG, PROP_POOL_SIZE = "rocks", "rock2", 4
+local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
+local PROP_HEALTH_INTERVAL_MS = 500
+local cleanupProps
+
+local function status(code)
+    return { code = code }
+end
+local function cleanupError(operation, err)
+    if type(log) == "function" then pcall(log, "E", "BeamJoy Avalanche", operation .. " failed: " .. tostring(err)) end
+end
+local function cleanup()
+    local old = current
+    if not old then return true end
+    old.ready = false
+    if cleanupProps then cleanupProps("track cleanup") end
+    local failed = false
+    if old.prefabSpawned and not old.prefabRemoved then
+        if type(removePrefab) == "function" then
+            local ok, result = pcall(removePrefab, old.trackName)
+            if ok and result ~= false then old.prefabRemoved = true
+            else failed = true; cleanupError("removePrefab", ok and "returned false" or result) end
+        else
+            failed = true; cleanupError("removePrefab", "API unavailable")
+        end
+    end
+    if old.builder and not old.trackRemoved then
+        if type(old.builder.removeTrack) == "function" then
+            local ok, result = pcall(old.builder.removeTrack)
+            if ok and result ~= false then old.trackRemoved = true
+            else failed = true; cleanupError("builder.removeTrack", ok and "returned false" or result) end
+        else
+            failed = true; cleanupError("builder.removeTrack", "API unavailable")
+        end
+    end
+    if failed then return false end
+    current = nil
+    return true
+end
+
+local function propEntryAlive(entry)
+    if not entry or not entry.vid then return nil end
+    local ok, object = pcall(function() return be:getObjectByID(entry.vid) end)
+    if not ok or not object or object ~= entry.object or object.jbeam ~= entry.model then return nil end
+    local registry = beamjoy_vehicles and beamjoy_vehicles.getVehicle(entry.vid, true)
+    if registry and registry.isLocal == false then return nil end
+    if registry and registry.type and registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil end
+    return object, registry
+end
+
+local function registeredProp(entry)
+    local object, registry = propEntryAlive(entry)
+    if not object then return nil, nil, "lost" end
+    if not registry then return object, nil, "pending" end
+    if registry.isLocal ~= true or registry.type ~= beamjoy_vehicles.TYPES.PROP or registry.veh ~= object then
+        return nil, nil, "invalid"
+    end
+    if not registry.serverVID or not registry.remoteVID then return object, registry, "pending" end
+    return object, registry
+end
+
+local function frozenVelocity(object)
+    local ok, velocity = pcall(function() return object:getVelocity() end)
+    if not ok or not velocity then return nil end
+    local gotLength, length = pcall(function() return velocity:length() end)
+    if gotLength and type(length) == "number" then return length end
+    if type(velocity) == "table" and type(velocity.x) == "number" and
+        type(velocity.y) == "number" and type(velocity.z) == "number" then
+        return math.sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z)
+    end
+end
+
+local function applyPropFreeze(entry, freeze)
+    local object, registry = registeredProp(entry)
+    if not object then return false end
+    local expected = freeze and "1" or "0"
+    if registry.veh.froze ~= expected then beamjoy_vehicles.setFreeze(entry.vid, freeze) end
+    -- setFreeze is a no-op before the native BeamMP registration, and only queues the VE command;
+    -- the native `froze` field plus zero velocity are the observable post-registration confirmation.
+    if registry.veh.froze ~= expected then return false end
+    if freeze then
+        local speed = frozenVelocity(object)
+        if speed == nil or speed > 0.05 then return false end
+    end
+    return true
+end
+
+local function deleteOwnedProp(entry, deadline)
+    local object, registry = propEntryAlive(entry)
+    if not object then return end
+    if registry and registry.serverVID then
+        pcall(function() object:delete() end)
+        entry.deleted = true
+        return
+    end
+    if GetCurrentTimeMillis() >= deadline then
+        -- Bounded fallback; retain exact-object/model checks so VID reuse cannot delete an outsider.
+        pcall(function() object:delete() end)
+        entry.deleted = true
+        return
+    end
+    async.delayTask(function() deleteOwnedProp(entry, deadline) end, PROP_DELETE_POLL_MS,
+        "avalanchePropSafeDelete-" .. tostring(entry.vid) .. "-" .. tostring(entry.object))
+end
+
+cleanupProps = function(reason)
+    local old = current
+    if not old or type(old.props) ~= "table" then return end
+    for _, entry in ipairs(old.props) do
+        if not entry.deleted then
+            local object = propEntryAlive(entry)
+            if object then deleteOwnedProp(entry, GetCurrentTimeMillis() + PROP_DELETE_TIMEOUT_MS) end
+        end
+    end
+    old.props = {}
+    old.propsReady = false
+    old.propsReleased = false
+end
+
+local function spawnProp(model, opt)
+    local vehicles = beamjoy_vehicles
+    local previousHandler = vehicles and vehicles.onBJRequestCanSpawnVehicle
+    if vehicles then
+        vehicles.onBJRequestCanSpawnVehicle = function(req, requestedModel, config, action)
+            if current and current.spawningProps and requestedModel == model then
+                req.state = true
+                return
+            end
+            if previousHandler then return previousHandler(req, requestedModel, config, action) end
+        end
+    end
+    local ok, object = pcall(core_vehicles.spawnNewVehicle, model, opt)
+    if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
+    if ok and object then return object end
+    local selector = extensions and extensions.vehicleSelector
+    local fallback = selector and selector.baseFunctions and selector.baseFunctions.core_vehicles and
+        selector.baseFunctions.core_vehicles.spawnNewVehicle
+    if fallback then
+        local fallbackOk, fallbackObject = pcall(fallback, model, opt)
+        if fallbackOk and fallbackObject then return fallbackObject end
+    end
+end
+
+local function ownPlayerID(state)
+    local ok, nickname = pcall(function() return MPConfig.getNickname() end)
+    if not ok or type(nickname) ~= "string" then return nil end
+    for _, participant in ipairs(state.participants or {}) do
+        if participant.playerName == nickname then return tonumber(participant.playerID) end
+    end
+end
+
+local function inclineSpawnPoints(route)
+    local best, bestZ
+    for i = 2, #route.samples do
+        local a, b = route.samples[i - 1], route.samples[i]
+        local distance = b.progress - a.progress
+        local slope = distance > 0 and (b.z - a.z) / distance or 0
+        -- Forward travels uphill on supported Avalanche tracks. Select the highest actual
+        -- inclined spline segment, never editor-space or the flat finish plateau.
+        if slope > 0.12 and (not bestZ or b.z > bestZ) then best, bestZ = { a = a, b = b, slope = slope }, b.z end
+    end
+    if not best then return nil end
+    local width = math.min(best.a.width or route.width or 10, best.b.width or route.width or 10)
+    if width < 5 then return nil end
+    local points = {}
+    for i = 1, PROP_POOL_SIZE do
+        local fraction = 0.78 - (i - 1) * 0.12
+        local progress = best.a.progress + (best.b.progress - best.a.progress) * fraction
+        local height = best.a.z + (best.b.z - best.a.z) * fraction
+        local lane = (i - (PROP_POOL_SIZE + 1) / 2) * math.min(1.35, width / (PROP_POOL_SIZE + 1))
+        points[i] = {
+            x = route.start.x + route.forward.x * progress + route.forward.y * lane,
+            y = route.start.y + route.forward.y * progress - route.forward.x * lane,
+            z = height,
+            slope = best.slope,
+        }
+    end
+    return points
+end
+
+local function updateProps(state)
+    local old = current
+    if not old then return false, status("track_unavailable") end
+    if type(state) ~= "table" or not old.ready or state.sessionId ~= old.sessionId or
+        state.trackId ~= old.trackId then
+        if old.props and #old.props > 0 then cleanupProps("stale route state") end
+        return false, status("track_unavailable")
+    end
+    local ownerValue = state.propOwnerID
+    if ownerValue == nil then ownerValue = state.hostID end -- compatibility with pre-pool snapshots
+    local ownerID, localID = tonumber(ownerValue), ownPlayerID(state)
+    local isOwner = ownerID ~= nil and localID ~= nil and ownerID == localID
+    if not state.active or not isOwner or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE") then
+        if old.props and #old.props > 0 then cleanupProps("inactive or ownership changed") end
+        old.propOwner = isOwner
+        return true
+    end
+    if old.propOwner ~= true then
+        cleanupProps("owner acquired")
+        old.propOwner = true
+    end
+    old.props = old.props or {}
+    if old.propsRound ~= state.round then
+        if old.props and #old.props > 0 then cleanupProps("new round") end
+        old.propsRound, old.propsFailed = state.round, false
+    end
+    if old.propsFailed then return false, status("prop_spawn_failed") end
+    local declaredPoolSize = tonumber(state.propPoolSize)
+    if declaredPoolSize ~= PROP_POOL_SIZE then
+        old.propsFailed = true
+        cleanupProps("unexpected pool size")
+        return false, status("prop_spawn_failed")
+    end
+    local points = inclineSpawnPoints(old.route)
+    if not points then return false, status("prop_incline_unavailable") end
+    if #old.props == 0 and not old.propsFailed then
+        old.props = {}
+        old.spawningProps = true
+        local playerVehicleOk, playerVehicle = pcall(function() return be:getPlayerVehicle(0) end)
+        local playerVehicleIsProp = playerVehicle and playerVehicle.jbeam == PROP_MODEL
+        if playerVehicleOk and playerVehicle and type(playerVehicle.getID) == "function" then
+            local identityOk, identity = pcall(function()
+                return beamjoy_vehicles.getVehicle(playerVehicle:getID(), true)
+            end)
+            playerVehicleIsProp = playerVehicleIsProp or
+                (identityOk and identity and identity.type == beamjoy_vehicles.TYPES.PROP)
+        end
+        if not playerVehicleOk or not playerVehicle or playerVehicleIsProp then
+            old.propsFailed = true
+            old.spawningProps = false
+            return false, status("prop_spawn_failed")
+        end
+        -- Capture per spawn batch, not per track. The player may select another car between rounds.
+        old.playerVehicleBeforeProps = playerVehicle
+        for i, point in ipairs(points) do
+            local surface = be:getSurfaceHeightBelow(vec3(point.x, point.y, point.z + 5))
+            if type(surface) ~= "number" or math.abs(surface - point.z) > 2 then
+                old.propsFailed = true
+                break
+            end
+            local downhill = vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
+            local pos = vec3(point.x, point.y, surface + 2.5)
+            local opt = { pos = pos, config = PROP_CONFIG, autoEnterVehicle = false }
+            opt.rot = quatFromDir(downhill:normalized(), vec3(0, 0, 1))
+            local object = spawnProp(PROP_MODEL, opt)
+            if not object then old.propsFailed = true; break end
+            -- Own the exact object before any fallible post-spawn operation so cleanup can always
+            -- remove it, including when the initial VE command throws.
+            local idOk, vid = pcall(function() return object:getID() end)
+            if not idOk or type(vid) ~= "number" then
+                old.propsFailed = true
+                cleanupError("track spawned prop", idOk and "invalid object id" or vid)
+                break
+            end
+            local entry = { vid = vid, object = object, model = PROP_MODEL }
+            old.props[#old.props + 1] = entry
+            -- setFreeze(vid) cannot see the object before BeamMP registration. Queue the native VE
+            -- command against this exact GE object immediately after creation instead.
+            local freezeQueued, freezeErr = pcall(function()
+                object:queueLuaCommand("controller.setFreeze(1)")
+            end)
+            if not freezeQueued then
+                old.propsFailed = true
+                cleanupError("initial prop freeze", freezeErr)
+                break
+            end
+        end
+        old.spawningProps = false
+        local before = old.playerVehicleBeforeProps
+        local currentVehicleOk, currentVehicle = pcall(function() return be:getPlayerVehicle(0) end)
+        if before and currentVehicleOk and currentVehicle ~= before then
+            pcall(function() be:enterVehicle(0, before) end)
+            old.propsFailed = true
+            cleanupProps("prop spawn changed player's current vehicle")
+            return false, status("prop_spawn_failed")
+        end
+        if old.propsFailed or #old.props ~= PROP_POOL_SIZE then
+            cleanupProps("partial spawn failure")
+            old.propsFailed = true
+            return false, status("prop_spawn_failed")
+        end
+    end
+    if state.phase == "COUNTDOWN" then
+        old.propsReady = false
+        if #old.props ~= PROP_POOL_SIZE then
+            old.propsFailed = true
+            cleanupProps("pool size mismatch")
+            return false, status("prop_spawn_failed")
+        end
+        local allConfirmed, pending = true, false
+        for _, entry in ipairs(old.props) do
+            local object, registry, identity = registeredProp(entry)
+            if identity == "pending" then
+                pending = true
+                allConfirmed = false
+            elseif not object or not registry then
+                cleanupProps("invalid pool identity")
+                old.propsFailed = true
+                return false, status("prop_spawn_failed")
+            elseif not applyPropFreeze(entry, true) then
+                pending = true
+                allConfirmed = false
+            end
+        end
+        if not allConfirmed then return false, status(pending and "prop_sync_pending" or "prop_spawn_failed") end
+        old.propsReady = true
+    elseif state.phase == "ACTIVE" and not old.propsReleased then
+        if #old.props ~= PROP_POOL_SIZE then
+            old.propsFailed = true
+            cleanupProps("pool size mismatch before release")
+            return false, status("prop_pool_lost")
+        end
+        -- ACTIVE may be the first client snapshot after reconnect/restart. The pool starts frozen
+        -- but still must pass the same exact-identity/registration gate before release.
+        local allConfirmed, pending = true, false
+        for _, entry in ipairs(old.props) do
+            local object, registry, identity = registeredProp(entry)
+            if identity == "pending" then
+                pending, allConfirmed = true, false
+            elseif not object or not registry then
+                old.propsFailed = true
+                cleanupProps("invalid pool identity before release")
+                return false, status("prop_pool_lost")
+            elseif not old.propsReady and not applyPropFreeze(entry, true) then
+                pending, allConfirmed = true, false
+            end
+        end
+        if not allConfirmed then return false, status(pending and "prop_sync_pending" or "prop_pool_lost") end
+        old.propsReady = true
+        for _, entry in ipairs(old.props) do
+            if not applyPropFreeze(entry, false) then
+                old.propsFailed = true
+                cleanupProps("pool identity lost before release")
+                return false, status("prop_pool_lost")
+            end
+        end
+        old.propsReleased = true
+        old.propsHealthCheckAtMs = GetCurrentTimeMillis() + PROP_HEALTH_INTERVAL_MS
+    elseif state.phase == "ACTIVE" and old.propsReleased then
+        local now = GetCurrentTimeMillis()
+        if not old.propsHealthCheckAtMs or now >= old.propsHealthCheckAtMs then
+            old.propsHealthCheckAtMs = now + PROP_HEALTH_INTERVAL_MS
+            if #old.props ~= PROP_POOL_SIZE then
+                old.propsFailed = true
+                cleanupProps("active pool size mismatch")
+                return false, status("prop_pool_lost")
+            end
+            local minZ, maxZ, maxWidth = math.huge, -math.huge, 0
+            for _, sample in ipairs(old.route.samples) do
+                minZ, maxZ = math.min(minZ, sample.z), math.max(maxZ, sample.z)
+                maxWidth = math.max(maxWidth, sample.width or 0)
+            end
+            for _, entry in ipairs(old.props) do
+                local object, _, identity = registeredProp(entry)
+                if identity == "pending" then return false, status("prop_sync_pending") end
+                local ok, pos = false, nil
+                if object then ok, pos = pcall(function() return object:getPosition() end) end
+                if not object or not ok or not pos then
+                    old.propsFailed = true
+                    cleanupProps("active pool object lost")
+                    return false, status("prop_pool_lost")
+                end
+                pos = vec3(pos)
+                local dx, dy = pos.x - old.route.start.x, pos.y - old.route.start.y
+                local progress = dx * old.route.forward.x + dy * old.route.forward.y
+                local lateral = math.abs(dx * old.route.forward.y - dy * old.route.forward.x)
+                local lateralLimit = math.max(30, maxWidth / 2 + 20)
+                if progress < -20 or progress > old.route.length + 20 or lateral > lateralLimit or
+                    pos.z < minZ - 50 or pos.z > maxZ + 50 then
+                    old.propsFailed = true
+                    cleanupProps("active pool left route bounds")
+                    return false, status("prop_pool_lost")
+                end
+            end
+        end
+    end
+    return old.propsReady == true, old.propsReady and nil or status("prop_sync_pending")
+end
+
+local function buildLinearRoute(trackData)
+    if type(trackData) ~= "table" or type(trackData.length) ~= "number" or trackData.length <= 0
+        or type(trackData.subTrackPositions) ~= "table" or type(trackData.subPieces) ~= "table"
+        or #trackData.subTrackPositions ~= 1 or #trackData.subPieces ~= 1 then
+        return nil
+    end
+    local start = trackData.subTrackPositions[1]
+    local pieces = trackData.subPieces[1]
+    if type(start) ~= "table" or type(start.x) ~= "number" or type(start.y) ~= "number"
+        or type(start.z) ~= "number" or type(start.hdg) ~= "number" or type(pieces) ~= "table" then
+        return nil
+    end
+    if type(pieces[1]) ~= "table" or pieces[1].piece ~= "init" or not pieces[2]
+        or pieces[2].piece ~= "freeForward" then return nil end
+    for _, piece in ipairs(pieces) do
+        if type(piece) ~= "table" then return nil end
+        if piece.piece ~= "init" and piece.piece ~= "freeForward" then return nil end
+        if piece.piece == "freeForward" and (not tonumber(piece.length) or tonumber(piece.length) <= 0) then return nil end
+    end
+    -- Do not derive world coordinates from JSON's editor-space `length` or heading convention.
+    -- The loaded spline builder below provides the actual world-space centerline.
+    return true
+end
+
+local function routeFromBuilder(builder)
+    if type(builder.getSegmentInfo) ~= "function" or type(builder.getEndOfTrack) ~= "function" then return nil end
+    local first = builder.getSegmentInfo(2)
+    local last = builder.getEndOfTrack()
+    if type(first) ~= "table" or type(last) ~= "table"
+        or type(first.points) ~= "table" or #first.points < 2
+        or type(last.points) ~= "table" or #last.points == 0 then
+        return nil
+    end
+    -- segment.origin/position are UNSCALED editor coordinates, NOT world coordinates.
+    -- The mesh and Track Builder's positionVehicle use points/markerInfo instead.
+    -- Live Bumps: segment origin (50,-50,250), actual surface (200,-200,249.8).
+    local startPoint, finishPoint = first.points[1], last.points[#last.points]
+    local start, firstEnd, finishBase = startPoint.position, first.points[#first.points].position, finishPoint.position
+    if not start or not firstEnd or not finishBase then return nil end
+    local dx, dy = tonumber(firstEnd.x) - tonumber(start.x), tonumber(firstEnd.y) - tonumber(start.y)
+    local firstLength = math.sqrt(dx * dx + dy * dy)
+    if firstLength < 0.1 then return nil end
+    local forwardX, forwardY = dx / firstLength, dy / firstLength
+    local endDx, endDy = tonumber(finishBase.x) - tonumber(start.x), tonumber(finishBase.y) - tonumber(start.y)
+    local routeLength = endDx * forwardX + endDy * forwardY
+    local lateralDrift = math.abs(endDx * forwardY - endDy * forwardX)
+    if routeLength < 10 or lateralDrift > 1 then return nil end
+    local startOffset = tonumber(startPoint.zOffset) or 0
+    local finishOffset = tonumber(finishPoint.zOffset) or 0
+    local startWidth = tonumber(startPoint.width) or 10
+    local finishWidth = tonumber(finishPoint.width) or startWidth
+    local samples = {}
+    local lastIndex = tonumber(last.index)
+    if not lastIndex or lastIndex < 2 or lastIndex > 4096 then return nil end
+    for i = 2, lastIndex do
+        local segment = builder.getSegmentInfo(i)
+        for _, point in ipairs(segment and segment.points or {}) do
+            local p = point.position
+            if p then
+                local progress = (tonumber(p.x) - tonumber(start.x)) * forwardX
+                    + (tonumber(p.y) - tonumber(start.y)) * forwardY
+                if #samples == 0 or progress > samples[#samples].progress + 0.001 then
+                    samples[#samples + 1] = {
+                        progress = progress,
+                        z = tonumber(p.z) + (tonumber(point.zOffset) or 0),
+                        width = tonumber(point.width) or startWidth,
+                    }
+                end
+            end
+        end
+    end
+    if #samples < 2 then return nil end
+    return {
+        start = { x = tonumber(start.x), y = tonumber(start.y), z = tonumber(start.z) + startOffset },
+        finish = {
+            x = tonumber(finishBase.x),
+            y = tonumber(finishBase.y),
+            z = tonumber(finishBase.z) + finishOffset,
+        },
+        forward = { x = forwardX, y = forwardY },
+        width = startWidth,
+        finishWidth = finishWidth,
+        length = routeLength,
+        samples = samples,
+    }
+end
+
+local function finite(value)
+    return type(value) == "number" and value == value and math.abs(value) < math.huge
+end
+
+local function applyLayout(route, layout)
+    if layout == nil then return true end
+    if type(layout) ~= "table" or type(layout.spawns) ~= "table" or #layout.spawns < 1 then return false end
+    local spawns = {}
+    for _, point in ipairs(layout.spawns) do
+        if type(point) ~= "table" or not finite(point.x) or not finite(point.y) or not finite(point.z) then return false end
+        local dx, dy = point.x - route.start.x, point.y - route.start.y
+        local progress = dx * route.forward.x + dy * route.forward.y
+        local lateral = math.abs(dx * route.forward.y - dy * route.forward.x)
+        if progress < 0 or progress > route.length or lateral > route.width / 2 - 1 then return false end
+        spawns[#spawns + 1] = { x = point.x, y = point.y, z = point.z }
+    end
+    local finish = layout.finish
+    if type(finish) ~= "table" or not finite(finish.x) or not finite(finish.y) or not finite(finish.z)
+        or not finite(finish.width) or finish.width <= 0 or not finite(finish.height) or finish.height <= 0 then
+        return false
+    end
+    local dx, dy = finish.x - route.finish.x, finish.y - route.finish.y
+    -- Reject a stale layout if someone moves/changes the track in the editor.
+    if dx * dx + dy * dy > 25 or math.abs(finish.z - route.finish.z) > 2 then return false end
+    route.spawns = spawns
+    route.finish = { x = finish.x, y = finish.y, z = finish.z }
+    route.finishWidth, route.finishHeight = finish.width, finish.height
+    route.finishProgress = (finish.x - route.start.x) * route.forward.x + (finish.y - route.start.y) * route.forward.y
+    return true
+end
+
+local function ownPlayerName()
+    local ok, name = pcall(function() return MPConfig.getNickname() end)
+    return ok and type(name) == "string" and name or nil
+end
+
+function M.placeForRound(state)
+    if not current or not current.ready or type(state) ~= "table" or not state.round then
+        return false, status("track_unavailable")
+    end
+    if current.placedRound == state.round then return true end
+    local selfName = ownPlayerName()
+    local slot
+    for index, participant in ipairs(state.participants or {}) do
+        if participant.playerName == selfName then slot = index; break end
+    end
+    if not slot then return true end -- non-participants still render the shared track
+    local own = beamjoy_vehicles.getCurrentOwn()
+    if not own or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING or
+        own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then
+        return false, status("vehicle_unavailable")
+    end
+    local route = current.route
+    local fixedSpawn = route.spawns and route.spawns[slot]
+    if route.spawns and (not fixedSpawn or #(state.participants or {}) > #route.spawns) then
+        return false, status("spawn_failed")
+    end
+    local row = math.floor((slot - 1) / 4)
+    local participantsInRow = math.min(4, #(state.participants or {}) - row * 4)
+    local lane = (slot - row * 4) - (participantsInRow + 1) / 2
+    -- BeamNG's spline heading zero points along +Y; derive the right-hand side from
+    -- the actual first segment and center every occupied grid row (including solo).
+    local lateralX, lateralY = route.forward.y, -route.forward.x
+    local progress = fixedSpawn and ((fixedSpawn.x - route.start.x) * route.forward.x
+        + (fixedSpawn.y - route.start.y) * route.forward.y) or (3 + row * 5)
+    local a, b
+    for i = 2, #route.samples do
+        if route.samples[i].progress >= progress then
+            a, b = route.samples[i - 1], route.samples[i]
+            break
+        end
+    end
+    if not a or not b then return false, status("spawn_failed") end
+    local fraction = (progress - a.progress) / (b.progress - a.progress)
+    local height = a.z + (b.z - a.z) * fraction
+    if fixedSpawn and math.abs(fixedSpawn.z - height) > 2 then return false, status("spawn_failed") end
+    local width = a.width + (b.width - a.width) * fraction
+    local spacing = math.min(2.5, math.max(0, width - 3) / math.max(1, participantsInRow - 1))
+    local pos = vec3(
+        route.start.x + route.forward.x * progress + lateralX * lane * spacing,
+        route.start.y + route.forward.y * progress + lateralY * lane * spacing,
+        height + 1
+    )
+    if fixedSpawn then pos = vec3(fixedSpawn.x, fixedSpawn.y, height + 1) end
+    -- A missing/wrong collision surface must not drop the player from the sky again.
+    local surface = be:getSurfaceHeightBelow(vec3(pos.x, pos.y, height + 5))
+    if type(surface) ~= "number" or surface ~= surface or math.abs(surface - height) > 2 then
+        return false, status("spawn_failed")
+    end
+    pos.z = surface + 1
+    local slope = (b.z - a.z) / (b.progress - a.progress)
+    local dir = vec3(route.forward.x, route.forward.y, slope)
+    local up = vec3(-route.forward.x * slope, -route.forward.y * slope, 1)
+    local ok, err = pcall(beamjoy_vehicles.setVehiclePositionRotation, own.veh, pos, dir,
+        up, { cling = false })
+    if not ok then
+        cleanupError("start placement", err)
+        return false, status("spawn_failed")
+    end
+    current.placedRound = state.round
+    return true
+end
+
+function M.crossedFinish()
+    if not current or not current.route or not current.ready then return false end
+    local own = beamjoy_vehicles.getCurrentOwn()
+    if not own or not own.veh or own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then return false end
+    local ok, pos = pcall(function() return own.veh:getPosition() end)
+    if not ok or not pos then return false end
+    pos = vec3(pos)
+    local route = current.route
+    local dx, dy = pos.x - route.finish.x, pos.y - route.finish.y
+    local progress = (pos.x - route.start.x) * route.forward.x + (pos.y - route.start.y) * route.forward.y
+    local lateral = math.abs(dx * route.forward.y - dy * route.forward.x)
+    return progress >= (route.finishProgress or route.length - 3) and progress <= route.length + 5
+        and lateral <= route.finishWidth / 2 + 2
+        and math.abs(pos.z - route.finish.z) <= (route.finishHeight or 25)
+end
+function M.stop()
+    return cleanup()
+end
+local function copyPoint(point)
+    if type(point) ~= "table" then return nil end
+    return { x = point.x, y = point.y, z = point.z }
+end
+function M.getRouteSnapshot()
+    local record = current
+    local route = record and record.route
+    if not record or not record.ready or type(route) ~= "table" then return nil end
+    local snapshot = {
+        trackId = record.trackId,
+        sessionId = record.sessionId,
+        start = copyPoint(route.start),
+        finish = copyPoint(route.finish),
+        forward = type(route.forward) == "table" and { x = route.forward.x, y = route.forward.y } or nil,
+        length = route.length,
+        finishWidth = route.finishWidth,
+        finishHeight = route.finishHeight or 25,
+        spawns = {},
+    }
+    if not snapshot.start or not snapshot.finish or not snapshot.forward then return nil end
+    for i, spawn in ipairs(route.spawns or {}) do
+        snapshot.spawns[i] = copyPoint(spawn)
+        if not snapshot.spawns[i] then return nil end
+    end
+    return snapshot
+end
+function M.updateProps(state)
+    return updateProps(type(state) == "table" and state or {})
+end
+function M.apply(state)
+    local id = type(state) == "table" and state.active and state.trackId
+    local session = type(state) == "table" and state.sessionId
+    if not id or not session then
+        if not cleanup() then return false, status("cleanup_failed") end
+        return true
+    end
+    if current and current.trackId == id and current.sessionId == session and current.ready then return true end
+    if not cleanup() then return false, status("cleanup_failed") end
+    if type(id) ~= "string" or #id < 1 or #id > 64 or id:find("..", 1, true)
+        or id:find("/", 1, true) or id:find("\\", 1, true) or not id:match("^[A-Za-z0-9 _%-]+$") then
+        return false, status("invalid_track_id")
+    end
+    local trackName = "beamjoy-avalanche-" .. tostring(session)
+    local art = "art/" .. id
+    local mapOk, map = pcall(function() return getCurrentLevelIdentifier and getCurrentLevelIdentifier() end)
+    if not mapOk or type(map) ~= "string" or map == "" then return false, status("map_unavailable") end
+    if type(state.map) ~= "string" or state.map == "" then return false, status("map_unavailable") end
+    if state.map ~= map then return false, status("wrong_map") end
+    local ok, trackData = pcall(jsonReadFile, art .. ".json")
+    if not ok or not trackData then return false, status("content_unavailable") end
+    if not buildLinearRoute(trackData) then return false, status("unsupported_track_geometry") end
+    local builder = extensions and extensions.util_trackBuilder_splineTrack
+    if not builder and extensions and type(extensions.load) == "function" then
+        pcall(extensions.load, "util_trackBuilder_splineTrack")
+        builder = extensions.util_trackBuilder_splineTrack
+    end
+    if not builder or type(builder.load) ~= "function" or type(builder.removeTrack) ~= "function" then
+        return false, status("builder_unavailable")
+    end
+    local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder }
+    current = record
+    local loaded, result = pcall(builder.load, trackData, true, nil, nil, true, false)
+    if not loaded or result == false then cleanup(); return false, status("track_load_failed") end
+    record.route = routeFromBuilder(builder)
+    if not record.route then cleanup(); return false, status("unsupported_track_geometry") end
+    if not applyLayout(record.route, trackData.beamjoyLayout) then
+        cleanup(); return false, status("unsupported_track_geometry")
+    end
+    record.prefabSpawned = true
+    local spawned, result = pcall(spawnPrefab, trackName, art .. ".prefab.json", "0 0 0", "0 0 1", "1 1 1")
+    if not spawned or result == nil or result == false then cleanup(); return false, status("prefab_spawn_failed") end
+    record.ready = true
+    return true
+end
+return M

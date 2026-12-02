@@ -1,0 +1,30 @@
+<style>
+    bj-config-avalanche-arena { display: block; height: 100%; overflow-y: auto; }
+    bj-config-avalanche-arena .avalanche-settings { max-width: 48em; padding: 0.6em; }
+    bj-config-avalanche-arena .track-option { display: flex; align-items: center; gap: 0.6em; padding: 0.45em 0; }
+    bj-config-avalanche-arena .settings-actions { display: flex; align-items: center; gap: 0.7em; margin-top: 1em; }
+</style>
+<div class="avalanche-settings">
+    <h3>{{'beamjoy.window.config.tabs.avalancheArena.title' | translate}}</h3>
+    <p class="bjr-muted">{{'beamjoy.window.config.tabs.avalancheArena.map' | translate}}: {{$ctrl.map || '—'}}</p>
+    <label class="track-option">
+        <bj-toggle ng-model="$ctrl.config.enabled" ng-change="$ctrl.saved = false"></bj-toggle>
+        {{'beamjoy.window.config.tabs.avalancheArena.enabled' | translate}}
+    </label>
+    <label class="track-option">
+        <span>{{'beamjoy.window.config.tabs.avalancheArena.countdown' | translate}}</span>
+        <input class="form-control" type="number" min="3" max="15" step="1"
+            ng-model="$ctrl.config.countdownSeconds" ng-change="$ctrl.saved = false">
+    </label>
+    <h4>{{'beamjoy.window.config.tabs.avalancheArena.tracks' | translate}}</h4>
+    <label class="track-option" ng-repeat="track in $ctrl.tracks track by track.id">
+        <input type="checkbox" ng-checked="$ctrl.hasTrack(track.id)" ng-click="$ctrl.toggleTrack(track.id)">
+        {{track.id}}
+    </label>
+    <div class="settings-actions">
+        <button class="btn success" ng-click="$ctrl.save()" ng-disabled="$ctrl.saved || !$ctrl.config.tracks.length">
+            <icon name="save"></icon> {{'beamjoy.common.save' | translate}}
+        </button>
+        <span class="bjr-muted" ng-if="!$ctrl.config.tracks.length">{{'beamjoy.window.config.tabs.avalancheArena.requireTrack' | translate}}</span>
+    </div>
+</div>

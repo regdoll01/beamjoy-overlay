@@ -1,0 +1,11 @@
+<style>
+    bj-avalanche-hud { position: fixed; left: 50%; bottom: clamp(72px, 12vh, 150px); transform: translateX(-50%); z-index: 4; width: min(390px, calc(100vw - 32px)); box-sizing: border-box; pointer-events: none; }
+    bj-avalanche-hud .av-hud { min-width: 14em; padding: .55em .9em; border-radius: .35em; background: rgba(14,16,20,.82); color: #f2f2f2; text-align: center; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
+    bj-avalanche-hud .av-title { font-weight: 700; letter-spacing: .08em; }
+    bj-avalanche-hud .av-detail { color: #ffbf9d; font-size: .9em; margin-top: .2em; }
+</style>
+<div class="av-hud" ng-if="$ctrl.state()">
+    <div class="av-title">{{'beamjoy.window.main.now.kind.avalanche' | translate}} · {{('beamjoy.window.main.tabs.avalanche.phase.' + $ctrl.state().phase) | translate}}</div>
+    <div class="av-detail" ng-if="$ctrl.state().phase === 'RESULTS' && $ctrl.state().winner">{{'beamjoy.window.main.tabs.avalanche.winner' | translate}}: {{$ctrl.state().winner.playerName}}</div>
+    <div class="av-detail" ng-if="$ctrl.state().phase !== 'RESULTS'">{{$ctrl.state().trackId}} · {{($ctrl.state().participants || []).length}} / {{$ctrl.state().maxParticipants || 5}}</div>
+</div>
