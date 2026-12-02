@@ -9,8 +9,9 @@
 --- happen on the clients ; they are reported as footballTouch / footballGoal and are validated,
 --- de-duplicated and throttled here before they can change any state.
 ---
---- One session at a time : all football arenas share the same map/client runtime, so concurrent
---- matches would make their props, ball and gameplay state fight each other.
+--- Several matches may run at once on distinct arena IDs. Each session owns its state, ball and
+--- timers; one live session reserves its arena so two groups cannot share the same physical field.
+--- A player can still participate in only one live Football session at a time.
 ---
 --- Event contract (client -> server, registered in onInit). The sender is ALWAYS taken from
 --- BJSContext (ctxt.senderID) ; a player id supplied inside a payload is never trusted.
@@ -962,14 +963,18 @@ local function footballStart(ctxt, arenaId, overrides)
             "You are already in a football session")
     end
     leaveFinishedSessions(ctxt.senderID)
-    -- one map, one match : an existing lobby or running match is joined, never duplicated
-    local existing = M.sessions:find(function(s) return s.state ~= "FINISHED" end)
-    if existing then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            "A football session is already open : join it instead")
-    end
     local arena = services_football.getArena(arenaId)
     if not arena or not arena.enabled or not arena.ballModel or not arena.ballSpawn then return end
+    -- Match the upstream Derby contract: a physical arena can host only one live session, while
+    -- different authored arenas may run concurrently. FINISHED sessions are inert and do not hold
+    -- the reservation while their results screen is retained.
+    local occupied = M.sessions:find(function(s)
+        return s.state ~= "FINISHED" and s.arena and tonumber(s.arena.id) == tonumber(arena.id)
+    end)
+    if occupied then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "This football arena already has an open session : choose another arena or join it")
+    end
     local arenaGoals = arena.goals or {}
     if not arenaGoals[1] or not arenaGoals[2] then return end
 
