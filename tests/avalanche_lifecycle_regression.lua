@@ -65,35 +65,59 @@ local function playerStatus(snapshot, id)
         if participant.playerID == id then return participant.status end
     end
 end
-local function startRound(id, sessionId)
+local function beginRound(id, sessionId)
     service.avalancheStart(context(id))
     local snapshot = state()
     check("host starts countdown", snapshot.phase == "COUNTDOWN")
     service.avalanchePropsReady(context(id), sessionId, snapshot.round, true)
-    scheduled[#scheduled]()
-    return state().round
+    return #scheduled, snapshot.round
+end
+local function finishCountdown(taskIndex)
+    scheduled[taskIndex]()
+end
+local function startRound(id, sessionId)
+    local taskIndex, round = beginRound(id, sessionId)
+    finishCountdown(taskIndex)
+    return round
 end
 
 service.onInit()
 service.avalancheCreate(context(1), "Bumps")
 local sessionId = state().sessionId
 service.avalancheJoin(context(2), sessionId)
-startRound(1, sessionId)
-check("round becomes active", state().phase == "ACTIVE")
+service.avalancheJoin(context(3), sessionId)
+
+-- Regression: a stale countdown callback from the old host must not activate the replacement round.
+local oldTask, oldRound = beginRound(1, sessionId)
 service.avalancheLeave(context(1))
+local afterCountdownLeave = state()
+check("host leave during countdown returns to lobby", afterCountdownLeave.phase == "LOBBY")
+check("countdown host leave promotes host", afterCountdownLeave.hostID == 2)
+check("countdown host leave waits for replacement props", not afterCountdownLeave.propsReady
+    and playerStatus(afterCountdownLeave, 2) == "WAITING")
+
+local newTask, newRound = beginRound(2, sessionId)
+check("replacement countdown gets a new round generation", newRound == oldRound + 1)
+finishCountdown(oldTask)
+check("stale callback leaves replacement countdown intact",
+    state().phase == "COUNTDOWN" and state().round == newRound and state().propsReady)
+finishCountdown(newTask)
+check("current callback activates replacement round", state().phase == "ACTIVE")
+
+service.avalancheLeave(context(2))
 local afterLeave = state()
 check("host leave during active round returns to lobby", afterLeave.phase == "LOBBY")
-check("host leave promotes remaining participant", afterLeave.hostID == 2)
+check("active host leave promotes remaining participant", afterLeave.hostID == 3)
 check("host leave releases prop ownership", afterLeave.propOwnerID == false and not afterLeave.propsReady)
-check("host leave resets participant state", playerStatus(afterLeave, 2) == "WAITING")
-check("left host removed from lobby", playerStatus(afterLeave, 1) == nil)
+check("host leave resets participant state", playerStatus(afterLeave, 3) == "WAITING")
+check("left host removed from lobby", playerStatus(afterLeave, 2) == nil)
 
-startRound(2, sessionId)
+startRound(3, sessionId)
 check("promoted host can start next round", state().phase == "ACTIVE")
-service.avalancheFinish(context(2), sessionId, 1200)
+service.avalancheFinish(context(3), sessionId, 1200)
 check("finish records winner and results", state().phase == "RESULTS"
-    and state().winner and state().winner.playerID == 2 and state().winnerTimeMs == 1200)
-service.avalancheLeave(context(2))
+    and state().winner and state().winner.playerID == 3 and state().winnerTimeMs == 1200)
+service.avalancheLeave(context(3))
 check("last participant leave clears session", state().active == false and state().phase == "INACTIVE")
 
 service.avalancheCreate(context(3), "Straight Up")
