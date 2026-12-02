@@ -16,7 +16,7 @@
 --   * BeamJoyServer/services/footballGrid.lua (mode-owned ball predicate)
 --   * BeamJoyClient/.../footballRunner.lua (handout order, mode car tracking, safe delete)
 --
--- Run: luajit escort-overlay/tests/football_spawn_regression.lua
+-- Run from repo root: luajit tests/football_resetreason_regression.lua
 
 local scriptPath = arg and arg[0] or "tests/football_resetreason_regression.lua"
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
