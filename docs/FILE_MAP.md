@@ -59,13 +59,13 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Результаты: 
 | `luajit tests/football_leaderboard_grid_integration.lua` | Grid + leaderboard |
 | `luajit tests/escort_leaderboard_regression.lua` | Escort leaderboard |
 | `luajit tests/avalanche_lifecycle_regression.lua` | Avalanche lifecycle, host handoff and stale countdown callback |
-| `luajit tests/football_multisession_regression.lua` | Football arena reservations, concurrent sessionId routing and isolated cleanup |
+| `luajit tests/football_multisession_regression.lua` | Football same-arena reservation, two simultaneous PLAY sessions, session-scoped goals, wrong-session rejection, owner leave and isolated cleanup |
 
 Node checks use built-in Node modules; Lua regression scripts use LuaJIT and mocks for BeamNG/BeamMP globals while loading local overlay files. They are automated regression checks, not in-game validation. HTML harness files `T/football-activity-harness.html`, `T/football-leaderboard-harness.html`, `T/escort-leaderboard-layout-harness.html`, and `T/leaderboards-layout-harness.html` require a browser and are manual, not CI/game tests. No additional base-fork files were identified as CI prerequisites; overlay code outside the tests remains dependent on the installed BeamJoy base at runtime.
 
 ## Мультисессионность
 
-Football использует отдельное состояние и таймеры по sessionId; параллельные матчи разрешены на разных arenaId, один активный матч резервирует свою арену. Это повторяет контракт upstream Derby, который блокирует повторное использование того же arenaId. ArenaId должен соответствовать отдельной физической площадке; перекрывающиеся пользовательские определения разных арен автоматически не распознаются.
+Football использует отдельное состояние, маршрутизацию событий и таймеры по sessionId; regression test запускает два матча в PLAY на разных arenaId, проверяет независимые голы/счёт, wrong sessionId, уход владельца мяча, очистку одной сессии и повторное использование арены после FINISHED. Это повторяет контракт upstream Derby, который блокирует повторное использование того же arenaId. ArenaId должен соответствовать отдельной физической площадке; перекрывающиеся пользовательские определения разных арен автоматически не распознаются.
 
 Avalanche остаётся single-session. Server хранит один session, client Runner — один текущий runtime, а track prefab создаётся в общей позиции `0 0 0`. Для безопасной конкуренции нужны отдельные физические координаты/allocator, runtime и prop ownership per sessionId, маршрутизация snapshots и изолированная очистка. Пока эти части не реализованы, не запускать несколько Avalanche-сессий одновременно.
 
