@@ -1,0 +1,124 @@
+-- Verifies session isolation and physical arena reservation in the real Football grid.
+local methods = {}
+function methods:forEach(fn) for key, value in pairs(self) do fn(value, key) end end
+function methods:keys() local out = {}; for key in pairs(self) do out[#out + 1] = key end; return out end
+function methods:values() local out = {}; for _, value in pairs(self) do out[#out + 1] = value end; return out end
+function methods:length() local n = 0; for _ in pairs(self) do n = n + 1 end; return n end
+function methods:map(fn) local out = Table(); local i = 0; for key, value in pairs(self) do i = i + 1; out[i] = fn(value, key) end; return out end
+function methods:find(fn) for key, value in pairs(self) do if fn(value, key) then return value end end end
+local mt = { __index = methods }
+function Table() return setmetatable({}, mt) end
+table.deepcopy = function(value)
+    if type(value) ~= "table" then return value end
+    local out = {}; for key, item in pairs(value) do out[key] = table.deepcopy(item) end; return out
+end
+table.clone = function(value) return table.deepcopy(value) end
+
+local scriptPath = debug.getinfo(1, "S").source:sub(2)
+local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
+local gridPath = testsDir .. "/../BeamJoyServer/services/footballGrid.lua"
+local arenas = {}
+local baseDefaults = {
+    scoreLimit = 3, matchDurationSec = 300, allowJoinInProgress = false,
+    goalResetDelaySec = 2, kickoffFreezeSec = 1, respawnFreezeSec = 1,
+    gridReadyTimeout = 10, gridTimeout = 120, countdown = 3,
+}
+local function arena(id)
+    return {
+        id = id, name = "Arena " .. id, enabled = true,
+        ballModel = "ball", ballConfig = "ball",
+        ballSpawn = { x = id * 100, y = 0, z = 0 },
+        goals = { { x = 1 }, { x = 2 } },
+        teamSpawns = {
+            { { x = id * 100, y = 1, z = 0 }, { x = id * 100, y = 2, z = 0 } },
+            { { x = id * 100, y = 3, z = 0 }, { x = id * 100, y = 4, z = 0 } },
+        },
+        defaults = table.deepcopy(baseDefaults), vehiclePresetId = 1,
+        bounds = { min = { x = id * 100 - 10, y = -10, z = -5 }, max = { x = id * 100 + 10, y = 10, z = 10 } },
+    }
+end
+arenas[1], arenas[2] = arena(1), arena(2)
+
+local taskKeys, removedTaskKeys, messages, uuid = {}, {}, {}, 0
+local env = setmetatable({
+    Table = Table,
+    UUID = function() uuid = uuid + 1; return "football-session-" .. uuid end,
+    GetCurrentTime = function() return 100 end,
+    services_football = {
+        getArena = function(id) return arenas[tonumber(id)] end,
+        sanitizeDefaults = function(value) return table.deepcopy(value or baseDefaults) end,
+    },
+    services_vehiclePresets = {
+        getById = function(id) return { id = id, name = "test cars", entries = { "car" } } end,
+    },
+    services_players = { players = Table() },
+    services_identity = { getIdentityKey = function(id) return "player-" .. tostring(id) end },
+    services_permissions = { isStaff = function() return false end },
+    services_chat = {}, services_chatCommands = {}, services_lang = {}, services_vehicles = {},
+    services_crews = { pullIn = function() end },
+    communications_tx = {
+        ALL_PLAYERS = "all",
+        sendToPlayer = function(target, event, payload)
+            messages[#messages + 1] = { target = target, event = event, payload = payload }
+        end,
+    },
+    communications_rx = { addHandler = function() end },
+    utils_async = {
+        delayTask = function(fn, seconds, key) taskKeys[key] = fn end,
+        removeTask = function(key) removedTaskKeys[key] = true; taskKeys[key] = nil end,
+    },
+    services_footballGoals = { discardMatch = function() end },
+    LogWarn = function() end, LogError = function(message) error(message) end,
+}, { __index = _G })
+local chunk, err = loadfile(gridPath); assert(chunk, err); setfenv(chunk, env)
+local grid = chunk()
+
+local checks = 0
+local function check(label, condition)
+    assert(condition, "FAIL " .. label); checks = checks + 1; print("PASS " .. label)
+end
+local function ctxt(id)
+    return { sender = { playerName = "p" .. id, lang = "en-US" }, senderID = id, time = 100 }
+end
+
+local aId = grid.footballStart(ctxt(1), 1)
+local a = grid.sessions[aId]
+check("first arena creates a session", a ~= nil and a.arena.id == 1)
+grid.footballJoin(ctxt(2), aId)
+check("first session has its own two-player roster", a.participants[1] ~= nil and a.participants[2] ~= nil)
+
+local blockedId = grid.footballStart(ctxt(3), 1)
+check("same physical arena cannot host a second live session", blockedId == nil and grid.sessions:length() == 1)
+
+local bId = grid.footballStart(ctxt(3), 2)
+local b = grid.sessions[bId]
+grid.footballJoin(ctxt(4), bId)
+check("different arena starts a simultaneous independent session",
+    b ~= nil and b.id ~= a.id and b.arena.id == 2 and b.participants[3] ~= nil and b.participants[4] ~= nil)
+check("arena-specific async tasks have distinct keys",
+    taskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] ~= nil and
+    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
+
+grid.footballJoin(ctxt(5), "wrong-session-id")
+grid.footballLeave(ctxt(3), "wrong-session-id")
+check("wrong sessionId cannot join or remove another session's participant",
+    b.participants[3] ~= nil and grid.findSessionByParticipant(5) == nil)
+
+grid.footballLeave(ctxt(1), aId)
+check("ball owner leave hands ownership to a participant in the same session",
+    a.participants[1] == nil and a.ballSpawnerID == 2)
+check("owner leave in session A leaves session B untouched",
+    grid.sessions[bId] == b and b.participants[3] ~= nil and b.participants[4] ~= nil and b.ballSpawnerID == 3)
+
+grid.footballCancel(ctxt(2), aId)
+check("cleanup removes only the requested session", grid.sessions[aId] == nil and grid.sessions[bId] == b)
+check("cleanup cancels only session A's timers",
+    removedTaskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] == true and
+    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
+
+b.state = "FINISHED"
+local finishedId = grid.footballStart(ctxt(5), 2)
+check("retained finished results do not reserve an arena", finishedId ~= nil and grid.sessions[finishedId] ~= nil)
+check("finished result and new live session remain separately keyed",
+    grid.sessions[bId] == b and grid.sessions[finishedId] ~= b)
+print(string.format("PASS football multi-session isolation %d/%d", checks, checks))
