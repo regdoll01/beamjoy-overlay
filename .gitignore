@@ -1,4 +1,4 @@
-# Build output and local runtime data
+# Игнорировать сборки и локальные данные
 build/
 dist/
 coverage/
@@ -6,7 +6,7 @@ node_modules/
 *.log
 *.tmp
 
-# Local configuration and credentials
+# Игнорировать локальные настройки и учётные данные
 .env
 .env.*
 !.env.example
@@ -15,7 +15,7 @@ node_modules/
 secrets/
 credentials/
 
-# Operating system and editor files
+# Игнорировать системные и редакторские файлы
 .DS_Store
 Thumbs.db
 .vscode/

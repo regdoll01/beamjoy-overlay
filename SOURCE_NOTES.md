@@ -1,3 +1,3 @@
-# Source and license
+# Источник исходников и лицензия
 
-Some files come from or adapt [foodcache3/BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived). It is a source reference only, never this repository's Git remote. Keep GPL-3.0 license terms and existing author notices with derived files. The original commit for each local file has not been established.
+Часть файлов взята из форка [foodcache3/BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) или основана на нём. Это справочный источник, не remote нашего репозитория. Сохраняй условия GPL-3.0 и исходные уведомления авторства в производных файлах. Исходный commit для каждого локального файла пока не установлен.

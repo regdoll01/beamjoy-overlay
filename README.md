@@ -1,3 +1,3 @@
-# Project use
+# Работа с проектом
 
-Before work, read AGENTS.md, PROGRESS.md, and the current request. Run only the checks relevant to changed files.
+Перед задачей прочитай AGENTS.md, PROGRESS.md и поручение. Изучай только нужные файлы и запускай только относящиеся к изменению проверки.
