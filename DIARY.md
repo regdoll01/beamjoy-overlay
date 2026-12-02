@@ -65,3 +65,10 @@
 - `tests/avalanche_lifecycle_regression.lua` проверяет точную гонку: start countdown → host leave → новый host start → старый callback не меняет COUNTDOWN → текущий callback переводит в ACTIVE; также host disconnect, handoff, finish/results, последний leave и map cleanup. Тест включён в `.github/workflows/overlay-regression.yml` и `docs/FILE_MAP.md`.
 - LuaJIT недоступен в локальной среде: рабочий путь не является Git checkout. GitHub Actions на предшествующем PR #13 пока не даёт запусков/checks. Поэтому результат теста не заявлен как прошедший.
 - Игровой сервер и BeamNG/BeamMP не запускались. Требуется ручная проверка двумя игроками: создание/присоединение, синхронизация трассы/props, host exit во время countdown и гонки, повторный старт новым host, finish/results, cleanup после последнего выхода и смены карты.
+
+## 2026-12-03 — частичная мультисессионность (Issue #9)
+
+- Сверены Football/Avanlanche runtime и upstream Derby/Race/Hunter. Football уже хранит состояние и delayed task keys по sessionId и валидирует sessionId в событиях, но ранее запрещал любой второй незавершённый матч. По аналогии с upstream Derby реализована параллельность только на разных arenaId; повторный старт на занятом arenaId отклоняется. Уникальность участника в одном живом матче сохранена.
+- Добавлен `tests/football_multisession_regression.lua`: параллельные лобби на разных аренах, блокировка одной арены, неверный sessionId, передача ball owner и удаление одной сессии без отмены timer/состояния другой. Тест включён в GitHub Actions workflow.
+- Avalanche не расширен: server имеет одну глобальную session, client Runner один runtime, track prefab вызывается с общей transform-позицией `0 0 0`. Переключение на сессию-map без пространственного allocator, session-keyed client runtimes/prop pools и очистки объектов может наложить физические трассы/props. Ограничение записано в FILE_MAP и PR; критерий двух Avalanche-лобби остаётся невыполненным.
+- LuaJIT и игровые проверки не запускались: рабочая папка не является Git checkout, workflow runs/checks в PR #13 не появляются. Этот отчёт не подтверждает поведение в BeamNG/BeamMP.
