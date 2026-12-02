@@ -86,6 +86,10 @@ local a = grid.sessions[aId]
 check("first arena creates a session", a ~= nil and a.arena.id == 1)
 grid.footballJoin(ctxt(2), aId)
 check("first session has its own two-player roster", a.participants[1] ~= nil and a.participants[2] ~= nil)
+grid.footballJoin(ctxt(5), aId)
+grid.footballJoin(ctxt(6), aId)
+check("session A can retain a full roster for active owner-leave coverage",
+    a.participants:length() == 4 and a.participants[5] ~= nil and a.participants[6] ~= nil)
 
 local blockedId = grid.footballStart(ctxt(3), 1)
 check("same physical arena cannot host a second live session", blockedId == nil and grid.sessions:length() == 1)
@@ -97,21 +101,39 @@ check("different arena starts a simultaneous independent session",
     b ~= nil and b.id ~= a.id and b.arena.id == 2 and b.participants[3] ~= nil and b.participants[4] ~= nil)
 check("arena-specific async tasks have distinct keys",
     taskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] ~= nil and
-    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
+    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil and
+    taskKeys["BJFootballGrid-" .. b.id .. "-cleanup"] == nil)
 
-grid.footballJoin(ctxt(5), "wrong-session-id")
+grid.footballJoin(ctxt(7), "wrong-session-id")
 grid.footballLeave(ctxt(3), "wrong-session-id")
 check("wrong sessionId cannot join or remove another session's participant",
-    b.participants[3] ~= nil and grid.findSessionByParticipant(5) == nil)
+    b.participants[3] ~= nil and grid.findSessionByParticipant(7) == nil)
+
+a.participants[1].team, a.participants[2].team = 1, 2
+a.participants[5].team, a.participants[6].team = 1, 2
+b.participants[3].team, b.participants[4].team = 1, 2
+a.state, b.state = "COUNTDOWN", "COUNTDOWN"
+grid.beginMatch(aId)
+grid.beginMatch(bId)
+check("both distinct arenas transition into active matches", a.state == "PLAY" and b.state == "PLAY")
+a.kickoffFreezeUntil, b.kickoffFreezeUntil = nil, nil
+grid.footballGoal(ctxt(1), aId, 1, 101, "football", 1)
+grid.footballGoal(ctxt(3), bId, 1, 201, "football", 1)
+check("session-specific goals update each active session score independently",
+    a.score[2] == 1 and b.score[2] == 1 and a.lastGoal.vid == 101 and b.lastGoal.vid == 201)
+grid.footballGoal(ctxt(1), bId, 1, 202, "football", 2)
+check("goal event with a participant from another session is ignored",
+    b.score[2] == 1 and b.lastGoal.vid == 201 and b.state == "PLAY")
 
 grid.footballLeave(ctxt(1), aId)
-check("ball owner leave hands ownership to a participant in the same session",
-    a.participants[1] == nil and a.ballSpawnerID == 2)
-check("owner leave in session A leaves session B untouched",
-    grid.sessions[bId] == b and b.participants[3] ~= nil and b.participants[4] ~= nil and b.ballSpawnerID == 3)
+check("active match owner leave hands ownership to a participant in session A",
+    a.state == "PLAY" and a.participants[1] == nil and a.ballSpawnerID ~= 1 and a.participants[a.ballSpawnerID] ~= nil)
+check("owner leave in session A leaves session B state and score untouched",
+    grid.sessions[bId] == b and b.state == "PLAY" and b.score[2] == 1 and
+    b.participants[3] ~= nil and b.participants[4] ~= nil and b.ballSpawnerID == 3)
 
-grid.footballCancel(ctxt(2), aId)
-check("cleanup removes only the requested session", grid.sessions[aId] == nil and grid.sessions[bId] == b)
+grid.footballCancel(ctxt(a.starterID), aId)
+check("cleanup removes only the requested active session", grid.sessions[aId] == nil and grid.sessions[bId] == b and b.state == "PLAY")
 check("cleanup cancels only session A's timers",
     removedTaskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] == true and
     taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
