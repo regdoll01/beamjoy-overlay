@@ -44,7 +44,7 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Результаты: 
 
 ## Проверки
 
-Команды запускаются из корня overlay. GitHub Actions workflow `.github/workflows/overlay-regression.yml` выполняет три Node CJS проверки на Node.js 22 и семь Lua regression tests на LuaJIT в Ubuntu 24.04 при каждом PR и push в `main`. Ошибка любой команды делает соответствующую job неуспешной.
+Команды запускаются из корня overlay. GitHub Actions workflow `.github/workflows/overlay-regression.yml` выполняет три Node CJS проверки на Node.js 22 и восемь Lua regression tests на LuaJIT в Ubuntu 24.04 при каждом PR и push в `main`. Ошибка любой команды делает соответствующую job неуспешной.
 
 | Команда | Что проверяет |
 |---|---|
@@ -58,7 +58,7 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Результаты: 
 | `luajit tests/football_leaderboard_regression.lua` | Football leaderboard |
 | `luajit tests/football_leaderboard_grid_integration.lua` | Grid + leaderboard |
 | `luajit tests/escort_leaderboard_regression.lua` | Escort leaderboard |
-| `luajit tests/avalanche_lifecycle_regression.lua` | Avalanche lobby, ownership/host handoff, finish, leave and map cleanup |
+| `luajit tests/avalanche_lifecycle_regression.lua` | Avalanche lifecycle, host handoff and stale countdown callback |
 
 Node checks use built-in Node modules; Lua regression scripts use LuaJIT and mocks for BeamNG/BeamMP globals while loading local overlay files. They are automated regression checks, not in-game validation. HTML harness files `T/football-activity-harness.html`, `T/football-leaderboard-harness.html`, `T/escort-leaderboard-layout-harness.html`, and `T/leaderboards-layout-harness.html` require a browser and are manual, not CI/game tests. No additional base-fork files were identified as CI prerequisites; overlay code outside the tests remains dependent on the installed BeamJoy base at runtime.
 
