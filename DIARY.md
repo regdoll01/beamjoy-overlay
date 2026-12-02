@@ -61,7 +61,7 @@
 
 ## 2026-12-03 — жизненный цикл Avalanche (Issue #8)
 
-- Объединены явный leave и disconnect в общий путь удаления участника. Если host уходит во время COUNTDOWN/ACTIVE, оставшийся участник становится host, ownership/baseline/props ack сбрасываются, гонка возвращается в LOBBY, countdown/winner очищаются, участники переводятся в WAITING. Отложенный callback больше не может перевести такую гонку в ACTIVE, потому что проверяет фазу.
-- Добавлен `tests/avalanche_lifecycle_regression.lua`: host leave и disconnect в ACTIVE, handoff, новый старт, finish/results, уход последнего участника и смена карты. `docs/FILE_MAP.md` дополнена тестом и командой запуска.
+- Объединены явный leave и disconnect в общий путь удаления участника. Если host уходит во время COUNTDOWN/ACTIVE, оставшийся участник становится host, ownership/baseline/props ack сбрасываются, гонка возвращается в LOBBY, countdown/winner очищаются, участники переводятся в WAITING. Countdown callback дополнительно сверяет поколение раунда: старый callback не может активировать новый countdown с тем же session ID.
+- `tests/avalanche_lifecycle_regression.lua` проверяет точную гонку: start countdown → host leave → новый host start → старый callback не меняет COUNTDOWN → текущий callback переводит в ACTIVE; также host disconnect, handoff, finish/results, последний leave и map cleanup. Тест включён в `.github/workflows/overlay-regression.yml` и `docs/FILE_MAP.md`.
 - LuaJIT недоступен в локальной среде: рабочий путь не является Git checkout. GitHub Actions на предшествующем PR #13 пока не даёт запусков/checks. Поэтому результат теста не заявлен как прошедший.
 - Игровой сервер и BeamNG/BeamMP не запускались. Требуется ручная проверка двумя игроками: создание/присоединение, синхронизация трассы/props, host exit во время countdown и гонки, повторный старт новым host, finish/results, cleanup после последнего выхода и смены карты.
