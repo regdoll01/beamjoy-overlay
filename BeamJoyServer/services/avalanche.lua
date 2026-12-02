@@ -350,10 +350,10 @@ function M.avalancheStart(ctxt)
     session.winner, session.winnerTimeMs = nil, nil
     session.countdownEndsAt = os.time() + settings.countdownSeconds
     for _, participant in pairs(session.participants) do participant.status = "RACING" end
-    local sessionId = session.id
+    local sessionId, round = session.id, session.round
     broadcast()
     utils_async.delayTask(function()
-        if session and session.id == sessionId and session.phase == "COUNTDOWN" then
+        if session and session.id == sessionId and session.round == round and session.phase == "COUNTDOWN" then
             if not session.propsReady then
                 session.phase = "LOBBY"
                 session.countdownEndsAt = nil
