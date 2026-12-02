@@ -116,6 +116,9 @@ a.state, b.state = "COUNTDOWN", "COUNTDOWN"
 grid.beginMatch(aId)
 grid.beginMatch(bId)
 check("both distinct arenas transition into active matches", a.state == "PLAY" and b.state == "PLAY")
+check("active sessions retain independent timer keys",
+    taskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] ~= nil and
+    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
 a.kickoffFreezeUntil, b.kickoffFreezeUntil = nil, nil
 grid.footballGoal(ctxt(1), aId, 1, 101, "football", 1)
 grid.footballGoal(ctxt(3), bId, 1, 201, "football", 1)
