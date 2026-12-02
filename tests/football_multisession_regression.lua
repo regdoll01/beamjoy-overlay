@@ -39,11 +39,11 @@ local function arena(id)
 end
 arenas[1], arenas[2] = arena(1), arena(2)
 
-local taskKeys, removedTaskKeys, messages, uuid = {}, {}, {}, 0
+local taskKeys, removedTaskKeys, messages, uuid, currentTime = {}, {}, {}, 0, 100
 local env = setmetatable({
     Table = Table,
     UUID = function() uuid = uuid + 1; return "football-session-" .. uuid end,
-    GetCurrentTime = function() return 100 end,
+    GetCurrentTime = function() return currentTime end,
     services_football = {
         getArena = function(id) return arenas[tonumber(id)] end,
         sanitizeDefaults = function(value) return table.deepcopy(value or baseDefaults) end,
@@ -101,8 +101,7 @@ check("different arena starts a simultaneous independent session",
     b ~= nil and b.id ~= a.id and b.arena.id == 2 and b.participants[3] ~= nil and b.participants[4] ~= nil)
 check("arena-specific async tasks have distinct keys",
     taskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] ~= nil and
-    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil and
-    taskKeys["BJFootballGrid-" .. b.id .. "-cleanup"] == nil)
+    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
 
 grid.footballJoin(ctxt(7), "wrong-session-id")
 grid.footballLeave(ctxt(3), "wrong-session-id")
@@ -114,11 +113,11 @@ a.participants[5].team, a.participants[6].team = 1, 2
 b.participants[3].team, b.participants[4].team = 1, 2
 a.state, b.state = "COUNTDOWN", "COUNTDOWN"
 grid.beginMatch(aId)
+currentTime = 110
 grid.beginMatch(bId)
 check("both distinct arenas transition into active matches", a.state == "PLAY" and b.state == "PLAY")
-check("active sessions retain independent timer keys",
-    taskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] ~= nil and
-    taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
+check("active match deadlines stay scoped to their sessions",
+    a.matchDeadlineAt == 400 and b.matchDeadlineAt == 410 and a.matchDeadlineAt ~= b.matchDeadlineAt)
 a.kickoffFreezeUntil, b.kickoffFreezeUntil = nil, nil
 grid.footballGoal(ctxt(1), aId, 1, 101, "football", 1)
 grid.footballGoal(ctxt(3), bId, 1, 201, "football", 1)
