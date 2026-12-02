@@ -1,5 +1,5 @@
 # Текущий статус
 
-- Issue #6: PR #13 открыт; workflow подготовлен для 3 Node CJS и 7 LuaJIT regressions, но GitHub пока не показывает runs/checks. Фактический результат остаётся неподтверждённым.
-- Issue #7: точечный статический аудит выполнен в stacked PR #14 поверх ветки #6; игровых изменений нет.
-- Следующий шаг — Issue #8 после разрешения CI-блокера #6 и ревью/слияния #7.
+- Issue #6 остаётся без фактических CI-запусков в PR #13; результаты не подтверждены. Issue #7 прошла review в stacked PR #14, но ещё не слита в main.
+- Issue #8: исправлен host leave/disconnect во время COUNTDOWN/ACTIVE; добавлен lifecycle regression test. LuaJIT и проверка в BeamNG/BeamMP не запускались.
+- Следующий шаг — независимое review stacked PR по Issue #8; затем Issue #9.
