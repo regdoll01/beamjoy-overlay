@@ -5,10 +5,10 @@
 --   * bundled football arenas are seeded once per map + name, without duplicates, without touching
 --     user arenas/edits/deletions, and never linked to a missing local vehicle preset id.
 --
--- Drives the real overlay file escort-overlay/BeamJoyServer/services/football.lua with mocked
+-- Drives the real overlay file BeamJoyServer/services/football.lua with mocked
 -- dao_activity / dao_bundled / services_* globals (same sandbox style as the other regression tests).
 --
--- Run: luajit escort-overlay/tests/football_fixedball_bundling.lua
+-- Run from repo root: luajit tests/football_fixedball_bundling.lua
 
 local scriptPath = arg and arg[0] or "tests/football_fixedball_bundling.lua"
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
