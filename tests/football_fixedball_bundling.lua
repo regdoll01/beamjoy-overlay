@@ -10,9 +10,9 @@
 --
 -- Run: luajit escort-overlay/tests/football_fixedball_bundling.lua
 
-local scriptPath = arg and arg[0] or "escort-overlay/tests/football_fixedball_bundling.lua"
+local scriptPath = arg and arg[0] or "tests/football_fixedball_bundling.lua"
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
-local overlayDir = testsDir:match("^(.*)[/\\][^/\\]+$") or ".."
+local overlayDir = testsDir:match("^(.*)[/\\]tests$") or "."
 local footballPath = overlayDir .. "/BeamJoyServer/services/football.lua"
 
 local passed, failed = 0, 0
