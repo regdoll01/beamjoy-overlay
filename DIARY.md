@@ -68,7 +68,7 @@
 
 ## 2026-12-03 — частичная мультисессионность (Issue #9)
 
-- Сверены Football/Avanlanche runtime и upstream Derby/Race/Hunter. Football уже хранит состояние и delayed task keys по sessionId и валидирует sessionId в событиях, но ранее запрещал любой второй незавершённый матч. По аналогии с upstream Derby реализована параллельность только на разных arenaId; повторный старт на занятом arenaId отклоняется. Уникальность участника в одном живом матче сохранена.
+- Сверены Football/Avalanche runtime и upstream Derby/Race/Hunter. Football уже хранит состояние и delayed task keys по sessionId и валидирует sessionId в событиях, но ранее запрещал любой второй незавершённый матч. По аналогии с upstream Derby реализована параллельность только на разных arenaId; повторный старт на занятом arenaId отклоняется. Уникальность участника в одном живом матче сохранена.
 - Добавлен `tests/football_multisession_regression.lua`: параллельные лобби на разных аренах, блокировка одной арены, неверный sessionId, передача ball owner и удаление одной сессии без отмены timer/состояния другой. Тест включён в GitHub Actions workflow.
 - Avalanche не расширен: server имеет одну глобальную session, client Runner один runtime, track prefab вызывается с общей transform-позицией `0 0 0`. Переключение на сессию-map без пространственного allocator, session-keyed client runtimes/prop pools и очистки объектов может наложить физические трассы/props. Ограничение записано в FILE_MAP и PR; критерий двух Avalanche-лобби остаётся невыполненным.
 - LuaJIT и игровые проверки не запускались: рабочая папка не является Git checkout, workflow runs/checks в PR #13 не появляются. Этот отчёт не подтверждает поведение в BeamNG/BeamMP.
