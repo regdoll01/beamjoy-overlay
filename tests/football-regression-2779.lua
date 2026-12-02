@@ -1,4 +1,3 @@
-arg={ [0]="escort-overlay/tests/football_spawn_regression.lua" }
 -- Regression test for the 2775/2494 Football bug reported in game:
 --   * at COUNTDOWN the preset car never reaches the players
 --   * the ball owner respawns the ball in an endless loop
@@ -19,9 +18,9 @@ arg={ [0]="escort-overlay/tests/football_spawn_regression.lua" }
 --
 -- Run: luajit escort-overlay/tests/football_spawn_regression.lua
 
-local scriptPath = arg and arg[0] or "escort-overlay/tests/football_spawn_regression.lua"
+local scriptPath = arg and arg[0] or "tests/football-regression-2779.lua"
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
-local overlayDir = testsDir:match("^(.*)[/\\][^/\\]+$") or ".."
+local overlayDir = testsDir:match("^(.*)[/\\]tests$") or "."
 local clientPath = table.concat({ overlayDir, "BeamJoyClient", "lua", "ge", "extensions", "beamjoy",
     "footballRunner.lua" }, "/")
 local serverDir = overlayDir .. "/BeamJoyServer/services"
