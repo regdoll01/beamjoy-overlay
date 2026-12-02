@@ -19,7 +19,7 @@
 
 | Задача | Маршрут и точные ориентиры |
 |---|---|
-| Football ball spawn | `U/main/football/app.js` (`BJFootballStart`, `BJFootballJoin`, `BJFootballReady`) → `C/football.lua` (UI handlers → `footballStart`/прочие сообщения) → `S/services/footballGrid.lua` (`footballStart`, `footballBallReady`, `bindBall`, `buildSettings`) ↔ `C/footballRunner.lua` (`ensureBall`, `spawnBallVehicle`, `footballBallReady`). Spawn limit/permission: `S/services/vehicles.lua`, client hook: `C/vehicles.lua`. Tests: `T/football_spawn_regression.lua`, `T/football_fixedball_bundling.lua` (LuaJIT). |
+| Football ball spawn | `U/main/football/app.js` (`BJFootballStart`, `BJFootballJoin`, `BJFootballReady`) → `C/football.lua` (UI handlers → `footballStart`/прочие сообщения) → `S/services/footballGrid.lua` (`footballStart`, `footballBallReady`, `bindBall`, `buildSettings`) ↔ `C/footballRunner.lua` (`ensureBall`, `spawnBallVehicle`, `footballBallReady`). Spawn limit/permission: `S/services/vehicles.lua`, client hook: `C/vehicles.lua`. Tests: `T/football_spawn_regression.lua`, `T/football_fixedball_bundling.lua`, `T/football_multisession_regression.lua` (LuaJIT). Live sessions are keyed by sessionId; different arena IDs may run concurrently, but a live arena ID is reserved. |
 | Football leaderboard | `U/footballGoalsLeaderboard/app.js` (`BJFootballGoalsLeaderboardRequest`) → `C/footballRunner.lua` (тот же UI handler переводит в `footballGoalsLeaderboardRequest`) → `S/services/footballGoals.lua` → `S/dao/footballGoals.lua`. Match result: `C/footballResults.lua`; window: `U/footballGoalsLeaderboard/`. Tests: `T/football_leaderboard_ui_test.cjs` (Node), `T/football_leaderboard_regression.lua` и `T/football_leaderboard_grid_integration.lua` (LuaJIT). |
 | Escort respawn / cargo | `U/main/escort/app.js` (`BJEscortStart`, `BJEscortReady`) → `C/escortRunner.lua` (`escortStart`, `escortReady`) → `S/services/escortGrid.lua` (`escortRespawnTick`, `escortCargoUpdate`, `escortCargoFinishCrossed`, `tickCargoSpeed`, `buildSettings`). Client logic/reports: `C/escortRunner.lua` (`onVehicleResetted`, `maybeReportCargoStatus`, `checkFinishCrossed`). HUD: `U/escortHud/`. Целевого теста на respawn/cargo нет. |
 | Avalanche props | `U/main/avalanche/app.js` (`BJAvalancheCreate`, `BJAvalancheStart`) → `C/avalanche.lua` (state → `avalancheRunner`, отправляет `avalanchePropsReady`) → `C/avalancheRunner.lua` (`M.apply`, `M.placeForRound`, `M.updateProps`, `spawnProp`) и каталог `C/props.lua` → `S/services/avalanche.lua` (`avalancheStart`, `avalanchePropsReady`, `loadSettings`). HUD: `U/avalancheHud/`. Пример трассы: `A/avalancheTrack1.json`, `A/avalancheTrack1.prefab.json`; настройки — `avalancheSettings` в DAO активности. Lifecycle regression: `T/avalanche_lifecycle_regression.lua` (LuaJIT). |
@@ -59,8 +59,15 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Результаты: 
 | `luajit tests/football_leaderboard_grid_integration.lua` | Grid + leaderboard |
 | `luajit tests/escort_leaderboard_regression.lua` | Escort leaderboard |
 | `luajit tests/avalanche_lifecycle_regression.lua` | Avalanche lifecycle, host handoff and stale countdown callback |
+| `luajit tests/football_multisession_regression.lua` | Football arena reservations, concurrent sessionId routing and isolated cleanup |
 
 Node checks use built-in Node modules; Lua regression scripts use LuaJIT and mocks for BeamNG/BeamMP globals while loading local overlay files. They are automated regression checks, not in-game validation. HTML harness files `T/football-activity-harness.html`, `T/football-leaderboard-harness.html`, `T/escort-leaderboard-layout-harness.html`, and `T/leaderboards-layout-harness.html` require a browser and are manual, not CI/game tests. No additional base-fork files were identified as CI prerequisites; overlay code outside the tests remains dependent on the installed BeamJoy base at runtime.
+
+## Мультисессионность
+
+Football использует отдельное состояние и таймеры по sessionId; параллельные матчи разрешены на разных arenaId, один активный матч резервирует свою арену. Это повторяет контракт upstream Derby, который блокирует повторное использование того же arenaId. ArenaId должен соответствовать отдельной физической площадке; перекрывающиеся пользовательские определения разных арен автоматически не распознаются.
+
+Avalanche остаётся single-session. Server хранит один session, client Runner — один текущий runtime, а track prefab создаётся в общей позиции `0 0 0`. Для безопасной конкуренции нужны отдельные физические координаты/allocator, runtime и prop ownership per sessionId, маршрутизация snapshots и изолированная очистка. Пока эти части не реализованы, не запускать несколько Avalanche-сессий одновременно.
 
 ## Поддержка карты
 
