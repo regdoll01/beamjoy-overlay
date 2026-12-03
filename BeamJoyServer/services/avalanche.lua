@@ -350,10 +350,10 @@ function M.avalancheStart(ctxt)
     session.winner, session.winnerTimeMs = nil, nil
     session.countdownEndsAt = os.time() + settings.countdownSeconds
     for _, participant in pairs(session.participants) do participant.status = "RACING" end
-    local sessionId = session.id
+    local sessionId, round = session.id, session.round
     broadcast()
     utils_async.delayTask(function()
-        if session and session.id == sessionId and session.phase == "COUNTDOWN" then
+        if session and session.id == sessionId and session.round == round and session.phase == "COUNTDOWN" then
             if not session.propsReady then
                 session.phase = "LOBBY"
                 session.countdownEndsAt = nil
@@ -402,20 +402,38 @@ function M.avalancheFinish(ctxt, sessionId, elapsedMs)
     broadcast()
 end
 
-function M.avalancheLeave(ctxt)
-    if not ctxt or not ctxt.sender or not session or not findParticipant(ctxt.senderID) then return end
-    session.participants[ctxt.senderID] = nil
+local function removeParticipant(playerID)
+    if not session or not findParticipant(playerID) then return false end
+    local wasHost = session.hostID == playerID
+    session.participants[playerID] = nil
     if participantCount() == 0 then
         session = nil
-    elseif session.hostID == ctxt.senderID then
+    elseif wasHost then
         local ids = {}
-        for playerID in pairs(session.participants) do ids[#ids + 1] = playerID end
+        for id in pairs(session.participants) do ids[#ids + 1] = id end
         table.sort(ids)
         session.hostID = ids[1]
         session.propOwnerID = nil
+        session.propBaselineVIDs = nil
+        session.propBaselineReady = false
         session.propsReady = false
+        session.propsFailed = nil
+        if session.phase == "COUNTDOWN" or session.phase == "ACTIVE" then
+            -- The previous host owns the synchronized prop pool. Reset the round so the new
+            -- host can take ownership and rebuild it instead of leaving an ownerless ACTIVE race.
+            session.phase = "LOBBY"
+            session.countdownEndsAt = nil
+            session.startedAt = nil
+            session.winner, session.winnerTimeMs = nil, nil
+            for _, participant in pairs(session.participants) do participant.status = "WAITING" end
+        end
     end
-    broadcast()
+    return true
+end
+
+function M.avalancheLeave(ctxt)
+    if not ctxt or not ctxt.sender then return end
+    if removeParticipant(ctxt.senderID) then broadcast() end
 end
 
 function M.onPlayerJoin(playerID)
@@ -423,19 +441,7 @@ function M.onPlayerJoin(playerID)
 end
 
 function M.onPlayerDisconnect(playerID)
-    if not session or not findParticipant(playerID) then return end
-    session.participants[playerID] = nil
-    if participantCount() == 0 then
-        session = nil
-    elseif session.hostID == playerID then
-        local ids = {}
-        for id in pairs(session.participants) do ids[#ids + 1] = id end
-        table.sort(ids)
-        session.hostID = ids[1]
-        session.propOwnerID = nil
-        session.propsReady = false
-    end
-    broadcast()
+    if removeParticipant(playerID) then broadcast() end
 end
 
 function M.onMapChanged()
