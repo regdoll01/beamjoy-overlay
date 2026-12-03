@@ -259,6 +259,18 @@ function M.avalancheJoin(ctxt, sessionId)
     broadcast()
 end
 
+local function resetRound()
+    session.phase = "LOBBY"
+    session.countdownEndsAt, session.startedAt = nil, nil
+    session.propOwnerID, session.propBaselineVIDs = nil, nil
+    session.propBaselineReady, session.propsReady = false, false
+    session.winner, session.winnerTimeMs = nil, nil
+    session.startCount = nil
+    for _, participant in pairs(session.participants) do
+        participant.status, participant.startSlot, participant.startReady = "WAITING", nil, nil
+    end
+end
+
 function M.avalancheStart(ctxt)
     if not ctxt or not ctxt.sender then return end
     if not session or not findParticipant(ctxt.senderID) then return sendTo(ctxt.senderID, "not_in_lobby") end
@@ -287,9 +299,7 @@ function M.avalancheStart(ctxt)
     utils_async.delayTask(function()
         if session and session.id == sessionId and session.round == round and session.phase == "COUNTDOWN" then
             if not session.propsReady then
-                session.phase = "LOBBY"
-                session.countdownEndsAt = nil
-                for _, participant in pairs(session.participants) do participant.status = "WAITING" end
+                resetRound()
                 broadcast("props_not_ready")
                 return
             end
@@ -302,9 +312,7 @@ function M.avalancheStart(ctxt)
                 end
             end
             if readyCount == 0 then
-                session.phase = "LOBBY"
-                session.countdownEndsAt = nil
-                session.propsReady = false
+                resetRound()
                 broadcast("spawn_failed")
                 return
             end
@@ -323,16 +331,11 @@ function M.avalanchePropsReady(ctxt, sessionId, round, ready)
         or tonumber(round) ~= tonumber(session.round)
         or ctxt.senderID ~= session.propOwnerID then return end
     if ready ~= true then
-        session.propsReady = false
-        session.propsFailed = true
-        session.phase = "LOBBY"
-        session.countdownEndsAt = nil
-        for _, participant in pairs(session.participants) do participant.status = "WAITING" end
+        resetRound()
         broadcast("props_not_ready")
         return
     end
     session.propsReady = true
-    session.propsFailed = nil
     broadcast()
 end
 
@@ -372,16 +375,15 @@ local function removeParticipant(playerID)
         session.propBaselineVIDs = nil
         session.propBaselineReady = false
         session.propsReady = false
-        session.propsFailed = nil
         if session.phase == "COUNTDOWN" or session.phase == "ACTIVE" then
-            -- The previous host owns the synchronized prop pool. Reset the round so the new
-            -- host can take ownership and rebuild it instead of leaving an ownerless ACTIVE race.
-            session.phase = "LOBBY"
-            session.countdownEndsAt = nil
-            session.startedAt = nil
-            session.winner, session.winnerTimeMs = nil, nil
-            for _, participant in pairs(session.participants) do participant.status = "WAITING" end
+            -- The new host needs a fresh prop pool before starting a round.
+            resetRound()
         end
+    elseif session.phase == "ACTIVE" then
+        for _, participant in pairs(session.participants) do
+            if participant.status == "RACING" then return true end
+        end
+        resetRound()
     end
     return true
 end

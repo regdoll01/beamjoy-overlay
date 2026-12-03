@@ -156,6 +156,18 @@ check("unplaced racer is excluded from active round", state().phase == "ACTIVE"
 handlers.avalancheFinish(context(2), disconnectSession, placementRound, 200)
 check("unplaced participant cannot finish", state().phase == "ACTIVE")
 
+local nextRound = placementRound + 1
+handlers.avalancheFinish(context(4), disconnectSession, placementRound, 250)
+handlers.avalancheStart(context(4))
+handlers.avalanchePropsReady(context(4), disconnectSession, nextRound, true)
+handlers.avalancheStartReady(context(2), disconnectSession, nextRound)
+finishCountdown(#scheduled)
+check("unplaced host can own props while a guest races", state().phase == "ACTIVE"
+    and playerStatus(state(), 2) == "RACING" and playerStatus(state(), 4) == "WAITING")
+grid.onPlayerDisconnect(2)
+check("last racing participant departure resets the round", state().phase == "LOBBY"
+    and state().hostID == 4 and not state().propsReady and state().propOwnerID == false)
+
 service.onMapChanged()
 check("map change clears session", state().active == false and state().phase == "INACTIVE")
 print("All Avalanche lifecycle regression checks passed.")
