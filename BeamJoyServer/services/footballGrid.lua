@@ -18,8 +18,8 @@
 ---   footballLeave(ctxt, sessionId)
 ---   footballReady(ctxt, sessionId, ready, vehicleModel?)
 ---   footballCancel(ctxt, sessionId)                     starter or staff only
----   footballTouch(ctxt, sessionId, ballVID, ballKey?)   ball contact report, throttled per player
----   footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey?, seq?)
+---   footballTouch(ctxt, sessionId, ballVID, ballKey?, ballEpoch?)   ball contact report, throttled per player
+---   footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey?, seq?, ballEpoch?)
 ---       defendedTeam : 1|2, the team whose goal the ball crossed (the DEFENDING side)
 ---       seq          : optional monotonically increasing per-session event sequence, used to drop
 ---                      duplicated or reordered reports
@@ -1295,7 +1295,7 @@ end
 ---@param sessionId string
 ---@param ballVID any
 ---@param ballKey any
-local function footballTouch(ctxt, sessionId, ballVID, ballKey)
+local function footballTouch(ctxt, sessionId, ballVID, ballKey, ballEpoch)
     if not ctxt.sender then return end
     local session = M.sessions[sessionId]
     if not session or session.state ~= "PLAY" then return end
@@ -1307,6 +1307,8 @@ local function footballTouch(ctxt, sessionId, ballVID, ballKey)
     if session.goalPauseUntil then return end
     if session.kickoffFreezeUntil and now < session.kickoffFreezeUntil then return end
 
+    if type(ballVID) == "table" then ballEpoch = ballVID.epoch end
+    if ballEpoch ~= nil and tonumber(ballEpoch) ~= session.ballEpoch then return end
     local vid, key = normalizeTouchArgs(ballVID, ballKey)
     local cooldown = session.settings.touchCooldownMs / 1000
     if participant.lastTouchAt and now - participant.lastTouchAt < cooldown then return end
@@ -1324,6 +1326,22 @@ local function footballTouch(ctxt, sessionId, ballVID, ballKey)
     }
 end
 
+local function advanceBallEpoch(session, now)
+    -- Resetting the kick can move the existing BeamMP object in place. Preserve only a
+    -- known ball still registered to this owner so clients can report the next goal
+    -- immediately, even before the owner's next identity update.
+    local vid = session.ball and session.ball.vid
+    session.oobExpectedVID = session.oobBallVID or (session.arena.bounds and vid or nil)
+    if session.arena.bounds and vid and ownerHasBall(session, vid) then
+        session.oobBallVID = vid
+    else
+        session.ball, session.ballId, session.oobBallVID = nil, nil, nil
+    end
+    session.ballEpoch = session.ballEpoch + 1
+    session.lastTouch, session.oobPending = nil, nil
+    session.oobGraceUntil = now + OOB_SPAWN_GRACE_SEC
+end
+
 --- Goal report from a participant's own client (goal-line crossing is detected client-side, the
 --- result is resolved here).
 ---   * score is always awarded to the team OPPOSITE to defendedTeam
@@ -1339,12 +1357,14 @@ end
 ---@param ballVID any
 ---@param ballKey any
 ---@param seq any
-local function footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey, seq)
+local function footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey, seq, ballEpoch)
     if not ctxt.sender then return end
     local session = M.sessions[sessionId]
     if not session or session.state ~= "PLAY" then return end
     if not session.participants[ctxt.senderID] then return end
 
+    if type(defendedTeam) == "table" then ballEpoch = defendedTeam.epoch end
+    if ballEpoch ~= nil and tonumber(ballEpoch) ~= session.ballEpoch then return end
     local defended, vid, key, sequence = normalizeGoalArgs(defendedTeam, ballVID, ballKey, seq)
     if defended ~= 1 and defended ~= 2 then return end
 
@@ -1398,15 +1418,7 @@ local function footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey, seq
             session.id, session.ballEpoch, scorerID)
         if not saved then LogError("football goals leaderboard: " .. tostring(err)) end
     end
-    -- fresh ball, fresh touch trail : nothing from this goal may attribute the next one
-    session.oobExpectedVID = session.oobBallVID
-    session.ballEpoch = session.ballEpoch + 1
-    session.ball = nil
-    session.ballId = nil
-    session.oobBallVID = nil
-    session.lastTouch = nil
-    session.oobPending = nil
-    session.oobGraceUntil = now + OOB_SPAWN_GRACE_SEC
+    advanceBallEpoch(session, now)
 
     if session.score[scoringTeam] >= session.settings.scoreLimit then
         return endMatch(session, scoringTeam, "scoreLimit")
@@ -1487,14 +1499,7 @@ local function footballOutOfBounds(ctxt, sessionId, epoch, vid, key)
         live.goalPauseStartedAt = resetAt
         live.goalPauseUntil = resetAt + math.max(0.75, live.settings.goalResetDelaySec)
         live.resetReason = "outOfBounds"
-        live.oobExpectedVID = live.oobBallVID
-        live.ballEpoch = live.ballEpoch + 1
-        live.ball = nil
-        live.ballId = nil
-        live.oobBallVID = nil
-        live.lastTouch = nil
-        live.oobPending = nil
-        live.oobGraceUntil = resetAt + OOB_SPAWN_GRACE_SEC
+        advanceBallEpoch(live, resetAt)
         notifyBallReplace(live)
         pushSessionTick(live)
     end, OOB_GOAL_PRIORITY_SEC, sessionTaskKey(sessionId, "oob"))

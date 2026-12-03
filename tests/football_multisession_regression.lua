@@ -22,7 +22,7 @@ local arenas = {}
 local baseDefaults = {
     scoreLimit = 3, matchDurationSec = 300, allowJoinInProgress = false,
     goalResetDelaySec = 2, kickoffFreezeSec = 1, respawnFreezeSec = 1,
-    gridReadyTimeout = 10, gridTimeout = 120, countdown = 3, touchCooldownMs = 100,
+    gridReadyTimeout = 10, gridTimeout = 120, countdown = 3, touchCooldownMs = 100, goalDebounceSec = 0.5,
 }
 local function arena(id)
     return {
@@ -145,9 +145,23 @@ grid.footballGoal(ctxt(1), bId, 1, 202, "football", 2)
 check("goal event with a participant from another session is ignored",
     b.score[2] == 1 and b.lastGoal.vid == 201 and b.state == "PLAY")
 
+currentTime = currentTime + 3
+grid.onSlowUpdate()
+local reusedEpoch = a.ballEpoch
+grid.footballGoal(ctxt(2), aId, 1, 101, "football", 1, reusedEpoch - 1)
+check("stale goal epoch is rejected even when the network VID is unchanged", a.score[2] == 1)
+grid.footballGoal(ctxt(2), aId, 1, 101, "football", 1, reusedEpoch)
+check("second goal with the same owner and network VID needs no new identity acknowledgement",
+    a.score[2] == 2 and a.lastGoal.vid == 101 and a.ballEpoch == reusedEpoch + 1)
+
 grid.footballLeave(ctxt(1), aId)
 check("active match owner leave hands ownership to a participant in session A",
     a.state == "PLAY" and a.participants[1] == nil and a.ballSpawnerID ~= 1 and a.participants[a.ballSpawnerID] ~= nil)
+check("owner handoff clears the previous ball identity", a.ball == nil and a.ballId == nil)
+currentTime = currentTime + 3
+grid.onSlowUpdate()
+grid.footballGoal(ctxt(a.ballSpawnerID), aId, 1, 101, "football", 2, a.ballEpoch)
+check("new owner cannot score with the old owner's network vehicle", a.score[2] == 2)
 check("owner leave in session A leaves session B state and score untouched",
     grid.sessions[bId] == b and b.state == "PLAY" and b.score[2] == 1 and
     b.participants[3] ~= nil and b.participants[4] ~= nil and b.ballSpawnerID == 3)
