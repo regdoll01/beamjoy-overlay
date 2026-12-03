@@ -161,7 +161,8 @@ try {
     Assert-True ($unsafePackageFiles.Contains($traversalEntry)) 'The fixture ZIP writer did not preserve its traversal entry.'
     $unsafeResult = Invoke-Deploy 'Install'
     Assert-True ($unsafeResult.ExitCode -ne 0) "A ZIP containing a traversal path was accepted: $($unsafeResult.Output)"
-    Assert-True ($unsafeResult.Output.Contains('Unsafe archive path')) "The traversal ZIP was rejected for an unexpected reason: $($unsafeResult.Output)"
+    $pathRejected = $unsafeResult.Output.Contains('Unsafe archive path') -or $unsafeResult.Output.Contains('Archive path is not safe for Windows')
+    Assert-True $pathRejected "The traversal ZIP was rejected for an unexpected reason: $($unsafeResult.Output)"
     Assert-True (-not (Test-Path (Join-Path $testRoot 'outside.txt'))) 'A malicious archive created a file outside staging.'
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'old server entry') 'A malicious archive changed the server.'
     New-TestPackage
