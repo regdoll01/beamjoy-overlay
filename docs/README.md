@@ -2,28 +2,18 @@
 
 [← На главную (RU)](../README.md) · [English overview](../README.en.md)
 
-## Документация
-
 | Документ | Назначение |
 | :--- | :--- |
-| [AGENTS.md](../AGENTS.md) | Правила работы и текущая версия совместимости |
-| [PROGRESS.md](../PROGRESS.md) | Текущий статус |
-| [FILE_MAP.md](FILE_MAP.md) | Карта исходников |
-| [SOURCE_NOTES.md](../SOURCE_NOTES.md) | Источник кода и сведения о базовой версии |
-| [COMPATIBILITY.md](COMPATIBILITY.md) | Статический аудит overlay с v2.0.1 |
-| [DIARY.md](../DIARY.md) | История изменений |
-| [BUILD.md](BUILD.md) | Воспроизводимая сборка совместимой базы |
-| [DEPLOY.md](DEPLOY.md) | Ручная установка и безопасный откат |
+| [AGENTS.md](../AGENTS.md) | Правила работы агентов, границы и безопасность |
+| [workflow.md](workflow.md) | Ветки (`development` / `main`), задачи, PR и `scripts/task.py` |
+| [verification.md](verification.md) | Офлайн-проверка `scripts/check.py`, CI и сценарии игровой приёмки |
+| [FILE_MAP.md](FILE_MAP.md) | Карта файлов, точек входа и игровых маршрутов |
+| [COMPATIBILITY.md](COMPATIBILITY.md) | Закреплённая база upstream, аудит совместимости и лицензия |
+| [BUILD.md](BUILD.md) | Воспроизводимая сборка пакета поверх upstream |
+| [DEPLOY.md](DEPLOY.md) | Ручная установка на Windows, резервная копия и откат |
 
-### Работа с проектом
+## Полезные ссылки
 
-Перед задачей прочитай AGENTS.md, PROGRESS.md и поручение. Изучай только нужные файлы и запускай только относящиеся к изменению проверки.
-
-
-## Проверки и задачи
-
-- [Регрессионные проверки](../.github/workflows/overlay-regression.yml) · [GitHub Actions](https://github.com/regdoll01/beamjoy-overlay/actions/workflows/overlay-regression.yml)
-- [Сборка и развёртывание — Issue #25](https://github.com/regdoll01/beamjoy-overlay/issues/25)
-- [Обновление базовой версии — Issue #10](https://github.com/regdoll01/beamjoy-overlay/issues/10)
-
-Этот индекс справочный, не расширяет обязательный стартовый контекст агентов. Действующие правила находятся в [AGENTS.md](../AGENTS.md).
+- [Задачи (GitHub Issues)](https://github.com/regdoll01/beamjoy-overlay/issues) — единственный источник текущих статусов и открытых блокеров.
+- [CI: офлайн-проверки и регрессии](../.github/workflows/overlay-regression.yml)
+- [CI: сборка и тесты установки](../.github/workflows/overlay-package.yml)

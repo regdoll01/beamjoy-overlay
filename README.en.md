@@ -8,13 +8,15 @@
 <p align="center"><a href="README.md">Русский</a> · <strong>English</strong></p>
 <p align="center">
   <a href="#game-modes">Game modes</a> ·
-  <a href="#project-status">Status</a> ·
+  <a href="#verification">Verification</a> ·
   <a href="docs/README.md">For developers</a>
 </p>
 
 ---
 
-**BeamJoy Overlay** extends [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) for BeamNG.drive and BeamMP. Create your own game sessions, invite friends and compete in new modes.
+**BeamJoy Overlay** extends [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) for BeamNG.drive and BeamMP. This repository stores only the overlay layer (`BeamJoyClient/` and `BeamJoyServer/`), automated tests, reproducible packaging tools, and safe local deployment scripts without vendoring the full upstream tree.
+
+Integration branch: `development`, release branch: `main`. Agent rules live in [AGENTS.md](AGENTS.md); live task tracking lives in [GitHub Issues](https://github.com/regdoll01/beamjoy-overlay/issues).
 
 ## Game modes
 
@@ -27,18 +29,31 @@
 ## Features
 
 - Players create their own lobbies and join game sessions.
-- Different modes for teamwork and competition.
-- Custom game interfaces built on BeamJoy-Revived.
+- Custom team and competitive modes built on top of BeamJoy-Revived.
+- Reproducible packaging over a pinned upstream snapshot and safe local install/rollback.
 
-## Project status
+## Verification
 
-Overlay compatibility was statically checked against BeamJoy-Revived v2.0.1, and a full ZIP was built locally. Gameplay acceptance for Issues #8/#9 is still pending; no live-server install was performed.
+From the repository root:
 
-[Follow development](https://github.com/regdoll01/beamjoy-overlay/issues)
+```sh
+python -B scripts/check.py
+git diff --check
+```
+
+On Windows, also run the deployment fixture tests in PowerShell 7:
+
+```powershell
+pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
+```
 
 ## Documentation
 
-[For developers (Russian) →](docs/README.md) · [Compatibility and build →](docs/COMPATIBILITY.md) · [Build guide →](docs/BUILD.md)
+- [Developer documentation index (Russian)](docs/README.md)
+- [Workflow: branches, Issues, PRs, and `task.py`](docs/workflow.md)
+- [File map and entry points](docs/FILE_MAP.md)
+- [Upstream base and compatibility](docs/COMPATIBILITY.md)
+- [Build guide](docs/BUILD.md) and [Local install and rollback](docs/DEPLOY.md)
 
 ---
 
