@@ -44,7 +44,7 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Результаты: 
 
 ## Проверки
 
-Команды — из корня overlay. Node checks — скрипты; HTML harness — ручные стенды, не игровой тест.
+Команды запускаются из корня overlay. GitHub Actions workflow `.github/workflows/overlay-regression.yml` выполняет три Node CJS проверки на Node.js 22 и семь Lua regression tests на LuaJIT в Ubuntu 24.04 при каждом PR и push в `main`. Ошибка любой команды делает соответствующую job неуспешной.
 
 | Команда | Что проверяет |
 |---|---|
@@ -52,12 +52,14 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Результаты: 
 | `node tests/football_leaderboard_ui_test.cjs` | Football leaderboard UI |
 | `node tests/escort_leaderboard_ui_test.cjs` | Escort leaderboard UI |
 | `luajit tests/football_spawn_regression.lua` | Football spawn |
-| `luajit tests/football_fixedball_bundling.lua` | Синхронизация/переиспользование Football ball |
+| `luajit tests/football_fixedball_bundling.lua` | Фиксированный мяч и bundled arenas |
+| `luajit tests/football-regression-2779.lua` | Регрессия Football 2779 |
+| `luajit tests/football_resetreason_regression.lua` | Причины сброса и совместимость HUD |
 | `luajit tests/football_leaderboard_regression.lua` | Football leaderboard |
 | `luajit tests/football_leaderboard_grid_integration.lua` | Grid + leaderboard |
 | `luajit tests/escort_leaderboard_regression.lua` | Escort leaderboard |
 
-HTML harness files: `T/football-activity-harness.html`, `T/football-leaderboard-harness.html`, `T/escort-leaderboard-layout-harness.html`, `T/leaderboards-layout-harness.html`. Они требуют браузера и не заменяют LuaJIT или игровую проверку. В overlay нет отдельного покрытия Avalanche props, Escort respawn/cargo, arena editors и crew/invites.
+Node checks use built-in Node modules; Lua regression scripts use LuaJIT and mocks for BeamNG/BeamMP globals while loading local overlay files. They are automated regression checks, not in-game validation. HTML harness files `T/football-activity-harness.html`, `T/football-leaderboard-harness.html`, `T/escort-leaderboard-layout-harness.html`, and `T/leaderboards-layout-harness.html` require a browser and are manual, not CI/game tests. No additional base-fork files were identified as CI prerequisites; overlay code outside the tests remains dependent on the installed BeamJoy base at runtime.
 
 ## Поддержка карты
 

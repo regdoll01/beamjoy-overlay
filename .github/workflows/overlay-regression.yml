@@ -1,0 +1,47 @@
+name: Overlay regression checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: Node UI checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Run UI checks
+        run: |
+          node tests/football_ui_static_test.cjs
+          node tests/football_leaderboard_ui_test.cjs
+          node tests/escort_leaderboard_ui_test.cjs
+
+  luajit:
+    name: LuaJIT regression checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - name: Install LuaJIT
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes luajit
+      - name: Run LuaJIT regressions
+        run: |
+          luajit tests/football_spawn_regression.lua
+          luajit tests/football_fixedball_bundling.lua
+          luajit tests/football-regression-2779.lua
+          luajit tests/football_resetreason_regression.lua
+          luajit tests/football_leaderboard_regression.lua
+          luajit tests/football_leaderboard_grid_integration.lua
+          luajit tests/escort_leaderboard_regression.lua
