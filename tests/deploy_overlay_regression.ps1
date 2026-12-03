@@ -12,6 +12,7 @@ $artifactRoot = Join-Path $testRoot 'artifact'
 $packageRoot = Join-Path $testRoot 'package-tree'
 $packagePath = Join-Path $artifactRoot 'BeamJoy-Overlay.zip'
 $manifestPath = Join-Path $artifactRoot 'BeamJoy-Overlay.manifest.json'
+$traversalEntry = 'Server/BeamJoyServer/../../../../../outside.txt'
 
 function Assert-True([bool] $Condition, [string] $Message) {
     if (-not $Condition) { throw $Message }
@@ -83,7 +84,7 @@ function New-TestPackage([bool] $Malicious = $false) {
                 $rel = [IO.Path]::GetRelativePath($packageRoot, $file.FullName) -replace '\\', '/'
                 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $rel) | Out-Null
             }
-            $zip.CreateEntry('Server/BeamJoyServer/../../outside.txt') | Out-Null
+            $zip.CreateEntry($traversalEntry) | Out-Null
         } finally { $zip.Dispose() }
     } else {
         if (Test-Path $packagePath) { Remove-Item -LiteralPath $packagePath -Force }
@@ -156,6 +157,8 @@ try {
     New-TestPackage
 
     New-TestPackage $true
+    $unsafePackageFiles = Get-PackageFileHashes $packagePath
+    Assert-True ($unsafePackageFiles.Contains($traversalEntry)) 'The fixture ZIP writer did not preserve its traversal entry.'
     $unsafeResult = Invoke-Deploy 'Install'
     Assert-True ($unsafeResult.ExitCode -ne 0) "A ZIP containing a traversal path was accepted: $($unsafeResult.Output)"
     Assert-True ($unsafeResult.Output.Contains('Unsafe archive path')) "The traversal ZIP was rejected for an unexpected reason: $($unsafeResult.Output)"
@@ -169,19 +172,18 @@ try {
     $lockHelper = Join-Path $testRoot 'hold-lock.ps1'
     $readyPath = Join-Path $testRoot 'lock-ready'
     $releasePath = Join-Path $testRoot 'lock-release'
+    $normalizedServerRoot = [IO.Path]::GetFullPath($serverRoot).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $lockName = Get-RootLockName $normalizedServerRoot
     $lockSource = @'
-param($Root, $Ready, $Release)
+param($Name, $Ready, $Release)
 Add-Type -AssemblyName System.Threading.AccessControl
-$sha = [Security.Cryptography.SHA256]::Create()
-try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant()))).Replace('-', '').Substring(0, 24) }
-finally { $sha.Dispose() }
 $security = [System.Security.AccessControl.MutexSecurity]::new()
 $users = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::AuthenticatedUserSid, $null)
 $rights = [System.Security.AccessControl.MutexRights]::FullControl
 $rule = [System.Security.AccessControl.MutexAccessRule]::new($users, $rights, [System.Security.AccessControl.AccessControlType]::Allow)
 $security.AddAccessRule($rule)
 $created = $false
-$mutex = [System.Threading.MutexAcl]::Create($false, "Global\BeamJoyOverlayDeploy-$hash", [ref]$created, $security)
+$mutex = [System.Threading.MutexAcl]::Create($false, $Name, [ref]$created, $security)
 $mutex.WaitOne() | Out-Null
 [IO.File]::WriteAllText($Ready, 'ready')
 while (-not (Test-Path -LiteralPath $Release)) { Start-Sleep -Milliseconds 50 }
@@ -189,7 +191,7 @@ $mutex.ReleaseMutex()
 $mutex.Dispose()
 '@
     [IO.File]::WriteAllText($lockHelper, $lockSource, [Text.Encoding]::UTF8)
-    $lockProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $lockHelper, $serverRoot, $readyPath, $releasePath) -PassThru -WindowStyle Hidden
+    $lockProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $lockHelper, $lockName, $readyPath, $releasePath) -PassThru -WindowStyle Hidden
     try {
         $deadline = [DateTime]::UtcNow.AddSeconds(10)
         while (-not (Test-Path -LiteralPath $readyPath) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
