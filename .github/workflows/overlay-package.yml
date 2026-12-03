@@ -37,7 +37,7 @@ jobs:
   build-fixture-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref || github.ref_name }}
       - uses: actions/setup-python@v5
@@ -49,7 +49,7 @@ jobs:
   deploy-fixture-tests:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref || github.ref_name }}
       - name: Test dry run, install, rollback, path validation, and deployment lock
@@ -66,7 +66,7 @@ jobs:
         run: |
           echo "Production packages may only be built from main." >&2
           exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref || github.ref_name }}
       - uses: actions/setup-python@v5
