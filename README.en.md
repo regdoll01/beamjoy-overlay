@@ -9,12 +9,12 @@
 <p align="center">
   <a href="#game-modes">Game modes</a> ·
   <a href="#project-status">Status</a> ·
-  <a href="docs/README.md">For developers</a>
+  <a href="docs/README.md">Developer docs (RU)</a>
 </p>
 
 ---
 
-**BeamJoy Overlay** extends [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) for BeamNG.drive and BeamMP. Create your own game sessions, invite friends and compete in new modes.
+**BeamJoy Overlay** extends [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) for BeamNG.drive and BeamMP. Create game sessions, invite friends and compete in new modes.
 
 ## Game modes
 
@@ -26,19 +26,19 @@
 
 ## Features
 
-- Players create their own lobbies and join game sessions.
-- Different modes for teamwork and competition.
+- Players create lobbies and join sessions.
+- Modes for teamwork and competition.
 - Custom game interfaces built on BeamJoy-Revived.
 
 ## Project status
 
-Overlay compatibility was statically checked against BeamJoy-Revived v2.0.1, and a full ZIP was built locally. Gameplay acceptance for Issues #8/#9 is still pending; no live-server install was performed.
+Compatibility with BeamJoy-Revived v2.0.1 was checked statically; a full package was built locally. Gameplay acceptance is not documented: [Issue #8](https://github.com/regdoll01/beamjoy-overlay/issues/8) is closed on GitHub, but no result for its required in-game check is recorded; [Issue #9](https://github.com/regdoll01/beamjoy-overlay/issues/9) remains open. No live installation is documented; no GitHub Release has been published.
 
 [Follow development](https://github.com/regdoll01/beamjoy-overlay/issues)
 
 ## Documentation
 
-[For developers (Russian) →](docs/README.md) · [Compatibility and build →](docs/COMPATIBILITY.md) · [Build guide →](docs/BUILD.md)
+[Developer docs (Russian) →](docs/README.md) · [Compatibility →](docs/COMPATIBILITY.md) · [Build guide →](docs/BUILD.md)
 
 ---
 

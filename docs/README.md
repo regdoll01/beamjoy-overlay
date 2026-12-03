@@ -2,28 +2,21 @@
 
 [← На главную (RU)](../README.md) · [English overview](../README.en.md)
 
-## Документация
-
 | Документ | Назначение |
 | :--- | :--- |
-| [AGENTS.md](../AGENTS.md) | Правила работы и текущая версия совместимости |
-| [PROGRESS.md](../PROGRESS.md) | Текущий статус |
-| [FILE_MAP.md](FILE_MAP.md) | Карта исходников |
-| [SOURCE_NOTES.md](../SOURCE_NOTES.md) | Источник кода и сведения о базовой версии |
-| [COMPATIBILITY.md](COMPATIBILITY.md) | Статический аудит overlay с v2.0.1 |
-| [DIARY.md](../DIARY.md) | История изменений |
-| [BUILD.md](BUILD.md) | Воспроизводимая сборка совместимой базы |
-| [DEPLOY.md](DEPLOY.md) | Ручная установка и безопасный откат |
+| [AGENTS.md](../AGENTS.md) | Рабочие правила и ограничения |
+| [PROGRESS.md](../PROGRESS.md) | Только текущие статусы и следующий шаг |
+| [FILE_MAP.md](FILE_MAP.md) | Пути исходников, игровые маршруты и команды проверок |
+| [SOURCE_NOTES.md](../SOURCE_NOTES.md) | Исходный commit/archive, build labels, лицензия и авторство |
+| [COMPATIBILITY.md](COMPATIBILITY.md) | Результаты статического аудита и его границы |
+| [DIARY.md](../DIARY.md) | Хронологическая история работ; не источник текущего статуса |
+| [BUILD.md](BUILD.md) | Сборка пакета из закреплённой базы |
+| [DEPLOY.md](DEPLOY.md) | Ручная установка, резервная копия и безопасный откат |
 
-### Работа с проектом
+## CI и задачи
 
-Перед задачей прочитай AGENTS.md, PROGRESS.md и поручение. Изучай только нужные файлы и запускай только относящиеся к изменению проверки.
+- [Workflow регрессионных проверок](../.github/workflows/overlay-regression.yml) · [GitHub Actions](https://github.com/regdoll01/beamjoy-overlay/actions/workflows/overlay-regression.yml)
+- [Issue #25 — сборка и локальная установка](https://github.com/regdoll01/beamjoy-overlay/issues/25)
+- [Issue #10 — обновление исходной базы](https://github.com/regdoll01/beamjoy-overlay/issues/10)
 
-
-## Проверки и задачи
-
-- [Регрессионные проверки](../.github/workflows/overlay-regression.yml) · [GitHub Actions](https://github.com/regdoll01/beamjoy-overlay/actions/workflows/overlay-regression.yml)
-- [Сборка и развёртывание — Issue #25](https://github.com/regdoll01/beamjoy-overlay/issues/25)
-- [Обновление базовой версии — Issue #10](https://github.com/regdoll01/beamjoy-overlay/issues/10)
-
-Этот индекс справочный, не расширяет обязательный стартовый контекст агентов. Действующие правила находятся в [AGENTS.md](../AGENTS.md).
+Подробные правила работы и обязательный стартовый контекст определяет [AGENTS.md](../AGENTS.md).
