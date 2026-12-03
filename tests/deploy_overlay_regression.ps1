@@ -1,0 +1,229 @@
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$deployScript = Join-Path $repoRoot 'scripts/Deploy-Overlay.ps1'
+$pwsh = Join-Path $PSHOME 'pwsh.exe'
+$testRoot = Join-Path $env:TEMP ('BeamJoy-Overlay-Deploy-Test-' + [guid]::NewGuid().ToString('N'))
+$serverRoot = Join-Path $testRoot 'fixture-server'
+$backupRoot = Join-Path $testRoot 'backups'
+$artifactRoot = Join-Path $testRoot 'artifact'
+$packageRoot = Join-Path $testRoot 'package-tree'
+$packagePath = Join-Path $artifactRoot 'BeamJoy-Overlay.zip'
+$manifestPath = Join-Path $artifactRoot 'BeamJoy-Overlay.manifest.json'
+
+function Assert-True([bool] $Condition, [string] $Message) {
+    if (-not $Condition) { throw $Message }
+}
+
+function Write-Fixture([string] $Path, [string] $Value) {
+    $parent = Split-Path -Parent $Path
+    [IO.Directory]::CreateDirectory($parent) | Out-Null
+    [IO.File]::WriteAllText($Path, $Value, [Text.Encoding]::UTF8)
+}
+
+function Read-Fixture([string] $Path) {
+    return [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8)
+}
+
+function Get-RelativeFiles([string] $Root) {
+    $files = [ordered]@{}
+    foreach ($file in Get-ChildItem -LiteralPath $Root -File -Recurse | Sort-Object FullName) {
+        $relative = $file.FullName.Substring($Root.TrimEnd([char]92, [char]47).Length).TrimStart([char]92, [char]47) -replace '\\', '/'
+        $files[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    return $files
+}
+
+function New-TestPackage([bool] $Malicious = $false) {
+    if (Test-Path $packageRoot) { Remove-Item -LiteralPath $packageRoot -Recurse -Force }
+    if (Test-Path $artifactRoot) { Remove-Item -LiteralPath $artifactRoot -Recurse -Force }
+    [IO.Directory]::CreateDirectory($artifactRoot) | Out-Null
+    Write-Fixture (Join-Path $packageRoot 'Client/BJ.zip') 'placeholder'
+    $innerPath = Join-Path $packageRoot 'Client/BJ.zip'
+    Remove-Item -LiteralPath $innerPath -Force
+    $inner = [IO.Compression.ZipFile]::Open($innerPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($entry in @{
+            'lua/ge/extensions/beamjoy/buildversion' = '2793'
+            'art/fixture.bin' = 'test asset'
+            'footballRunner.lua' = 'football'
+            'escortRunner.lua' = 'escort'
+            'avalancheRunner.lua' = 'avalanche'
+        }.GetEnumerator()) {
+            $zipEntry = $inner.CreateEntry($entry.Key)
+            $writer = [IO.StreamWriter]::new($zipEntry.Open(), [Text.UTF8Encoding]::new($false))
+            try { $writer.Write($entry.Value) } finally { $writer.Dispose() }
+        }
+    } finally { $inner.Dispose() }
+
+    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/buildversion') '2511'
+    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/BeamJoyServer.lua') 'overlay server'
+    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/new.lua') 'new server file'
+    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServerHooks/hook.lua') 'original hook'
+    $files = Get-RelativeFiles $packageRoot
+
+    if ($Malicious) {
+        Remove-Item -LiteralPath $packagePath -Force -ErrorAction SilentlyContinue
+        $zip = [IO.Compression.ZipFile]::Open($packagePath, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($file in Get-ChildItem -LiteralPath $packageRoot -File -Recurse) {
+                $rel = $file.FullName.Substring($packageRoot.TrimEnd([char]92).Length).TrimStart([char]92) -replace '\\', '/'
+                [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $rel) | Out-Null
+            }
+            $zip.CreateEntry('Server/BeamJoyServer/../../outside.txt') | Out-Null
+        } finally { $zip.Dispose() }
+        $files['Server/BeamJoyServer/../../outside.txt'] = (Get-FileHash -InputStream ([IO.MemoryStream]::new([byte[]]@())) -Algorithm SHA256).Hash.ToLowerInvariant()
+    } else {
+        if (Test-Path $packagePath) { Remove-Item -LiteralPath $packagePath -Force }
+        [IO.Compression.ZipFile]::CreateFromDirectory($packageRoot, $packagePath)
+        $files = Get-RelativeFiles $packageRoot
+    }
+
+    $packageHash = (Get-FileHash -LiteralPath $packagePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $manifest = [ordered]@{
+        schema_version = 1
+        artifact = 'BeamJoy-Overlay.zip'
+        package_sha256 = $packageHash
+        compatibility_status = 'confirmed'
+        upstream = @{
+            repository = 'foodcache3/BeamJoy-Revived'
+            commit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+            archive_sha256 = ('c' * 64)
+        }
+        overlay_commit = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        buildversions = @{ client = '2793'; server = '2511' }
+        package_files = $files
+    }
+    $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+}
+
+function Invoke-Deploy([string] $Mode, [string[]] $Extra = @()) {
+    $arguments = @('-NoProfile', '-File', $deployScript, '-Action', $Mode, '-ServerRoot', $serverRoot, '-BackupRoot', $backupRoot)
+    if ($Mode -eq 'Install') { $arguments += @('-ArtifactPath', $packagePath, '-ManifestPath', $manifestPath) }
+    $arguments += $Extra
+    $output = & $pwsh @arguments 2>&1
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = ($output | Out-String) }
+}
+
+function Get-RootLockName([string] $Root) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant()))).Replace('-', '').Substring(0, 24) }
+    finally { $sha.Dispose() }
+    return "Global\BeamJoyOverlayDeploy-$hash"
+}
+
+try {
+    [IO.Directory]::CreateDirectory($testRoot) | Out-Null
+    [IO.Directory]::CreateDirectory($backupRoot) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $serverRoot 'Resources/Client')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $serverRoot 'Resources/Server/BeamJoyServer')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $serverRoot 'Resources/Server/BeamJoyServerHooks')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $serverRoot 'Resources/Mods/ThirdParty')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $serverRoot 'BeamJoyData')) | Out-Null
+    Write-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip') 'old client package'
+    Write-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/buildversion') 'old server version'
+    Write-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua') 'old server entry'
+    Write-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServerHooks/hook.lua') 'old hook'
+    Write-Fixture (Join-Path $serverRoot 'Resources/Mods/ThirdParty/mod.lua') 'third party mod'
+    Write-Fixture (Join-Path $serverRoot 'BeamJoyData/leaderboard.db') 'leaderboards sentinel'
+    Write-Fixture (Join-Path $serverRoot 'ServerConfig.toml') 'config sentinel'
+    New-TestPackage
+
+    $dryRun = Invoke-Deploy 'Install'
+    Assert-True ($dryRun.ExitCode -eq 0) "Install dry-run failed: $($dryRun.Output)"
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'old server entry') 'Dry-run changed the fixture server.'
+    Assert-True (@(Get-ChildItem -LiteralPath $backupRoot -Force).Count -eq 0) 'Dry-run created a backup.'
+
+    $badHash = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $badHash.package_sha256 = '0' * 64
+    $badHash | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    $badDigestResult = Invoke-Deploy 'Install'
+    Assert-True ($badDigestResult.ExitCode -ne 0 -and $badDigestResult.Output.Contains('SHA-256')) 'A bad package digest was accepted.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Bad digest changed the server.'
+    New-TestPackage
+
+    New-TestPackage $true
+    $unsafeResult = Invoke-Deploy 'Install'
+    Assert-True ($unsafeResult.ExitCode -ne 0 -and $unsafeResult.Output.Contains('Unsafe archive path')) 'A ZIP path traversal was accepted.'
+    Assert-True (-not (Test-Path (Join-Path $testRoot 'outside.txt'))) 'A malicious archive created a file outside staging.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'old server entry') 'A malicious archive changed the server.'
+    New-TestPackage
+
+    $badRoot = & $pwsh -NoProfile -File $deployScript -Action Install -ServerRoot $testRoot -BackupRoot $backupRoot -ArtifactPath $packagePath -ManifestPath $manifestPath 2>&1
+    Assert-True ($LASTEXITCODE -ne 0) 'An invalid server root was accepted.'
+
+    $lockHelper = Join-Path $testRoot 'hold-lock.ps1'
+    $readyPath = Join-Path $testRoot 'lock-ready'
+    $releasePath = Join-Path $testRoot 'lock-release'
+    $lockSource = @'
+param($Root, $Ready, $Release)
+Add-Type -AssemblyName System.Threading.AccessControl
+$sha = [Security.Cryptography.SHA256]::Create()
+try { $hash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root.ToLowerInvariant()))).Replace('-', '').Substring(0, 24) }
+finally { $sha.Dispose() }
+$security = [System.Security.AccessControl.MutexSecurity]::new()
+$users = [System.Security.Principal.SecurityIdentifier]::new([System.Security.Principal.WellKnownSidType]::AuthenticatedUserSid, $null)
+$rights = [System.Security.AccessControl.MutexRights]::FullControl
+$rule = [System.Security.AccessControl.MutexAccessRule]::new($users, $rights, [System.Security.AccessControl.AccessControlType]::Allow)
+$security.AddAccessRule($rule)
+$created = $false
+$mutex = [System.Threading.MutexAcl]::Create($false, "Global\BeamJoyOverlayDeploy-$hash", [ref]$created, $security)
+$mutex.WaitOne() | Out-Null
+[IO.File]::WriteAllText($Ready, 'ready')
+while (-not (Test-Path -LiteralPath $Release)) { Start-Sleep -Milliseconds 50 }
+$mutex.ReleaseMutex()
+$mutex.Dispose()
+'@
+    [IO.File]::WriteAllText($lockHelper, $lockSource, [Text.Encoding]::UTF8)
+    $lockProcess = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $lockHelper, $serverRoot, $readyPath, $releasePath) -PassThru -WindowStyle Hidden
+    try {
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (-not (Test-Path -LiteralPath $readyPath) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 50 }
+        Assert-True (Test-Path -LiteralPath $readyPath) 'The lock fixture did not acquire its mutex.'
+        $locked = Invoke-Deploy 'Install' @('-Apply', '-ConfirmServerStopped')
+        Assert-True ($locked.ExitCode -ne 0 -and $locked.Output.Contains('Another install or rollback is already running')) "A second install was not blocked by the mutex: $($locked.Output)"
+        Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'old server entry') 'The parallel install changed the server.'
+    } finally {
+        [IO.File]::WriteAllText($releasePath, 'release')
+        $lockProcess.WaitForExit(10000) | Out-Null
+        if (-not $lockProcess.HasExited) { Stop-Process -Id $lockProcess.Id -Force }
+    }
+
+    $env:BEAMJOY_OVERLAY_TEST_FAIL_AFTER_COMPONENT = 'client'
+    try { $partialInstall = Invoke-Deploy 'Install' @('-Apply', '-ConfirmServerStopped') }
+    finally { Remove-Item Env:BEAMJOY_OVERLAY_TEST_FAIL_AFTER_COMPONENT -ErrorAction SilentlyContinue }
+    Assert-True ($partialInstall.ExitCode -ne 0 -and $partialInstall.Output.Contains('original components were restored')) 'The injected partial install did not report an automatic restore.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Partial failure left the client component replaced.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'old server entry') 'Partial failure changed the server component.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServerHooks/hook.lua')) -eq 'old hook') 'Partial failure changed the hooks component.'
+    Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $serverRoot 'Resources') -Recurse -Force | Where-Object { $_.Name -like '*.overlay-old-*' }).Count -eq 0) 'Partial failure left a temporary old target under Resources.'
+
+    $install = Invoke-Deploy 'Install' @('-Apply', '-ConfirmServerStopped')
+    Assert-True ($install.ExitCode -eq 0) "Install failed: $($install.Output)"
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'overlay server') 'Server overlay was not installed.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServerHooks/hook.lua')) -eq 'original hook') 'Hooks component was not installed.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Mods/ThirdParty/mod.lua')) -eq 'third party mod') 'Third-party mod was changed.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'BeamJoyData/leaderboard.db')) -eq 'leaderboards sentinel') 'BeamJoyData was changed.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'ServerConfig.toml')) -eq 'config sentinel') 'Server configuration was changed.'
+    $backupMatch = [regex]::Match($install.Output, 'Backup: ([^\r\n]+)')
+    Assert-True $backupMatch.Success "Install did not print its backup path: $($install.Output)"
+    $selectedBackup = $backupMatch.Groups[1].Value.Trim()
+
+    $rollbackDryRun = Invoke-Deploy 'Rollback' @('-BackupPath', $selectedBackup)
+    Assert-True ($rollbackDryRun.ExitCode -eq 0) "Rollback dry-run failed: $($rollbackDryRun.Output)"
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'overlay server') 'Rollback dry-run changed the installation.'
+    $rollback = Invoke-Deploy 'Rollback' @('-BackupPath', $selectedBackup, '-Apply', '-ConfirmServerStopped')
+    Assert-True ($rollback.ExitCode -eq 0) "Rollback failed: $($rollback.Output)"
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Client component was not restored.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'old server entry') 'Server component was not restored.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServerHooks/hook.lua')) -eq 'old hook') 'Hooks component was not restored.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Mods/ThirdParty/mod.lua')) -eq 'third party mod') 'Rollback changed a third-party mod.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'BeamJoyData/leaderboard.db')) -eq 'leaderboards sentinel') 'Rollback changed BeamJoyData.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'ServerConfig.toml')) -eq 'config sentinel') 'Rollback changed configuration.'
+
+    Write-Output 'Deploy fixture checks passed: dry-run, digest/path rejection, parallel lock, install, preservation, and rollback.'
+} finally {
+    if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+}

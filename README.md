@@ -43,6 +43,8 @@
 | [FILE_MAP.md](docs/FILE_MAP.md) | Карта исходников |
 | [SOURCE_NOTES.md](SOURCE_NOTES.md) | Источник кода и сведения о базовой версии |
 | [DIARY.md](DIARY.md) | История изменений |
+| [BUILD.md](docs/BUILD.md) | Воспроизводимая сборка после подтверждения базы |
+| [DEPLOY.md](docs/DEPLOY.md) | Ручная установка и безопасный откат |
 
 ### Работа с проектом
 

@@ -1,0 +1,86 @@
+name: Overlay package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: Run isolated fixture checks or request a compatible upstream package
+        type: choice
+        options: [fixture, production]
+        default: fixture
+        required: true
+      source_archive_url:
+        description: Exact official GitHub source archive URL for the confirmed commit
+        type: string
+        required: false
+      source_archive_sha256:
+        description: SHA-256 of that source archive
+        type: string
+        required: false
+      compatibility_manifest:
+        description: Reviewed repository path to the owner-confirmed compatibility manifest
+        type: string
+        default: scripts/upstream-compatibility.json
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overlay-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-fixture-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test overlay build on temporary fixtures
+        run: python tests/test_build_overlay.py
+
+  deploy-fixture-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test dry run, install, rollback, path validation, and deployment lock
+        shell: pwsh
+        run: ./tests/deploy_overlay_regression.ps1
+
+  production-package:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_mode == 'production'
+    needs: [build-fixture-tests, deploy-fixture-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the protected default branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Production packages may only be built from main." >&2
+          exit 1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build package from the approved upstream snapshot
+        env:
+          UPSTREAM_ARCHIVE_URL: ${{ inputs.source_archive_url }}
+          UPSTREAM_ARCHIVE_SHA256: ${{ inputs.source_archive_sha256 }}
+          COMPATIBILITY_MANIFEST: ${{ inputs.compatibility_manifest }}
+        run: >-
+          python scripts/build_overlay.py
+          --archive-url "$UPSTREAM_ARCHIVE_URL"
+          --archive-sha256 "$UPSTREAM_ARCHIVE_SHA256"
+          --compatibility-manifest "$COMPATIBILITY_MANIFEST"
+          --overlay-commit "$GITHUB_SHA"
+          --output-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeamJoy-Overlay-${{ github.sha }}
+          path: dist/BeamJoy-Overlay.*
+          if-no-files-found: error
+          retention-days: 14

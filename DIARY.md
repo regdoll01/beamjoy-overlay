@@ -93,3 +93,11 @@
 
 - В AGENTS.md закреплён upstream-тег v2.0.1 для текущих задач; использование новых API и веток запрещено до разрешённого начала #10. Номера сборок не определяют целевую версию.
 - Изменена только документация; происхождение локальной базы не подтверждено. Игровые проверки не требуются, код и сервер не менялись.
+
+
+## 2026-12-03 — воспроизводимая сборка и безопасное развёртывание (Issue #25)
+
+- Добавлены сборщик overlay, production fail-closed на полный upstream commit v2.0.1 и manifest совместимости с конкретным overlay commit, ручной GitHub Actions workflow и документы сборки/установки/отката. Заявленный commit 2.0.1 не принят как совместимый автоматически: происхождение client/server builds 2793/2511 не доказано. v2.1.1 проверен только как packaging-format справочник по Issue #25; код/API новой upstream версии не переносились.
+- Windows installer работает dry-run по умолчанию; проверяет package/file hashes и staging, содержит только три BeamJoy targets, сохраняет внешние component backups, использует Global mutex с ACL, проверяет ancestors/reparse points, процесс сервера, path traversal и автоматическое восстановление частичной замены. Self-hosted runner не создан; live сервер, BeamJoyData, конфигурация, лидерборды и mods не затрагивались.
+- Fixture checks: `pwsh -NoProfile -File tests/deploy_overlay_regression.ps1` прошёл (dry-run, digest/path rejection, межпроцессный lock, injected partial failure/restore, install/preservation/rollback). Python build fixture ожидает CI: Python runtime в локальной среде отсутствует. Independent review: три P2 findings исправлены, re-review без новых существенных замечаний.
+- BeamNG/BeamMP не запускались; игровая проверка и production сборка не выполнены из-за блокера базы.
