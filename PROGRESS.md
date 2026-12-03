@@ -7,6 +7,6 @@
 
 - Issue #26: для текущих задач закреплена целевая версия совместимости v2.0.1 в AGENTS.md; база и исходники не менялись.
 
-- Issue #25: сборка overlay и локальный deploy/rollback реализованы с fixture tests. Совместимая база не подтверждена: provenance overlay 2793/2511 отсутствует, production build заблокирован; issue остаётся открытым.
+- Issue #25: сборка overlay и локальный deploy/rollback реализованы с fixture tests; Linux build fixture и Windows deploy fixture прошли в GitHub Actions. Совместимая база не подтверждена: provenance overlay 2793/2511 отсутствует, production build заблокирован; issue остаётся открытым.
 
 - Следующий шаг — владельцу предоставить подтверждённый v2.0.1 snapshot и manifest provenance для overlay commit; затем отдельно провести совместимость и игровую приёмку. После успешного артефакта владелец настраивает private deploy repository/runner. #10 остаётся вне scope.
