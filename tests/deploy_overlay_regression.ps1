@@ -80,7 +80,7 @@ function New-TestPackage([bool] $Malicious = $false) {
         $zip = [IO.Compression.ZipFile]::Open($packagePath, [IO.Compression.ZipArchiveMode]::Create)
         try {
             foreach ($file in Get-ChildItem -LiteralPath $packageRoot -File -Recurse) {
-                $rel = $file.FullName.Substring($packageRoot.TrimEnd([char]92).Length).TrimStart([char]92) -replace '\\', '/'
+                $rel = [IO.Path]::GetRelativePath($packageRoot, $file.FullName) -replace '\\', '/'
                 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $rel) | Out-Null
             }
             $zip.CreateEntry('Server/BeamJoyServer/../../outside.txt') | Out-Null
