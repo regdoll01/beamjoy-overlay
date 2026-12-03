@@ -1,0 +1,156 @@
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import build_overlay
+
+
+COMMIT = build_overlay.PINNED_UPSTREAM_COMMIT
+OVERLAY_COMMIT = "b" * 40
+
+
+class BuildOverlayTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="beamjoy-build-test-")
+        self.root = Path(self.temp.name)
+        self.source = self.root / "source" / "BeamJoy-Revived-test"
+        self.client = self.source / "BeamJoyClient"
+        self.server = self.source / "BeamJoyServer"
+        self.hooks = self.source / "BeamJoyServerHooks"
+        self.overlay = self.root / "overlay"
+        self.archive = self.root / "upstream.zip"
+        self.output = self.root / "dist"
+        self._seed(self.client / "lua/ge/extensions/beamjoy/buildversion", "2785\n")
+        self._seed(self.client / "lua/ge/extensions/beamjoy/unchanged.lua", "upstream-client\n")
+        self._seed(self.client / "art/original.bin", "client-art\n")
+        self._seed(self.server / "buildversion", "2497\n")
+        self._seed(self.server / "BeamJoyServer.lua", "upstream entry\n")
+        self._seed(self.server / "keep.lua", "keep-upstream\n")
+        self._seed(self.hooks / "hook.lua", "hooks-original\n")
+        self._seed(self.source / "LICENSE", "GPL-3.0 test license\n")
+        self._seed(self.source / "NOTICE.md", "upstream authors\n")
+
+        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/buildversion", "2793\n")
+        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua", "overlay-client\n")
+        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/footballRunner.lua", "football\n")
+        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/escortRunner.lua", "escort\n")
+        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/avalancheRunner.lua", "avalanche\n")
+        self._seed(self.overlay / "BeamJoyClient/art/overlay.bin", "overlay-art\n")
+        self._seed(self.overlay / "BeamJoyServer/buildversion", "2511\n")
+        self._seed(self.overlay / "BeamJoyServer/BeamJoyServer.lua", "overlay entry\n")
+        self._seed(self.overlay / "BeamJoyServer/services/newMode.lua", "new service\n")
+
+        with zipfile.ZipFile(self.archive, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for path in sorted(self.source.rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(self.source.parent).as_posix())
+
+        self.archive_sha = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+        self.compatibility = {
+            "schema_version": 1,
+            "repository": build_overlay.UPSTREAM_REPOSITORY,
+            "upstream_commit": COMMIT,
+            "archive_sha256": self.archive_sha,
+            "archive_url": None,
+            "compatible_overlay_commit": OVERLAY_COMMIT,
+            "compatibility_status": "confirmed",
+            "evidence_url": "https://example.invalid/fixture-evidence",
+            "confirmed_by": "fixture only",
+            "confirmed_at": "2026-12-03",
+        }
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @staticmethod
+    def _seed(path: Path, value: str):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value, encoding="utf-8")
+
+    def test_overlay_package_preserves_upstream_and_matches_layout(self):
+        package, manifest_path = build_overlay.build_package(
+            self.archive,
+            self.archive_sha,
+            None,
+            self.compatibility,
+            self.overlay,
+            OVERLAY_COMMIT,
+            self.output,
+        )
+
+        with zipfile.ZipFile(package) as bundle:
+            names = set(bundle.namelist())
+            self.assertIn("Client/BJ.zip", names)
+            self.assertIn("Server/BeamJoyServer/keep.lua", names)
+            self.assertIn("Server/BeamJoyServer/services/newMode.lua", names)
+            self.assertIn("Server/BeamJoyServerHooks/hook.lua", names)
+            self.assertIn("LICENSE", names)
+            self.assertIn("NOTICE.md", names)
+            self.assertNotIn("BeamJoy-Revived-test/Client/BJ.zip", names)
+            self.assertNotIn("BeamJoyClient", "\n".join(names))
+            with zipfile.ZipFile(bundle.open("Client/BJ.zip")) as client_zip:
+                client_names = set(client_zip.namelist())
+                self.assertIn("lua/ge/extensions/beamjoy/buildversion", client_names)
+                self.assertIn("lua/ge/extensions/beamjoy/unchanged.lua", client_names)
+                self.assertNotIn("BeamJoyClient/lua/ge/extensions/beamjoy/buildversion", client_names)
+                self.assertIn("art/original.bin", client_names)
+                self.assertIn("art/overlay.bin", client_names)
+                self.assertEqual(client_zip.read("lua/ge/extensions/beamjoy/unchanged.lua"), b"overlay-client\n")
+            self.assertEqual(bundle.read("Server/BeamJoyServer/keep.lua"), b"keep-upstream\n")
+            self.assertEqual(bundle.read("Server/BeamJoyServerHooks/hook.lua"), b"hooks-original\n")
+            self.assertEqual(bundle.read("Server/BeamJoyServer/services/newMode.lua"), b"new service\n")
+
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["package_sha256"], hashlib.sha256(package.read_bytes()).hexdigest())
+        self.assertEqual(manifest["buildversions"], {"client": "2793", "server": "2511"})
+        self.assertEqual(manifest["upstream_file_count"], manifest["preserved_upstream_file_count"])
+        changes = {item["path"]: item["status"] for item in manifest["overlay_changes"]}
+        self.assertEqual(changes["BeamJoyServer/services/newMode.lua"], "added")
+        self.assertEqual(changes["BeamJoyServer/keep.lua"] if "BeamJoyServer/keep.lua" in changes else "unchanged", "unchanged")
+        self.assertEqual(manifest["package_files"]["Server/BeamJoyServer/keep.lua"], hashlib.sha256(b"keep-upstream\n").hexdigest())
+
+    def test_unconfirmed_or_mismatched_source_is_rejected(self):
+        manifest_path = self.root / "compatibility.json"
+        manifest_path.write_text(json.dumps({**self.compatibility, "compatibility_status": "candidate"}), encoding="utf-8")
+        with self.assertRaisesRegex(build_overlay.BuildError, "No compatible upstream base is confirmed"):
+            build_overlay.validate_compatibility(manifest_path, self.archive_sha, OVERLAY_COMMIT, None)
+
+        manifest_path.write_text(json.dumps(self.compatibility), encoding="utf-8")
+        with self.assertRaisesRegex(build_overlay.BuildError, "SHA-256 does not match"):
+            build_overlay.validate_compatibility(manifest_path, "0" * 64, OVERLAY_COMMIT, None)
+        with self.assertRaisesRegex(build_overlay.BuildError, "exact overlay commit"):
+            build_overlay.validate_compatibility(manifest_path, self.archive_sha, "c" * 40, None)
+
+        newer = {**self.compatibility, "upstream_commit": "c" * 40}
+        manifest_path.write_text(json.dumps(newer), encoding="utf-8")
+        with self.assertRaisesRegex(build_overlay.BuildError, "pinned to BeamJoy-Revived v2.0.1"):
+            build_overlay.validate_compatibility(manifest_path, self.archive_sha, OVERLAY_COMMIT, None)
+
+    def test_unsafe_zip_entry_is_rejected(self):
+        malicious = self.root / "malicious.zip"
+        with zipfile.ZipFile(malicious, "w") as archive:
+            archive.writestr("../../outside.txt", "escape")
+        target = self.root / "extracted"
+        target.mkdir()
+        with self.assertRaisesRegex(build_overlay.BuildError, "Unsafe ZIP path"):
+            build_overlay.unzip_checked(malicious, target)
+        self.assertFalse((self.root.parent / "outside.txt").exists())
+
+    def test_windows_special_path_is_rejected(self):
+        with self.assertRaisesRegex(build_overlay.BuildError, "not safe for Windows"):
+            build_overlay.safe_zip_name("Server/BeamJoyServer/CON.txt")
+
+    def test_corrupt_archive_is_rejected(self):
+        corrupt = self.root / "bad.zip"
+        corrupt.write_bytes(b"not a zip")
+        with self.assertRaisesRegex(build_overlay.BuildError, "not a valid ZIP"):
+            build_overlay.unzip_checked(corrupt, self.root / "bad-out")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
