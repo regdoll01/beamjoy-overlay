@@ -1,5 +1,5 @@
 // Static regression checks for Football UI source (no browser runtime, not a game test).
-// Run: node escort-overlay/tests/football_ui_static_test.cjs
+// Run: node tests/football_ui_static_test.cjs
 const fs = require("fs");
 const path = require("path");
 const root = path.resolve(__dirname, "..", "BeamJoyClient");
