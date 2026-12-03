@@ -34,6 +34,13 @@ local function onInit()
     beamjoy_communications.addHandler("sendCache", M.retrieveCache)
     beamjoy_communications_ui.addHandler("BJEscortArenaInfoRequest", M.pushArenaInfo)
 
+    beamjoy_communications_ui.addHandler("BJEscortLeaderboardRequest", function(page, sort)
+        beamjoy_communications.send("escortLeaderboardRequest", page, sort)
+    end)
+    beamjoy_communications.addHandler("escortLeaderboard", function(data)
+        beamjoy_communications_ui.send("BJEscortLeaderboard", data or {})
+    end)
+
     beamjoy_communications_ui.addHandler("BJEscortLegacyImportPreviewRequest", M.requestLegacyImportPreview)
     beamjoy_communications_ui.addHandler("BJEscortLegacyImportConfirm", M.confirmLegacyImport)
     beamjoy_communications.addHandler("escortLegacyImportPreviewResult", M.onLegacyImportPreviewResult)
