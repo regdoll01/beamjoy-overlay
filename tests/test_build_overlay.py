@@ -11,7 +11,7 @@ import build_overlay
 
 
 COMMIT = build_overlay.PINNED_UPSTREAM_COMMIT
-OVERLAY_COMMIT = "b" * 40
+OVERLAY_COMMIT = "b" * 64
 
 
 class BuildOverlayTests(unittest.TestCase):
@@ -70,7 +70,8 @@ class BuildOverlayTests(unittest.TestCase):
     @staticmethod
     def _seed(path: Path, value: str):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(value, encoding="utf-8")
+        with path.open("w", encoding="utf-8", newline="\n") as output:
+            output.write(value)
 
     def test_overlay_package_preserves_upstream_and_matches_layout(self):
         package, manifest_path = build_overlay.build_package(
@@ -126,10 +127,23 @@ class BuildOverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(build_overlay.BuildError, "exact overlay commit"):
             build_overlay.validate_compatibility(manifest_path, self.archive_sha, "c" * 40, None)
 
+        with self.assertRaisesRegex(build_overlay.BuildError, "40- or 64-character"):
+            build_overlay.validate_compatibility(manifest_path, self.archive_sha, "c" * 41, None)
+
         newer = {**self.compatibility, "upstream_commit": "c" * 40}
         manifest_path.write_text(json.dumps(newer), encoding="utf-8")
         with self.assertRaisesRegex(build_overlay.BuildError, "pinned to BeamJoy-Revived v2.0.1"):
             build_overlay.validate_compatibility(manifest_path, self.archive_sha, OVERLAY_COMMIT, None)
+
+    def test_legacy_sha1_overlay_commit_is_supported(self):
+        legacy_commit = "d" * 40
+        compatibility = {**self.compatibility, "compatible_overlay_commit": legacy_commit}
+        manifest_path = self.root / "compatibility-sha1.json"
+        manifest_path.write_text(json.dumps(compatibility), encoding="utf-8")
+        self.assertEqual(
+            build_overlay.validate_compatibility(manifest_path, self.archive_sha, legacy_commit, None),
+            compatibility,
+        )
 
     def test_unsafe_zip_entry_is_rejected(self):
         malicious = self.root / "malicious.zip"

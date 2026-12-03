@@ -1,6 +1,6 @@
 # Карта файлов и точек входа
 
-Карта локального overlay. Базовый форк — [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived), точная ревизия [не установлена](../SOURCE_NOTES.md).
+Карта локального overlay. Для текущей совместимости закреплён [BeamJoy-Revived v2.0.1](https://github.com/foodcache3/BeamJoy-Revived/tree/v2.0.1); commit и SHA-256 исходного архива записаны в [SOURCE_NOTES.md](../SOURCE_NOTES.md). Статическая проверка — в [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Быстрый старт
 
@@ -39,7 +39,7 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Результаты: 
 | Права | `S/services/permissions.lua` |
 | Crew и приглашения | `S/services/crews.lua`, `S/services/avalancheCrew.lua`, `S/services/lobbyInvites.lua` |
 | Discord | `S/services/discord.lua`; смотри профильный вызов из сервиса/Grid |
-| Leaderboards | Football: `U/footballGoalsLeaderboard/app.js` → `C/footballRunner.lua` → `S/services/footballGoals.lua` → `S/dao/footballGoals.lua`; Escort: `U/escortLeaderboard/app.js` (`BJEscortLeaderboardRequest`); клиентский Lua-обработчик в overlay не найден. Сервер: `S/services/escortLeaderboard.lua` (`escortLeaderboardRequest`) → `S/dao/escortLeaderboard.lua`. Тесты: `T/escort_leaderboard_ui_test.cjs`, `T/escort_leaderboard_regression.lua`. |
+| Leaderboards | Football: `U/footballGoalsLeaderboard/app.js` → `C/footballRunner.lua` → `S/services/footballGoals.lua` → `S/dao/footballGoals.lua`; Escort: `U/escortLeaderboard/app.js` (`BJEscortLeaderboardRequest`) → `C/escort.lua` → `S/services/escortLeaderboard.lua` (`escortLeaderboardRequest`) → `S/dao/escortLeaderboard.lua`; ответ `escortLeaderboard` возвращается через `C/escort.lua` в `BJEscortLeaderboard`. Тесты: `T/escort_leaderboard_ui_test.cjs`, `T/escort_leaderboard_regression.lua`. |
 | Bundled activities | `S/bundledContent/activities/`; загрузка/посев — `S/services/football.lua`, `S/services/escort.lua` |
 
 ## Проверки

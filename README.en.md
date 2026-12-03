@@ -32,13 +32,13 @@
 
 ## Project status
 
-Under development. Gameplay acceptance and package compatibility have not yet been confirmed. Independent parallel matches are still being validated. A ready-to-install ZIP is not available yet.
+Overlay compatibility was statically checked against BeamJoy-Revived v2.0.1, and a full ZIP was built locally. Gameplay acceptance for Issues #8/#9 is still pending; no live-server install was performed.
 
 [Follow development](https://github.com/regdoll01/beamjoy-overlay/issues)
 
 ## Documentation
 
-[For developers (Russian) →](docs/README.md)
+[For developers (Russian) →](docs/README.md) · [Compatibility and build →](docs/COMPATIBILITY.md) · [Build guide →](docs/BUILD.md)
 
 ---
 

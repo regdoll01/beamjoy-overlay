@@ -69,9 +69,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.head_ref || github.ref_name }}
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify the audited overlay source commit
+        env:
+          COMPATIBILITY_MANIFEST: ${{ inputs.compatibility_manifest }}
+        shell: bash
+        run: |
+          overlay_code_commit="$(python -c 'import json, os; print(json.load(open(os.environ["COMPATIBILITY_MANIFEST"], encoding="utf-8"))["compatible_overlay_commit"])')"
+          python -c 'import re, sys; sys.exit(0 if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sys.argv[1]) else 1)' "$overlay_code_commit"
+          git diff --quiet "$overlay_code_commit" -- BeamJoyClient BeamJoyServer || {
+            echo "BeamJoyClient/ or BeamJoyServer/ differs from the audited overlay source commit." >&2
+            exit 1
+          }
+          echo "OVERLAY_CODE_COMMIT=$overlay_code_commit" >> "$GITHUB_ENV"
       - name: Build package from the approved upstream snapshot
         env:
           UPSTREAM_ARCHIVE_URL: ${{ inputs.source_archive_url }}
@@ -82,7 +95,7 @@ jobs:
           --archive-url "$UPSTREAM_ARCHIVE_URL"
           --archive-sha256 "$UPSTREAM_ARCHIVE_SHA256"
           --compatibility-manifest "$COMPATIBILITY_MANIFEST"
-          --overlay-commit "$GITHUB_SHA"
+          --overlay-commit "$OVERLAY_CODE_COMMIT"
           --output-dir dist
       - uses: actions/upload-artifact@v4
         with:

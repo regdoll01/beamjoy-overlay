@@ -4,6 +4,7 @@ const path = require("path");
 const vm = require("vm");
 const source = fs.readFileSync(path.join(__dirname, "..", "BeamJoyClient/ui/modModules/beamjoy/windows/escortLeaderboard/app.js"), "utf8");
 const html = fs.readFileSync(path.join(__dirname, "..", "BeamJoyClient/ui/modModules/beamjoy/windows/escortLeaderboard/app.html"), "utf8");
+const luaBridge = fs.readFileSync(path.join(__dirname, "..", "BeamJoyClient/lua/ge/extensions/beamjoy/escort.lua"), "utf8");
 let component;
 const angular = { module: () => ({ component: (_, value) => { component = value; } }) };
 vm.runInNewContext(source, { angular, Date, Number, Array, Math });
@@ -33,4 +34,6 @@ check("win rate formats absent history as em dash", controller.rateLabel(null) =
 check("win rate formats fraction as percent", controller.rateLabel(0.625) === "63%");
 check("template has only approved outcome metrics and sort controls", ["wins", "games", "rate"].every((x) => html.includes(`'${x}'`)) && !/cargo|wreck|goal|score/i.test(html));
 check("template exposes native focusable sort and pager buttons", (html.match(/<button/g) || []).length >= 3 && html.includes("type=\"button\""));
+check("client forwards the UI leaderboard request to the server event", /addHandler\("BJEscortLeaderboardRequest",[\s\S]*?send\("escortLeaderboardRequest",\s*page,\s*sort\)/.test(luaBridge));
+check("client forwards the server leaderboard response to the UI", /addHandler\("escortLeaderboard",[\s\S]*?send\("BJEscortLeaderboard",\s*data\s+or\s+\{\}\)/.test(luaBridge));
 console.log("PASS Escort leaderboard UI controller/static checks");

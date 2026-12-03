@@ -211,7 +211,7 @@ function Assert-Package([string] $PackagePath, [string] $ManifestFile) {
     catch { throw "Could not parse package manifest: $($_.Exception.Message)" }
     if ($manifest.schema_version -ne 1 -or $manifest.compatibility_status -ne 'confirmed') { throw 'Manifest does not certify a compatible upstream base.' }
     if ($manifest.artifact -ne [IO.Path]::GetFileName($PackagePath)) { throw 'Manifest artifact name does not match the package file.' }
-    if ($manifest.overlay_commit -notmatch '^[0-9a-f]{40}$' -or $manifest.upstream.commit -notmatch '^[0-9a-f]{40}$') { throw 'Manifest must pin full upstream and overlay commits.' }
+    if ($manifest.overlay_commit -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' -or $manifest.upstream.commit -notmatch '^[0-9a-f]{40}$') { throw 'Manifest must pin full upstream and overlay commits.' }
     if ($manifest.upstream.repository -ne 'foodcache3/BeamJoy-Revived' -or $manifest.upstream.archive_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Manifest upstream provenance is invalid.' }
     if ($manifest.buildversions.client -notmatch '^\d+$' -or $manifest.buildversions.server -notmatch '^\d+$') { throw 'Manifest client/server versions are missing or invalid.' }
     $packageHash = (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash.ToLowerInvariant()

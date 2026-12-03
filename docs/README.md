@@ -10,8 +10,9 @@
 | [PROGRESS.md](../PROGRESS.md) | Текущий статус |
 | [FILE_MAP.md](FILE_MAP.md) | Карта исходников |
 | [SOURCE_NOTES.md](../SOURCE_NOTES.md) | Источник кода и сведения о базовой версии |
+| [COMPATIBILITY.md](COMPATIBILITY.md) | Статический аудит overlay с v2.0.1 |
 | [DIARY.md](../DIARY.md) | История изменений |
-| [BUILD.md](BUILD.md) | Воспроизводимая сборка после подтверждения базы |
+| [BUILD.md](BUILD.md) | Воспроизводимая сборка совместимой базы |
 | [DEPLOY.md](DEPLOY.md) | Ручная установка и безопасный откат |
 
 ### Работа с проектом

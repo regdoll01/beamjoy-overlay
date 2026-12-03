@@ -104,7 +104,7 @@ function New-TestPackage([bool] $Malicious = $false) {
             commit = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
             archive_sha256 = ('c' * 64)
         }
-        overlay_commit = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
+        overlay_commit = ('b' * 64)
         buildversions = @{ client = '2793'; server = '2511' }
         package_files = $files
     }
