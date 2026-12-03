@@ -2,49 +2,42 @@ name: Overlay regression checks
 
 on:
   pull_request:
+    branches: [development, main]
   push:
-    branches:
-      - main
+    branches: [development, main]
 
 permissions:
   contents: read
 
+concurrency:
+  group: overlay-regression-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  node:
-    name: Node UI checks
+  offline-checks:
+    name: Offline hygiene, Node UI and LuaJIT checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          persist-credentials: false
+      - name: Check whitespace and line endings on PR
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
-      - name: Run UI checks
-        run: |
-          node tests/football_ui_static_test.cjs
-          node tests/football_leaderboard_ui_test.cjs
-          node tests/escort_leaderboard_ui_test.cjs
-
-  luajit:
-    name: LuaJIT regression checks
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
       - name: Install LuaJIT
         run: |
           sudo apt-get update
           sudo apt-get install --yes luajit
-      - name: Run LuaJIT regressions
-        run: |
-          luajit tests/football_spawn_regression.lua
-          luajit tests/football_fixedball_bundling.lua
-          luajit tests/football-regression-2779.lua
-          luajit tests/football_resetreason_regression.lua
-          luajit tests/football_leaderboard_regression.lua
-          luajit tests/football_leaderboard_grid_integration.lua
-          luajit tests/escort_leaderboard_regression.lua
-          luajit tests/avalanche_lifecycle_regression.lua
-          luajit tests/football_multisession_regression.lua
-          luajit tests/avalanche_runner_spatial_regression.lua
+      - name: Run unified offline checks (Python, Node UI, LuaJIT)
+        run: python3 -B scripts/check.py --require-node --require-luajit
