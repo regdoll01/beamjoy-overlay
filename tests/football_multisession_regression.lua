@@ -22,7 +22,7 @@ local arenas = {}
 local baseDefaults = {
     scoreLimit = 3, matchDurationSec = 300, allowJoinInProgress = false,
     goalResetDelaySec = 2, kickoffFreezeSec = 1, respawnFreezeSec = 1,
-    gridReadyTimeout = 10, gridTimeout = 120, countdown = 3,
+    gridReadyTimeout = 10, gridTimeout = 120, countdown = 3, touchCooldownMs = 100,
 }
 local function arena(id)
     return {
@@ -38,9 +38,10 @@ local function arena(id)
         bounds = { center = { x = id * 100, y = 0, z = -5 }, width = 20, length = 20, height = 15, yaw = 0 },
     }
 end
-arenas[1], arenas[2], arenas[3], arenas[4] = arena(1), arena(2), arena(3), arena(4)
+for id = 1, 5 do arenas[id] = arena(id) end
 arenas[3].bounds = { center = { x = 116, y = 0, z = -5 }, width = 18, length = 28, height = 15, yaw = 45 }
 arenas[4].bounds = nil
+arenas[5].props = { { kind = "static", solid = true, pos = { x = 100, y = 0, z = 0 } } }
 
 local taskKeys, removedTaskKeys, messages, uuid, currentTime = {}, {}, {}, 0, 100
 local env = setmetatable({
@@ -101,6 +102,8 @@ check("same physical arena cannot host a second live session", blockedId == nil 
 check("different id with overlapping rotated bounds is rejected", grid.footballStart(ctxt(3), 3) == nil)
 check("legacy arena without bounds cannot coexist", grid.footballStart(ctxt(3), 4) == nil)
 
+check("arena with solid props of uncertified footprint must run alone", grid.footballStart(ctxt(3), 5) == nil)
+
 local bId = grid.footballStart(ctxt(3), 2)
 local b = grid.sessions[bId]
 grid.footballJoin(ctxt(4), bId)
@@ -126,6 +129,14 @@ check("both distinct arenas transition into active matches", a.state == "PLAY" a
 check("active match deadlines stay scoped to their sessions",
     a.matchDeadlineAt == 400 and b.matchDeadlineAt == 410 and a.matchDeadlineAt ~= b.matchDeadlineAt)
 a.kickoffFreezeUntil, b.kickoffFreezeUntil = nil, nil
+env.services_players.players[1] = { playerID = 1, vehicles = Table() }
+env.services_players.players[1].vehicles[1] = { vid = 101, jbeam = "ball" }
+env.services_players.players[3] = { playerID = 3, vehicles = Table() }
+env.services_players.players[3].vehicles[1] = { vid = 201, jbeam = "ball" }
+grid.footballTouch(ctxt(1), aId, 201, "football")
+grid.footballGoal(ctxt(1), aId, 1, 201, "football", 1)
+check("own session cannot consume another arena's ball identity",
+    a.ball == nil and a.score[2] == 0 and a.lastTouch == nil)
 grid.footballGoal(ctxt(1), aId, 1, 101, "football", 1)
 grid.footballGoal(ctxt(3), bId, 1, 201, "football", 1)
 check("session-specific goals update each active session score independently",
@@ -147,6 +158,11 @@ check("cleanup cancels only session A's timers",
     removedTaskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] == true and
     taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
 
+check("removed arena remains reserved while the mode ball drains", grid.footballStart(ctxt(5), 1) == nil)
+currentTime = currentTime + 5
+local reusedId = grid.footballStart(ctxt(5), 1)
+check("cleaned Football arena becomes available while another match is active", reusedId ~= nil and grid.sessions[bId] == b)
+grid.footballCancel(ctxt(5), reusedId)
 b.state = "FINISHED"
 local finishedId = grid.footballStart(ctxt(5), 2)
 check("retained finished results do not reserve an arena", finishedId ~= nil and grid.sessions[finishedId] ~= nil)

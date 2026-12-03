@@ -1327,6 +1327,7 @@
     "beamjoy.window.main.tabs.avalanche.leave": "Покинуть",
     "beamjoy.window.main.tabs.avalanche.errors.lobby_exists": "Лобби «Аваланш» уже открыто.",
     "beamjoy.window.main.tabs.avalanche.errors.no_spatial_slot": "Все совместимые площадки «Аваланш» заняты.",
+    "beamjoy.window.main.tabs.avalanche.errors.prop_cleanup_pending": "Дождитесь очистки препятствий предыдущего раунда.",
     "beamjoy.window.main.tabs.avalanche.errors.football_session_active": "Покиньте футбольную сессию, чтобы вступить в «Аваланш».",
     "beamjoy.window.main.tabs.avalanche.errors.lobby_full": "На этой трассе не хватает стартовых мест для ещё одного игрока.",
     "beamjoy.window.main.tabs.avalanche.errors.mode_disabled": "Режим «Аваланш» отключён на этой карте.",

@@ -1,4 +1,4 @@
-local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds", "utils_activityBounds" } }
+local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds" } }
 
 local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "blockwall", "engine_props" }
 -- The model/config are confirmed by the read-only Prop catalogue and match Avalanche's upstream
@@ -9,6 +9,21 @@ local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
 local snapshotSequence = 0
 local slotOffsets = { 0, 2600 }
+-- Match the Runner's bounded wait for BeamMP's spawn echo before deleting props.
+local PROP_DRAIN_SECONDS = 5
+local drainingSlots = {}
+
+local function isSlotDraining(slot)
+    local releaseAt = drainingSlots[slot]
+    return releaseAt ~= nil and os.time() < releaseAt
+end
+
+local function beginPropDrain(session)
+    if session.round and session.drainingRound ~= session.round then
+        session.drainingRound = session.round
+        drainingSlots[session.slot] = os.time() + PROP_DRAIN_SECONDS
+    end
+end
 
 local function slotBounds(slot)
     local x = slotOffsets[slot]
@@ -23,7 +38,7 @@ local function reserveSlot()
             if session.slot == slot then occupied = true; break end
         end
         local bounds = slotBounds(slot)
-        if not occupied and (not services_footballGrid or not services_footballGrid.conflictsWithArenaBounds
+        if not occupied and not isSlotDraining(slot) and (not services_footballGrid or not services_footballGrid.conflictsWithArenaBounds
             or not services_footballGrid.conflictsWithArenaBounds(bounds)) then return slot end
     end
 end
@@ -31,6 +46,9 @@ end
 function M.conflictsWithArenaBounds(bounds)
     for _, session in pairs(sessions) do
         if utils_activityBounds.overlaps(bounds, slotBounds(session.slot)) then return true end
+    end
+    for slot in ipairs(slotOffsets) do
+        if isSlotDraining(slot) and utils_activityBounds.overlaps(bounds, slotBounds(slot)) then return true end
     end
     return false
 end
@@ -322,6 +340,7 @@ function M.avalancheJoin(ctxt, sessionId)
 end
 
 local function resetRound(session)
+    beginPropDrain(session)
     session.phase = "LOBBY"
     session.countdownEndsAt, session.startedAt = nil, nil
     session.propOwnerID, session.propBaselineVIDs = nil, nil
@@ -339,6 +358,7 @@ function M.avalancheStart(ctxt, sessionId)
     if not session or session.id ~= sessionId then return sendTo(ctxt.senderID, "not_in_lobby") end
     if session.hostID ~= ctxt.senderID then return sendTo(ctxt.senderID, "host_only") end
     if session.phase ~= "LOBBY" and session.phase ~= "RESULTS" then return sendTo(ctxt.senderID, "round_in_progress") end
+    if isSlotDraining(session.slot) then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
     local capacity = trackCapacity(session.trackId)
     if capacity and participantCount(session) > capacity then return sendTo(ctxt.senderID, "lobby_full") end
     if tostring(services_core.getCurrentMap() or "") ~= session.map then return sendTo(ctxt.senderID, "wrong_map") end
@@ -423,6 +443,7 @@ function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     session.winner = { playerID = participant.playerID, playerName = participant.playerName }
     session.winnerTimeMs = math.floor(elapsedMs)
     session.phase = "RESULTS"
+    beginPropDrain(session)
     broadcast(session)
 end
 
@@ -431,6 +452,7 @@ local function removeParticipant(session, playerID)
     local wasHost = session.hostID == playerID
     session.participants[playerID] = nil
     if participantCount(session) == 0 then
+        beginPropDrain(session)
         sessions[session.id] = nil
     elseif wasHost then
         local ids = {}
@@ -478,7 +500,7 @@ function M.onPlayerDisconnect(playerID)
 end
 
 function M.clearForMapChange()
-    sessions, playerSessions = {}, {}
+    sessions, playerSessions, drainingSlots = {}, {}, {}
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "avalancheState", snapshot())
     publishLobbies()
 end

@@ -1,6 +1,9 @@
 -- Avalanche server lifecycle regressions. Run from the repository root:
 --   luajit tests/avalanche_lifecycle_regression.lua
 local scheduled, sent, players = {}, {}, {}
+local mockTime = 100
+os.time = function() return mockTime end
+local function settleProps() mockTime = mockTime + 5 end
 local nextUUID = 0
 
 table.deepcopy = table.deepcopy or function(value, seen)
@@ -106,6 +109,9 @@ check("countdown host leave promotes host", afterCountdownLeave.hostID == 2)
 check("countdown host leave waits for replacement props", not afterCountdownLeave.propsReady
     and playerStatus(afterCountdownLeave, 2) == "WAITING")
 
+handlers.avalancheStart(context(2), sessionId)
+check("replacement host waits while old round props drain", state(2).errorCode == "prop_cleanup_pending")
+settleProps()
 local newTask, newRound = beginRound(2, sessionId)
 check("replacement countdown gets a new round generation", newRound == oldRound + 1)
 finishCountdown(oldTask)
@@ -122,6 +128,7 @@ check("host leave releases prop ownership", afterLeave.propOwnerID == false and 
 check("host leave resets participant state", playerStatus(afterLeave, 3) == "WAITING")
 check("left host removed from lobby", playerStatus(afterLeave, 2) == nil)
 
+settleProps()
 local currentRound = startRound(3, sessionId)
 check("promoted host can start next round", state().phase == "ACTIVE")
 handlers.avalancheFinish(context(3), sessionId, newRound, 1200)
@@ -132,6 +139,7 @@ check("finish records winner and results", state().phase == "RESULTS"
 handlers.avalancheLeave(context(3), sessionId)
 check("last participant leave clears session", state().active == false and state().phase == "INACTIVE")
 
+settleProps()
 handlers.avalancheCreate(context(3), "Straight Up")
 local disconnectSession = state().sessionId
 handlers.avalancheJoin(context(4), disconnectSession)
@@ -146,6 +154,7 @@ check("disconnect resets props and racer state", afterDisconnect.propOwnerID == 
 
 handlers.avalancheJoin(context(1), disconnectSession)
 handlers.avalancheJoin(context(2), disconnectSession)
+settleProps()
 handlers.avalancheStart(context(4), disconnectSession)
 local placementRound = state().round
 check("slot follows the initial sorted start grid", state().participants[2].startSlot == 2)
@@ -163,6 +172,7 @@ check("unplaced participant cannot finish", state().phase == "ACTIVE")
 
 local nextRound = placementRound + 1
 handlers.avalancheFinish(context(4), disconnectSession, placementRound, 250)
+settleProps()
 handlers.avalancheStart(context(4), disconnectSession)
 handlers.avalanchePropsReady(context(4), disconnectSession, nextRound, true)
 handlers.avalancheStartReady(context(2), disconnectSession, nextRound)
@@ -213,6 +223,9 @@ grid.onPlayerDisconnect(2)
 handlers.avalancheLeave(context(1), firstSession)
 check("first cleanup leaves the second race and props owner intact", not state(1).active
     and state(3) == secondActive and grid.findSessionByParticipant(3).propOwnerID == 3)
+handlers.avalancheCreate(context(1), "Straight Up")
+check("Avalanche excludes a released slot while its old props drain", state(1).errorCode == "no_spatial_slot")
+settleProps()
 handlers.avalancheCreate(context(1), "Straight Up")
 check("released horizontal slot is reusable", state(1).offsetX == 0 and state(1).sessionId ~= firstSession)
 finishCountdown(aTask)
