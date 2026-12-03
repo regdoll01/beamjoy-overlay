@@ -7,7 +7,7 @@
 - Неизменяемый source ZIP: https://github.com/foodcache3/BeamJoy-Revived/archive/e4dee2d90e65fca9e7c30addc1709fcc6f3c5397.zip
 - SHA-256 архива: `f118b5f8bd03481b222cfa13834397fb1a5acc66f44937f889e1bb79eaa27afa`
 
-Хеш рассчитан для официального ZIP commit. В архиве обнаружены `BeamJoyClient`, `BeamJoyServer`, `BeamJoyServerHooks` и build labels 2752/2478. Эта пара commit/hash закрепляет исходник для сравнения и сборки; полное upstream-дерево в overlay-репозитории не хранится.
+Хеш рассчитан по скачанному GitHub source ZIP этого commit. В архиве обнаружены `BeamJoyClient`, `BeamJoyServer`, `BeamJoyServerHooks` и build labels 2752/2478. Эта пара commit/hash закрепляет исходник для сравнения и сборки; полное upstream-дерево в overlay-репозитории не хранится.
 
 ## Собственные build labels overlay
 
