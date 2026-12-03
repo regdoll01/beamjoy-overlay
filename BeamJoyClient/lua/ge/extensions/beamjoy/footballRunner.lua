@@ -1329,7 +1329,7 @@ local function probeContacts(session)
     local reportVid = ballReportVID(ballVid)
     if not reportVid then return end
     M.lastTouchSentMs = now
-    beamjoy_communications.send("footballTouch", session.id, reportVid, BALL_KEY)
+    beamjoy_communications.send("footballTouch", session.id, reportVid, BALL_KEY, ballEpochOf(session))
 end
 
 --- Sweeps the ball's frame-to-frame segment through one goal plane. `goal.dir` is the arena's unit
@@ -1414,7 +1414,7 @@ local function flushPendingGoal(session, pending)
         "beamjoy_football: goal candidate recovered (epoch=%d defendedTeam=%d ball=%s seq=%d)",
         pending.epoch, pending.goalTeam, tostring(reportVid), M.goalSeq))
     beamjoy_communications.send("footballGoal", session.id, pending.goalTeam, reportVid,
-        BALL_KEY, M.goalSeq)
+        BALL_KEY, M.goalSeq, pending.epoch)
     M.pendingGoal = nil
     return true
 end
@@ -1460,7 +1460,7 @@ local function probeGoals(session)
                     "beamjoy_football: goal candidate (epoch=%d defendedTeam=%d ball=%s seq=%d)",
                     epoch, team, tostring(reportVid), M.goalSeq))
                 beamjoy_communications.send("footballGoal", session.id, team, reportVid, BALL_KEY,
-                    M.goalSeq)
+                    M.goalSeq, epoch)
             else
                 -- The crossing is real, but the registry has not exposed the shared network ID
                 -- yet. Keep one candidate for a short, bounded time instead of losing the goal.

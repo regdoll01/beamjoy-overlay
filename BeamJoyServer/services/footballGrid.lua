@@ -9,8 +9,7 @@
 --- happen on the clients ; they are reported as footballTouch / footballGoal and are validated,
 --- de-duplicated and throttled here before they can change any state.
 ---
---- One session at a time : all football arenas share the same map/client runtime, so concurrent
---- matches would make their props, ball and gameplay state fight each other.
+--- Each live session reserves a distinct non-overlapping physical arena.
 ---
 --- Event contract (client -> server, registered in onInit). The sender is ALWAYS taken from
 --- BJSContext (ctxt.senderID) ; a player id supplied inside a payload is never trusted.
@@ -19,8 +18,8 @@
 ---   footballLeave(ctxt, sessionId)
 ---   footballReady(ctxt, sessionId, ready, vehicleModel?)
 ---   footballCancel(ctxt, sessionId)                     starter or staff only
----   footballTouch(ctxt, sessionId, ballVID, ballKey?)   ball contact report, throttled per player
----   footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey?, seq?)
+---   footballTouch(ctxt, sessionId, ballVID, ballKey?, ballEpoch?)   ball contact report, throttled per player
+---   footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey?, seq?, ballEpoch?)
 ---       defendedTeam : 1|2, the team whose goal the ball crossed (the DEFENDING side)
 ---       seq          : optional monotonically increasing per-session event sequence, used to drop
 ---                      duplicated or reordered reports
@@ -100,7 +99,7 @@
 ---@field debugSolo boolean? staff-only one-player test session
 
 local M = {
-    dependencies = { "services_football", "services_vehiclePresets", "services_players", "utils_async", "services_identity",
+    dependencies = { "utils_activityBounds", "services_football", "services_vehiclePresets", "services_players", "utils_async", "services_identity",
         "services_permissions", "services_chat", "services_chatCommands", "services_lang", "services_vehicles",
         "services_footballGoals", "services_crews" },
 
@@ -114,6 +113,9 @@ local MIN_START_COUNTDOWN_SEC = 3
 local ATTRIBUTION_WINDOW_SEC = 15
 -- how long the FINISHED snapshot stays around for the results screen before being torn down
 local RESULT_KEEP_SEC = 10
+-- The owner may still be waiting for the native spawn echo when cleanup starts.
+local BALL_DRAIN_SECONDS = 5
+local drainingArenas = {}
 -- BeamMP vehicle creation is asynchronous on non-owner clients. Keep the kickoff closed until each
 -- participant has observed the epoch's ball, but never let a missing client stall the match forever.
 local BALL_SYNC_TIMEOUT_SEC = 8
@@ -691,8 +693,26 @@ local function reassignBallSpawner(session, previousID)
     end
 end
 
+local function arenaReservationBounds(arena)
+    if not arena.bounds then return nil end
+    for _, prop in ipairs(arena.props or {}) do
+        -- The server has no mesh collision extents. A sweep is solid regardless of its flag.
+        if prop.kind == "sweep" or (prop.kind ~= "paint" and prop.solid ~= false) then return nil end
+    end
+    return utils_activityBounds.fromOrientedBox(arena.bounds)
+end
+
+local function drainArena(session)
+    drainingArenas[session.id] = {
+        arenaId = session.arena.id,
+        bounds = arenaReservationBounds(session.arena),
+        releaseAt = GetCurrentTime() + BALL_DRAIN_SECONDS,
+    }
+end
+
 ---@param session BJFootballSession
 local function removeSession(session)
+    if session.state == "COUNTDOWN" or session.state == "PLAY" then drainArena(session) end
     -- A map change/server-side teardown without endMatch has no known result: discard provisional
     -- eligibility instead of inventing wins, draws, or losses.
     if services_footballGoals and services_footballGoals.discardMatch then
@@ -733,6 +753,7 @@ end
 ---@param reason string
 local function endMatch(session, winner, reason)
     if session.state == "FINISHED" then return end
+    drainArena(session)
     session.state = "FINISHED"
     session.winner = winner
     session.winReason = reason
@@ -914,15 +935,23 @@ beginMatch = function(sessionId)
     pushSessionUpdate(session)
 end
 
---- Remembers the ball object of the current epoch. A different id means the runner replaced the ball
---- prop outside a goal, so the stale touch trail is dropped (it must not attribute the next goal).
+--- Remembers the current ball; bounded arenas can verify BeamMP owner and epoch identity.
 ---@param session BJFootballSession
+---@param playerID integer
 ---@param vid any
 ---@param key any
----@return boolean bound false when the report carries no usable ball id
-local function bindBall(session, vid, key)
+---@return boolean
+local function bindBall(session, playerID, vid, key)
     local id = ballRefId(vid, key)
     if not id then return false end
+    if session.arena.bounds then
+        if key ~= "football" or not ownerHasBall(session, vid) then return false end
+        if session.ballId then
+            if session.ballId ~= id then return false end
+        elseif playerID ~= session.ballSpawnerID or tostring(vid) == tostring(session.oobExpectedVID) then
+            return false
+        end
+    end
     if session.ballId and session.ballId ~= id then
         session.lastTouch = nil
     end
@@ -953,6 +982,23 @@ local function leaveFinishedSessions(playerID)
     if retainedSessionChanged then pushSessionsList() end
 end
 
+local function conflictsWithArenaBounds(bounds, arenaId)
+    local now = GetCurrentTime()
+    for sessionId, reservation in pairs(drainingArenas) do
+        if now >= reservation.releaseAt then
+            drainingArenas[sessionId] = nil
+        elseif reservation.arenaId == arenaId or utils_activityBounds.overlaps(bounds, reservation.bounds) then
+            return true
+        end
+    end
+    return M.sessions:find(function(session)
+        return session.state ~= "FINISHED" and (session.arena.id == arenaId
+            or utils_activityBounds.overlaps(bounds, arenaReservationBounds(session.arena)))
+    end) ~= nil
+end
+
+M.conflictsWithArenaBounds = conflictsWithArenaBounds
+
 ---@param ctxt BJSContext
 ---@param arenaId integer?
 local function footballStart(ctxt, arenaId, overrides)
@@ -961,15 +1007,18 @@ local function footballStart(ctxt, arenaId, overrides)
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "You are already in a football session")
     end
-    leaveFinishedSessions(ctxt.senderID)
-    -- one map, one match : an existing lobby or running match is joined, never duplicated
-    local existing = M.sessions:find(function(s) return s.state ~= "FINISHED" end)
-    if existing then
+    if services_avalancheGrid and services_avalancheGrid.findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            "A football session is already open : join it instead")
+            "Leave your Avalanche session before entering Football")
     end
     local arena = services_football.getArena(arenaId)
     if not arena or not arena.enabled or not arena.ballModel or not arena.ballSpawn then return end
+    local bounds = arenaReservationBounds(arena)
+    if conflictsWithArenaBounds(bounds, arena.id) or (services_avalancheGrid
+        and services_avalancheGrid.conflictsWithArenaBounds(bounds)) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "This football arena overlaps a reserved activity area")
+    end
     local arenaGoals = arena.goals or {}
     if not arenaGoals[1] or not arenaGoals[2] then return end
 
@@ -989,6 +1038,7 @@ local function footballStart(ctxt, arenaId, overrides)
             "This football arena needs a valid vehicle preset before it can start")
     end
 
+    leaveFinishedSessions(ctxt.senderID)
     ---@type BJFootballSession
     local session = {
         id = UUID(),
@@ -1025,6 +1075,10 @@ local function footballJoin(ctxt, sessionId)
     if findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "You are already in a football session")
+    end
+    if services_avalancheGrid and services_avalancheGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Avalanche session before entering Football")
     end
     if session.participants:length() >= session.maxParticipants then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
@@ -1241,7 +1295,7 @@ end
 ---@param sessionId string
 ---@param ballVID any
 ---@param ballKey any
-local function footballTouch(ctxt, sessionId, ballVID, ballKey)
+local function footballTouch(ctxt, sessionId, ballVID, ballKey, ballEpoch)
     if not ctxt.sender then return end
     local session = M.sessions[sessionId]
     if not session or session.state ~= "PLAY" then return end
@@ -1253,10 +1307,12 @@ local function footballTouch(ctxt, sessionId, ballVID, ballKey)
     if session.goalPauseUntil then return end
     if session.kickoffFreezeUntil and now < session.kickoffFreezeUntil then return end
 
+    if type(ballVID) == "table" then ballEpoch = ballVID.epoch end
+    if ballEpoch ~= nil and tonumber(ballEpoch) ~= session.ballEpoch then return end
     local vid, key = normalizeTouchArgs(ballVID, ballKey)
     local cooldown = session.settings.touchCooldownMs / 1000
     if participant.lastTouchAt and now - participant.lastTouchAt < cooldown then return end
-    if not bindBall(session, vid, key) then return end
+    if not bindBall(session, ctxt.senderID, vid, key) then return end
 
     participant.lastTouchAt = now
     participant.touches = (participant.touches or 0) + 1
@@ -1268,6 +1324,22 @@ local function footballTouch(ctxt, sessionId, ballVID, ballKey)
         vid = vid,
         key = key,
     }
+end
+
+local function advanceBallEpoch(session, now)
+    -- Resetting the kick can move the existing BeamMP object in place. Preserve only a
+    -- known ball still registered to this owner so clients can report the next goal
+    -- immediately, even before the owner's next identity update.
+    local vid = session.ball and session.ball.vid
+    session.oobExpectedVID = session.oobBallVID or (session.arena.bounds and vid or nil)
+    if session.arena.bounds and vid and ownerHasBall(session, vid) then
+        session.oobBallVID = vid
+    else
+        session.ball, session.ballId, session.oobBallVID = nil, nil, nil
+    end
+    session.ballEpoch = session.ballEpoch + 1
+    session.lastTouch, session.oobPending = nil, nil
+    session.oobGraceUntil = now + OOB_SPAWN_GRACE_SEC
 end
 
 --- Goal report from a participant's own client (goal-line crossing is detected client-side, the
@@ -1285,12 +1357,14 @@ end
 ---@param ballVID any
 ---@param ballKey any
 ---@param seq any
-local function footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey, seq)
+local function footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey, seq, ballEpoch)
     if not ctxt.sender then return end
     local session = M.sessions[sessionId]
     if not session or session.state ~= "PLAY" then return end
     if not session.participants[ctxt.senderID] then return end
 
+    if type(defendedTeam) == "table" then ballEpoch = defendedTeam.epoch end
+    if ballEpoch ~= nil and tonumber(ballEpoch) ~= session.ballEpoch then return end
     local defended, vid, key, sequence = normalizeGoalArgs(defendedTeam, ballVID, ballKey, seq)
     if defended ~= 1 and defended ~= 2 then return end
 
@@ -1301,7 +1375,7 @@ local function footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey, seq
     session.goalSeqs = session.goalSeqs or {}
     local reporterSeq = session.goalSeqs[ctxt.senderID]
     if sequence and reporterSeq and sequence <= reporterSeq then return end
-    if not bindBall(session, vid, key) then return end
+    if not bindBall(session, ctxt.senderID, vid, key) then return end
 
     local scoringTeam = defended == 1 and 2 or 1
     session.score[scoringTeam] = (session.score[scoringTeam] or 0) + 1
@@ -1344,15 +1418,7 @@ local function footballGoal(ctxt, sessionId, defendedTeam, ballVID, ballKey, seq
             session.id, session.ballEpoch, scorerID)
         if not saved then LogError("football goals leaderboard: " .. tostring(err)) end
     end
-    -- fresh ball, fresh touch trail : nothing from this goal may attribute the next one
-    session.oobExpectedVID = session.oobBallVID
-    session.ballEpoch = session.ballEpoch + 1
-    session.ball = nil
-    session.ballId = nil
-    session.oobBallVID = nil
-    session.lastTouch = nil
-    session.oobPending = nil
-    session.oobGraceUntil = now + OOB_SPAWN_GRACE_SEC
+    advanceBallEpoch(session, now)
 
     if session.score[scoringTeam] >= session.settings.scoreLimit then
         return endMatch(session, scoringTeam, "scoreLimit")
@@ -1372,18 +1438,19 @@ local function footballBallIdentity(ctxt, sessionId, epoch, vid, key)
     local session = M.sessions[sessionId]
     if not session or session.state ~= "PLAY" or not session.arena.bounds or
         ctxt.senderID ~= session.ballSpawnerID or tonumber(epoch) ~= session.ballEpoch or
-        session.oobBallVID or key ~= "football" or
+        key ~= "football" or
         (type(vid) ~= "string" and type(vid) ~= "number") then return end
-    if not ownerHasBall(session, vid) or
+    if (session.oobBallVID and ownerHasBall(session, session.oobBallVID))
+        or not ownerHasBall(session, vid) or
         (session.oobExpectedVID and tostring(vid) ~= tostring(session.oobExpectedVID) and
             ownerHasBall(session, session.oobExpectedVID)) or
         not serverBallPosition({ oobBallVID = vid, ballSpawnerID = ctxt.senderID,
             arena = session.arena }) then return end
     session.oobBallVID = vid
-    if not session.ballId then
-        session.ball = { vid = vid, key = key }
-        session.ballId = ballRefId(vid, key)
-    end
+    local ballId = ballRefId(vid, key)
+    if session.ballId ~= ballId then session.lastTouch = nil end
+    session.ball = { vid = vid, key = key }
+    session.ballId = ballId
     session.oobGraceUntil = GetCurrentTime() + OOB_SPAWN_GRACE_SEC
 end
 
@@ -1432,14 +1499,7 @@ local function footballOutOfBounds(ctxt, sessionId, epoch, vid, key)
         live.goalPauseStartedAt = resetAt
         live.goalPauseUntil = resetAt + math.max(0.75, live.settings.goalResetDelaySec)
         live.resetReason = "outOfBounds"
-        live.oobExpectedVID = live.oobBallVID
-        live.ballEpoch = live.ballEpoch + 1
-        live.ball = nil
-        live.ballId = nil
-        live.oobBallVID = nil
-        live.lastTouch = nil
-        live.oobPending = nil
-        live.oobGraceUntil = resetAt + OOB_SPAWN_GRACE_SEC
+        advanceBallEpoch(live, resetAt)
         notifyBallReplace(live)
         pushSessionTick(live)
     end, OOB_GOAL_PRIORITY_SEC, sessionTaskKey(sessionId, "oob"))
@@ -1522,6 +1582,7 @@ end
 --- the map changed : an arena snapshot belongs to one map, so every session on it is over
 local function onMapChanged()
     M.sessions:forEach(function(session) removeSession(session) end)
+    drainingArenas = {}
 end
 
 --- The match ball is a mode-owned prop, not one of the player's cars: it must not be rejected by
