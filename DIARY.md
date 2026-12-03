@@ -64,3 +64,9 @@
 - Объединены явный leave и disconnect в общий путь удаления участника. Если host уходит во время COUNTDOWN/ACTIVE, оставшийся участник становится host, ownership/baseline/props ack сбрасываются, гонка возвращается в LOBBY, countdown/winner очищаются, участники переводятся в WAITING. Countdown callback дополнительно сверяет поколение раунда: старый callback не может активировать новый countdown с тем же session ID.
 - `tests/avalanche_lifecycle_regression.lua` проверяет host leave во время countdown, защиту от старого callback, handoff и leave во время ACTIVE, disconnect, finish/results, последний leave и map cleanup. Тест включён в CI и `docs/FILE_MAP.md`.
 - Workflow run #11 на PR #19 прошёл обе job (Node UI и LuaJIT); тесты используют mocks и не подтверждают игровое поведение. Проверка в BeamNG/BeamMP не проводилась. Требуется ручной сценарий с двумя игроками: синхронизация props, выход host во время countdown/гонки, повторный старт новым host, finish/results, cleanup после последнего выхода и смены карты.
+
+## 2026-12-03 — Issue #8, готовность к старту Avalanche
+
+- Настройки оставлены в сервисе Avalanche, состояние и события сессии вынесены в Avalanche Grid.
+- Слоты фиксируются на раунд. Сервер допускает к гонке участников с подтверждённой стартовой позицией и принимает финиш только для текущего раунда.
+- Обновлён lifecycle regression. Игровая проверка в BeamNG/BeamMP ожидается.

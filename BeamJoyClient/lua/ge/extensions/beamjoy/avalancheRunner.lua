@@ -514,10 +514,13 @@ function M.placeForRound(state)
     if current.placedRound == state.round then return true end
     local selfName = ownPlayerName()
     local slot
-    for index, participant in ipairs(state.participants or {}) do
-        if participant.playerName == selfName then slot = index; break end
+    for _, participant in ipairs(state.participants or {}) do
+        if participant.playerName == selfName then slot = participant.startSlot; break end
     end
-    if not slot then return true end -- non-participants still render the shared track
+    local startCount = state.startCount
+    if type(slot) ~= "number" or type(startCount) ~= "number" or slot < 1 or slot > startCount then
+        return false, status("spawn_failed")
+    end
     local own = beamjoy_vehicles.getCurrentOwn()
     if not own or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING or
         own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then
@@ -525,11 +528,11 @@ function M.placeForRound(state)
     end
     local route = current.route
     local fixedSpawn = route.spawns and route.spawns[slot]
-    if route.spawns and (not fixedSpawn or #(state.participants or {}) > #route.spawns) then
+    if route.spawns and (not fixedSpawn or startCount > #route.spawns) then
         return false, status("spawn_failed")
     end
     local row = math.floor((slot - 1) / 4)
-    local participantsInRow = math.min(4, #(state.participants or {}) - row * 4)
+    local participantsInRow = math.min(4, startCount - row * 4)
     local lane = (slot - row * 4) - (participantsInRow + 1) / 2
     -- BeamNG's spline heading zero points along +Y; derive the right-hand side from
     -- the actual first segment and center every occupied grid row (including solo).
@@ -564,10 +567,10 @@ function M.placeForRound(state)
     local slope = (b.z - a.z) / (b.progress - a.progress)
     local dir = vec3(route.forward.x, route.forward.y, slope)
     local up = vec3(-route.forward.x * slope, -route.forward.y * slope, 1)
-    local ok, err = pcall(beamjoy_vehicles.setVehiclePositionRotation, own.veh, pos, dir,
+    local ok, result = pcall(beamjoy_vehicles.setVehiclePositionRotation, own.veh, pos, dir,
         up, { cling = false })
-    if not ok then
-        cleanupError("start placement", err)
+    if not ok or result == false then
+        cleanupError("start placement", result)
         return false, status("spawn_failed")
     end
     current.placedRound = state.round

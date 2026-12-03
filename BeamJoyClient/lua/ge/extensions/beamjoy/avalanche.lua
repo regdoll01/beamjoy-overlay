@@ -6,6 +6,7 @@ local currentRound
 local roundStartedAtMs
 local finishReported
 local propAckKey, propAckValue
+local startReadyReported
 
 local function getSelfParticipant(state)
     local ok, selfName = pcall(function() return MPConfig.getNickname() end)
@@ -61,11 +62,12 @@ local function onState(state)
     M.state.runtimeRoute = nil
     local mapOk, clientMap = pcall(function() return getCurrentLevelIdentifier and getCurrentLevelIdentifier() end)
     M.state.clientMap = mapOk and type(clientMap) == "string" and clientMap or nil
-    if M.state.sessionId ~= lastSessionId or not M.state.active then resetDebounce = {} end
+    local sessionChanged = M.state.sessionId ~= lastSessionId
+    if sessionChanged or not M.state.active then resetDebounce = {} end
     lastSessionId = M.state.sessionId
-    if M.state.round ~= currentRound then
+    if sessionChanged or M.state.round ~= currentRound then
         currentRound = M.state.round
-        roundStartedAtMs, finishReported = nil, false
+        roundStartedAtMs, finishReported, startReadyReported = nil, false, false
     end
     if M.state.phase == "ACTIVE" and not roundStartedAtMs then
         roundStartedAtMs = GetCurrentTimeMillis()
@@ -86,14 +88,20 @@ function M.onUpdate()
         updatePropsAndReport()
     end
     if M.state.phase == "COUNTDOWN" then
-        local ok, result = runner.placeForRound(M.state)
-        if not ok and result and result.code ~= "vehicle_unavailable" and result.code ~= "track_unavailable"
-            and M.state.runtimeErrorCode ~= result.code then
-            M.state.runtimeErrorCode = result.code
-            push()
-        elseif ok and M.state.runtimeErrorCode == "spawn_failed" then
-            M.state.runtimeErrorCode = nil
-            push()
+        if not startReadyReported and isRacingParticipant() then
+            local ok, result = runner.placeForRound(M.state)
+            if ok then
+                startReadyReported = true
+                beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round)
+                if M.state.runtimeErrorCode == "spawn_failed" then
+                    M.state.runtimeErrorCode = nil
+                    push()
+                end
+            elseif result and result.code ~= "vehicle_unavailable" and result.code ~= "track_unavailable"
+                and M.state.runtimeErrorCode ~= result.code then
+                M.state.runtimeErrorCode = result.code
+                push()
+            end
         end
         return
     end
@@ -101,7 +109,7 @@ function M.onUpdate()
     if runner.crossedFinish() then
         finishReported = true
         local elapsed = roundStartedAtMs and math.max(0, GetCurrentTimeMillis() - roundStartedAtMs) or 0
-        beamjoy_communications.send("avalancheFinish", M.state.sessionId, elapsed)
+        beamjoy_communications.send("avalancheFinish", M.state.sessionId, M.state.round, elapsed)
     end
 end
 
@@ -186,7 +194,7 @@ function M.onClientEndMission()
     currentRound, roundStartedAtMs, finishReported = nil, nil, nil
     M.state = { active = false }
     M.state.runtimeRoute = nil
-    propAckKey, propAckValue = nil, nil
+    propAckKey, propAckValue, startReadyReported = nil, nil, nil
     notifyState()
 end
 function M.onServerLeave()
@@ -195,7 +203,7 @@ function M.onServerLeave()
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
     M.state = { active = false }
     M.state.runtimeRoute = nil
-    propAckKey, propAckValue = nil, nil
+    propAckKey, propAckValue, startReadyReported = nil, nil, nil
     notifyState()
 end
 M.onInit = onInit

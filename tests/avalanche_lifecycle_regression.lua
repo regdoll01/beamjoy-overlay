@@ -28,7 +28,8 @@ communications_tx = {
         sent[#sent + 1] = { target = target, event = event, payload = payload }
     end,
 }
-communications_rx = { addHandler = function() end }
+local handlers = {}
+communications_rx = { addHandler = function(name, handler) handlers[name] = handler end }
 services_permissions = { hasAllPermissions = function() return true end }
 BJ_PERMISSIONS = { EditAvalancheArenas = "EditAvalancheArenas" }
 utils_async = { delayTask = function(callback) scheduled[#scheduled + 1] = callback end }
@@ -43,10 +44,10 @@ end
 
 local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
-local servicePath = testsDir .. "/../BeamJoyServer/services/avalanche.lua"
-local service, err = loadfile(servicePath)
-assert(service, err)
-service = service()
+local servicesDir = testsDir .. "/../BeamJoyServer/services/"
+services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
+local service = dofile(servicesDir .. "avalanche.lua")
+local grid = services_avalancheGrid
 
 local function context(id)
     return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
@@ -65,11 +66,14 @@ local function playerStatus(snapshot, id)
         if participant.playerID == id then return participant.status end
     end
 end
-local function beginRound(id, sessionId)
-    service.avalancheStart(context(id))
+local function beginRound(id, sessionId, readyIDs)
+    handlers.avalancheStart(context(id))
     local snapshot = state()
     check("host starts countdown", snapshot.phase == "COUNTDOWN")
-    service.avalanchePropsReady(context(id), sessionId, snapshot.round, true)
+    handlers.avalanchePropsReady(context(id), sessionId, snapshot.round, true)
+    for _, readyID in ipairs(readyIDs or { id }) do
+        handlers.avalancheStartReady(context(readyID), sessionId, snapshot.round)
+    end
     return #scheduled, snapshot.round
 end
 local function finishCountdown(taskIndex)
@@ -81,15 +85,16 @@ local function startRound(id, sessionId)
     return round
 end
 
+grid.onInit()
 service.onInit()
-service.avalancheCreate(context(1), "Bumps")
+handlers.avalancheCreate(context(1), "Bumps")
 local sessionId = state().sessionId
-service.avalancheJoin(context(2), sessionId)
-service.avalancheJoin(context(3), sessionId)
+handlers.avalancheJoin(context(2), sessionId)
+handlers.avalancheJoin(context(3), sessionId)
 
 -- Regression: a stale countdown callback from the old host must not activate the replacement round.
 local oldTask, oldRound = beginRound(1, sessionId)
-service.avalancheLeave(context(1))
+handlers.avalancheLeave(context(1))
 local afterCountdownLeave = state()
 check("host leave during countdown returns to lobby", afterCountdownLeave.phase == "LOBBY")
 check("countdown host leave promotes host", afterCountdownLeave.hostID == 2)
@@ -104,7 +109,7 @@ check("stale callback leaves replacement countdown intact",
 finishCountdown(newTask)
 check("current callback activates replacement round", state().phase == "ACTIVE")
 
-service.avalancheLeave(context(2))
+handlers.avalancheLeave(context(2))
 local afterLeave = state()
 check("host leave during active round returns to lobby", afterLeave.phase == "LOBBY")
 check("active host leave promotes remaining participant", afterLeave.hostID == 3)
@@ -112,25 +117,44 @@ check("host leave releases prop ownership", afterLeave.propOwnerID == false and 
 check("host leave resets participant state", playerStatus(afterLeave, 3) == "WAITING")
 check("left host removed from lobby", playerStatus(afterLeave, 2) == nil)
 
-startRound(3, sessionId)
+local currentRound = startRound(3, sessionId)
 check("promoted host can start next round", state().phase == "ACTIVE")
-service.avalancheFinish(context(3), sessionId, 1200)
+handlers.avalancheFinish(context(3), sessionId, newRound, 1200)
+check("stale finish leaves the replacement round active", state().phase == "ACTIVE")
+handlers.avalancheFinish(context(3), sessionId, currentRound, 1200)
 check("finish records winner and results", state().phase == "RESULTS"
     and state().winner and state().winner.playerID == 3 and state().winnerTimeMs == 1200)
-service.avalancheLeave(context(3))
+handlers.avalancheLeave(context(3))
 check("last participant leave clears session", state().active == false and state().phase == "INACTIVE")
 
-service.avalancheCreate(context(3), "Straight Up")
+handlers.avalancheCreate(context(3), "Straight Up")
 local disconnectSession = state().sessionId
-service.avalancheJoin(context(4), disconnectSession)
+handlers.avalancheJoin(context(4), disconnectSession)
 startRound(3, disconnectSession)
 check("disconnect scenario reaches active round", state().phase == "ACTIVE")
-service.onPlayerDisconnect(3)
+grid.onPlayerDisconnect(3)
 local afterDisconnect = state()
 check("host disconnect during active round returns to lobby", afterDisconnect.phase == "LOBBY")
 check("disconnect promotes remaining participant", afterDisconnect.hostID == 4)
 check("disconnect resets props and racer state", afterDisconnect.propOwnerID == false
     and not afterDisconnect.propsReady and playerStatus(afterDisconnect, 4) == "WAITING")
+
+handlers.avalancheJoin(context(1), disconnectSession)
+handlers.avalancheJoin(context(2), disconnectSession)
+handlers.avalancheStart(context(4))
+local placementRound = state().round
+check("slot follows the initial sorted start grid", state().participants[2].startSlot == 2)
+handlers.avalancheLeave(context(1))
+check("non-host departure preserves remaining start slots",
+    state().startCount == 3 and state().participants[1].playerID == 2 and state().participants[1].startSlot == 2)
+handlers.avalanchePropsReady(context(4), disconnectSession, placementRound, true)
+handlers.avalancheStartReady(context(2), disconnectSession, placementRound - 1)
+handlers.avalancheStartReady(context(4), disconnectSession, placementRound)
+finishCountdown(#scheduled)
+check("unplaced racer is excluded from active round", state().phase == "ACTIVE"
+    and playerStatus(state(), 2) == "WAITING" and playerStatus(state(), 4) == "RACING")
+handlers.avalancheFinish(context(2), disconnectSession, placementRound, 200)
+check("unplaced participant cannot finish", state().phase == "ACTIVE")
 
 service.onMapChanged()
 check("map change clears session", state().active == false and state().phase == "INACTIVE")
