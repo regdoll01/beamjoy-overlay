@@ -2,8 +2,9 @@ name: Overlay package
 
 on:
   pull_request:
+    branches: [development, main]
   push:
-    branches: [main]
+    branches: [development, main]
   workflow_dispatch:
     inputs:
       build_mode:
@@ -35,23 +36,25 @@ concurrency:
 
 jobs:
   build-fixture-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
       - name: Test overlay build on temporary fixtures
-        run: python tests/test_build_overlay.py
+        run: python3 -B tests/test_build_overlay.py
 
   deploy-fixture-tests:
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
+          persist-credentials: false
       - name: Test dry run, install, rollback, path validation, and deployment lock
         shell: pwsh
         run: ./tests/deploy_overlay_regression.ps1
@@ -59,27 +62,28 @@ jobs:
   production-package:
     if: github.event_name == 'workflow_dispatch' && inputs.build_mode == 'production'
     needs: [build-fixture-tests, deploy-fixture-tests]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Require the main branch
         if: github.ref != 'refs/heads/main'
         run: |
           echo "Production packages may only be built from main." >&2
           exit 1
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.head_ref || github.ref_name }}
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
       - name: Verify the audited overlay source commit
         env:
           COMPATIBILITY_MANIFEST: ${{ inputs.compatibility_manifest }}
         shell: bash
         run: |
-          overlay_code_commit="$(python -c 'import json, os; print(json.load(open(os.environ["COMPATIBILITY_MANIFEST"], encoding="utf-8"))["compatible_overlay_commit"])')"
-          python -c 'import re, sys; sys.exit(0 if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sys.argv[1]) else 1)' "$overlay_code_commit"
+          overlay_code_commit="$(python3 -B -c 'import json, os; print(json.load(open(os.environ["COMPATIBILITY_MANIFEST"], encoding="utf-8"))["compatible_overlay_commit"])')"
+          python3 -B -c 'import re, sys; sys.exit(0 if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sys.argv[1]) else 1)' "$overlay_code_commit"
           git diff --quiet "$overlay_code_commit" -- BeamJoyClient BeamJoyServer || {
             echo "BeamJoyClient/ or BeamJoyServer/ differs from the audited overlay source commit." >&2
             exit 1
@@ -91,13 +95,13 @@ jobs:
           UPSTREAM_ARCHIVE_SHA256: ${{ inputs.source_archive_sha256 }}
           COMPATIBILITY_MANIFEST: ${{ inputs.compatibility_manifest }}
         run: >-
-          python scripts/build_overlay.py
+          python3 -B scripts/build_overlay.py
           --archive-url "$UPSTREAM_ARCHIVE_URL"
           --archive-sha256 "$UPSTREAM_ARCHIVE_SHA256"
           --compatibility-manifest "$COMPATIBILITY_MANIFEST"
           --overlay-commit "$OVERLAY_CODE_COMMIT"
           --output-dir dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: BeamJoy-Overlay-${{ github.sha }}
           path: dist/BeamJoy-Overlay.*
