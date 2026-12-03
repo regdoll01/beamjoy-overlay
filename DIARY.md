@@ -112,7 +112,7 @@
 - После добавления bridge production ZIP пересобран с compatibility commit `9cf68d648f4549fb579fb67a4a1caf18b36a18cab5e0f6488efc479558849885`; SHA-256 `29eeb179870c30c3a0e2579f6d68cee9011434dca779a626324ea5faed91961a`. Проверено, что вложенный клиентский ZIP содержит оба bridge events, а updater внутри package имеет тот же SHA-256, что и upstream v2.0.1.
 - На ревью-снимке PR `f78c86995a3dd542e87c19b7f1664479b41305d55300572467422e6e0a0e2ee5` GitHub Actions `Overlay regression checks` run #54 и `Overlay package` run #22 прошли все jobs. Независимый read-only reviewer блокирующих замечаний не нашёл; его GitHub API запрос PR diff вернул 404, поэтому reviewer отдельно обозначил scope проверки как локальный snapshot. Исходная база и штатный updater не менялись; live deploy и merge не выполнялись. Issue #10 не начинался.
 
- 
+
 ## 2026-12-03 — согласование документации (Issue #36)
 
 - Сверены актуальные статусы GitHub: PR #35 слит в `main` коммитом `2f96ffcf353b7f9f9ca6f10cfffa17589f5f0ae25408bae48139f44fd075a8b7`; Issue #25 остаётся открытым. Issue #8 закрыт, но запись результата обязательной игровой проверки не найдена; Issue #9 и #10 открыты.
