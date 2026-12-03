@@ -7,6 +7,8 @@ local roundStartedAtMs
 local finishReported
 local propAckKey, propAckValue
 local startReadyReported
+local lobbyList = {}
+local lastSnapshotSequence = 0
 
 local function getSelfParticipant(state)
     local ok, selfName = pcall(function() return MPConfig.getNickname() end)
@@ -22,6 +24,7 @@ local function isRacingParticipant()
     return participant ~= nil and participant.status == "RACING"
 end
 local function push()
+    M.state.lobbies = lobbyList
     beamjoy_communications_ui.send("BJAvalancheState", M.state)
 end
 local function notifyState()
@@ -57,13 +60,16 @@ local function updatePropsAndReport(silent)
     return ok, result
 end
 local function onState(state)
-    M.state = type(state) == "table" and state or { active = false }
+    if type(state) ~= "table" or type(state.sequence) ~= "number"
+        or state.sequence <= lastSnapshotSequence then return end
+    lastSnapshotSequence = state.sequence
+    M.state = state
     -- Runtime route is derived locally; never trust a wire/UI-provided snapshot.
     M.state.runtimeRoute = nil
     local mapOk, clientMap = pcall(function() return getCurrentLevelIdentifier and getCurrentLevelIdentifier() end)
     M.state.clientMap = mapOk and type(clientMap) == "string" and clientMap or nil
     local sessionChanged = M.state.sessionId ~= lastSessionId
-    if sessionChanged or not M.state.active then resetDebounce = {} end
+    if sessionChanged or M.state.round ~= currentRound or not M.state.active then resetDebounce = {} end
     lastSessionId = M.state.sessionId
     if sessionChanged or M.state.round ~= currentRound then
         currentRound = M.state.round
@@ -128,6 +134,12 @@ function M.onBJRequestCurrentVehicleReset(req)
 end
 local function onInit()
     beamjoy_communications.addHandler("avalancheState", onState)
+    beamjoy_communications.addHandler("avalancheLobbies", function(payload)
+        if type(payload) ~= "table" then return end
+        lobbyList = type(payload.lobbies) == "table" and payload.lobbies or {}
+        M.state.availableTracks, M.state.settings = payload.availableTracks, payload.settings
+        push()
+    end)
     beamjoy_communications.addHandler("avalancheConfig", function(config)
         beamjoy_communications_ui.send("BJAvalancheConfig", config)
     end)
@@ -141,11 +153,11 @@ local function onInit()
     beamjoy_communications_ui.addHandler("BJAvalancheJoin", function(id)
         beamjoy_communications.send("avalancheJoin", id)
     end)
-    beamjoy_communications_ui.addHandler("BJAvalancheStart", function()
-        beamjoy_communications.send("avalancheStart")
+    beamjoy_communications_ui.addHandler("BJAvalancheStart", function(sessionId)
+        if sessionId == M.state.sessionId then beamjoy_communications.send("avalancheStart", sessionId) end
     end)
-    beamjoy_communications_ui.addHandler("BJAvalancheSetTrack", function(id)
-        beamjoy_communications.send("avalancheSetTrack", id)
+    beamjoy_communications_ui.addHandler("BJAvalancheSetTrack", function(sessionId, id)
+        if sessionId == M.state.sessionId then beamjoy_communications.send("avalancheSetTrack", sessionId, id) end
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheConfigRequest", function()
         beamjoy_communications.send("avalancheConfigRequest")
@@ -153,8 +165,8 @@ local function onInit()
     beamjoy_communications_ui.addHandler("BJAvalancheConfigSave", function(config)
         beamjoy_communications.send("avalancheConfigSave", config)
     end)
-    beamjoy_communications_ui.addHandler("BJAvalancheLeave", function()
-        beamjoy_communications.send("avalancheLeave")
+    beamjoy_communications_ui.addHandler("BJAvalancheLeave", function(sessionId)
+        if sessionId == M.state.sessionId then beamjoy_communications.send("avalancheLeave", sessionId) end
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheStateRequest", function()
         beamjoy_communications.send("avalancheStateRequest")
@@ -164,10 +176,8 @@ function M.onAvalancheResetTrigger(data)
     if type(data) ~= "table" or data.event ~= "enter" or type(M.state) ~= "table" or not M.state.active then return end
     local vehicleId = tonumber(data.subjectID)
     if not vehicleId then return end
-    local allowedJBeam = {}
-    for _, name in ipairs(M.state.resetWhitelist or {}) do allowedJBeam[name] = true end
-    local ownOk, ownVehicles = pcall(function() return getOwnMap() end)
-    if not ownOk or type(ownVehicles) ~= "table" or not ownVehicles[vehicleId] then return end
+    local vehicle = runner.getActiveOwnedProp(M.state, vehicleId)
+    if not vehicle or type(vehicle.queueLuaCommand) ~= "function" then return end
     local now
     if type(os) == "table" and type(os.clock) == "function" then
         local clockOk, value = pcall(os.clock)
@@ -175,11 +185,6 @@ function M.onAvalancheResetTrigger(data)
     end
     if not now then return end
     if resetDebounce[vehicleId] and now - resetDebounce[vehicleId] < 2 then return end
-    local got, vehicle = pcall(function() return be:getObjectByID(vehicleId) end)
-    if not got or not vehicle or type(vehicle.queueLuaCommand) ~= "function" then return end
-    local vehicleInfo = ownVehicles[vehicleId]
-    local jbeam = type(vehicleInfo) == "table" and vehicleInfo.jbeam or nil
-    if type(jbeam) ~= "string" or not allowedJBeam[jbeam] then return end
     local queued, result = pcall(vehicle.queueLuaCommand, vehicle, "recovery.loadHome()")
     if queued and result ~= false and now then resetDebounce[vehicleId] = now end
 end
@@ -189,6 +194,7 @@ function M.onWorldReadyState(state)
 end
 function M.onClientEndMission()
     runner.stop()
+    lobbyList = {}
     resetDebounce = {}
     lastSessionId = nil
     currentRound, roundStartedAtMs, finishReported = nil, nil, nil
@@ -198,7 +204,9 @@ function M.onClientEndMission()
     notifyState()
 end
 function M.onServerLeave()
+    lastSnapshotSequence = 0
     runner.stop()
+    lobbyList = {}
     resetDebounce = {}
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
     M.state = { active = false }

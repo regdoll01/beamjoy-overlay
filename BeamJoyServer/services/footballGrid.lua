@@ -9,8 +9,7 @@
 --- happen on the clients ; they are reported as footballTouch / footballGoal and are validated,
 --- de-duplicated and throttled here before they can change any state.
 ---
---- One session at a time : all football arenas share the same map/client runtime, so concurrent
---- matches would make their props, ball and gameplay state fight each other.
+--- Each live session reserves a distinct non-overlapping physical arena.
 ---
 --- Event contract (client -> server, registered in onInit). The sender is ALWAYS taken from
 --- BJSContext (ctxt.senderID) ; a player id supplied inside a payload is never trusted.
@@ -100,7 +99,7 @@
 ---@field debugSolo boolean? staff-only one-player test session
 
 local M = {
-    dependencies = { "services_football", "services_vehiclePresets", "services_players", "utils_async", "services_identity",
+    dependencies = { "utils_activityBounds", "services_football", "services_vehiclePresets", "services_players", "utils_async", "services_identity",
         "services_permissions", "services_chat", "services_chatCommands", "services_lang", "services_vehicles",
         "services_footballGoals", "services_crews" },
 
@@ -953,6 +952,15 @@ local function leaveFinishedSessions(playerID)
     if retainedSessionChanged then pushSessionsList() end
 end
 
+local function conflictsWithArenaBounds(bounds, arenaId)
+    return M.sessions:find(function(session)
+        return session.state ~= "FINISHED" and (session.arena.id == arenaId
+            or utils_activityBounds.overlaps(bounds, utils_activityBounds.fromOrientedBox(session.arena.bounds)))
+    end) ~= nil
+end
+
+M.conflictsWithArenaBounds = conflictsWithArenaBounds
+
 ---@param ctxt BJSContext
 ---@param arenaId integer?
 local function footballStart(ctxt, arenaId, overrides)
@@ -961,15 +969,18 @@ local function footballStart(ctxt, arenaId, overrides)
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "You are already in a football session")
     end
-    leaveFinishedSessions(ctxt.senderID)
-    -- one map, one match : an existing lobby or running match is joined, never duplicated
-    local existing = M.sessions:find(function(s) return s.state ~= "FINISHED" end)
-    if existing then
+    if services_avalancheGrid and services_avalancheGrid.findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            "A football session is already open : join it instead")
+            "Leave your Avalanche session before entering Football")
     end
     local arena = services_football.getArena(arenaId)
     if not arena or not arena.enabled or not arena.ballModel or not arena.ballSpawn then return end
+    local bounds = utils_activityBounds.fromOrientedBox(arena.bounds)
+    if conflictsWithArenaBounds(bounds, arena.id) or (services_avalancheGrid
+        and services_avalancheGrid.conflictsWithArenaBounds(bounds)) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "This football arena overlaps a reserved activity area")
+    end
     local arenaGoals = arena.goals or {}
     if not arenaGoals[1] or not arenaGoals[2] then return end
 
@@ -989,6 +1000,7 @@ local function footballStart(ctxt, arenaId, overrides)
             "This football arena needs a valid vehicle preset before it can start")
     end
 
+    leaveFinishedSessions(ctxt.senderID)
     ---@type BJFootballSession
     local session = {
         id = UUID(),
@@ -1025,6 +1037,10 @@ local function footballJoin(ctxt, sessionId)
     if findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "You are already in a football session")
+    end
+    if services_avalancheGrid and services_avalancheGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Avalanche session before entering Football")
     end
     if session.participants:length() >= session.maxParticipants then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",

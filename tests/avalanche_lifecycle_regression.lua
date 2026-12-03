@@ -45,6 +45,7 @@ end
 local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
 local servicesDir = testsDir .. "/../BeamJoyServer/services/"
+utils_activityBounds = dofile(testsDir .. "/../BeamJoyServer/utils/activityBounds.lua")
 services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
 local service = dofile(servicesDir .. "avalanche.lua")
 local grid = services_avalancheGrid
@@ -52,10 +53,14 @@ local grid = services_avalancheGrid
 local function context(id)
     return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
 end
-local function state()
+local function lastMessage(event, target)
     for i = #sent, 1, -1 do
-        if sent[i].event == "avalancheState" then return sent[i].payload end
+        local message = sent[i]
+        if message.event == event and (target == nil or message.target == target) then return message.payload end
     end
+end
+local function state(target)
+    return lastMessage("avalancheState", target)
 end
 local function check(label, condition)
     assert(condition, "FAIL " .. label)
@@ -67,8 +72,8 @@ local function playerStatus(snapshot, id)
     end
 end
 local function beginRound(id, sessionId, readyIDs)
-    handlers.avalancheStart(context(id))
-    local snapshot = state()
+    handlers.avalancheStart(context(id), sessionId)
+    local snapshot = state(id)
     check("host starts countdown", snapshot.phase == "COUNTDOWN")
     handlers.avalanchePropsReady(context(id), sessionId, snapshot.round, true)
     for _, readyID in ipairs(readyIDs or { id }) do
@@ -94,7 +99,7 @@ handlers.avalancheJoin(context(3), sessionId)
 
 -- Regression: a stale countdown callback from the old host must not activate the replacement round.
 local oldTask, oldRound = beginRound(1, sessionId)
-handlers.avalancheLeave(context(1))
+handlers.avalancheLeave(context(1), sessionId)
 local afterCountdownLeave = state()
 check("host leave during countdown returns to lobby", afterCountdownLeave.phase == "LOBBY")
 check("countdown host leave promotes host", afterCountdownLeave.hostID == 2)
@@ -109,7 +114,7 @@ check("stale callback leaves replacement countdown intact",
 finishCountdown(newTask)
 check("current callback activates replacement round", state().phase == "ACTIVE")
 
-handlers.avalancheLeave(context(2))
+handlers.avalancheLeave(context(2), sessionId)
 local afterLeave = state()
 check("host leave during active round returns to lobby", afterLeave.phase == "LOBBY")
 check("active host leave promotes remaining participant", afterLeave.hostID == 3)
@@ -124,7 +129,7 @@ check("stale finish leaves the replacement round active", state().phase == "ACTI
 handlers.avalancheFinish(context(3), sessionId, currentRound, 1200)
 check("finish records winner and results", state().phase == "RESULTS"
     and state().winner and state().winner.playerID == 3 and state().winnerTimeMs == 1200)
-handlers.avalancheLeave(context(3))
+handlers.avalancheLeave(context(3), sessionId)
 check("last participant leave clears session", state().active == false and state().phase == "INACTIVE")
 
 handlers.avalancheCreate(context(3), "Straight Up")
@@ -141,10 +146,10 @@ check("disconnect resets props and racer state", afterDisconnect.propOwnerID == 
 
 handlers.avalancheJoin(context(1), disconnectSession)
 handlers.avalancheJoin(context(2), disconnectSession)
-handlers.avalancheStart(context(4))
+handlers.avalancheStart(context(4), disconnectSession)
 local placementRound = state().round
 check("slot follows the initial sorted start grid", state().participants[2].startSlot == 2)
-handlers.avalancheLeave(context(1))
+handlers.avalancheLeave(context(1), disconnectSession)
 check("non-host departure preserves remaining start slots",
     state().startCount == 3 and state().participants[1].playerID == 2 and state().participants[1].startSlot == 2)
 handlers.avalanchePropsReady(context(4), disconnectSession, placementRound, true)
@@ -158,7 +163,7 @@ check("unplaced participant cannot finish", state().phase == "ACTIVE")
 
 local nextRound = placementRound + 1
 handlers.avalancheFinish(context(4), disconnectSession, placementRound, 250)
-handlers.avalancheStart(context(4))
+handlers.avalancheStart(context(4), disconnectSession)
 handlers.avalanchePropsReady(context(4), disconnectSession, nextRound, true)
 handlers.avalancheStartReady(context(2), disconnectSession, nextRound)
 finishCountdown(#scheduled)
@@ -170,4 +175,49 @@ check("last racing participant departure resets the round", state().phase == "LO
 
 service.onMapChanged()
 check("map change clears session", state().active == false and state().phase == "INACTIVE")
+
+handlers.avalancheCreate(context(1), "Bumps")
+local firstSession = state(1).sessionId
+handlers.avalancheJoin(context(2), firstSession)
+handlers.avalancheCreate(context(3), "Straight Up")
+local secondSession = state(3).sessionId
+local advertised = lastMessage("avalancheLobbies", "all").lobbies
+check("two joinable lobbies have independent ids and offsets", #advertised == 2
+    and state(1).offsetX == 0 and state(3).offsetX == 2600 and firstSession ~= secondSession)
+check("both slots are reserved against overlapping Football bounds",
+    grid.conflictsWithArenaBounds({ minX = 0, maxX = 2, minY = 10, maxY = 20, minZ = 250, maxZ = 260 })
+    and grid.conflictsWithArenaBounds({ minX = 2600, maxX = 2602, minY = 10, maxY = 20, minZ = 250, maxZ = 260 }))
+check("a Football arena beneath the reserved volumes stays eligible",
+    not grid.conflictsWithArenaBounds({ minX = 0, maxX = 2, minY = 10, maxY = 20, minZ = 0, maxZ = 10 }))
+handlers.avalancheCreate(context(4), "Bumps")
+check("third session cannot race in either reserved slot", state(4).errorCode == "no_spatial_slot")
+handlers.avalancheJoin(context(4), secondSession)
+handlers.avalancheJoin(context(1), secondSession)
+check("players remain in their single existing session", state(1).sessionId == firstSession
+    and state(1).errorCode == "lobby_exists")
+local aTask, aRound = beginRound(1, firstSession, { 1, 2 })
+local bTask, bRound = beginRound(3, secondSession, { 3, 4 })
+finishCountdown(aTask)
+check("first timer activates only its own session", state(1).phase == "ACTIVE" and state(3).phase == "COUNTDOWN")
+finishCountdown(bTask)
+local secondActive = state(3)
+handlers.avalanchePropsReady(context(1), secondSession, bRound, false)
+handlers.avalancheFinish(context(1), secondSession, bRound, 300)
+handlers.avalancheLeave(context(1), secondSession)
+check("cross-session mutations are rejected", state(3) == secondActive
+    and grid.findSessionByParticipant(1).id == firstSession)
+handlers.avalancheFinish(context(2), firstSession, aRound, 1200)
+check("first winner does not finish the second race", state(1).phase == "RESULTS"
+    and state(1).winner.playerID == 2 and state(3).phase == "ACTIVE")
+grid.onPlayerDisconnect(2)
+handlers.avalancheLeave(context(1), firstSession)
+check("first cleanup leaves the second race and props owner intact", not state(1).active
+    and state(3) == secondActive and grid.findSessionByParticipant(3).propOwnerID == 3)
+handlers.avalancheCreate(context(1), "Straight Up")
+check("released horizontal slot is reusable", state(1).offsetX == 0 and state(1).sessionId ~= firstSession)
+finishCountdown(aTask)
+check("old timers cannot mutate the new occupant of a released slot", state(1).phase == "LOBBY")
+service.onMapChanged()
+check("map transition clears both membership indexes", not grid.findSessionByParticipant(1)
+    and not grid.findSessionByParticipant(3) and #lastMessage("avalancheLobbies", "all").lobbies == 0)
 print("All Avalanche lifecycle regression checks passed.")

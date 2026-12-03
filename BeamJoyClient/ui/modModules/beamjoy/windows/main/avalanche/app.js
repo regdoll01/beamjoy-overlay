@@ -29,11 +29,11 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         this.create = () => beamjoyStore.send("BJAvalancheCreate", [this.trackId]);
         this.selectTrack = (value) => {
             if (value !== undefined) this.selectedTrack = value;
-            beamjoyStore.send("BJAvalancheSetTrack", [this.selectedTrack]);
+            beamjoyStore.send("BJAvalancheSetTrack", [this.state.sessionId, this.selectedTrack]);
         };
-        this.join = () => beamjoyStore.send("BJAvalancheJoin", [this.state.sessionId]);
-        this.start = () => beamjoyStore.send("BJAvalancheStart");
-        this.leave = () => beamjoyStore.send("BJAvalancheLeave");
+        this.join = (id) => beamjoyStore.send("BJAvalancheJoin", [id]);
+        this.start = () => beamjoyStore.send("BJAvalancheStart", [this.state.sessionId]);
+        this.leave = () => beamjoyStore.send("BJAvalancheLeave", [this.state.sessionId]);
         this.tracks = () => Array.isArray(this.state.availableTracks) ? this.state.availableTracks : [];
         this.countdown = () => {
             if (this.state.phase !== "COUNTDOWN" || !this.state.countdownEndsAt) return null;

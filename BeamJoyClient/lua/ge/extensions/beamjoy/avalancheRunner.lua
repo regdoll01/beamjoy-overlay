@@ -624,6 +624,34 @@ end
 function M.updateProps(state)
     return updateProps(type(state) == "table" and state or {})
 end
+function M.getActiveOwnedProp(state, vehicleId)
+    if not current or not current.ready or current.sessionId ~= state.sessionId
+        or current.propsRound ~= state.round or state.phase ~= "ACTIVE" or not current.propOwner then return nil end
+    for _, entry in ipairs(current.props or {}) do
+        if entry.vid == vehicleId and not entry.deleted then return registeredProp(entry) end
+    end
+end
+
+-- Compare live reset-trigger centers to the two vetted prefab assets after translation.
+-- Fail before creating any network props if the engine did not move the child objects.
+local resetTriggers = {
+    Bumps = { { 199.783981, -194.433517, 255.235764 }, { 199.783981, 194.65657, 245.712494 } },
+    ["Straight Up"] = { { 185.459076, 404.60672, 643.588684 }, { 158.345215, 308.204529, 636.93396 } },
+}
+
+local function prefabTriggersMatch(id, offsetX)
+    local expected = resetTriggers[id]
+    if not expected then return false end
+    for i, point in ipairs(expected) do
+        local name = i == 1 and "avalancheResetTrigger" or "avalancheResetTrigger1"
+        local child = scenetree.findObject(name)
+        local pos = child and child:getPosition()
+        if not pos or not finite(pos.x) or not finite(pos.y) or not finite(pos.z) or math.abs(pos.x - point[1] - offsetX) > 1
+            or math.abs(pos.y - point[2]) > 1 or math.abs(pos.z - point[3]) > 1 then return false end
+    end
+    return true
+end
+
 function M.apply(state)
     local id = type(state) == "table" and state.active and state.trackId
     local session = type(state) == "table" and state.sessionId
@@ -631,8 +659,11 @@ function M.apply(state)
         if not cleanup() then return false, status("cleanup_failed") end
         return true
     end
-    if current and current.trackId == id and current.sessionId == session and current.ready then return true end
+    local offsetX = state.offsetX
+    if current and current.trackId == id and current.sessionId == session
+        and current.offsetX == offsetX and current.ready then return true end
     if not cleanup() then return false, status("cleanup_failed") end
+    if offsetX ~= 0 and offsetX ~= 2600 then return false, status("unsupported_track_geometry") end
     if type(id) ~= "string" or #id < 1 or #id > 64 or id:find("..", 1, true)
         or id:find("/", 1, true) or id:find("\\", 1, true) or not id:match("^[A-Za-z0-9 _%-]+$") then
         return false, status("invalid_track_id")
@@ -646,6 +677,18 @@ function M.apply(state)
     local ok, trackData = pcall(jsonReadFile, art .. ".json")
     if not ok or not trackData then return false, status("content_unavailable") end
     if not buildLinearRoute(trackData) then return false, status("unsupported_track_geometry") end
+    if offsetX ~= 0 then
+        local layout = trackData.beamjoyLayout
+        if type(layout) ~= "table" or type(layout.spawns) ~= "table" or type(layout.finish) ~= "table"
+            or not finite(layout.finish.x) then return false, status("unsupported_track_geometry") end
+        for _, spawn in ipairs(layout.spawns) do
+            if type(spawn) ~= "table" or not finite(spawn.x) then return false, status("unsupported_track_geometry") end
+            spawn.x = spawn.x + offsetX
+        end
+        -- TrackBuilder's horizontal coordinates are quarter-scale. The layout uses world metres.
+        trackData.subTrackPositions[1].x = trackData.subTrackPositions[1].x + offsetX / 4
+        layout.finish.x = layout.finish.x + offsetX
+    end
     local builder = extensions and extensions.util_trackBuilder_splineTrack
     if not builder and extensions and type(extensions.load) == "function" then
         pcall(extensions.load, "util_trackBuilder_splineTrack")
@@ -654,18 +697,24 @@ function M.apply(state)
     if not builder or type(builder.load) ~= "function" or type(builder.removeTrack) ~= "function" then
         return false, status("builder_unavailable")
     end
-    local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder }
+    local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder, offsetX = offsetX }
     current = record
     local loaded, result = pcall(builder.load, trackData, true, nil, nil, true, false)
     if not loaded or result == false then cleanup(); return false, status("track_load_failed") end
-    record.route = routeFromBuilder(builder)
+    local measured, route = pcall(routeFromBuilder, builder)
+    record.route = measured and route or nil
     if not record.route then cleanup(); return false, status("unsupported_track_geometry") end
     if not applyLayout(record.route, trackData.beamjoyLayout) then
         cleanup(); return false, status("unsupported_track_geometry")
     end
     record.prefabSpawned = true
-    local spawned, result = pcall(spawnPrefab, trackName, art .. ".prefab.json", "0 0 0", "0 0 1", "1 1 1")
+    local spawned, result = pcall(spawnPrefab, trackName, art .. ".prefab.json",
+        tostring(offsetX) .. " 0 0", "0 0 1", "1 1 1")
     if not spawned or result == nil or result == false then cleanup(); return false, status("prefab_spawn_failed") end
+    if offsetX ~= 0 then
+        local checked, correct = pcall(prefabTriggersMatch, id, offsetX)
+        if not checked or not correct then cleanup(); return false, status("prefab_spawn_failed") end
+    end
     record.ready = true
     return true
 end

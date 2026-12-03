@@ -66,9 +66,6 @@
     </ol>
 
     <div class="controls">
-        <button type="button" class="bjr-btn info" data-pad-a
-            ng-if="!$ctrl.me() && $ctrl.state.phase === 'LOBBY' && $ctrl.state.map === $ctrl.state.clientMap"
-            ng-click="$ctrl.join()">{{'beamjoy.window.main.tabs.avalanche.join' | translate}}</button>
         <button type="button" class="bjr-btn primary" data-pad-a
             ng-if="$ctrl.me() && $ctrl.isHost() && ($ctrl.state.phase === 'LOBBY' || $ctrl.state.phase === 'RESULTS')"
             ng-click="$ctrl.start()">{{'beamjoy.window.main.tabs.avalanche.start' | translate}}</button>
@@ -86,6 +83,21 @@
     <p class="bjr-muted" ng-if="$ctrl.state.settings && !$ctrl.state.settings.enabled" style="margin: 0.3em 0">
         {{'beamjoy.window.main.tabs.avalanche.disabled' | translate}}
     </p>
+    <p class="avalanche-error note" ng-if="$ctrl.state.errorCode">
+        {{('beamjoy.window.main.tabs.avalanche.errors.' + $ctrl.state.errorCode) | translate}}
+    </p>
+    <div class="bjr-card avalanche-card" ng-repeat="lobby in $ctrl.state.lobbies track by lobby.sessionId">
+        <div class="top">
+            <span class="info">
+                <span class="name">{{lobby.trackId}} · {{lobby.hostName}}</span>
+                <span class="bjr-muted">{{lobby.map}} · {{lobby.count}} / {{lobby.capacity}}</span>
+            </span>
+            <button type="button" class="bjr-btn info" ng-click="$ctrl.join(lobby.sessionId)"
+                ng-disabled="lobby.count >= lobby.capacity || lobby.map !== $ctrl.state.clientMap">
+                {{'beamjoy.window.main.tabs.avalanche.join' | translate}}
+            </button>
+        </div>
+    </div>
     <div class="bjr-card avalanche-card" ng-if="!$ctrl.state.settings || $ctrl.state.settings.enabled">
         <div class="top">
             <span class="info">

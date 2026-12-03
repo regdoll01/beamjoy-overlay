@@ -1,4 +1,4 @@
-local M = { dependencies = { "services_avalancheCrew", "services_vehicles" } }
+local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds", "utils_activityBounds" } }
 
 local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "blockwall", "engine_props" }
 -- The model/config are confirmed by the read-only Prop catalogue and match Avalanche's upstream
@@ -6,7 +6,34 @@ local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "b
 local PROP_POOL_SIZE = 4
 local PROP_MODEL, PROP_CONFIG = "rocks", "rock2"
 local settings, availableTracks, enabledTracks
-local session
+local sessions, playerSessions = {}, {}
+local snapshotSequence = 0
+local slotOffsets = { 0, 2600 }
+
+local function slotBounds(slot)
+    local x = slotOffsets[slot]
+    -- Cover both bundled splines and reset volumes, including the wide lower triggers.
+    return { minX = x - 1000, maxX = x + 1400, minY = -1300, maxY = 1400, minZ = 200, maxZ = 900 }
+end
+
+local function reserveSlot()
+    for slot in ipairs(slotOffsets) do
+        local occupied = false
+        for _, session in pairs(sessions) do
+            if session.slot == slot then occupied = true; break end
+        end
+        local bounds = slotBounds(slot)
+        if not occupied and (not services_footballGrid or not services_footballGrid.conflictsWithArenaBounds
+            or not services_footballGrid.conflictsWithArenaBounds(bounds)) then return slot end
+    end
+end
+
+function M.conflictsWithArenaBounds(bounds)
+    for _, session in pairs(sessions) do
+        if utils_activityBounds.overlaps(bounds, slotBounds(session.slot)) then return true end
+    end
+    return false
+end
 
 local function trackCapacity(trackId)
     for _, track in ipairs(availableTracks) do
@@ -25,7 +52,7 @@ local function validTrackId(id)
     return false
 end
 
-local function participantRows()
+local function participantRows(session)
     local rows = {}
     if not session then return rows end
     for _, participant in pairs(session.participants) do
@@ -40,9 +67,11 @@ local function participantRows()
     return rows
 end
 
-local function snapshot(errorCode)
+local function snapshot(session, errorCode)
     local currentMap = tostring(services_core.getCurrentMap() or "")
+    snapshotSequence = snapshotSequence + 1
     local out = {
+        sequence = snapshotSequence,
         active = session ~= nil,
         sessionId = session and session.id or nil,
         phase = session and session.phase or "INACTIVE",
@@ -52,7 +81,8 @@ local function snapshot(errorCode)
         propOwnerID = session and (session.propOwnerID or false) or false,
         propPoolSize = PROP_POOL_SIZE,
         propsReady = session and session.propsReady == true or false,
-        participants = participantRows(),
+        participants = participantRows(session),
+        offsetX = session and slotOffsets[session.slot] or nil,
         startCount = session and session.startCount or nil,
         maxParticipants = session and trackCapacity(session.trackId) or nil,
         availableTracks = enabledTracks,
@@ -70,16 +100,35 @@ local function snapshot(errorCode)
 end
 
 local function sendTo(id, errorCode)
-    communications_tx.sendToPlayer(id, "avalancheState", snapshot(errorCode))
+    communications_tx.sendToPlayer(id, "avalancheState", snapshot(playerSessions[id], errorCode))
 end
 
-local function broadcast(errorCode)
-    communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "avalancheState", snapshot(errorCode))
+local function publishLobbies(target)
+    local lobbies = {}
+    for _, session in pairs(sessions) do
+        if session.phase == "LOBBY" then
+            local participants = participantRows(session)
+            lobbies[#lobbies + 1] = {
+                sessionId = session.id, trackId = session.trackId, map = session.map,
+                hostName = session.participants[session.hostID].playerName,
+                count = #participants, capacity = trackCapacity(session.trackId),
+            }
+        end
+    end
+    table.sort(lobbies, function(a, b) return a.sessionId < b.sessionId end)
+    communications_tx.sendToPlayer(target or communications_tx.ALL_PLAYERS, "avalancheLobbies", {
+        lobbies = lobbies, availableTracks = enabledTracks, settings = settings,
+    })
 end
 
-local function participantCount()
+local function broadcast(session, errorCode)
+    for id in pairs(session.participants) do sendTo(id, errorCode) end
+    publishLobbies()
+end
+
+local function participantCount(session)
     local count = 0
-    if session then for _ in pairs(session.participants) do count = count + 1 end end
+    for _ in pairs(session.participants) do count = count + 1 end
     return count
 end
 
@@ -136,19 +185,12 @@ local function countNewPoolProps(player, baseline)
     return total
 end
 
-local function findParticipant(playerID)
-    return session and session.participants[playerID]
-end
-
 function M.findSessionByParticipant(playerID)
-    if not session or playerID == nil then return nil end
-    if session.participants[playerID] then return session end
-    local numericID = tonumber(playerID)
-    if numericID ~= nil and session.participants[numericID] then return session end
-    return nil
+    return playerSessions[playerID] or playerSessions[tonumber(playerID)]
 end
 
-local function addParticipant(ctxt)
+local function addParticipant(session, ctxt)
+    playerSessions[ctxt.senderID] = session
     session.participants[ctxt.senderID] = {
         playerID = ctxt.senderID,
         playerName = tostring(ctxt.sender.playerName or ("Player " .. tostring(ctxt.senderID))),
@@ -157,19 +199,25 @@ local function addParticipant(ctxt)
 end
 
 function M.avalancheStateRequest(ctxt)
-    if ctxt and ctxt.senderID then sendTo(ctxt.senderID) end
+    if ctxt and ctxt.senderID then
+        sendTo(ctxt.senderID)
+        publishLobbies(ctxt.senderID)
+    end
 end
 
-function M.avalancheSetTrack(ctxt, trackId)
-    if not ctxt or not ctxt.sender or not session or session.hostID ~= ctxt.senderID
+function M.avalancheSetTrack(ctxt, sessionId, trackId)
+    if not ctxt or not ctxt.sender then return end
+    local session = playerSessions[ctxt.senderID]
+    if not session or session.id ~= sessionId or session.hostID ~= ctxt.senderID
         or session.phase ~= "LOBBY" or not validTrackId(trackId) then return end
     local capacity = trackCapacity(trackId)
-    if capacity and participantCount() > capacity then return sendTo(ctxt.senderID, "lobby_full") end
+    if capacity and participantCount(session) > capacity then return sendTo(ctxt.senderID, "lobby_full") end
     session.trackId = trackId
-    broadcast()
+    broadcast(session)
 end
 
 local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
+    local session = player and playerSessions[player.playerID]
     if not player or jbeam ~= PROP_MODEL or not session or player.playerID ~= session.propOwnerID
         or session.phase ~= "COUNTDOWN" or session.propsReady == true
         or session.propBaselineReady ~= true or type(session.propBaselineVIDs) ~= "table" then return false end
@@ -192,6 +240,7 @@ end
 ---@param registered table? current BeamJoy registry entry captured before vehicles.lua removes it
 function M.onNativeVehicleDeleted(playerID, vehID, registered)
     local id = tonumber(vehID)
+    local session = M.findSessionByParticipant(playerID)
     local ownerID = session and tonumber(session.propOwnerID)
     if not id or ownerID == nil or tonumber(playerID) ~= ownerID
         or type(registered) ~= "table" or registered.jbeam ~= PROP_MODEL
@@ -201,65 +250,78 @@ function M.onNativeVehicleDeleted(playerID, vehID, registered)
 end
 
 function M.canApplyTracks(candidate, fallback)
-    if session and session.phase == "LOBBY" and not candidate[session.trackId] then
-        return participantCount() <= trackCapacity(fallback)
+    local capacity = trackCapacity(fallback)
+    for _, session in pairs(sessions) do
+        if session.phase == "LOBBY" and not candidate[session.trackId]
+            and capacity and participantCount(session) > capacity then return false end
     end
     return true
 end
 
 function M.configure(newSettings, catalog, tracks, publish)
     settings, availableTracks, enabledTracks = newSettings, catalog, tracks
-    if publish then
-        if session and session.phase == "LOBBY" and not validTrackId(session.trackId) then
+    if not publish then return end
+    for _, session in pairs(sessions) do
+        if session.phase == "LOBBY" and not validTrackId(session.trackId) then
             session.trackId = settings.tracks[1]
         end
-        broadcast()
+        for id in pairs(session.participants) do sendTo(id) end
     end
+    publishLobbies()
 end
 
 function M.avalancheCreate(ctxt, trackId)
     if not ctxt or not ctxt.sender then return end
-    if session then return sendTo(ctxt.senderID, "lobby_exists") end
+    if playerSessions[ctxt.senderID] then return sendTo(ctxt.senderID, "lobby_exists") end
+    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
+        return sendTo(ctxt.senderID, "football_session_active")
+    end
     if not settings.enabled then return sendTo(ctxt.senderID, "mode_disabled") end
     if not validTrackId(trackId) then return sendTo(ctxt.senderID, "invalid_track_id") end
     local map = tostring(services_core.getCurrentMap() or "")
     if map == "" then return sendTo(ctxt.senderID, "map_unavailable") end
-    session = {
+    local slot = reserveSlot()
+    if not slot then return sendTo(ctxt.senderID, "no_spatial_slot") end
+    local session = {
         id = UUID(),
         hostID = ctxt.senderID,
         propOwnerID = ctxt.senderID,
         trackId = trackId,
         map = map,
+        slot = slot,
         phase = "LOBBY",
         createdAt = ctxt.time,
         participants = {},
     }
-    addParticipant(ctxt)
-    local createdSession, createdID = session, session.id
+    sessions[session.id] = session
+    addParticipant(session, ctxt)
     if services_avalancheCrew and type(services_avalancheCrew.joinCreatedLobby) == "function" then
-        services_avalancheCrew.joinCreatedLobby(ctxt, M.avalancheJoin, createdID)
+        services_avalancheCrew.joinCreatedLobby(ctxt, M.avalancheJoin, session.id)
     end
-    -- The helper may call the validated join handler, but must not resurrect or mutate a replaced
-    -- session. Keep create's publication tied to the session that was just registered.
-    if session ~= createdSession or not session or session.id ~= createdID then return end
-    broadcast()
+    if sessions[session.id] == session then broadcast(session) end
 end
 
 function M.avalancheJoin(ctxt, sessionId)
     if not ctxt or not ctxt.sender then return end
-    if not session or session.id ~= sessionId or session.phase ~= "LOBBY" then
+    local session = sessions[sessionId]
+    if not session or session.phase ~= "LOBBY" then
         return sendTo(ctxt.senderID, "lobby_unavailable")
     end
-    if findParticipant(ctxt.senderID) then return sendTo(ctxt.senderID) end
+    local joined = playerSessions[ctxt.senderID]
+    if joined == session then return sendTo(ctxt.senderID) end
+    if joined then return sendTo(ctxt.senderID, "lobby_exists") end
+    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
+        return sendTo(ctxt.senderID, "football_session_active")
+    end
     local capacity = trackCapacity(session.trackId)
-    if capacity and participantCount() >= capacity then return sendTo(ctxt.senderID, "lobby_full") end
+    if capacity and participantCount(session) >= capacity then return sendTo(ctxt.senderID, "lobby_full") end
     local map = tostring(services_core.getCurrentMap() or "")
     if map ~= session.map then return sendTo(ctxt.senderID, "wrong_map") end
-    addParticipant(ctxt)
-    broadcast()
+    addParticipant(session, ctxt)
+    broadcast(session)
 end
 
-local function resetRound()
+local function resetRound(session)
     session.phase = "LOBBY"
     session.countdownEndsAt, session.startedAt = nil, nil
     session.propOwnerID, session.propBaselineVIDs = nil, nil
@@ -271,13 +333,14 @@ local function resetRound()
     end
 end
 
-function M.avalancheStart(ctxt)
+function M.avalancheStart(ctxt, sessionId)
     if not ctxt or not ctxt.sender then return end
-    if not session or not findParticipant(ctxt.senderID) then return sendTo(ctxt.senderID, "not_in_lobby") end
+    local session = playerSessions[ctxt.senderID]
+    if not session or session.id ~= sessionId then return sendTo(ctxt.senderID, "not_in_lobby") end
     if session.hostID ~= ctxt.senderID then return sendTo(ctxt.senderID, "host_only") end
     if session.phase ~= "LOBBY" and session.phase ~= "RESULTS" then return sendTo(ctxt.senderID, "round_in_progress") end
     local capacity = trackCapacity(session.trackId)
-    if capacity and participantCount() > capacity then return sendTo(ctxt.senderID, "lobby_full") end
+    if capacity and participantCount(session) > capacity then return sendTo(ctxt.senderID, "lobby_full") end
     if tostring(services_core.getCurrentMap() or "") ~= session.map then return sendTo(ctxt.senderID, "wrong_map") end
     session.propOwnerID = session.hostID
     local owner = services_players.players:find(function(p) return p.playerID == session.propOwnerID end)
@@ -288,19 +351,19 @@ function M.avalancheStart(ctxt)
     session.propsReady = false
     session.winner, session.winnerTimeMs = nil, nil
     session.countdownEndsAt = os.time() + settings.countdownSeconds
-    local participants = participantRows()
+    local participants = participantRows(session)
     session.startCount = #participants
     for slot, row in ipairs(participants) do
         local participant = session.participants[row.playerID]
         participant.status, participant.startSlot, participant.startReady = "RACING", slot, false
     end
     local sessionId, round = session.id, session.round
-    broadcast()
+    broadcast(session)
     utils_async.delayTask(function()
-        if session and session.id == sessionId and session.round == round and session.phase == "COUNTDOWN" then
+        if sessions[sessionId] == session and session.round == round and session.phase == "COUNTDOWN" then
             if not session.propsReady then
-                resetRound()
-                broadcast("props_not_ready")
+                resetRound(session)
+                broadcast(session, "props_not_ready")
                 return
             end
             local readyCount = 0
@@ -312,44 +375,47 @@ function M.avalancheStart(ctxt)
                 end
             end
             if readyCount == 0 then
-                resetRound()
-                broadcast("spawn_failed")
+                resetRound(session)
+                broadcast(session, "spawn_failed")
                 return
             end
             session.phase = "ACTIVE"
             session.startedAt = os.time()
             session.countdownEndsAt = nil
-            broadcast()
+            broadcast(session)
         end
-    end, settings.countdownSeconds, "avalanche-countdown-" .. sessionId)
+    end, settings.countdownSeconds, "avalanche-countdown-" .. sessionId .. "-" .. round)
 end
 
 function M.avalanchePropsReady(ctxt, sessionId, round, ready)
     if type(ready) ~= "boolean" then return end
+    local session = sessions[sessionId]
     if not ctxt or not ctxt.sender or not session or session.id ~= sessionId
         or (session.phase ~= "COUNTDOWN" and not (ready == false and session.phase == "ACTIVE"))
         or tonumber(round) ~= tonumber(session.round)
         or ctxt.senderID ~= session.propOwnerID then return end
     if ready ~= true then
-        resetRound()
-        broadcast("props_not_ready")
+        resetRound(session)
+        broadcast(session, "props_not_ready")
         return
     end
     session.propsReady = true
-    broadcast()
+    broadcast(session)
 end
 
 function M.avalancheStartReady(ctxt, sessionId, round)
+    local session = sessions[sessionId]
     if not ctxt or not ctxt.sender or not session or session.id ~= sessionId
         or session.phase ~= "COUNTDOWN" or round ~= session.round then return end
-    local participant = findParticipant(ctxt.senderID)
+    local participant = session.participants[ctxt.senderID]
     if participant then participant.startReady = true end
 end
 
 function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
+    local session = sessions[sessionId]
     if not ctxt or not ctxt.sender or not session or session.id ~= sessionId
         or session.phase ~= "ACTIVE" or round ~= session.round then return end
-    local participant = findParticipant(ctxt.senderID)
+    local participant = session.participants[ctxt.senderID]
     if not participant or participant.status ~= "RACING" then return end
     elapsedMs = tonumber(elapsedMs)
     if not elapsedMs or elapsedMs ~= elapsedMs or elapsedMs < 0 or elapsedMs > 3600000 then return end
@@ -357,15 +423,15 @@ function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     session.winner = { playerID = participant.playerID, playerName = participant.playerName }
     session.winnerTimeMs = math.floor(elapsedMs)
     session.phase = "RESULTS"
-    broadcast()
+    broadcast(session)
 end
 
-local function removeParticipant(playerID)
-    if not session or not findParticipant(playerID) then return false end
+local function removeParticipant(session, playerID)
+    playerSessions[playerID] = nil
     local wasHost = session.hostID == playerID
     session.participants[playerID] = nil
-    if participantCount() == 0 then
-        session = nil
+    if participantCount(session) == 0 then
+        sessions[session.id] = nil
     elseif wasHost then
         local ids = {}
         for id in pairs(session.participants) do ids[#ids + 1] = id end
@@ -377,33 +443,44 @@ local function removeParticipant(playerID)
         session.propsReady = false
         if session.phase == "COUNTDOWN" or session.phase == "ACTIVE" then
             -- The new host needs a fresh prop pool before starting a round.
-            resetRound()
+            resetRound(session)
         end
     elseif session.phase == "ACTIVE" then
         for _, participant in pairs(session.participants) do
             if participant.status == "RACING" then return true end
         end
-        resetRound()
+        resetRound(session)
     end
     return true
 end
 
-function M.avalancheLeave(ctxt)
+function M.avalancheLeave(ctxt, sessionId)
     if not ctxt or not ctxt.sender then return end
-    if removeParticipant(ctxt.senderID) then broadcast() end
+    local session = playerSessions[ctxt.senderID]
+    if not session or session.id ~= sessionId then return end
+    removeParticipant(session, ctxt.senderID)
+    sendTo(ctxt.senderID)
+    broadcast(session)
 end
 
 function M.onPlayerJoin(playerID)
-    if type(playerID) == "number" then sendTo(playerID) end
+    if type(playerID) == "number" then
+        sendTo(playerID)
+        publishLobbies(playerID)
+    end
 end
 
 function M.onPlayerDisconnect(playerID)
-    if removeParticipant(playerID) then broadcast() end
+    local session = playerSessions[playerID]
+    if not session then return end
+    removeParticipant(session, playerID)
+    broadcast(session)
 end
 
 function M.clearForMapChange()
-    session = nil
-    broadcast()
+    sessions, playerSessions = {}, {}
+    communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "avalancheState", snapshot())
+    publishLobbies()
 end
 
 function M.onInit()
