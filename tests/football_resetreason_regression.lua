@@ -984,8 +984,3 @@ do
 end
 print(string.format('\nIndependent verification total %d pass, %d failed',passed,failed))
 if failed>0 then os.exit(1)end
-
-
-
-
-
