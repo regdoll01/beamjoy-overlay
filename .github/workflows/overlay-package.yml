@@ -61,7 +61,7 @@ jobs:
     needs: [build-fixture-tests, deploy-fixture-tests]
     runs-on: ubuntu-latest
     steps:
-      - name: Require the protected default branch
+      - name: Require the main branch
         if: github.ref != 'refs/heads/main'
         run: |
           echo "Production packages may only be built from main." >&2

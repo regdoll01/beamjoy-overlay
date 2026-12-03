@@ -28,7 +28,7 @@ python scripts/build_overlay.py `
   --archive-url https://github.com/foodcache3/BeamJoy-Revived/archive/e4dee2d90e65fca9e7c30addc1709fcc6f3c5397.zip `
   --archive-sha256 f118b5f8bd03481b222cfa13834397fb1a5acc66f44937f889e1bb79eaa27afa `
   --compatibility-manifest scripts/upstream-compatibility.json `
-  --overlay-commit 4ca84c2dbf7b146cd00e793f336c41861f500566da7217f4298bd3cfbc9dd938 `
+  --overlay-commit 9cf68d648f4549fb579fb67a4a1caf18b36a18cab5e0f6488efc479558849885 `
   --output-dir artifacts/v2.0.1
 ```
 
