@@ -33,7 +33,7 @@ escortLeaderboard/app.js
 
 Overlay вызывает BeamMP API `MP.RegisterEvent`, `MP.CreateEventTimer`, `MP.GetPlayerName` и `MP.GetPositionRaw`; все четыре имени доступны в v2.0.1. `MP.RegisterEvent` и `MP.CreateEventTimer` также применяются самим upstream загрузчиком и API. Используемые overlay client hooks и UI integration points сопоставлены с базовыми механизмами v2.0.1. Ссылки на новые overlay art assets существуют; обязательные `football`, `escort` и `avalanche` файлы присутствуют.
 
-Независимая read-only сверка подтвердила соответствие серверной загрузки сервисов/DAO, BeamMP hooks и ресурсных ссылок, а также выявила отсутствие явного client bridge Escort leaderboard в исходном overlay main. Этот маршрут добавлен в проверяемый runtime commit и покрыт регрессионным утверждением для обоих направлений сообщений. Финальное независимое ревью PR #35 после этого исправления ожидается.
+Независимая read-only сверка подтвердила серверную загрузку сервисов/DAO, BeamMP hooks и ресурсные ссылки, а также выявила отсутствующий client bridge Escort leaderboard. Bridge добавлен в runtime commit и покрыт регрессионным утверждением для обоих направлений сообщений. Финальный review PR #35 на snapshot `f78c86995a3dd542e87c19b7f1664479b41305d55300572467422e6e0a0e2ee5` не нашёл блокирующих замечаний. Ревьюер проверял read-only локальный снимок; в его сессии API GitHub вернул 404 при повторном получении PR diff. Это статическое ревью, не игровая проверка.
 
 ## Вывод и предел проверки
 
