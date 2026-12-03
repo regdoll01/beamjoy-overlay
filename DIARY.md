@@ -49,5 +49,5 @@
 
 - Добавлен `.github/workflows/overlay-regression.yml`: при PR и push в `main` запускаются три CJS UI-проверки на Node.js 22 и семь Lua regression scripts на LuaJIT в Ubuntu 24.04. Проверки используют системные модули Node, LuaJIT и mocks BeamNG/BeamMP; HTML harness оставлен ручным.
 - Инвентаризированы команды в `docs/FILE_MAP.md`. Четыре Lua-скрипта раньше вычисляли корень через устаревшую checkout-папку `escort-overlay`; относительные пути исправлены на запуск из корня репозитория. В тестовых источниках присутствуют нужные локальные BeamJoyClient/BeamJoyServer файлы; отсутствующий базовый runtime для CI-проверок не выявлен.
-- Фактический локальный запуск недоступен: предоставленная рабочая папка не является Git checkout. После открытия PR #13 GitHub API не вернул workflow runs или check-runs; успех/падение CI пока неизвестны. Не считать проверку прошедшей, пока не появится фактический результат.
+- Фактический CI: workflow run #1 для PR #13 завершился успешно; обе job (`LuaJIT regression checks` и `Node UI checks`) и все их шаги имеют conclusion `success`. Локальный запуск недоступен, рабочая папка не является Git checkout.
 - Игровой сервер, live data, конфигурация и deployment не затрагивались; проверки в игре не проводились.
