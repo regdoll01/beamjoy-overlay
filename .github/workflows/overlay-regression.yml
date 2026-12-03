@@ -45,3 +45,4 @@ jobs:
           luajit tests/football_leaderboard_regression.lua
           luajit tests/football_leaderboard_grid_integration.lua
           luajit tests/escort_leaderboard_regression.lua
+          luajit tests/avalanche_lifecycle_regression.lua
