@@ -8,13 +8,15 @@
 <p align="center"><strong>Русский</strong> · <a href="README.en.md">English</a></p>
 <p align="center">
   <a href="#игровые-режимы">Режимы</a> ·
-  <a href="#состояние-проекта">Статус</a> ·
+  <a href="#проверка">Проверка</a> ·
   <a href="docs/README.md">Для разработчиков</a>
 </p>
 
 ---
 
-**BeamJoy Overlay** — расширение [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) для BeamNG.drive и BeamMP. Создавайте собственные игровые сессии, приглашайте друзей и соревнуйтесь в новых режимах.
+**BeamJoy Overlay** — расширение [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) для BeamNG.drive и BeamMP. Репозиторий хранит только клиентские и серверные изменения overlay (`BeamJoyClient/` и `BeamJoyServer/`), тесты, сборщик и скрипты безопасной установки без копирования полного дерева upstream.
+
+Рабочая ветка — `development`, выпускная — `main`. Правила для агентов — [AGENTS.md](AGENTS.md), живой статус задач — в [GitHub Issues](https://github.com/regdoll01/beamjoy-overlay/issues).
 
 ## Игровые режимы
 
@@ -27,18 +29,33 @@
 ## Особенности
 
 - Игроки сами создают лобби и присоединяются к сессиям.
-- Разные режимы для командной игры и соревнований.
-- Собственные игровые интерфейсы поверх BeamJoy-Revived.
+- Разные режимы для командной игры и соревнований поверх базового BeamJoy-Revived.
+- Воспроизводимая сборка поверх закреплённого архива upstream и безопасная установка с резервной копией и откатом.
 
-## Состояние проекта
+## Проверка
 
-Совместимость overlay статически проверена с BeamJoy-Revived v2.0.1; полный ZIP собран локально. Игровая приёмка #8/#9 остаётся незавершённой, поэтому установка на live-сервер не выполнялась.
+Из корня репозитория:
 
-[Следить за разработкой](https://github.com/regdoll01/beamjoy-overlay/issues)
+```sh
+python -B scripts/check.py
+git diff --check
+```
+
+На Windows дополнительно проверяется установщик:
+
+```powershell
+pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
+```
+
+Подробнее о слоях проверки и ручной игровой приёмке — в [docs/verification.md](docs/verification.md).
 
 ## Документация
 
-[Для разработчиков →](docs/README.md) · [Совместимость и сборка →](docs/COMPATIBILITY.md) · [Инструкция по сборке →](docs/BUILD.md)
+- [Оглавление документации разработчика](docs/README.md)
+- [Порядок работы: ветки, Issues, PR и `task.py`](docs/workflow.md)
+- [Карта файлов и точек входа](docs/FILE_MAP.md)
+- [Исходная база и совместимость](docs/COMPATIBILITY.md)
+- [Сборка пакета](docs/BUILD.md) и [локальная установка и откат](docs/DEPLOY.md)
 
 ---
 

@@ -31,7 +31,7 @@
 <div id="fixture"></div>
 <script>
 window.__ready = (async () => {
-    const response = await fetch("/escort-overlay/BeamJoyClient/ui/modModules/beamjoy/windows/escortLeaderboard/app.html");
+    const response = await fetch("/BeamJoyClient/ui/modModules/beamjoy/windows/escortLeaderboard/app.html");
     const html = await response.text();
     const componentStyle = html.match(/<style>([\s\S]*?)<\/style>/i)[1];
     document.head.insertAdjacentHTML("beforeend", `<style>${componentStyle}</style>`);

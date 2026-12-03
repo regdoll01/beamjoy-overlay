@@ -1,4 +1,4 @@
-﻿-- Regression test for the 2775/2494 Football bug reported in game:
+-- Regression test for the 2775/2494 Football bug reported in game:
 --   * at COUNTDOWN the preset car never reaches the players
 --   * the ball owner respawns the ball in an endless loop
 --
