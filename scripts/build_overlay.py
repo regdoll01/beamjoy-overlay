@@ -135,8 +135,8 @@ def validate_compatibility(
         raise BuildError("The compatibility manifest must pin a full upstream commit SHA")
     if commit != PINNED_UPSTREAM_COMMIT:
         raise BuildError(f"This task is pinned to BeamJoy-Revived v2.0.1 ({PINNED_UPSTREAM_COMMIT}); other upstream revisions are not accepted")
-    if not re.fullmatch(r"[0-9a-f]{40}", str(overlay_commit)):
-        raise BuildError("The overlay commit must be a full 40-character SHA")
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(overlay_commit)):
+        raise BuildError("The overlay commit must be a full 40- or 64-character SHA")
     if data.get("compatible_overlay_commit") != overlay_commit:
         raise BuildError("Compatibility evidence is not for this exact overlay commit")
     if data.get("archive_sha256") != archive_sha:

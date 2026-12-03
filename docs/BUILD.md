@@ -1,64 +1,54 @@
 # Сборка BeamJoy с overlay
 
-## Статус совместимости
+## Закреплённая база
 
-Сборка не выбирает `latest` и не принимает совпадение `buildversion` за доказательство совместимости. `AGENTS.md` закрепляет upstream `v2.0.1` (`e4dee2d90e65fca9e7c30addc1709fcc6f3c5397`); сборщик принимает только этот полный commit. `SOURCE_NOTES.md` фиксирует, что происхождение overlay с client/server builds 2793/2511 и совместимость его файлов с `v2.0.1` не установлены, поэтому production build пока заблокирован.
+Проект собирается только поверх официального исходного архива BeamJoy-Revived v2.0.1, commit `e4dee2d90e65fca9e7c30addc1709fcc6f3c5397`. SHA-256 архива: `f118b5f8bd03481b222cfa13834397fb1a5acc66f44937f889e1bb79eaa27afa`. Владелец подтвердил upstream builds 2752/2478. Подробное сравнение overlay с точной базой и пределы проверки записаны в [отчёте совместимости](COMPATIBILITY.md) и [SOURCE_NOTES.md](../SOURCE_NOTES.md).
 
-В рамках формата упаковки, как требует Issue #25, сверены [официальный релиз `v2.1.1`](https://github.com/foodcache3/BeamJoy-Revived/releases/tag/v2.1.1), инструкции по [установке](https://beamjoy.net/docs/install/), [совместимости](https://beamjoy.net/docs/compatibility/) и [обновлению](https://beamjoy.net/docs/updating/), а также [updater на теге `v2.1.1`](https://github.com/foodcache3/BeamJoy-Revived/blob/v2.1.1/BeamJoyServer/services/updater.lua). Структура пакета и назначение трёх компонентов использованы только как форматный справочник; API и код новой upstream-версии не переносились. Рабочая база остаётся закреплённой на `v2.0.1`. Updater, команды и источник обновления здесь не изменяются.
+Client/server buildversion overlay `2793/2511` были вручную изменены владельцем и не использовались как признак исходной ревизии. В пакете они остаются обозначениями самого overlay; manifest сохраняет эти значения отдельно от точного upstream commit/hash.
 
-Поэтому production сборка сейчас намеренно заблокирована. Сборщик и развёртывание проверяются на временных fixture; fixture-архив не является BeamJoy сборкой и не предназначен для игры или сервера.
-
-## Подтвердить исходный снимок
-
-Владелец должен передать проверенный source snapshot или архив и манифест, включающий:
-
-- `schema_version: 1`, `repository: foodcache3/BeamJoy-Revived` и полный `upstream_commit`;
-- SHA-256 именно исходного архива и его точный URL (для GitHub Actions — source ZIP этого commit);
-- `compatible_overlay_commit` — полный commit overlay, к которому относятся проверки;
-- `compatibility_status: confirmed`, ссылку на проверяемые evidence, имя подтвердившего владельца и дату.
-
-Подтверждение должно установить происхождение/совместимость деревьев client и server, а также API, ассетов Football/Escort/Avalanche, BeamMP и лидербордов. Потребуются отдельные игровые проверки по Issue #8/#9. Один только upstream release, build number, тест fixture или статическая сборка не заменяют это подтверждение. До него не добавляй подтверждённый манифест и не запускай production режим.
-
-Пример формы манифеста (значения `example` не являются подтверждением):
-
-```json
-{
-  "schema_version": 1,
-  "repository": "foodcache3/BeamJoy-Revived",
-  "upstream_commit": "<40-char commit>",
-  "archive_url": "https://github.com/foodcache3/BeamJoy-Revived/archive/<commit>.zip",
-  "archive_sha256": "<64-char sha256>",
-  "compatible_overlay_commit": "<40-char overlay commit>",
-  "compatibility_status": "unconfirmed",
-  "evidence_url": "<reviewable evidence>",
-  "confirmed_by": "<owner>",
-  "confirmed_at": "YYYY-MM-DD"
-}
-```
+Совместимость кода с v2.0.1 подтверждена статически. Это разрешает упаковку, но не означает приёмку в игре: Issues #8/#9 требуют отдельной проверки на BeamNG/BeamMP. Исходная база остаётся неизменённой. Штатный updater, его команды и источник обновления не изменяются.
 
 ## Fixture проверки
 
-Запусти Python 3.12 из корня репозитория:
+Из корня репозитория:
 
 ```powershell
 python tests/test_build_overlay.py
+pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
 ```
 
-Тесты создают крошечное временное upstream дерево, накладывают заменённые и новые файлы, собирают пакет, проверяют сохранение исходных файлов/hooks/licenses, структуру обоих ZIP, хеши и отказ для неизвестной базы и опасного архива. В рабочий репозиторий тестовая база не копируется.
+Первая команда создаёт временное upstream дерево и проверяет наложение новых/заменённых файлов, сохранение остальных файлов, hooks и лицензии, структуру ZIP, хеши, отказ для неверной базы и опасного архива. Вторая проверяет dry-run, установку и откат на временной копии Resources, валидацию путей/архива и блокировку параллельного запуска. Ни один fixture не обращается к игровому серверу.
 
-GitHub Actions `Overlay package` запускает те же тесты на pull request и дополнительно тестирует установку/откат на Windows fixture. Ручной режим `fixture` повторяет эти проверки. Он не публикует игровую сборку.
+## Локальная production-сборка
 
-## Production сборка
+Manifest `scripts/upstream-compatibility.json` закрепляет официальный архив и commit overlay, на runtime-деревьях которого выполнен аудит совместимости. Собери пакет командой:
 
-Только после подтверждения совместимости добавь проверенный файл `scripts/upstream-compatibility.json` в `main`, проверь его через review и открой **Actions → Overlay package → Run workflow**. Выбери `production`, укажи URL архивного ZIP, который соответствует полному commit из манифеста, SHA-256 архива и путь манифеста. Workflow разрешает production только с `main`, заново проверяет манифест, хеш и исходное дерево, затем создаёт artifact с `BeamJoy-Overlay.zip` и `BeamJoy-Overlay.manifest.json` на 14 дней.
+```powershell
+python scripts/build_overlay.py `
+  --archive-url https://github.com/foodcache3/BeamJoy-Revived/archive/e4dee2d90e65fca9e7c30addc1709fcc6f3c5397.zip `
+  --archive-sha256 f118b5f8bd03481b222cfa13834397fb1a5acc66f44937f889e1bb79eaa27afa `
+  --compatibility-manifest scripts/upstream-compatibility.json `
+  --overlay-commit 9cf68d648f4549fb579fb67a4a1caf18b36a18cab5e0f6488efc479558849885 `
+  --output-dir artifacts/v2.0.1
+```
 
-Сборщик скачивает базу во временный каталог, накладывает только `BeamJoyClient/` и `BeamJoyServer/`, сверяет сохранность всех файлов исходного дерева и создаёт структуру:
+Скрипт скачивает только URL commit из manifest, проверяет SHA-256, применяет `BeamJoyClient/` и `BeamJoyServer/`, отказывает при удалении или изменении upstream-файлов вне этих каталогов и строит `BeamJoy-Overlay.zip` с `BeamJoy-Overlay.manifest.json`. Полное дерево upstream не попадает в репозиторий.
+
+Архив имеет структуру:
 
 ```text
 Client/BJ.zip                    # содержимое BeamJoyClient в корне ZIP
-Server/BeamJoyServer/            # с наложенным BeamJoyServer
+Server/BeamJoyServer/            # наложенный BeamJoyServer
 Server/BeamJoyServerHooks/       # оригинальные hooks
-LICENSE / NOTICE / ...           # если присутствуют в корне upstream
+LICENSE / NOTICE / ...           # корневые upstream-файлы лицензии, если есть
 ```
 
-ZIP имеет воспроизводимые записи; manifest фиксирует upstream commit/hash, overlay commit, версии клиента/сервера, заменённые/добавленные файлы, SHA-256 всех файлов пакета и хеш самого пакета. Полное upstream дерево не попадает в overlay Git. Workflow использует только GitHub-hosted runner, `contents: read`, не публикует Release и не запускает deploy. `/bjupdate` и его источник не меняются.
+Manifest содержит upstream commit и SHA-256, commit исходного overlay-кода, build labels overlay, список новых/заменённых файлов, количество сохранённых upstream-файлов, все package file hashes и SHA-256 готового ZIP. ZIP создаётся с фиксированными timestamps и сортированными путями для повторяемой упаковки.
+
+## GitHub Actions
+
+Workflow `Overlay package` запускает fixture-проверки на pull request и push в `main`. Его ручной режим `fixture` запускает те же проверки, а `production` разрешён только с `main` после review manifest. Production job загружает указанный commit из manifest, сверяет с ним содержимое `BeamJoyClient/` и `BeamJoyServer/`, проверяет официальный архивный URL и SHA-256 и публикует ZIP/manifest как Actions artifact на 14 дней. Workflow не создаёт Release, не содержит игровую базу в Git и не запускает deploy.
+
+## Формат и границы
+
+Формат установки сверялся по официальной структуре BeamJoy-пакетов согласно Issue #25. Более новые upstream API или игровой код не переносились. Workflow и локальная сборка используют только закреплённый v2.0.1. Ни сборщик, ни install/rollback script не читают или не меняют `BeamJoyData`, серверную конфигурацию, таблицы лидербордов, арены, сторонние моды или штатный updater. Локальная установка описана отдельно в [DEPLOY.md](DEPLOY.md); фактический live deploy в эту задачу не входит.

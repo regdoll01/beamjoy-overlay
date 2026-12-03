@@ -1,6 +1,7 @@
 # Игнорировать сборки и локальные данные
 build/
 dist/
+artifacts/
 coverage/
 node_modules/
 *.log
