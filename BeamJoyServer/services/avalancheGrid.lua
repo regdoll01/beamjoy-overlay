@@ -11,6 +11,7 @@ local snapshotSequence = 0
 local slotOffsets = { 0, 2600 }
 -- Match the Runner's bounded wait for BeamMP's spawn echo before deleting props.
 local PROP_DRAIN_SECONDS = 5
+local RESULTS_DISPLAY_SECONDS = 5
 local drainingSlots = {}
 
 local function isSlotDraining(slot)
@@ -431,6 +432,25 @@ function M.avalancheStartReady(ctxt, sessionId, round)
     if participant then participant.startReady = true end
 end
 
+local function finishReturnedSession(sessionId, round)
+    local session = sessions[sessionId]
+    if not session or session.round ~= round or session.phase ~= "RESULTS" then return end
+    for playerID in pairs(session.participants) do
+        if not session.returnReady or session.returnReady[playerID] ~= true then
+            utils_async.delayTask(function()
+                finishReturnedSession(sessionId, round)
+            end, 1, "avalanche-return-wait-" .. sessionId .. "-" .. round)
+            return
+        end
+    end
+    local ids = {}
+    for playerID in pairs(session.participants) do ids[#ids + 1] = playerID end
+    sessions[sessionId] = nil
+    for _, playerID in ipairs(ids) do playerSessions[playerID] = nil end
+    for _, playerID in ipairs(ids) do sendTo(playerID) end
+    publishLobbies()
+end
+
 function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     local session = sessions[sessionId]
     if not ctxt or not ctxt.sender or not session or session.id ~= sessionId
@@ -443,8 +463,21 @@ function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     session.winner = { playerID = participant.playerID, playerName = participant.playerName }
     session.winnerTimeMs = math.floor(elapsedMs)
     session.phase = "RESULTS"
+    session.returnReady = {}
     beginPropDrain(session)
     broadcast(session)
+    utils_async.delayTask(function()
+        finishReturnedSession(sessionId, round)
+    end, RESULTS_DISPLAY_SECONDS, "avalanche-results-" .. sessionId .. "-" .. round)
+end
+
+function M.avalancheReturnReady(ctxt, sessionId, round)
+    local session = sessions[sessionId]
+    if not ctxt or not ctxt.sender or not session or session.id ~= sessionId
+        or session.phase ~= "RESULTS" or round ~= session.round then return end
+    if not session.participants[ctxt.senderID] then return end
+    session.returnReady = session.returnReady or {}
+    session.returnReady[ctxt.senderID] = true
 end
 
 local function removeParticipant(session, playerID)
@@ -514,6 +547,7 @@ function M.onInit()
     communications_rx.addHandler("avalancheStart", M.avalancheStart)
     communications_rx.addHandler("avalancheStartReady", M.avalancheStartReady)
     communications_rx.addHandler("avalancheFinish", M.avalancheFinish)
+    communications_rx.addHandler("avalancheReturnReady", M.avalancheReturnReady)
     communications_rx.addHandler("avalancheLeave", M.avalancheLeave)
     communications_rx.addHandler("avalancheStateRequest", M.avalancheStateRequest)
     communications_rx.addHandler("avalancheSetTrack", M.avalancheSetTrack)

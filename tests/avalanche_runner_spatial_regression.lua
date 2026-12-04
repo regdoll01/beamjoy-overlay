@@ -2,7 +2,7 @@
 local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
 local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
-local builderOrigin, prefabOffset, activePrefab
+local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
 local movesBuilder, movesTriggers = true, true
 local removed = {}
 local function expect(label, result)
@@ -16,7 +16,7 @@ jsonReadFile = function()
         length = 100,
         beamjoyLayout = {
             spawns = { { x = 200, y = 3, z = 250 } },
-            finish = { x = 200, y = 100, z = 250, width = 20, height = 6 },
+            finish = { x = 200, y = 100, z = 250 + segmentRise, width = 20, height = 6 },
         },
         subTrackPositions = { { x = 50, y = 0, z = 250, hdg = 0 } },
         subPieces = { { { piece = "init" }, { piece = "freeForward", length = 100 } } },
@@ -25,7 +25,7 @@ end
 local function makeSegment()
     return { index = 2, points = {
         { position = { x = builderOrigin, y = 0, z = 250 }, width = 20 },
-        { position = { x = builderOrigin, y = 100, z = 250 }, width = 20 },
+        { position = { x = builderOrigin, y = 100, z = 250 + segmentRise }, width = 20 },
     } }
 end
 extensions = { util_trackBuilder_splineTrack = {
@@ -99,5 +99,139 @@ mode.onServerLeave()
 movesBuilder = true
 callbacks.avalancheState(lobby("d", 1, 0))
 expect("new server connection accepts a fresh snapshot sequence", activePrefab == "beamjoy-avalanche-d")
+mode.onServerLeave()
+
+local nowMs, vehicleMoves = 1000, {}
+local function vector(x, y, z)
+    local value = { x = x, y = y, z = z }
+    function value:length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
+    function value:normalized()
+        local length = self:length()
+        return vector(self.x / length, self.y / length, self.z / length)
+    end
+    return value
+end
+vec3 = vector
+GetCurrentTimeMillis = function() return nowMs end
+local playerVehicle = { jbeam = "pickup", getID = function() return 55 end }
+local savedPosition, savedDirection, savedUp = vector(12, 34, 56), vector(0, 1, 0), vector(0, 0, 1)
+beamjoy_vehicles = {
+    WALKING = "unicycle",
+    TYPES = { PROP = "prop" },
+    getCurrentOwn = function() return { vid = 55, veh = playerVehicle, type = "car" } end,
+    getVehiclePositionRotation = function() return savedPosition, savedDirection, savedUp end,
+    setVehiclePositionRotation = function(veh, position, direction, up, options)
+        vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position,
+            direction = direction, up = up, options = options }
+        return true
+    end,
+}
+be = {
+    getSurfaceHeightBelow = function(_, point) return point.z - 5 end,
+    getPlayerVehicle = function() return playerVehicle end,
+    getObjectByID = function(_, vid) return vid == 55 and playerVehicle or nil end,
+}
+callbacks.avalancheState(lobby("restore", 1, 0))
+local active = lobby("restore", 2, 0)
+active.phase, active.round, active.hostID, active.propOwnerID = "ACTIVE", 1, 7, false
+active.startCount = 1
+active.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(active)
+local placed, placeError = runner.placeForRound(active)
+expect("round placement saves the player's original vehicle pose", placed and vehicleMoves[1]
+    and vehicleMoves[1].position.x == 200 and placeError == nil)
+local restrictions = {}
+mode.onBJRequestRestrictions({ addAll = function(_, actions)
+    for _, action in ipairs(actions) do restrictions[action] = true end
+end })
+local spawnRequest = { state = true }
+mode.onBJRequestCanSpawnVehicle(spawnRequest, "pickup", nil, "spawn")
+local resetRequest = { state = true }
+mode.onBJRequestCurrentVehicleReset(resetRequest, "repair")
+expect("active racers cannot move props by hand or spawn another vehicle",
+    restrictions.nodegrabberGrab and restrictions.nodegrabberPadMode and spawnRequest.state == false
+        and resetRequest.state == false)
+local result = lobby("restore", 3, 0)
+result.phase, result.round, result.winner = "RESULTS", 1, { playerID = 7, playerName = "local player" }
+result.participants = active.participants
+callbacks.avalancheState(result)
+local returned = vehicleMoves[#vehicleMoves]
+expect("results return the same vehicle to its saved position and orientation",
+    returned and returned.position == savedPosition and returned.direction == savedDirection
+        and returned.up == savedUp and returned.options.cling == false)
+local freeRequest = { state = true }
+mode.state.phase = "LOBBY"
+mode.onBJRequestCanSpawnVehicle(freeRequest, "pickup", nil, "spawn")
+expect("spawn permission remains unchanged outside the race", freeRequest.state == true)
+
+segmentRise = 30
+local propObjects, propRegistry, propSpawnOptions, freezeCommands = {}, {}, {}, {}
+local baseVehicle = { jbeam = "pickup", getID = function() return 55 end,
+    getPosition = function() return vector(12, 34, 56) end }
+beamjoy_vehicles = {
+    WALKING = "unicycle",
+    TYPES = { PROP = "prop" },
+    getCurrentOwn = function() return { vid = 55, veh = baseVehicle, type = "car" } end,
+    getVehiclePositionRotation = function() return savedPosition, savedDirection, savedUp end,
+    getVehicle = function(vid) return propRegistry[vid] end,
+    setFreeze = function(vid, frozen)
+        local object = propObjects[vid]
+        local command = frozen and "controller.setFreeze(1)" or "controller.setFreeze(0)"
+        freezeCommands[#freezeCommands + 1] = { vid = vid, command = command }
+        object.froze = frozen and "1" or "0"
+        object:queueLuaCommand(command)
+    end,
+    onBJRequestCanSpawnVehicle = function(req) req.state = false end,
+}
+be = {
+    getSurfaceHeightBelow = function(_, point) return point.z - 5 end,
+    getPlayerVehicle = function() return baseVehicle end,
+    getObjectByID = function(_, vid) return propObjects[vid] or (vid == 55 and baseVehicle or nil) end,
+    enterVehicle = function() return true end,
+}
+quatFromDir = function(direction, up) return { direction = direction, up = up } end
+core_vehicles = { spawnNewVehicle = function(model, options)
+    local request = { state = false }
+    beamjoy_vehicles.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
+    mode.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
+    assert(request.state == true, "Avalanche system prop spawn was denied")
+    local vid = 100 + #propSpawnOptions + 1
+    local object
+    object = {
+        jbeam = model,
+        froze = "0",
+        getID = function() return vid end,
+        getPosition = function() return options.pos end,
+        getVelocity = function() return { x = 0, y = 0, z = 0 } end,
+        queueLuaCommand = function(_, command) object.lastCommand = command end,
+        delete = function() object.deleted = true end,
+    }
+    propObjects[vid] = object
+    propRegistry[vid] = { isLocal = true, type = "prop", veh = object, serverVID = vid, remoteVID = vid }
+    propSpawnOptions[#propSpawnOptions + 1] = options
+    return object
+end }
+local countdown = lobby("props", 4, 0)
+countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
+countdown.propPoolSize = 4
+countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(countdown)
+expect("the owner spawns the exact four tracked props during countdown",
+    #propSpawnOptions == 4 and #freezeCommands == 4)
+local activeProps = lobby("props", 5, 0)
+activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
+activeProps.propPoolSize = 4
+activeProps.participants = countdown.participants
+callbacks.avalancheState(activeProps)
+local allReleased, correctSlope = true, true
+for _, options in ipairs(propSpawnOptions) do
+    if options.rot.up.y >= 0 then correctSlope = false end
+end
+for _, object in pairs(propObjects) do
+    if object.froze ~= "0" or object.lastCommand ~= "controller.setFreeze(0)" then allReleased = false end
+end
+expect("registered props release onto the incline for standard physics",
+    allReleased and correctSlope and #freezeCommands == 8
+        and freezeCommands[5].command == "controller.setFreeze(0)")
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")

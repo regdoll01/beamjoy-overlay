@@ -85,6 +85,12 @@ local function applyPropFreeze(entry, freeze)
     -- setFreeze is a no-op before the native BeamMP registration, and only queues the VE command;
     -- the native `froze` field plus zero velocity are the observable post-registration confirmation.
     if registry.veh.froze ~= expected then return false end
+    if not freeze then
+        -- The pool's initial freeze can be queued before BeamMP assigns its network identity.
+        -- Queue a final release on the exact object after registration so the last VE command wins.
+        local queued, err = pcall(function() object:queueLuaCommand("controller.setFreeze(0)") end)
+        if not queued then cleanupError("prop release", err); return false end
+    end
     if freeze then
         local speed = frozenVelocity(object)
         if speed == nil or speed > 0.05 then return false end
@@ -146,6 +152,11 @@ local function spawnProp(model, opt)
         local fallbackOk, fallbackObject = pcall(fallback, model, opt)
         if fallbackOk and fallbackObject then return fallbackObject end
     end
+end
+
+function M.isSpawningProp(model, config)
+    return current ~= nil and current.spawningProps == true
+        and model == PROP_MODEL and config == PROP_CONFIG
 end
 
 local function ownPlayerID(state)
@@ -248,11 +259,13 @@ local function updateProps(state)
             local downhill = vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
             local pos = vec3(point.x, point.y, surface + 2.5)
             local opt = { pos = pos, config = PROP_CONFIG, autoEnterVehicle = false }
-            opt.rot = quatFromDir(downhill:normalized(), vec3(0, 0, 1))
+            local slopeUp = vec3(-old.route.forward.x * point.slope,
+                -old.route.forward.y * point.slope, 1)
+            opt.rot = quatFromDir(downhill:normalized(), slopeUp:normalized())
             local object = spawnProp(PROP_MODEL, opt)
             if not object then old.propsFailed = true; break end
             -- Own the exact object before any fallible post-spawn operation so cleanup can always
-            -- remove it, including when the initial VE command throws.
+            -- remove it, including when the initial VE freeze command fails.
             local idOk, vid = pcall(function() return object:getID() end)
             if not idOk or type(vid) ~= "number" then
                 old.propsFailed = true
@@ -261,8 +274,8 @@ local function updateProps(state)
             end
             local entry = { vid = vid, object = object, model = PROP_MODEL }
             old.props[#old.props + 1] = entry
-            -- setFreeze(vid) cannot see the object before BeamMP registration. Queue the native VE
-            -- command against this exact GE object immediately after creation instead.
+            -- Hold the prop while BeamMP registers it; ACTIVE sends a final release against this
+            -- exact object after the registry-backed freeze API confirms the pool.
             local freezeQueued, freezeErr = pcall(function()
                 object:queueLuaCommand("controller.setFreeze(1)")
             end)
@@ -526,6 +539,21 @@ function M.placeForRound(state)
         own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then
         return false, status("vehicle_unavailable")
     end
+    if not current.restorePose then
+        local poseOk, pos, direction, up = pcall(function()
+            return beamjoy_vehicles.getVehiclePositionRotation(own.veh)
+        end)
+        if not poseOk or not pos or not direction or not up then
+            return false, status("vehicle_unavailable")
+        end
+        current.restorePose = {
+            vid = own.vid,
+            vehicle = own.veh,
+            position = pos,
+            direction = direction,
+            up = up,
+        }
+    end
     local route = current.route
     local fixedSpawn = route.spawns and route.spawns[slot]
     if route.spawns and (not fixedSpawn or startCount > #route.spawns) then
@@ -574,6 +602,29 @@ function M.placeForRound(state)
         return false, status("spawn_failed")
     end
     current.placedRound = state.round
+    return true
+end
+
+function M.returnToSavedPosition(state)
+    if not current or type(state) ~= "table" or state.sessionId ~= current.sessionId then
+        return false, status("track_unavailable")
+    end
+    local pose = current.restorePose
+    if not pose then return true end
+    if current.returned then return true end
+    local own = beamjoy_vehicles.getCurrentOwn()
+    if not own or own.vid ~= pose.vid or own.veh ~= pose.vehicle then
+        return false, status("return_vehicle_unavailable")
+    end
+    local objectOk, object = pcall(function() return be:getObjectByID(pose.vid) end)
+    if not objectOk or object ~= pose.vehicle then return false, status("return_vehicle_unavailable") end
+    local ok, result = pcall(beamjoy_vehicles.setVehiclePositionRotation,
+        pose.vehicle, pose.position, pose.direction, pose.up, { cling = false })
+    if not ok or result == false then
+        cleanupError("return to saved position", result)
+        return false, status("return_failed")
+    end
+    current.returned = true
     return true
 end
 

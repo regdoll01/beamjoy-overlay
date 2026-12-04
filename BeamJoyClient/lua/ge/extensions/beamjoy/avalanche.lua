@@ -7,6 +7,7 @@ local roundStartedAtMs
 local finishReported
 local propAckKey, propAckValue
 local startReadyReported
+local returnReadyReportedAtMs
 local lobbyList = {}
 local lastSnapshotSequence = 0
 
@@ -59,6 +60,20 @@ local function updatePropsAndReport(silent)
     if not silent and previousError ~= state.runtimeErrorCode then push() end
     return ok, result
 end
+local function returnAfterResults()
+    if not M.state or M.state.phase ~= "RESULTS" then return end
+    local ok, result = runner.returnToSavedPosition(M.state)
+    if not ok then
+        M.state.runtimeErrorCode = result and result.code or "return_failed"
+        return
+    end
+    M.state.runtimeErrorCode = nil
+    local now = GetCurrentTimeMillis()
+    if not returnReadyReportedAtMs or now - returnReadyReportedAtMs >= 1000 then
+        returnReadyReportedAtMs = now
+        beamjoy_communications.send("avalancheReturnReady", M.state.sessionId, M.state.round)
+    end
+end
 local function onState(state)
     if type(state) ~= "table" or type(state.sequence) ~= "number"
         or state.sequence <= lastSnapshotSequence then return end
@@ -78,6 +93,7 @@ local function onState(state)
     if M.state.phase == "ACTIVE" and not roundStartedAtMs then
         roundStartedAtMs = GetCurrentTimeMillis()
     end
+    if M.state.phase ~= "RESULTS" then returnReadyReportedAtMs = nil end
     M.state.runtimeErrorCode = nil
     local ok, result = runner.apply(M.state)
     if not ok then
@@ -85,6 +101,7 @@ local function onState(state)
         M.state.runtimeErrorCode = result and result.code or "track_load_failed"
     end
     if ok then updatePropsAndReport(true) end
+    if ok and M.state.phase == "RESULTS" then returnAfterResults() end
     M.state.runtimeRoute = ok and runner.getRouteSnapshot() or nil
     notifyState()
 end
@@ -111,6 +128,10 @@ function M.onUpdate()
         end
         return
     end
+    if M.state.phase == "RESULTS" then
+        returnAfterResults()
+        return
+    end
     if M.state.phase ~= "ACTIVE" or finishReported or not isRacingParticipant() then return end
     if runner.crossedFinish() then
         finishReported = true
@@ -122,15 +143,23 @@ end
 function M.onBJRequestRestrictions(restrictions)
     if not isRacingParticipant() then return end
     restrictions:addAll({
+        "nodegrabberAction", "nodegrabberGrab", "nodegrabberRender",
+        "nodegrabberStrength", "nodegrabberPadGrab", "nodegrabberPadMode",
         "recover_vehicle", "recover_vehicle_alt", "recover_to_last_road",
         "reset_physics", "reset_all_physics", "reload_vehicle",
         "switch_next_vehicle", "switch_previous_vehicle", "toggleWalkingMode",
         "dropPlayerAtCamera", "dropPlayerAtCameraNoReset",
+        "toggle_slow_motion", "slower_motion", "faster_motion", "pause",
     }, true)
 end
 
 function M.onBJRequestCurrentVehicleReset(req)
     if isRacingParticipant() then req.state = false end
+end
+
+function M.onBJRequestCanSpawnVehicle(req, model, config)
+    if not isRacingParticipant() or runner.isSpawningProp(model, config) then return end
+    req.state = false
 end
 local function onInit()
     beamjoy_communications.addHandler("avalancheState", onState)
@@ -201,6 +230,7 @@ function M.onClientEndMission()
     M.state = { active = false }
     M.state.runtimeRoute = nil
     propAckKey, propAckValue, startReadyReported = nil, nil, nil
+    returnReadyReportedAtMs = nil
     notifyState()
 end
 function M.onServerLeave()
@@ -212,6 +242,7 @@ function M.onServerLeave()
     M.state = { active = false }
     M.state.runtimeRoute = nil
     propAckKey, propAckValue, startReadyReported = nil, nil, nil
+    returnReadyReportedAtMs = nil
     notifyState()
 end
 M.onInit = onInit

@@ -136,8 +136,12 @@ check("stale finish leaves the replacement round active", state().phase == "ACTI
 handlers.avalancheFinish(context(3), sessionId, currentRound, 1200)
 check("finish records winner and results", state().phase == "RESULTS"
     and state().winner and state().winner.playerID == 3 and state().winnerTimeMs == 1200)
-handlers.avalancheLeave(context(3), sessionId)
-check("last participant leave clears session", state().active == false and state().phase == "INACTIVE")
+local resultsTask = #scheduled
+handlers.avalancheReturnReady(context(3), sessionId, currentRound)
+check("return acknowledgement keeps results visible until the display window ends", state().phase == "RESULTS")
+scheduled[resultsTask]()
+check("returned players end the session and release their lobby state",
+    state().active == false and state().phase == "INACTIVE")
 
 settleProps()
 handlers.avalancheCreate(context(3), "Straight Up")
