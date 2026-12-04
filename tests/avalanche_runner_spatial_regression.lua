@@ -65,7 +65,10 @@ MPConfig = { getNickname = function() return "local player" end }
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
 local callbacks = {}
-beamjoy_communications = { addHandler = function(name, fn) callbacks[name] = fn end }
+beamjoy_communications = {
+    addHandler = function(name, fn) callbacks[name] = fn end,
+    send = function() end,
+}
 beamjoy_communications_ui = { send = function() end, addHandler = function() end }
 local mode = dofile(clientDir .. "avalanche.lua")
 mode.onInit()
