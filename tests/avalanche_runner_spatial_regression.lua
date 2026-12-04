@@ -233,6 +233,7 @@ countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COU
 countdown.propPoolSize = 4
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(countdown)
+print("DEBUG prop fixture", #propSpawnOptions, #freezeCommands, activePrefab, builderOrigin)
 expect("the owner spawns the exact four tracked props during countdown",
     #propSpawnOptions == 4 and #freezeCommands == 4)
 local activeProps = lobby("props", 5, 0)
