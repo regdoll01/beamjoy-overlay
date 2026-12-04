@@ -228,15 +228,14 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     propSpawnOptions[#propSpawnOptions + 1] = options
     return object
 end }
-local countdown = lobby("props", 4, 0)
+local countdown = lobby("props", 7, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize = 4
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(countdown)
-print("DEBUG prop fixture", #propSpawnOptions, #freezeCommands, activePrefab, builderOrigin)
 expect("the owner spawns the exact four tracked props during countdown",
     #propSpawnOptions == 4 and #freezeCommands == 4)
-local activeProps = lobby("props", 5, 0)
+local activeProps = lobby("props", 8, 0)
 activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
 activeProps.propPoolSize = 4
 activeProps.participants = countdown.participants
