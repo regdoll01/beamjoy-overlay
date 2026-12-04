@@ -78,6 +78,18 @@ local function onState(state)
     if type(state) ~= "table" or type(state.sequence) ~= "number"
         or state.sequence <= lastSnapshotSequence then return end
     lastSnapshotSequence = state.sequence
+    local previousState = M.state
+    -- Leaving a lobby during a live round sends an INACTIVE snapshot immediately.
+    -- Restore the participant's pre-race pose while the track/vehicle snapshot is
+    -- still available; runner.apply(INACTIVE) tears that state down and removes the track.
+    if type(previousState) == "table" and previousState.active == true
+        and previousState.phase ~= "LOBBY" and state.active ~= true then
+        local returned, result = runner.returnToSavedPosition(previousState)
+        if not returned then
+            LogError("beamjoy_avalanche: failed to restore vehicle on lobby exit: " ..
+                tostring(result and result.code or "unknown"))
+        end
+    end
     M.state = state
     -- Runtime route is derived locally; never trust a wire/UI-provided snapshot.
     M.state.runtimeRoute = nil
