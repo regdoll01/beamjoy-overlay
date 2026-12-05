@@ -198,6 +198,7 @@ function Assert-ClientZip([string] $Path, [string] $ExpectedVersion) {
     $files = Get-ZipFileHashes $Path $false
     if (-not $files.ContainsKey('lua/ge/extensions/beamjoy/buildversion')) { throw 'Client/BJ.zip has an extra directory layer or no BeamJoy buildversion.' }
     if ((Get-ZipEntryText $Path 'lua/ge/extensions/beamjoy/buildversion') -ne $ExpectedVersion) { throw 'Client/BJ.zip buildversion does not match its manifest.' }
+    if (-not $files.ContainsKey('lua/ge/extensions/beamjoy/overlaybuild')) { throw 'Client/BJ.zip has no overlay build marker.' }
     if (-not @($files.Keys | Where-Object { $_.StartsWith('art/', [StringComparison]::OrdinalIgnoreCase) }).Count) { throw 'Client/BJ.zip has no overlay art assets.' }
     foreach ($mode in @('football', 'escort', 'avalanche')) {
         if (-not @($files.Keys | Where-Object { $_.ToLowerInvariant().Contains($mode) }).Count) { throw "Client/BJ.zip is missing the $mode overlay files." }
@@ -214,6 +215,7 @@ function Assert-Package([string] $PackagePath, [string] $ManifestFile) {
     if ($manifest.overlay_commit -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' -or $manifest.upstream.commit -notmatch '^[0-9a-f]{40}$') { throw 'Manifest must pin full upstream and overlay commits.' }
     if ($manifest.upstream.repository -ne 'foodcache3/BeamJoy-Revived' -or $manifest.upstream.archive_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Manifest upstream provenance is invalid.' }
     if ($manifest.buildversions.client -notmatch '^\d+$' -or $manifest.buildversions.server -notmatch '^\d+$') { throw 'Manifest client/server versions are missing or invalid.' }
+    if ($manifest.overlay_content_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Manifest overlay content SHA-256 is missing or invalid.' }
     $packageHash = (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($packageHash -ne $manifest.package_sha256) { throw 'Package SHA-256 does not match its manifest.' }
     $actual = Get-ZipFileHashes $PackagePath $true
@@ -229,7 +231,18 @@ function Assert-Package([string] $PackagePath, [string] $ManifestFile) {
         } elseif (-not $actual.ContainsKey($required)) { throw "Required package file is missing: $required" }
     }
     if ((Get-ZipEntryText $PackagePath 'Server/BeamJoyServer/buildversion') -ne [string]$manifest.buildversions.server) { throw 'Server buildversion does not match its manifest.' }
+    if ((Get-ZipEntryText $PackagePath 'Server/BeamJoyServer/overlaybuild') -ne [string]$manifest.overlay_content_sha256) { throw 'Server overlay build marker does not match its manifest.' }
     Assert-ClientZipFromPackage $PackagePath ([string]$manifest.buildversions.client)
+    $clientTemp = Join-Path ([IO.Path]::GetTempPath()) ("beamjoy-overlay-marker-" + [guid]::NewGuid().ToString('N') + '.zip')
+    $outer = [IO.Compression.ZipFile]::OpenRead($PackagePath)
+    try {
+        $entry = $outer.GetEntry('Client/BJ.zip')
+        $input = $entry.Open(); $output = [IO.File]::Create($clientTemp)
+        try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
+    } finally { $outer.Dispose() }
+    try {
+        if ((Get-ZipEntryText $clientTemp 'lua/ge/extensions/beamjoy/overlaybuild') -ne [string]$manifest.overlay_content_sha256) { throw 'Client overlay build marker does not match the server and manifest.' }
+    } finally { Remove-Item -LiteralPath $clientTemp -Force -ErrorAction SilentlyContinue }
     return $manifest
 }
 

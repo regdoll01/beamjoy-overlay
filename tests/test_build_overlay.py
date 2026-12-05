@@ -94,6 +94,7 @@ class BuildOverlayTests(unittest.TestCase):
             self.assertIn("NOTICE.md", names)
             self.assertNotIn("BeamJoy-Revived-test/Client/BJ.zip", names)
             self.assertNotIn("BeamJoyClient", "\n".join(names))
+            server_marker = bundle.read("Server/BeamJoyServer/overlaybuild").decode().strip()
             with zipfile.ZipFile(bundle.open("Client/BJ.zip")) as client_zip:
                 client_names = set(client_zip.namelist())
                 self.assertIn("lua/ge/extensions/beamjoy/buildversion", client_names)
@@ -102,12 +103,16 @@ class BuildOverlayTests(unittest.TestCase):
                 self.assertIn("art/original.bin", client_names)
                 self.assertIn("art/overlay.bin", client_names)
                 self.assertEqual(client_zip.read("lua/ge/extensions/beamjoy/unchanged.lua"), b"overlay-client\n")
+                client_marker = client_zip.read("lua/ge/extensions/beamjoy/overlaybuild").decode().strip()
+            self.assertRegex(server_marker, r"^[0-9a-f]{64}$")
+            self.assertEqual(client_marker, server_marker)
             self.assertEqual(bundle.read("Server/BeamJoyServer/keep.lua"), b"keep-upstream\n")
             self.assertEqual(bundle.read("Server/BeamJoyServerHooks/hook.lua"), b"hooks-original\n")
             self.assertEqual(bundle.read("Server/BeamJoyServer/services/newMode.lua"), b"new service\n")
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["package_sha256"], hashlib.sha256(package.read_bytes()).hexdigest())
+        self.assertEqual(manifest["overlay_content_sha256"], server_marker)
         self.assertEqual(manifest["buildversions"], {"client": "2793", "server": "2511"})
         self.assertEqual(manifest["upstream_file_count"], manifest["preserved_upstream_file_count"])
         changes = {item["path"]: item["status"] for item in manifest["overlay_changes"]}
@@ -134,6 +139,18 @@ class BuildOverlayTests(unittest.TestCase):
         manifest_path.write_text(json.dumps(newer), encoding="utf-8")
         with self.assertRaisesRegex(build_overlay.BuildError, "pinned to BeamJoy-Revived v2.0.1"):
             build_overlay.validate_compatibility(manifest_path, self.archive_sha, OVERLAY_COMMIT, None)
+
+    def test_overlay_content_id_is_deterministic_and_tracks_client_and_server_bytes(self):
+        original = build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer")
+        self.assertEqual(original, build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer"))
+        client_file = self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua"
+        client_file.write_text("changed client bytes\n", encoding="utf-8")
+        changed_client = build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer")
+        self.assertNotEqual(original, changed_client)
+        server_file = self.overlay / "BeamJoyServer/services/newMode.lua"
+        server_file.write_text("changed server bytes\n", encoding="utf-8")
+        self.assertNotEqual(changed_client, build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer"))
+
 
     def test_legacy_sha1_overlay_commit_is_supported(self):
         legacy_commit = "d" * 40

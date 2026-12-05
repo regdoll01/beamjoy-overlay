@@ -82,6 +82,17 @@ local function loadVersion()
     else
         LogError("version file not found")
     end
+
+    file = io.open(BJSPluginPath .. "/overlaybuild", "r")
+    if file then
+        local value = file:read("*a")
+        file:close()
+        value = value and value:match("^%s*([0-9a-f]+)%s*$")
+        M.OVERLAY_BUILD = value and #value == 64 and value or nil
+    end
+    if not M.OVERLAY_BUILD then
+        LogWarn("BeamJoyServer overlay build marker missing or invalid; overlay unknown")
+    end
 end
 loadVersion()
 
@@ -232,7 +243,7 @@ function _G.onInit() ---@diagnostic disable-line
         LogInfo("BeamJoyServer files changed on disk : restart the server to run them")
         return
     end
-    LogInfo(string.format("Loading BeamJoyServer (v%s, build %d)", M.VERSION, M.BUILD))
+    LogInfo(string.format("Loading BeamJoyServer (v%s, build %d, overlay %s)", M.VERSION, M.BUILD, M.OVERLAY_BUILD and M.OVERLAY_BUILD:sub(1, 12) or "unknown"))
     drawArt()
     if not CheckServerVersion(3, 9) then
         LogError("BeamJoySandbox requires BeamMP Server v3.9.0+")
@@ -246,7 +257,7 @@ function _G.onInit() ---@diagnostic disable-line
     loadHooks()
     BJSRunning = true
     checkHooksPlugin()
-    LogInfo(string.format("BeamJoyServer loaded (v%s, build %d)", M.VERSION, M.BUILD))
+    LogInfo(string.format("BeamJoyServer loaded (v%s, build %d, overlay %s)", M.VERSION, M.BUILD, M.OVERLAY_BUILD and M.OVERLAY_BUILD:sub(1, 12) or "unknown"))
 end
 
 BeamJoyServer = M

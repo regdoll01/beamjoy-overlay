@@ -51,6 +51,7 @@ function Get-PackageFileHashes([string] $Path) {
 }
 
 function New-TestPackage([bool] $Malicious = $false) {
+    $fixtureOverlayId = ('a' * 64)
     if (Test-Path $packageRoot) { Remove-Item -LiteralPath $packageRoot -Recurse -Force }
     if (Test-Path $artifactRoot) { Remove-Item -LiteralPath $artifactRoot -Recurse -Force }
     [IO.Directory]::CreateDirectory($artifactRoot) | Out-Null
@@ -61,6 +62,7 @@ function New-TestPackage([bool] $Malicious = $false) {
     try {
         foreach ($entry in @{
             'lua/ge/extensions/beamjoy/buildversion' = '2793'
+            'lua/ge/extensions/beamjoy/overlaybuild' = $fixtureOverlayId
             'art/fixture.bin' = 'test asset'
             'footballRunner.lua' = 'football'
             'escortRunner.lua' = 'escort'
@@ -73,6 +75,7 @@ function New-TestPackage([bool] $Malicious = $false) {
     } finally { $inner.Dispose() }
 
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/buildversion') '2511'
+    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/overlaybuild') $fixtureOverlayId
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/BeamJoyServer.lua') 'overlay server'
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/new.lua') 'new server file'
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServerHooks/hook.lua') 'original hook'
@@ -105,6 +108,7 @@ function New-TestPackage([bool] $Malicious = $false) {
             archive_sha256 = ('c' * 64)
         }
         overlay_commit = ('b' * 64)
+        overlay_content_sha256 = $fixtureOverlayId
         buildversions = @{ client = '2793'; server = '2511' }
         package_files = $files
     }
@@ -154,6 +158,14 @@ try {
     $badDigestResult = Invoke-Deploy 'Install'
     Assert-True ($badDigestResult.ExitCode -ne 0 -and $badDigestResult.Output.Contains('SHA-256')) 'A bad package digest was accepted.'
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Bad digest changed the server.'
+    New-TestPackage
+
+    $badOverlayId = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $badOverlayId.overlay_content_sha256 = ('f' * 64)
+    $badOverlayId | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+    $badOverlayIdResult = Invoke-Deploy 'Install'
+    Assert-True ($badOverlayIdResult.ExitCode -ne 0 -and $badOverlayIdResult.Output.Contains('overlay build marker')) 'Mismatched overlay IDs were accepted.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Bad overlay ID changed the server.'
     New-TestPackage
 
     New-TestPackage $true

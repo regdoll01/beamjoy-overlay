@@ -24,6 +24,9 @@ MAX_COMPRESSED_BYTES = 256 * 1024 * 1024
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 100_000
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+CLIENT_MARKER = "BeamJoyClient/lua/ge/extensions/beamjoy/overlaybuild"
+SERVER_MARKER = "BeamJoyServer/overlaybuild"
+OVERLAY_MARKER = "overlaybuild"
 LICENSE_NAMES = {"license", "license.md", "license.txt", "copying", "copying.md", "notice", "notice.md", "authors", "credits"}
 
 
@@ -33,6 +36,19 @@ class BuildError(RuntimeError):
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def overlay_content_sha256(client_root: Path, server_root: Path) -> str:
+    """Hash the merged client/server file contents, independent of timestamps and checkout paths."""
+    entries = []
+    for component, root in (("BeamJoyClient", client_root), ("BeamJoyServer", server_root)):
+        for rel, path in sorted(collect_files(root).items()):
+            marker = "lua/ge/extensions/beamjoy/overlaybuild" if component == "BeamJoyClient" else "overlaybuild"
+            if rel == marker:
+                continue
+            entries.append([f"{component}/{rel}", sha256_file(path)])
+    canonical = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return sha256_bytes(canonical)
 
 
 def sha256_file(path: Path) -> str:
@@ -235,6 +251,13 @@ def build_package(
         if not hook_files:
             raise BuildError("BeamJoyServerHooks must contain at least one file")
 
+        # Derive provenance from actual merged bytes; never trust a marker supplied by source trees.
+        client_root = merged / "BeamJoyClient"
+        server_root = merged / "BeamJoyServer"
+        overlay_digest = overlay_content_sha256(client_root, server_root)
+        (client_root / "lua/ge/extensions/beamjoy/overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
+        (server_root / "overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
+
         overlay_paths_text = "\n".join(path.casefold() for path in overlay_paths)
         for mode in ("football", "escort", "avalanche"):
             if mode not in overlay_paths_text:
@@ -286,6 +309,7 @@ def build_package(
                 "confirmed_at": compatibility["confirmed_at"],
             },
             "overlay_commit": overlay_commit,
+            "overlay_content_sha256": overlay_digest,
             "buildversions": {
                 "client": read_buildversion(client_root / "lua/ge/extensions/beamjoy/buildversion"),
                 "server": read_buildversion(server_root / "buildversion"),
