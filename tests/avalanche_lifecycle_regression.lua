@@ -35,7 +35,12 @@ local handlers = {}
 communications_rx = { addHandler = function(name, handler) handlers[name] = handler end }
 services_permissions = { hasAllPermissions = function() return true end }
 BJ_PERMISSIONS = { EditAvalancheArenas = "EditAvalancheArenas" }
-utils_async = { delayTask = function(callback) scheduled[#scheduled + 1] = callback end }
+utils_async = { delayTask = function(callback, _, key)
+    for _, task in ipairs(scheduled) do
+        if key and task.key == key and not task.cancelled then task.cancelled = true end
+    end
+    scheduled[#scheduled + 1] = { callback = callback, key = key, cancelled = false }
+end }
 UUID = function() nextUUID = nextUUID + 1; return "avalanche-test-" .. nextUUID end
 
 for id = 1, 4 do
@@ -85,7 +90,15 @@ local function beginRound(id, sessionId, readyIDs)
     return #scheduled, snapshot.round
 end
 local function finishCountdown(taskIndex)
-    scheduled[taskIndex]()
+    local task = scheduled[taskIndex]
+    if not task.cancelled then task.callback() end
+end
+local function runTask(key)
+    for i = #scheduled, 1, -1 do
+        local task = scheduled[i]
+        if task.key == key and not task.cancelled then return task.callback() end
+    end
+    error("scheduled task not found: " .. key)
 end
 local function startRound(id, sessionId)
     local taskIndex, round = beginRound(id, sessionId)
@@ -136,12 +149,60 @@ check("stale finish leaves the replacement round active", state().phase == "ACTI
 handlers.avalancheFinish(context(3), sessionId, currentRound, 1200)
 check("finish records winner and results", state().phase == "RESULTS"
     and state().winner and state().winner.playerID == 3 and state().winnerTimeMs == 1200)
-local resultsTask = #scheduled
 handlers.avalancheReturnReady(context(3), sessionId, currentRound)
 check("return acknowledgement keeps results visible until the display window ends", state().phase == "RESULTS")
-scheduled[resultsTask]()
+mockTime = mockTime + 5
+runTask("avalanche-results-" .. sessionId .. "-" .. currentRound)
 check("returned players end the session and release their lobby state",
     state().active == false and state().phase == "INACTIVE")
+
+settleProps()
+handlers.avalancheCreate(context(1), "Bumps")
+local lateSession = state().sessionId
+handlers.avalancheJoin(context(2), lateSession)
+local lateRound = startRound(1, lateSession)
+handlers.avalancheFinish(context(1), lateSession, lateRound, 1000)
+handlers.avalancheReturnReady(context(1), lateSession, lateRound)
+mockTime = mockTime + 5
+runTask("avalanche-results-" .. lateSession .. "-" .. lateRound)
+check("late participant return does not replace the bounded timeout task", state().phase == "RESULTS")
+handlers.avalancheReturnReady(context(2), lateSession, lateRound)
+check("late return confirmation closes after the minimum results display", state().active == false)
+
+settleProps()
+handlers.avalancheCreate(context(1), "Bumps")
+local timeoutSession = state().sessionId
+handlers.avalancheJoin(context(2), timeoutSession)
+local timeoutRound = startRound(1, timeoutSession)
+handlers.avalancheFinish(context(1), timeoutSession, timeoutRound, 1000)
+local timeoutDeadline = mockTime + 5 + 20
+mockTime = mockTime + 5
+runTask("avalanche-results-" .. timeoutSession .. "-" .. timeoutRound)
+check("missing return confirmation preserves RESULTS until timeout", state().phase == "RESULTS")
+mockTime = timeoutDeadline
+runTask("avalanche-return-timeout-" .. timeoutSession .. "-" .. timeoutRound)
+check("missing return confirmation ends within the bounded timeout", state().active == false)
+
+settleProps()
+handlers.avalancheCreate(context(1), "Bumps")
+local repeatSession = state().sessionId
+handlers.avalancheJoin(context(2), repeatSession)
+local firstRepeatRound = startRound(1, repeatSession)
+handlers.avalancheFinish(context(1), repeatSession, firstRepeatRound, 1000)
+handlers.avalancheReturnReady(context(1), repeatSession, firstRepeatRound)
+handlers.avalancheReturnReady(context(2), repeatSession, firstRepeatRound)
+mockTime = mockTime + 5
+local repeatCountdown, secondRepeatRound = beginRound(1, repeatSession)
+finishCountdown(repeatCountdown)
+check("same-lobby restart advances to a new round", state().phase == "ACTIVE"
+    and secondRepeatRound == firstRepeatRound + 1)
+handlers.avalancheFinish(context(1), repeatSession, secondRepeatRound, 900)
+mockTime = mockTime + 5
+runTask("avalanche-results-" .. repeatSession .. "-" .. secondRepeatRound)
+check("previous round return acknowledgements are not reused", state().phase == "RESULTS")
+handlers.avalancheReturnReady(context(1), repeatSession, secondRepeatRound)
+handlers.avalancheReturnReady(context(2), repeatSession, secondRepeatRound)
+check("new round closes after its own return acknowledgements", state().active == false)
 
 settleProps()
 handlers.avalancheCreate(context(3), "Straight Up")

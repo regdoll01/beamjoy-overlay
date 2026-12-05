@@ -12,6 +12,7 @@ local slotOffsets = { 0, 2600 }
 -- Match the Runner's bounded wait for BeamMP's spawn echo before deleting props.
 local PROP_DRAIN_SECONDS = 5
 local RESULTS_DISPLAY_SECONDS = 5
+local RESULTS_RETURN_TIMEOUT_SECONDS = 20
 local drainingSlots = {}
 
 local function isSlotDraining(slot)
@@ -347,6 +348,7 @@ local function resetRound(session)
     session.propOwnerID, session.propBaselineVIDs = nil, nil
     session.propBaselineReady, session.propsReady = false, false
     session.winner, session.winnerTimeMs = nil, nil
+    session.returnReady, session.resultsDisplayEndsAt, session.returnDeadlineAt = {}, nil, nil
     session.startCount = nil
     for _, participant in pairs(session.participants) do
         participant.status, participant.startSlot, participant.startReady = "WAITING", nil, nil
@@ -371,6 +373,7 @@ function M.avalancheStart(ctxt, sessionId)
     session.round = (session.round or 0) + 1
     session.propsReady = false
     session.winner, session.winnerTimeMs = nil, nil
+    session.returnReady, session.resultsDisplayEndsAt, session.returnDeadlineAt = {}, nil, nil
     session.countdownEndsAt = os.time() + settings.countdownSeconds
     local participants = participantRows(session)
     session.startCount = #participants
@@ -432,17 +435,18 @@ function M.avalancheStartReady(ctxt, sessionId, round)
     if participant then participant.startReady = true end
 end
 
+local function allParticipantsReturned(session)
+    for playerID in pairs(session.participants) do
+        if not session.returnReady or session.returnReady[playerID] ~= true then return false end
+    end
+    return true
+end
+
 local function finishReturnedSession(sessionId, round)
     local session = sessions[sessionId]
     if not session or session.round ~= round or session.phase ~= "RESULTS" then return end
-    for playerID in pairs(session.participants) do
-        if not session.returnReady or session.returnReady[playerID] ~= true then
-            utils_async.delayTask(function()
-                finishReturnedSession(sessionId, round)
-            end, 1, "avalanche-return-wait-" .. sessionId .. "-" .. round)
-            return
-        end
-    end
+    if os.time() < (session.resultsDisplayEndsAt or 0) then return end
+    if not allParticipantsReturned(session) and os.time() < (session.returnDeadlineAt or math.huge) then return end
     local ids = {}
     for playerID in pairs(session.participants) do ids[#ids + 1] = playerID end
     sessions[sessionId] = nil
@@ -464,11 +468,17 @@ function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     session.winnerTimeMs = math.floor(elapsedMs)
     session.phase = "RESULTS"
     session.returnReady = {}
+    session.resultsDisplayEndsAt = os.time() + RESULTS_DISPLAY_SECONDS
+    session.returnDeadlineAt = session.resultsDisplayEndsAt + RESULTS_RETURN_TIMEOUT_SECONDS
     beginPropDrain(session)
     broadcast(session)
     utils_async.delayTask(function()
         finishReturnedSession(sessionId, round)
     end, RESULTS_DISPLAY_SECONDS, "avalanche-results-" .. sessionId .. "-" .. round)
+    utils_async.delayTask(function()
+        finishReturnedSession(sessionId, round)
+    end, RESULTS_DISPLAY_SECONDS + RESULTS_RETURN_TIMEOUT_SECONDS,
+        "avalanche-return-timeout-" .. sessionId .. "-" .. round)
 end
 
 function M.avalancheReturnReady(ctxt, sessionId, round)
@@ -478,6 +488,9 @@ function M.avalancheReturnReady(ctxt, sessionId, round)
     if not session.participants[ctxt.senderID] then return end
     session.returnReady = session.returnReady or {}
     session.returnReady[ctxt.senderID] = true
+    if allParticipantsReturned(session) and os.time() >= (session.resultsDisplayEndsAt or math.huge) then
+        finishReturnedSession(sessionId, round)
+    end
 end
 
 local function removeParticipant(session, playerID)

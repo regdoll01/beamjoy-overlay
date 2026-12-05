@@ -88,6 +88,8 @@ local function onState(state)
         if not returned then
             LogError("beamjoy_avalanche: failed to restore vehicle on lobby exit: " ..
                 tostring(result and result.code or "unknown"))
+            M.state.runtimeErrorCode = result and result.code or "return_failed"
+            return
         end
     end
     M.state = state

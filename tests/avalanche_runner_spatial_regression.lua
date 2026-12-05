@@ -61,6 +61,7 @@ scenetree = { findObject = function(name)
     end }
 end }
 MPConfig = { getNickname = function() return "local player" end }
+LogError = function() end
 
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
@@ -105,6 +106,7 @@ expect("new server connection accepts a fresh snapshot sequence", activePrefab =
 mode.onServerLeave()
 
 local nowMs, vehicleMoves = 1000, {}
+local currentVehicleAvailable = true
 local function vector(x, y, z)
     local value = { x = x, y = y, z = z }
     function value:length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
@@ -121,7 +123,7 @@ local savedPosition, savedDirection, savedUp = vector(12, 34, 56), vector(0, 1, 
 beamjoy_vehicles = {
     WALKING = "unicycle",
     TYPES = { PROP = "prop" },
-    getCurrentOwn = function() return { vid = 55, veh = playerVehicle, type = "car" } end,
+    getCurrentOwn = function() return currentVehicleAvailable and { vid = 55, veh = playerVehicle, type = "car" } or nil end,
     getVehiclePositionRotation = function() return savedPosition, savedDirection, savedUp end,
     setVehiclePositionRotation = function(veh, position, direction, up, options)
         vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position,
@@ -170,10 +172,16 @@ leavingRound.participants = { { playerID = 7, playerName = "local player", statu
 callbacks.avalancheState(leavingRound)
 local leavingPlaced = runner.placeForRound(leavingRound)
 local movesBeforeLeave = #vehicleMoves
+currentVehicleAvailable = false
 callbacks.avalancheState({ active = false, sequence = 6 })
+expect("failed exit return keeps the track loaded while the player vehicle is unavailable",
+    leavingPlaced and #vehicleMoves == movesBeforeLeave and mode.state.active == true
+        and activePrefab == "beamjoy-avalanche-leave-test" and builderOrigin ~= nil)
+currentVehicleAvailable = true
+callbacks.avalancheState({ active = false, sequence = 7 })
 local leaveReturn = vehicleMoves[#vehicleMoves]
 expect("leaving an active lobby restores the saved pose before the track is removed",
-    leavingPlaced and #vehicleMoves == movesBeforeLeave + 1 and leaveReturn
+    #vehicleMoves == movesBeforeLeave + 1 and leaveReturn
         and leaveReturn.position == savedPosition and leaveReturn.direction == savedDirection
         and leaveReturn.up == savedUp and not activePrefab and not builderOrigin)
 local freeRequest = { state = true }
@@ -228,14 +236,14 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     propSpawnOptions[#propSpawnOptions + 1] = options
     return object
 end }
-local countdown = lobby("props", 7, 0)
+local countdown = lobby("props", 8, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize = 4
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(countdown)
 expect("the owner spawns the exact four tracked props during countdown",
     #propSpawnOptions == 4 and #freezeCommands == 4)
-local activeProps = lobby("props", 8, 0)
+local activeProps = lobby("props", 9, 0)
 activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
 activeProps.propPoolSize = 4
 activeProps.participants = countdown.participants
