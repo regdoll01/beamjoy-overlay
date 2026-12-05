@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.parse
@@ -49,6 +50,54 @@ def overlay_content_sha256(client_root: Path, server_root: Path) -> str:
             entries.append([f"{component}/{rel}", sha256_file(path)])
     canonical = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return sha256_bytes(canonical)
+
+
+def verify_git_provenance(overlay_root: Path, overlay_commit: str) -> str:
+    """Require packaged component bytes to match a canonical Git commit; return its tree SHA."""
+    def git(*args: str, binary: bool = False):
+        result = subprocess.run(
+            ["git", "-C", str(overlay_root), *args],
+            check=False,
+            capture_output=True,
+            text=not binary,
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() if not binary else "git command failed"
+            raise BuildError(f"Could not verify overlay Git provenance: {detail}")
+        return result.stdout
+
+    repo_root = Path(git("rev-parse", "--show-toplevel").strip()).resolve()
+    if repo_root != overlay_root.resolve():
+        raise BuildError("Overlay root must be the root of its Git repository for provenance verification")
+    resolved_commit = git("rev-parse", "--verify", f"{overlay_commit}^{{commit}}").strip()
+    if resolved_commit != overlay_commit:
+        raise BuildError("Overlay provenance must use a canonical full commit SHA")
+    object_format = git("rev-parse", "--show-object-format").strip()
+    try:
+        hashlib.new(object_format)
+    except ValueError as exc:
+        raise BuildError(f"Unsupported Git object format: {object_format}") from exc
+    records = git("ls-tree", "-r", "-z", "--full-tree", overlay_commit, "--", "BeamJoyClient", "BeamJoyServer", binary=True)
+    tracked: dict[str, str] = {}
+    for record in records.split(b"\0"):
+        if not record:
+            continue
+        header, raw_path = record.split(b"\t", 1)
+        mode, kind, object_id = header.decode("ascii").split()
+        if kind != "blob" or mode == "120000":
+            raise BuildError("Overlay Git source may contain only regular files")
+        tracked[raw_path.decode("utf-8")] = object_id
+    actual: dict[str, Path] = {}
+    for component in ("BeamJoyClient", "BeamJoyServer"):
+        actual.update({f"{component}/{name}": path for name, path in collect_files(overlay_root / component).items()})
+    if set(actual) != set(tracked):
+        raise BuildError("Overlay Git commit file list does not match the files that would be packaged")
+    for name, path in actual.items():
+        content = path.read_bytes()
+        blob = hashlib.new(object_format, b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+        if blob != tracked[name]:
+            raise BuildError(f"Overlay Git commit content does not match the packaged source: {name}")
+    return git("rev-parse", f"{overlay_commit}^{{tree}}").strip()
 
 
 def sha256_file(path: Path) -> str:
@@ -208,7 +257,12 @@ def build_package(
     overlay_root: Path,
     overlay_commit: str,
     output_dir: Path,
+    overlay_tree: str | None = None,
 ) -> tuple[Path, Path]:
+    verified_tree = verify_git_provenance(overlay_root, overlay_commit)
+    if overlay_tree is not None and overlay_tree != verified_tree:
+        raise BuildError("Supplied overlay Git tree does not match the verified commit")
+    overlay_tree = verified_tree
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="beamjoy-overlay-build-") as temp_name:
         work = Path(temp_name)
@@ -309,6 +363,7 @@ def build_package(
                 "confirmed_at": compatibility["confirmed_at"],
             },
             "overlay_commit": overlay_commit,
+            **({"overlay_tree": overlay_tree} if overlay_tree else {}),
             "overlay_content_sha256": overlay_digest,
             "buildversions": {
                 "client": read_buildversion(client_root / "lua/ge/extensions/beamjoy/buildversion"),
@@ -402,8 +457,9 @@ def main(argv: list[str] | None = None) -> int:
         expected_sha = args.archive_sha256.lower()
         if actual_sha != expected_sha:
             raise BuildError(f"Upstream archive SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+        overlay_tree = verify_git_provenance(overlay_root, args.overlay_commit)
         compatibility = validate_compatibility(manifest_path, actual_sha, args.overlay_commit, archive_url)
-        package, manifest = build_package(archive_path, actual_sha, archive_url, compatibility, overlay_root, args.overlay_commit, args.output_dir.resolve())
+        package, manifest = build_package(archive_path, actual_sha, archive_url, compatibility, overlay_root, args.overlay_commit, args.output_dir.resolve(), overlay_tree)
         print(f"Built {package}")
         print(f"Manifest {manifest}")
         print(f"SHA-256 {sha256_file(package)}")

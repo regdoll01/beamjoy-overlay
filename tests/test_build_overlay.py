@@ -1,5 +1,6 @@
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,7 +12,6 @@ import build_overlay
 
 
 COMMIT = build_overlay.PINNED_UPSTREAM_COMMIT
-OVERLAY_COMMIT = "b" * 64
 
 
 class BuildOverlayTests(unittest.TestCase):
@@ -45,6 +45,17 @@ class BuildOverlayTests(unittest.TestCase):
         self._seed(self.overlay / "BeamJoyServer/BeamJoyServer.lua", "overlay entry\n")
         self._seed(self.overlay / "BeamJoyServer/services/newMode.lua", "new service\n")
 
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.overlay), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        git("init", "-q")
+        git("config", "user.name", "Overlay fixture")
+        git("config", "user.email", "overlay-fixture@example.invalid")
+        git("add", "BeamJoyClient", "BeamJoyServer")
+        git("commit", "-q", "-m", "source fixture")
+        self.overlay_commit = git("rev-parse", "HEAD")
+        self.overlay_tree = git("rev-parse", "HEAD^{tree}")
+
         with zipfile.ZipFile(self.archive, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for path in sorted(self.source.rglob("*")):
                 if path.is_file():
@@ -57,7 +68,7 @@ class BuildOverlayTests(unittest.TestCase):
             "upstream_commit": COMMIT,
             "archive_sha256": self.archive_sha,
             "archive_url": None,
-            "compatible_overlay_commit": OVERLAY_COMMIT,
+            "compatible_overlay_commit": self.overlay_commit,
             "compatibility_status": "confirmed",
             "evidence_url": "https://example.invalid/fixture-evidence",
             "confirmed_by": "fixture only",
@@ -80,7 +91,7 @@ class BuildOverlayTests(unittest.TestCase):
             None,
             self.compatibility,
             self.overlay,
-            OVERLAY_COMMIT,
+            self.overlay_commit,
             self.output,
         )
 
@@ -112,6 +123,8 @@ class BuildOverlayTests(unittest.TestCase):
 
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(manifest["package_sha256"], hashlib.sha256(package.read_bytes()).hexdigest())
+        self.assertEqual(manifest["overlay_commit"], self.overlay_commit)
+        self.assertEqual(manifest["overlay_tree"], self.overlay_tree)
         self.assertEqual(manifest["overlay_content_sha256"], server_marker)
         self.assertEqual(manifest["buildversions"], {"client": "2793", "server": "2511"})
         self.assertEqual(manifest["upstream_file_count"], manifest["preserved_upstream_file_count"])
@@ -124,11 +137,11 @@ class BuildOverlayTests(unittest.TestCase):
         manifest_path = self.root / "compatibility.json"
         manifest_path.write_text(json.dumps({**self.compatibility, "compatibility_status": "candidate"}), encoding="utf-8")
         with self.assertRaisesRegex(build_overlay.BuildError, "No compatible upstream base is confirmed"):
-            build_overlay.validate_compatibility(manifest_path, self.archive_sha, OVERLAY_COMMIT, None)
+            build_overlay.validate_compatibility(manifest_path, self.archive_sha, self.overlay_commit, None)
 
         manifest_path.write_text(json.dumps(self.compatibility), encoding="utf-8")
         with self.assertRaisesRegex(build_overlay.BuildError, "SHA-256 does not match"):
-            build_overlay.validate_compatibility(manifest_path, "0" * 64, OVERLAY_COMMIT, None)
+            build_overlay.validate_compatibility(manifest_path, "0" * 64, self.overlay_commit, None)
         with self.assertRaisesRegex(build_overlay.BuildError, "exact overlay commit"):
             build_overlay.validate_compatibility(manifest_path, self.archive_sha, "c" * 40, None)
 
@@ -138,7 +151,7 @@ class BuildOverlayTests(unittest.TestCase):
         newer = {**self.compatibility, "upstream_commit": "c" * 40}
         manifest_path.write_text(json.dumps(newer), encoding="utf-8")
         with self.assertRaisesRegex(build_overlay.BuildError, "pinned to BeamJoy-Revived v2.0.1"):
-            build_overlay.validate_compatibility(manifest_path, self.archive_sha, OVERLAY_COMMIT, None)
+            build_overlay.validate_compatibility(manifest_path, self.archive_sha, self.overlay_commit, None)
 
     def test_overlay_content_id_is_deterministic_and_tracks_client_and_server_bytes(self):
         original = build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer")
@@ -150,6 +163,19 @@ class BuildOverlayTests(unittest.TestCase):
         server_file = self.overlay / "BeamJoyServer/services/newMode.lua"
         server_file.write_text("changed server bytes\n", encoding="utf-8")
         self.assertNotEqual(changed_client, build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer"))
+
+    def test_git_provenance_requires_source_bytes_to_match_commit(self):
+        def git(*args):
+            return subprocess.run(["git", "-C", str(self.overlay), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+        commit = self.overlay_commit
+        tree = build_overlay.verify_git_provenance(self.overlay, commit)
+        self.assertEqual(tree, self.overlay_tree)
+
+        changed = self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua"
+        changed.write_text("changed after source commit\n", encoding="utf-8")
+        with self.assertRaisesRegex(build_overlay.BuildError, "does not match the packaged source"):
+            build_overlay.verify_git_provenance(self.overlay, commit)
 
 
     def test_legacy_sha1_overlay_commit_is_supported(self):

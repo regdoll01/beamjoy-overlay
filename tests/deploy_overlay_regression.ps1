@@ -50,8 +50,10 @@ function Get-PackageFileHashes([string] $Path) {
     return $files
 }
 
-function New-TestPackage([bool] $Malicious = $false) {
+function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [string] $ServerMarker) {
     $fixtureOverlayId = ('a' * 64)
+    if (-not $ClientMarker) { $ClientMarker = $fixtureOverlayId }
+    if (-not $ServerMarker) { $ServerMarker = $fixtureOverlayId }
     if (Test-Path $packageRoot) { Remove-Item -LiteralPath $packageRoot -Recurse -Force }
     if (Test-Path $artifactRoot) { Remove-Item -LiteralPath $artifactRoot -Recurse -Force }
     [IO.Directory]::CreateDirectory($artifactRoot) | Out-Null
@@ -62,7 +64,7 @@ function New-TestPackage([bool] $Malicious = $false) {
     try {
         foreach ($entry in @{
             'lua/ge/extensions/beamjoy/buildversion' = '2793'
-            'lua/ge/extensions/beamjoy/overlaybuild' = $fixtureOverlayId
+            'lua/ge/extensions/beamjoy/overlaybuild' = $ClientMarker
             'art/fixture.bin' = 'test asset'
             'footballRunner.lua' = 'football'
             'escortRunner.lua' = 'escort'
@@ -75,7 +77,7 @@ function New-TestPackage([bool] $Malicious = $false) {
     } finally { $inner.Dispose() }
 
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/buildversion') '2511'
-    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/overlaybuild') $fixtureOverlayId
+    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/overlaybuild') $ServerMarker
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/BeamJoyServer.lua') 'overlay server'
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/new.lua') 'new server file'
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServerHooks/hook.lua') 'original hook'
@@ -108,6 +110,7 @@ function New-TestPackage([bool] $Malicious = $false) {
             archive_sha256 = ('c' * 64)
         }
         overlay_commit = ('b' * 64)
+        overlay_tree = ('c' * 64)
         overlay_content_sha256 = $fixtureOverlayId
         buildversions = @{ client = '2793'; server = '2511' }
         package_files = $files
@@ -166,6 +169,17 @@ try {
     $badOverlayIdResult = Invoke-Deploy 'Install'
     Assert-True ($badOverlayIdResult.ExitCode -ne 0 -and $badOverlayIdResult.Output.Contains('overlay build marker')) 'Mismatched overlay IDs were accepted.'
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Bad overlay ID changed the server.'
+    New-TestPackage
+
+    New-TestPackage $false ('A' * 64) ('a' * 64)
+    $uppercaseClientResult = Invoke-Deploy 'Install'
+    Assert-True ($uppercaseClientResult.ExitCode -ne 0 -and $uppercaseClientResult.Output.Contains('lowercase')) 'An uppercase client marker was accepted.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Uppercase client marker changed the server.'
+
+    New-TestPackage $false ('a' * 64) ('A' * 64)
+    $uppercaseServerResult = Invoke-Deploy 'Install'
+    Assert-True ($uppercaseServerResult.ExitCode -ne 0 -and $uppercaseServerResult.Output.Contains('lowercase')) 'An uppercase server marker was accepted.'
+    Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Uppercase server marker changed the server.'
     New-TestPackage
 
     New-TestPackage $true
