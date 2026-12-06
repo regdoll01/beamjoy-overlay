@@ -59,7 +59,7 @@ extensions.hook = function(name, ...)
     if name == "onBJScenarioChanged" and restrictionsModule then
         restrictionsModule.onBJScenarioChanged()
     elseif name == "onBJRequestRestrictions" and mode then
-        mode.onBJRequestRestrictions(select(2, ...))
+        mode.onBJRequestRestrictions(select(1, ...))
     end
 end
 spawnPrefab = function(name, _, position)
