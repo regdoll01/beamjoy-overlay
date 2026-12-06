@@ -156,6 +156,7 @@ check("host cannot restart while the prior round is still in RESULTS", state().p
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. sessionId .. "-" .. currentRound)
 check("confirmed return resets the same session to lobby", state().active == true and state().phase == "LOBBY")
+handlers.avalancheLeave(context(3), sessionId)
 
 settleProps()
 handlers.avalancheCreate(context(1), "Bumps")
@@ -169,6 +170,8 @@ runTask("avalanche-results-" .. lateSession .. "-" .. lateRound)
 check("late participant return does not replace the bounded timeout task", state().phase == "RESULTS")
 handlers.avalancheReturnReady(context(2), lateSession, lateRound)
 check("late return confirmation releases the same lobby after results display", state().phase == "LOBBY")
+handlers.avalancheLeave(context(1), lateSession)
+handlers.avalancheLeave(context(2), lateSession)
 
 settleProps()
 handlers.avalancheCreate(context(1), "Bumps")
@@ -206,6 +209,8 @@ handlers.avalancheReturnReady(context(2), repeatSession, secondRepeatRound)
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. repeatSession .. "-" .. secondRepeatRound)
 check("second round completes using only its own acknowledgements", state().phase == "LOBBY")
+handlers.avalancheLeave(context(1), repeatSession)
+handlers.avalancheLeave(context(2), repeatSession)
 
 settleProps()
 handlers.avalancheCreate(context(3), "Straight Up")
