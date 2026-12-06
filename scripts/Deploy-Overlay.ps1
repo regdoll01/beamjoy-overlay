@@ -188,9 +188,17 @@ function Get-ZipEntryText([string] $Path, [string] $Name) {
         $entry = $zip.GetEntry($Name)
         if ($null -eq $entry) { throw "Required ZIP file is missing: $Name" }
         $stream = $entry.Open()
-        $reader = [IO.StreamReader]::new($stream, $true)
-        try { return $reader.ReadToEnd().Trim() }
-        finally { $reader.Dispose(); $stream.Dispose() }
+        $memory = [IO.MemoryStream]::new()
+        try {
+            $stream.CopyTo($memory)
+            $bytes = $memory.ToArray()
+            try { $text = [Text.UTF8Encoding]::new($false, $true).GetString($bytes) }
+            catch { throw "ZIP text entry is not valid UTF-8: $Name" }
+            # Match the Lua marker readers: UTF-8 with or without its BOM, never
+            # BOM-based UTF-16 decoding that accepts bytes the game rejects.
+            if ($text.StartsWith([string][char]0xFEFF, [StringComparison]::Ordinal)) { $text = $text.Substring(1) }
+            return $text.Trim()
+        } finally { $memory.Dispose(); $stream.Dispose() }
     } finally { $zip.Dispose() }
 }
 
