@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -176,6 +177,36 @@ class BuildOverlayTests(unittest.TestCase):
         changed.write_text("changed after source commit\n", encoding="utf-8")
         with self.assertRaisesRegex(build_overlay.BuildError, "does not match the packaged source"):
             build_overlay.verify_git_provenance(self.overlay, commit)
+
+    def test_package_uses_the_same_bytes_that_passed_provenance_check(self):
+        source = self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua"
+        original_capture = build_overlay.capture_verified_overlay
+
+        def capture_then_mutate(root, commit):
+            snapshot = original_capture(root, commit)
+            source.write_bytes(b"changed after provenance check\n")
+            return snapshot
+
+        with mock.patch.object(build_overlay, "capture_verified_overlay", side_effect=capture_then_mutate):
+            package, manifest_path = build_overlay.build_package(
+                self.archive,
+                self.archive_sha,
+                None,
+                self.compatibility,
+                self.overlay,
+                self.overlay_commit,
+                self.output,
+            )
+
+        with zipfile.ZipFile(package) as bundle:
+            with zipfile.ZipFile(bundle.open("Client/BJ.zip")) as client_zip:
+                self.assertEqual(
+                    client_zip.read("lua/ge/extensions/beamjoy/unchanged.lua"),
+                    b"overlay-client\n",
+                )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["overlay_commit"], self.overlay_commit)
+        self.assertEqual(manifest["overlay_tree"], self.overlay_tree)
 
 
     def test_legacy_sha1_overlay_commit_is_supported(self):

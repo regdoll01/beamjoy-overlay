@@ -52,8 +52,8 @@ def overlay_content_sha256(client_root: Path, server_root: Path) -> str:
     return sha256_bytes(canonical)
 
 
-def verify_git_provenance(overlay_root: Path, overlay_commit: str) -> str:
-    """Require packaged component bytes to match a canonical Git commit; return its tree SHA."""
+def capture_verified_overlay(overlay_root: Path, overlay_commit: str) -> tuple[str, dict[str, bytes]]:
+    """Read and verify the exact component bytes that a package must contain."""
     def git(*args: str, binary: bool = False):
         result = subprocess.run(
             ["git", "-C", str(overlay_root), *args],
@@ -92,12 +92,20 @@ def verify_git_provenance(overlay_root: Path, overlay_commit: str) -> str:
         actual.update({f"{component}/{name}": path for name, path in collect_files(overlay_root / component).items()})
     if set(actual) != set(tracked):
         raise BuildError("Overlay Git commit file list does not match the files that would be packaged")
+    contents: dict[str, bytes] = {}
     for name, path in actual.items():
         content = path.read_bytes()
         blob = hashlib.new(object_format, b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
         if blob != tracked[name]:
             raise BuildError(f"Overlay Git commit content does not match the packaged source: {name}")
-    return git("rev-parse", f"{overlay_commit}^{{tree}}").strip()
+        contents[name] = content
+    return git("rev-parse", f"{overlay_commit}^{{tree}}").strip(), contents
+
+
+def verify_git_provenance(overlay_root: Path, overlay_commit: str) -> str:
+    """Require packaged component bytes to match a canonical Git commit; return its tree SHA."""
+    tree, _ = capture_verified_overlay(overlay_root, overlay_commit)
+    return tree
 
 
 def sha256_file(path: Path) -> str:
@@ -258,8 +266,9 @@ def build_package(
     overlay_commit: str,
     output_dir: Path,
     overlay_tree: str | None = None,
+    verified_overlay: tuple[str, dict[str, bytes]] | None = None,
 ) -> tuple[Path, Path]:
-    verified_tree = verify_git_provenance(overlay_root, overlay_commit)
+    verified_tree, verified_files = verified_overlay or capture_verified_overlay(overlay_root, overlay_commit)
     if overlay_tree is not None and overlay_tree != verified_tree:
         raise BuildError("Supplied overlay Git tree does not match the verified commit")
     overlay_tree = verified_tree
@@ -281,16 +290,21 @@ def build_package(
             if not overlay_component.is_dir():
                 raise BuildError(f"Overlay component is missing: {overlay_component}")
             destination = merged / component
-            for rel, source in sorted(collect_files(overlay_component).items()):
+            component_files = {
+                name.removeprefix(f"{component}/"): content
+                for name, content in verified_files.items()
+                if name.startswith(f"{component}/")
+            }
+            for rel, content in sorted(component_files.items()):
                 overlay_paths.append(f"{component}/{rel}")
                 if component == "BeamJoyClient":
                     overlay_client_paths.append(rel)
                 target = destination.joinpath(*PurePosixPath(rel).parts)
-                status = "added" if not target.exists() else ("unchanged" if sha256_file(target) == sha256_file(source) else "replaced")
+                status = "added" if not target.exists() else ("unchanged" if sha256_file(target) == sha256_bytes(content) else "replaced")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
+                target.write_bytes(content)
                 if status != "unchanged":
-                    overlay_changes.append({"path": f"{component}/{rel}", "status": status, "sha256": sha256_file(target)})
+                    overlay_changes.append({"path": f"{component}/{rel}", "status": status, "sha256": sha256_bytes(content)})
 
         client_root = merged / "BeamJoyClient"
         server_root = merged / "BeamJoyServer"
