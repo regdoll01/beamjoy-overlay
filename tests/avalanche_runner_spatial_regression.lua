@@ -5,8 +5,9 @@ local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
 local movesBuilder, movesTriggers = true, true
 local removed, failNextRemove = {}, false
+local failRemoveCount = 0
 local mode, filteredActions, restrictionsModule
-local returnAcks = {}
+local returnAcks, propReadyReports = {}, {}
 Table = function()
     local value = {}
     function value:addAll(actions)
@@ -70,7 +71,11 @@ spawnPrefab = function(name, _, position)
 end
 removePrefab = function(name)
     assert(activePrefab == name)
-    if failNextRemove then failNextRemove = false; return false end
+    if failNextRemove or failRemoveCount > 0 then
+        failNextRemove = false
+        failRemoveCount = math.max(0, failRemoveCount - 1)
+        return false
+    end
     activePrefab = nil
     removed[#removed + 1] = name
     return true
@@ -94,9 +99,11 @@ package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
 local callbacks = {}
 beamjoy_communications = {
     addHandler = function(name, fn) callbacks[name] = fn end,
-    send = function(name, sessionId, round)
+    send = function(name, sessionId, round, ready)
         if name == "avalancheReturnReady" then
             returnAcks[#returnAcks + 1] = { sessionId = sessionId, round = round }
+        elseif name == "avalanchePropsReady" then
+            propReadyReports[#propReadyReports + 1] = { sessionId = sessionId, round = round, ready = ready }
         end
     end,
 }
@@ -361,12 +368,20 @@ expect("expired return does not restart the bounded wait or move a later vehicle
     #vehicleMoves == movesBeforeExpiredReturn)
 
 callbacks.avalancheState(lobby("cleanup-old", 35, 0))
-failNextRemove = true
+failRemoveCount = 2
 local nextCountdown = lobby("cleanup-next", 36, 2600)
 nextCountdown.phase, nextCountdown.round = "COUNTDOWN", 1
+nextCountdown.hostID, nextCountdown.propOwnerID, nextCountdown.propPoolSize = 7, 7, 4
+nextCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local propReportsBeforeCleanupRetry = #propReadyReports
 callbacks.avalancheState(nextCountdown)
 expect("new countdown waits when prior prefab removal fails",
     mode.state.runtimeErrorCode == "cleanup_failed" and activePrefab == "beamjoy-avalanche-cleanup-old")
+mode.onUpdate()
+mode.onUpdate()
+expect("repeated cleanup failures do not report a false prop readiness",
+    #propReadyReports == propReportsBeforeCleanupRetry)
+nowMs = nowMs + 251
 mode.onUpdate()
 expect("new countdown retries prior cleanup and then loads its own route",
     mode.state.runtimeErrorCode == nil and activePrefab == "beamjoy-avalanche-cleanup-next"

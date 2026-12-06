@@ -672,6 +672,11 @@ function M.getRouteSnapshot()
     end
     return snapshot
 end
+function M.isTrackReady(state)
+    return type(state) == "table" and current ~= nil and current.ready == true
+        and current.sessionId == state.sessionId and current.trackId == state.trackId
+        and current.offsetX == state.offsetX
+end
 function M.updateProps(state)
     return updateProps(type(state) == "table" and state or {})
 end

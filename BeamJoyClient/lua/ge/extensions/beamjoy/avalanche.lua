@@ -13,6 +13,8 @@ local pendingReturnSource
 local pendingReturnStartedAtMs
 local RETURN_WAIT_TIMEOUT_MS = 25000
 local completedTrackSessionId
+local cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
+local CLEANUP_RETRY_MAX_MS = 5000
 local lobbyList = {}
 local lastSnapshotSequence = 0
 
@@ -41,6 +43,9 @@ local function notifyState()
 end
 local function updatePropsAndReport(silent)
     local state = M.state
+    -- A previous session may still own an object while its teardown is retrying.
+    -- Never interpret that missing current-session track as a prop readiness failure.
+    if not runner.isTrackReady(state) then return false, { code = "track_unavailable" } end
     local previousError = state.runtimeErrorCode
     local ok, result = runner.updateProps(state)
     local self = getSelfParticipant(state)
@@ -177,28 +182,35 @@ function M.onUpdate()
             return
         end
     end
-    if M.state.runtimeErrorCode == "cleanup_failed"
+    if M.state.runtimeErrorCode == "cleanup_failed" and GetCurrentTimeMillis() >= cleanupRetryAtMs
         and (M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS") then
         local ok, result = runner.apply(M.state)
         if ok then
+            cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
             M.state.runtimeErrorCode = nil
             M.state.runtimeRoute = runner.getRouteSnapshot()
             push()
-        elseif result and M.state.runtimeErrorCode ~= result.code then
-            M.state.runtimeErrorCode = result.code
-            push()
+        else
+            cleanupRetryAtMs = GetCurrentTimeMillis() + cleanupRetryDelayMs
+            cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
         end
     end
     if M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS" then
         updatePropsAndReport()
     elseif M.state.active ~= true or M.state.cleanupTrack == true then
-        local ok, result = runner.apply(M.state)
-        if not ok and result and M.state.runtimeErrorCode ~= result.code then
-            M.state.runtimeErrorCode = result.code
-            push()
-        elseif ok and M.state.runtimeErrorCode == "cleanup_failed" then
-            M.state.runtimeErrorCode = nil
-            push()
+        if M.state.runtimeErrorCode ~= "cleanup_failed" or GetCurrentTimeMillis() >= cleanupRetryAtMs then
+            local ok, result = runner.apply(M.state)
+            if not ok and result and M.state.runtimeErrorCode ~= result.code then
+                M.state.runtimeErrorCode = result.code
+                push()
+            elseif not ok and M.state.runtimeErrorCode == "cleanup_failed" then
+                cleanupRetryAtMs = GetCurrentTimeMillis() + cleanupRetryDelayMs
+                cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
+            elseif ok and M.state.runtimeErrorCode == "cleanup_failed" then
+                cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
+                M.state.runtimeErrorCode = nil
+                push()
+            end
         end
     end
     if M.state.phase == "COUNTDOWN" then
