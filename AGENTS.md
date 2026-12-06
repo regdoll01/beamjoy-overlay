@@ -20,7 +20,7 @@
 ## Код и совместимость
 
 - Игровой код меняется только в `BeamJoyClient/` и `BeamJoyServer/`. Сохраняй лицензию `GPL-3.0` и уведомления авторства.
-- Целевая база совместимости закреплена в `scripts/upstream-compatibility.json` и [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md). Сверяй API upstream строго по закреплённому тегу (`v2.0.1`), не используй API более новых релизов без отдельного решения владельца.
+- Соблюдай закреплённую базу BeamJoy-Revived из `scripts/upstream-compatibility.json`; API новых релизов BeamJoy не используй без решения владельца. При работе с API BeamJoy, BeamMP и BeamNG руководствуйся [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 - Сначала изучай локальный код; переиспользуй паттерны и API базового BeamJoy (сервисы арен, Grid, Runner, коммуникации, Crew). Не дроби и не перемещай файлы только из-за размера; архитектурные отклонения обосновывай.
 - При изменении корневых точек входа или маршрута режима обновляй [docs/FILE_MAP.md](docs/FILE_MAP.md) в том же PR.
 
