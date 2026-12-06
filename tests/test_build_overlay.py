@@ -217,6 +217,30 @@ class BuildOverlayTests(unittest.TestCase):
         with zipfile.ZipFile(snapshot) as verified:
             self.assertIn("BeamJoy-Revived-test/BeamJoyServer/BeamJoyServer.lua", verified.namelist())
 
+    def test_build_uses_archive_bytes_that_passed_hash_check(self):
+        manifest = self.overlay / "compatibility.json"
+        manifest.write_text(json.dumps(self.compatibility), encoding="utf-8")
+        original_snapshot = build_overlay.snapshot_archive
+
+        def snapshot_then_mutate(source, destination):
+            digest = original_snapshot(source, destination)
+            source.write_bytes(b"changed after archive verification")
+            return digest
+
+        with mock.patch.object(build_overlay, "snapshot_archive", side_effect=snapshot_then_mutate):
+            result = build_overlay.main([
+                "--archive", str(self.archive),
+                "--archive-sha256", self.archive_sha,
+                "--compatibility-manifest", "compatibility.json",
+                "--overlay-root", str(self.overlay),
+                "--overlay-commit", self.overlay_commit,
+                "--output-dir", str(self.output),
+            ])
+        self.assertEqual(result, 0)
+        package = self.output / "BeamJoy-Overlay.zip"
+        with zipfile.ZipFile(package) as bundle:
+            self.assertEqual(bundle.read("Server/BeamJoyServer/keep.lua"), b"keep-upstream\n")
+
     def test_lua_overlay_marker_readers_strip_utf8_bom_before_validation(self):
         repo = Path(__file__).resolve().parents[1]
         server = (repo / "BeamJoyServer/BeamJoyServer.lua").read_text(encoding="utf-8")
