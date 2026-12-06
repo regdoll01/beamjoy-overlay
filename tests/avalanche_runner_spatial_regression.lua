@@ -275,9 +275,9 @@ local lateRound = lobby("late-results", 16, 0)
 lateRound.phase, lateRound.round, lateRound.hostID = "ACTIVE", 1, 7
 lateRound.startCount = 1
 lateRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local lateReturnPosition = currentPosition
 callbacks.avalancheState(lateRound)
 local latePlaced = runner.placeForRound(lateRound)
-local lateSaved = currentPosition
 currentVehicleAvailable = false
 local lateResults = lobby("late-results", 17, 0)
 lateResults.phase, lateResults.round, lateResults.participants = "RESULTS", 1, lateRound.participants
@@ -293,7 +293,7 @@ callbacks.avalancheState(replacementCountdown)
 currentVehicleAvailable = true
 mode.onUpdate()
 expect("delayed return survives a replacement session snapshot before loading its track",
-    currentPosition == lateSaved and activePrefab == "beamjoy-avalanche-replacement-session"
+    currentPosition == lateReturnPosition and activePrefab == "beamjoy-avalanche-replacement-session"
         and builderOrigin ~= nil)
 callbacks.avalancheState({ active = false, sequence = 21 })
 
