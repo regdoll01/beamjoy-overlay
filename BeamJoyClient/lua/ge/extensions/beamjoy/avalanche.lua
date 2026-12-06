@@ -12,6 +12,7 @@ local pendingReturnSnapshot
 local pendingReturnSource
 local pendingReturnStartedAtMs
 local RETURN_WAIT_TIMEOUT_MS = 25000
+local completedTrackSessionId
 local lobbyList = {}
 local lastSnapshotSequence = 0
 
@@ -78,7 +79,7 @@ local function returnAfterResults()
         beamjoy_communications.send("avalancheReturnReady", M.state.sessionId, M.state.round)
     end
 end
-local function applySnapshot(state)
+local function applySnapshot(state, skipReturn)
     if pendingReturnSnapshot then
         pendingReturnSnapshot = state
         return
@@ -91,7 +92,7 @@ local function applySnapshot(state)
         and (previousState.phase == "COUNTDOWN" or previousState.phase == "ACTIVE" or previousState.phase == "RESULTS")
         and (state.active ~= true or state.phase == "LOBBY" or
             (state.sessionId == previousState.sessionId and state.round ~= previousState.round))
-    if needsReturn then
+    if needsReturn and not skipReturn then
         local returned, result = runner.returnToSavedPosition(previousState)
         if not returned then
             LogError("beamjoy_avalanche: failed to restore vehicle before round teardown: " ..
@@ -110,7 +111,12 @@ local function applySnapshot(state)
     M.state = state
     if previousState and previousState.phase == "RESULTS" and state.phase == "LOBBY"
         and previousState.sessionId == state.sessionId then
+        completedTrackSessionId = previousState.sessionId
+    end
+    if state.phase == "LOBBY" and state.sessionId == completedTrackSessionId then
         M.state.cleanupTrack = true
+    elseif state.phase == "COUNTDOWN" then
+        completedTrackSessionId = nil
     end
     if extensions and type(extensions.hook) == "function" then
         pcall(extensions.hook, "onBJScenarioChanged")
@@ -132,7 +138,7 @@ local function applySnapshot(state)
     if M.state.phase ~= "RESULTS" then returnReadyReportedAtMs = nil end
     M.state.runtimeErrorCode = nil
     local ok, result = runner.apply(M.state)
-    if ok then M.state.cleanupTrack = nil end
+    if ok and M.state.cleanupTrack ~= true then M.state.cleanupTrack = nil end
     if not ok then
         resetDebounce = {}
         M.state.runtimeErrorCode = result and result.code or "track_load_failed"
@@ -156,7 +162,7 @@ function M.onUpdate()
             local pending = pendingReturnSnapshot
             pendingReturnSnapshot = nil
             pendingReturnSource, pendingReturnStartedAtMs = nil, nil
-            applySnapshot(pending)
+            applySnapshot(pending, true)
         elseif result and M.state.runtimeErrorCode ~= result.code then
             M.state.runtimeErrorCode = result.code
             push()
@@ -167,8 +173,20 @@ function M.onUpdate()
             pendingReturnSnapshot = nil
             pendingReturnSource, pendingReturnStartedAtMs = nil, nil
             LogError("beamjoy_avalanche: return wait expired; releasing pending snapshot")
-            applySnapshot(pending)
+            applySnapshot(pending, true)
             return
+        end
+    end
+    if M.state.runtimeErrorCode == "cleanup_failed"
+        and (M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS") then
+        local ok, result = runner.apply(M.state)
+        if ok then
+            M.state.runtimeErrorCode = nil
+            M.state.runtimeRoute = runner.getRouteSnapshot()
+            push()
+        elseif result and M.state.runtimeErrorCode ~= result.code then
+            M.state.runtimeErrorCode = result.code
+            push()
         end
     end
     if M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS" then
@@ -296,6 +314,7 @@ function M.onWorldReadyState(state)
 end
 function M.onClientEndMission()
     runner.stop()
+    completedTrackSessionId = nil
     lobbyList = {}
     resetDebounce = {}
     lastSessionId = nil
@@ -310,6 +329,7 @@ end
 function M.onServerLeave()
     lastSnapshotSequence = 0
     runner.stop()
+    completedTrackSessionId = nil
     lobbyList = {}
     resetDebounce = {}
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil

@@ -311,7 +311,11 @@ local waitingLobby = lobby("waiting-round", 25, 0)
 callbacks.avalancheState(waitingLobby)
 expect("normal RESULTS to LOBBY transition removes the completed arena geometry",
     not activePrefab and not builderOrigin)
-local waitingRound2 = lobby("waiting-round", 26, 0)
+local refreshedWaitingLobby = lobby("waiting-round", 26, 0)
+callbacks.avalancheState(refreshedWaitingLobby)
+expect("reopening Avalanche in the completed lobby does not reload its route",
+    not activePrefab and not builderOrigin and mode.state.cleanupTrack == true)
+local waitingRound2 = lobby("waiting-round", 27, 0)
 waitingRound2.phase, waitingRound2.round, waitingRound2.hostID = "COUNTDOWN", 2, 7
 waitingRound2.startCount = 1
 waitingRound2.participants = { { playerID = 7, playerName = "local player", status = "WAITING" } }
@@ -319,7 +323,7 @@ currentVehicleAvailable = false
 callbacks.avalancheState(waitingRound2)
 local waitingPlaced, waitingError = runner.placeForRound(waitingRound2)
 local waitingAcksBeforeResults = #returnAcks
-local waitingResults = lobby("waiting-round", 27, 0)
+local waitingResults = lobby("waiting-round", 28, 0)
 waitingResults.phase, waitingResults.round, waitingResults.participants = "RESULTS", 2, waitingRound2.participants
 callbacks.avalancheState(waitingResults)
 expect("unplaced WAITING player does not reuse prior round pose or block return ACK",
@@ -327,15 +331,46 @@ expect("unplaced WAITING player does not reuse prior round pose or block return 
         and #returnAcks == waitingAcksBeforeResults + 1
         and returnAcks[#returnAcks].round == 2)
 currentVehicleAvailable = true
-callbacks.avalancheState({ active = false, sequence = 28 })
+callbacks.avalancheState({ active = false, sequence = 29 })
 
-local trackForCleanup = lobby("retry-cleanup", 29, 0)
+local trackForCleanup = lobby("retry-cleanup", 30, 0)
 callbacks.avalancheState(trackForCleanup)
 failNextRemove = true
-callbacks.avalancheState({ active = false, sequence = 30 })
+callbacks.avalancheState({ active = false, sequence = 31 })
 expect("transient prefab removal failure remains retryable", activePrefab == "beamjoy-avalanche-retry-cleanup")
 mode.onUpdate()
 expect("inactive update retries prefab removal until cleanup succeeds", not activePrefab and not builderOrigin)
+
+callbacks.avalancheState(lobby("bounded-return", 32, 0))
+local boundedRound = lobby("bounded-return", 33, 0)
+boundedRound.phase, boundedRound.round, boundedRound.hostID = "ACTIVE", 1, 7
+boundedRound.startCount = 1
+boundedRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(boundedRound)
+local boundedPlaced = runner.placeForRound(boundedRound)
+currentVehicleAvailable = false
+callbacks.avalancheState({ active = false, sequence = 34 })
+local movesBeforeExpiredReturn = #vehicleMoves
+nowMs = nowMs + 25001
+mode.onUpdate()
+expect("expired return applies its snapshot once and releases route restrictions",
+    boundedPlaced and mode.state.active == false and not activePrefab and not builderOrigin)
+currentVehicleAvailable = true
+mode.onUpdate()
+expect("expired return does not restart the bounded wait or move a later vehicle",
+    #vehicleMoves == movesBeforeExpiredReturn)
+
+callbacks.avalancheState(lobby("cleanup-old", 35, 0))
+failNextRemove = true
+local nextCountdown = lobby("cleanup-next", 36, 2600)
+nextCountdown.phase, nextCountdown.round = "COUNTDOWN", 1
+callbacks.avalancheState(nextCountdown)
+expect("new countdown waits when prior prefab removal fails",
+    mode.state.runtimeErrorCode == "cleanup_failed" and activePrefab == "beamjoy-avalanche-cleanup-old")
+mode.onUpdate()
+expect("new countdown retries prior cleanup and then loads its own route",
+    mode.state.runtimeErrorCode == nil and activePrefab == "beamjoy-avalanche-cleanup-next"
+        and builderOrigin == 2800)
 
 segmentRise = 30
 local propObjects, propRegistry, propSpawnOptions, freezeCommands = {}, {}, {}, {}
