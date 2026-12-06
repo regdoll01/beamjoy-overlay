@@ -245,6 +245,10 @@ check("unplaced participant cannot finish", state().phase == "ACTIVE")
 
 local nextRound = placementRound + 1
 handlers.avalancheFinish(context(4), disconnectSession, placementRound, 250)
+handlers.avalancheReturnReady(context(2), disconnectSession, placementRound)
+handlers.avalancheReturnReady(context(4), disconnectSession, placementRound)
+mockTime = mockTime + 5
+runTask("avalanche-results-" .. disconnectSession .. "-" .. placementRound)
 settleProps()
 handlers.avalancheStart(context(4), disconnectSession)
 handlers.avalanchePropsReady(context(4), disconnectSession, nextRound, true)
