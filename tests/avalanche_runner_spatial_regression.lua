@@ -39,7 +39,7 @@ extensions = { util_trackBuilder_splineTrack = {
     getSegmentInfo = makeSegment,
     getEndOfTrack = makeSegment,
 }, core_input_actionFilter = {
-    setGroup = function(_, name, actions) filteredActions = actions end,
+    setGroup = function(name, actions) filteredActions = actions end,
     addAction = function() end,
 } }
 -- BeamJoy v2.0.1 restrictions.lua calls update() on onBJScenarioChanged and
