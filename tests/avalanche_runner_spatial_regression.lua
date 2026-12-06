@@ -225,6 +225,8 @@ leavingRound.phase, leavingRound.round, leavingRound.hostID = "ACTIVE", 1, 7
 leavingRound.startCount = 1
 leavingRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(leavingRound)
+local leavingSavedPosition = currentPosition
+local leavingSavedDirection, leavingSavedUp = currentDirection, currentUp
 local leavingPlaced = runner.placeForRound(leavingRound)
 local movesBeforeLeave = #vehicleMoves
 currentVehicleAvailable = false
@@ -237,8 +239,8 @@ mode.onUpdate()
 local leaveReturn = vehicleMoves[#vehicleMoves]
 expect("leaving an active lobby restores the saved pose before the track is removed",
     #vehicleMoves == movesBeforeLeave + 1 and leaveReturn
-        and leaveReturn.position == savedPosition and leaveReturn.direction == savedDirection
-        and leaveReturn.up == savedUp and not activePrefab and not builderOrigin)
+        and leaveReturn.position == leavingSavedPosition and leaveReturn.direction == leavingSavedDirection
+        and leaveReturn.up == leavingSavedUp and not activePrefab and not builderOrigin)
 local freeRequest = { state = true }
 mode.state.phase = "LOBBY"
 mode.onBJRequestCanSpawnVehicle(freeRequest, "pickup", nil, "spawn")
@@ -249,11 +251,14 @@ cancelRound.phase, cancelRound.round, cancelRound.hostID = "ACTIVE", 1, 7
 cancelRound.startCount = 1
 cancelRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(cancelRound)
+local cancelSavedPosition = currentPosition
+local cancelSavedDirection, cancelSavedUp = currentDirection, currentUp
 local cancelPlaced = runner.placeForRound(cancelRound)
 local cancelledToLobby = lobby("cancel-test", 13, 0)
 callbacks.avalancheState(cancelledToLobby)
 expect("ACTIVE cancellation restores the car before returning the session to lobby",
-    cancelPlaced and currentPosition == savedPosition and activePrefab == "beamjoy-avalanche-cancel-test")
+    cancelPlaced and currentPosition == cancelSavedPosition and currentDirection == cancelSavedDirection
+        and currentUp == cancelSavedUp and activePrefab == "beamjoy-avalanche-cancel-test")
 callbacks.avalancheState({ active = false, sequence = 14 })
 expect("later lobby exit removes the track after the canceled round's car return",
     not activePrefab and not builderOrigin)
