@@ -318,12 +318,14 @@ waitingRound2.participants = { { playerID = 7, playerName = "local player", stat
 currentVehicleAvailable = false
 callbacks.avalancheState(waitingRound2)
 local waitingPlaced, waitingError = runner.placeForRound(waitingRound2)
+local waitingAcksBeforeResults = #returnAcks
 local waitingResults = lobby("waiting-round", 27, 0)
 waitingResults.phase, waitingResults.round, waitingResults.participants = "RESULTS", 2, waitingRound2.participants
 callbacks.avalancheState(waitingResults)
 expect("unplaced WAITING player does not reuse prior round pose or block return ACK",
-    not waitingPlaced and waitingError.code == "vehicle_unavailable"
-        and #returnAcks == 5 and returnAcks[5].round == 2)
+    not waitingPlaced and waitingError.code == "spawn_failed"
+        and #returnAcks == waitingAcksBeforeResults + 1
+        and returnAcks[#returnAcks].round == 2)
 currentVehicleAvailable = true
 callbacks.avalancheState({ active = false, sequence = 28 })
 
