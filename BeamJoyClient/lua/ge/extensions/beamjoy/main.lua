@@ -73,7 +73,7 @@ local function loadVersion()
     if file then
         local value = file:read("*a")
         file:close()
-        value = value and value:match("^%s*([0-9a-f]+)%s*$")
+        value = value and value:gsub("^" .. string.char(239, 187, 191), ""):match("^%s*([0-9a-f]+)%s*$")
         M.OVERLAY_BUILD = value and #value == 64 and value or nil
     end
     if not M.OVERLAY_BUILD then

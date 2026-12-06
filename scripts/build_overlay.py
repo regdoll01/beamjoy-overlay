@@ -116,6 +116,16 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def snapshot_archive(source: Path, destination: Path) -> str:
+    """Copy one stable read of an input archive and return the digest of those bytes."""
+    digest = hashlib.sha256()
+    with source.open("rb") as input_stream, destination.open("xb") as output_stream:
+        for chunk in iter(lambda: input_stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+            output_stream.write(chunk)
+    return digest.hexdigest()
+
+
 def safe_zip_name(name: str) -> str:
     if not name or "\\" in name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
         raise BuildError(f"Unsafe ZIP path: {name!r}")
@@ -467,13 +477,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise BuildError(f"Upstream archive does not exist: {args.archive}") from exc
             if archive_path.stat().st_size > MAX_COMPRESSED_BYTES:
                 raise BuildError("Upstream archive exceeds the 256 MiB limit")
-        actual_sha = sha256_file(archive_path)
+        # Hash and unpack the same private snapshot so a local archive cannot
+        # change between verification and extraction.
+        verified_archive = Path(temp_name) / "verified-upstream.zip"
+        actual_sha = snapshot_archive(archive_path, verified_archive)
         expected_sha = args.archive_sha256.lower()
         if actual_sha != expected_sha:
             raise BuildError(f"Upstream archive SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
         overlay_tree = verify_git_provenance(overlay_root, args.overlay_commit)
         compatibility = validate_compatibility(manifest_path, actual_sha, args.overlay_commit, archive_url)
-        package, manifest = build_package(archive_path, actual_sha, archive_url, compatibility, overlay_root, args.overlay_commit, args.output_dir.resolve(), overlay_tree)
+        package, manifest = build_package(verified_archive, actual_sha, archive_url, compatibility, overlay_root, args.overlay_commit, args.output_dir.resolve(), overlay_tree)
         print(f"Built {package}")
         print(f"Manifest {manifest}")
         print(f"SHA-256 {sha256_file(package)}")

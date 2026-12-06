@@ -208,6 +208,25 @@ class BuildOverlayTests(unittest.TestCase):
         self.assertEqual(manifest["overlay_commit"], self.overlay_commit)
         self.assertEqual(manifest["overlay_tree"], self.overlay_tree)
 
+    def test_archive_snapshot_is_the_hashed_and_unpacked_copy(self):
+        snapshot = self.root / "verified-upstream.zip"
+        digest = build_overlay.snapshot_archive(self.archive, snapshot)
+        original = snapshot.read_bytes()
+        self.archive.write_bytes(b"changed after snapshot")
+        self.assertEqual(digest, hashlib.sha256(original).hexdigest())
+        with zipfile.ZipFile(snapshot) as verified:
+            self.assertIn("BeamJoy-Revived-test/BeamJoyServer/BeamJoyServer.lua", verified.namelist())
+
+    def test_lua_overlay_marker_readers_strip_utf8_bom_before_validation(self):
+        repo = Path(__file__).resolve().parents[1]
+        server = (repo / "BeamJoyServer/BeamJoyServer.lua").read_text(encoding="utf-8")
+        client = (repo / "BeamJoyClient/lua/ge/extensions/beamjoy/main.lua").read_text(encoding="utf-8")
+        bom_strip = 'gsub("^" .. string.char(239, 187, 191), "")'
+        self.assertIn(bom_strip, server)
+        self.assertIn(bom_strip, client)
+        self.assertIn("^%s*([0-9a-f]+)%s*$", server)
+        self.assertIn("^%s*([0-9a-f]+)%s*$", client)
+
 
     def test_legacy_sha1_overlay_commit_is_supported(self):
         legacy_commit = "d" * 40
