@@ -329,10 +329,10 @@ expect("unplaced WAITING player does not reuse prior round pose or block return 
 currentVehicleAvailable = true
 callbacks.avalancheState({ active = false, sequence = 28 })
 
-local trackForCleanup = lobby("retry-cleanup", 26, 0)
+local trackForCleanup = lobby("retry-cleanup", 29, 0)
 callbacks.avalancheState(trackForCleanup)
 failNextRemove = true
-callbacks.avalancheState({ active = false, sequence = 27 })
+callbacks.avalancheState({ active = false, sequence = 30 })
 expect("transient prefab removal failure remains retryable", activePrefab == "beamjoy-avalanche-retry-cleanup")
 mode.onUpdate()
 expect("inactive update retries prefab removal until cleanup succeeds", not activePrefab and not builderOrigin)
