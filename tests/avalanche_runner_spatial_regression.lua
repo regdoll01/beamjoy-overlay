@@ -7,6 +7,19 @@ local movesBuilder, movesTriggers = true, true
 local removed = {}
 local mode, filteredActions, restrictionsModule
 local returnAcks = {}
+Table = function()
+    local value = {}
+    function value:addAll(actions)
+        for _, action in ipairs(actions) do self[#self + 1] = action end
+    end
+    function value:sort() table.sort(self) end
+    function value:compare(other)
+        if #self ~= #other then return false end
+        for i, action in ipairs(self) do if action ~= other[i] then return false end end
+        return true
+    end
+    return value
+end
 local function expect(label, result)
     assert(result, "FAIL " .. label)
     print("PASS " .. label)
@@ -42,21 +55,12 @@ extensions = { util_trackBuilder_splineTrack = {
     setGroup = function(name, actions) filteredActions = actions end,
     addAction = function() end,
 } }
--- BeamJoy v2.0.1 restrictions.lua calls update() on onBJScenarioChanged and
--- replaces the action filter only when the computed list changes.
-restrictionsModule = { update = function()
-    local nextActions = {}
-    mode.onBJRequestRestrictions({ addAll = function(_, actions)
-        for _, action in ipairs(actions) do nextActions[#nextActions + 1] = action end
-    end })
-    table.sort(nextActions)
-    if not filteredActions or table.concat(filteredActions, ",") ~= table.concat(nextActions, ",") then
-        filteredActions = nextActions
-        extensions.core_input_actionFilter.setGroup("bj_restrictions", filteredActions)
+extensions.hook = function(name, ...)
+    if name == "onBJScenarioChanged" and restrictionsModule then
+        restrictionsModule.onBJScenarioChanged()
+    elseif name == "onBJRequestRestrictions" and mode then
+        mode.onBJRequestRestrictions(select(2, ...))
     end
-end }
-extensions.hook = function(name)
-    if name == "onBJScenarioChanged" then restrictionsModule.update() end
 end
 spawnPrefab = function(name, _, position)
     assert(not activePrefab)
@@ -98,6 +102,8 @@ beamjoy_communications = {
 beamjoy_communications_ui = { send = function() end, addHandler = function() end }
 mode = dofile(clientDir .. "avalanche.lua")
 mode.onInit()
+restrictionsModule = dofile(testsDir .. "/fixtures/beamjoy_v2_0_1/restrictions.lua")
+restrictionsModule.onInit()
 local function lobby(id, sequence, offset)
     return { active = true, sessionId = id, sequence = sequence, map = "west_coast_usa",
         phase = "LOBBY", trackId = "Bumps", offsetX = offset, round = 0, participants = {} }
