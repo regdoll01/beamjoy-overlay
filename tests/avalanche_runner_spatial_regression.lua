@@ -4,7 +4,7 @@ local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
 local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
 local movesBuilder, movesTriggers = true, true
-local removed = {}
+local removed, failNextRemove = {}, false
 local mode, filteredActions, restrictionsModule
 local returnAcks = {}
 Table = function()
@@ -70,6 +70,7 @@ spawnPrefab = function(name, _, position)
 end
 removePrefab = function(name)
     assert(activePrefab == name)
+    if failNextRemove then failNextRemove = false; return false end
     activePrefab = nil
     removed[#removed + 1] = name
     return true
@@ -268,6 +269,71 @@ expect("ACTIVE cancellation restores the car before returning the session to lob
 callbacks.avalancheState({ active = false, sequence = 14 })
 expect("later lobby exit removes the track after the canceled round's car return",
     not activePrefab and not builderOrigin)
+
+callbacks.avalancheState(lobby("late-results", 15, 0))
+local lateRound = lobby("late-results", 16, 0)
+lateRound.phase, lateRound.round, lateRound.hostID = "ACTIVE", 1, 7
+lateRound.startCount = 1
+lateRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(lateRound)
+local latePlaced = runner.placeForRound(lateRound)
+local lateSaved = currentPosition
+currentVehicleAvailable = false
+local lateResults = lobby("late-results", 17, 0)
+lateResults.phase, lateResults.round, lateResults.participants = "RESULTS", 1, lateRound.participants
+callbacks.avalancheState(lateResults)
+local movesBeforeLateExit = #vehicleMoves
+callbacks.avalancheState({ active = false, sequence = 18 })
+expect("single inactive snapshot retains route while RESULTS vehicle is unavailable",
+    latePlaced and #vehicleMoves == movesBeforeLateExit and activePrefab == "beamjoy-avalanche-late-results")
+callbacks.avalancheState(lobby("replacement-session", 19, 2600))
+local replacementCountdown = lobby("replacement-session", 20, 2600)
+replacementCountdown.phase, replacementCountdown.round = "COUNTDOWN", 1
+callbacks.avalancheState(replacementCountdown)
+currentVehicleAvailable = true
+mode.onUpdate()
+expect("delayed return survives a replacement session snapshot before loading its track",
+    currentPosition == lateSaved and activePrefab == "beamjoy-avalanche-replacement-session"
+        and builderOrigin ~= nil)
+callbacks.avalancheState({ active = false, sequence = 21 })
+
+callbacks.avalancheState(lobby("waiting-round", 22, 0))
+local waitingRound1 = lobby("waiting-round", 23, 0)
+waitingRound1.phase, waitingRound1.round, waitingRound1.hostID = "ACTIVE", 1, 7
+waitingRound1.startCount = 1
+waitingRound1.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(waitingRound1)
+runner.placeForRound(waitingRound1)
+local waitingResults1 = lobby("waiting-round", 24, 0)
+waitingResults1.phase, waitingResults1.round, waitingResults1.participants = "RESULTS", 1, waitingRound1.participants
+callbacks.avalancheState(waitingResults1)
+local waitingLobby = lobby("waiting-round", 25, 0)
+callbacks.avalancheState(waitingLobby)
+expect("normal RESULTS to LOBBY transition removes the completed arena geometry",
+    not activePrefab and not builderOrigin)
+local waitingRound2 = lobby("waiting-round", 26, 0)
+waitingRound2.phase, waitingRound2.round, waitingRound2.hostID = "COUNTDOWN", 2, 7
+waitingRound2.startCount = 1
+waitingRound2.participants = { { playerID = 7, playerName = "local player", status = "WAITING" } }
+currentVehicleAvailable = false
+callbacks.avalancheState(waitingRound2)
+local waitingPlaced, waitingError = runner.placeForRound(waitingRound2)
+local waitingResults = lobby("waiting-round", 27, 0)
+waitingResults.phase, waitingResults.round, waitingResults.participants = "RESULTS", 2, waitingRound2.participants
+callbacks.avalancheState(waitingResults)
+expect("unplaced WAITING player does not reuse prior round pose or block return ACK",
+    not waitingPlaced and waitingError.code == "vehicle_unavailable"
+        and #returnAcks == 5 and returnAcks[5].round == 2)
+currentVehicleAvailable = true
+callbacks.avalancheState({ active = false, sequence = 28 })
+
+local trackForCleanup = lobby("retry-cleanup", 26, 0)
+callbacks.avalancheState(trackForCleanup)
+failNextRemove = true
+callbacks.avalancheState({ active = false, sequence = 27 })
+expect("transient prefab removal failure remains retryable", activePrefab == "beamjoy-avalanche-retry-cleanup")
+mode.onUpdate()
+expect("inactive update retries prefab removal until cleanup succeeds", not activePrefab and not builderOrigin)
 
 segmentRise = 30
 local propObjects, propRegistry, propSpawnOptions, freezeCommands = {}, {}, {}, {}

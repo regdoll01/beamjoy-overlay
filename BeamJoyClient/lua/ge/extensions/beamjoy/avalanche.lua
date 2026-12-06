@@ -9,6 +9,9 @@ local propAckKey, propAckValue
 local startReadyReported
 local returnReadyReportedAtMs
 local pendingReturnSnapshot
+local pendingReturnSource
+local pendingReturnStartedAtMs
+local RETURN_WAIT_TIMEOUT_MS = 25000
 local lobbyList = {}
 local lastSnapshotSequence = 0
 
@@ -76,12 +79,16 @@ local function returnAfterResults()
     end
 end
 local function applySnapshot(state)
+    if pendingReturnSnapshot then
+        pendingReturnSnapshot = state
+        return
+    end
     local previousState = M.state
     -- Round cancellation, leaving, and normal return all restore the car before the
     -- runner tears down the route. Keep the one incoming snapshot pending if the car
     -- is temporarily unavailable; the server may not send it again.
     local needsReturn = type(previousState) == "table" and previousState.active == true
-        and (previousState.phase == "COUNTDOWN" or previousState.phase == "ACTIVE")
+        and (previousState.phase == "COUNTDOWN" or previousState.phase == "ACTIVE" or previousState.phase == "RESULTS")
         and (state.active ~= true or state.phase == "LOBBY" or
             (state.sessionId == previousState.sessionId and state.round ~= previousState.round))
     if needsReturn then
@@ -89,13 +96,22 @@ local function applySnapshot(state)
         if not returned then
             LogError("beamjoy_avalanche: failed to restore vehicle before round teardown: " ..
                 tostring(result and result.code or "unknown"))
+            if not pendingReturnSnapshot then
+                pendingReturnSource = previousState
+                pendingReturnStartedAtMs = GetCurrentTimeMillis()
+            end
             pendingReturnSnapshot = state
             M.state.runtimeErrorCode = result and result.code or "return_failed"
             return
         end
     end
     pendingReturnSnapshot = nil
+    pendingReturnSource, pendingReturnStartedAtMs = nil, nil
     M.state = state
+    if previousState and previousState.phase == "RESULTS" and state.phase == "LOBBY"
+        and previousState.sessionId == state.sessionId then
+        M.state.cleanupTrack = true
+    end
     if extensions and type(extensions.hook) == "function" then
         pcall(extensions.hook, "onBJScenarioChanged")
     end
@@ -116,6 +132,7 @@ local function applySnapshot(state)
     if M.state.phase ~= "RESULTS" then returnReadyReportedAtMs = nil end
     M.state.runtimeErrorCode = nil
     local ok, result = runner.apply(M.state)
+    if ok then M.state.cleanupTrack = nil end
     if not ok then
         resetDebounce = {}
         M.state.runtimeErrorCode = result and result.code or "track_load_failed"
@@ -134,19 +151,37 @@ end
 
 function M.onUpdate()
     if pendingReturnSnapshot then
-        local returned, result = runner.returnToSavedPosition(M.state)
+        local returned, result = runner.returnToSavedPosition(pendingReturnSource)
         if returned then
             local pending = pendingReturnSnapshot
             pendingReturnSnapshot = nil
+            pendingReturnSource, pendingReturnStartedAtMs = nil, nil
             applySnapshot(pending)
         elseif result and M.state.runtimeErrorCode ~= result.code then
             M.state.runtimeErrorCode = result.code
             push()
         end
-        if pendingReturnSnapshot then return end
+        if pendingReturnSnapshot and GetCurrentTimeMillis() - pendingReturnStartedAtMs < RETURN_WAIT_TIMEOUT_MS then return end
+        if pendingReturnSnapshot then
+            local pending = pendingReturnSnapshot
+            pendingReturnSnapshot = nil
+            pendingReturnSource, pendingReturnStartedAtMs = nil, nil
+            LogError("beamjoy_avalanche: return wait expired; releasing pending snapshot")
+            applySnapshot(pending)
+            return
+        end
     end
     if M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS" then
         updatePropsAndReport()
+    elseif M.state.active ~= true or M.state.cleanupTrack == true then
+        local ok, result = runner.apply(M.state)
+        if not ok and result and M.state.runtimeErrorCode ~= result.code then
+            M.state.runtimeErrorCode = result.code
+            push()
+        elseif ok and M.state.runtimeErrorCode == "cleanup_failed" then
+            M.state.runtimeErrorCode = nil
+            push()
+        end
     end
     if M.state.phase == "COUNTDOWN" then
         if not startReadyReported and isRacingParticipant() then

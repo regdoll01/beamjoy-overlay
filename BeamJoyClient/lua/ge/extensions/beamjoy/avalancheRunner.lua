@@ -527,12 +527,16 @@ function M.placeForRound(state)
     if type(slot) ~= "number" or type(startCount) ~= "number" or slot < 1 or slot > startCount then
         return false, status("spawn_failed")
     end
+    if current.restorePoseRound ~= state.round then
+        current.restorePose, current.returnedRound = nil, nil
+        current.restorePoseRound = state.round
+    end
     local own = beamjoy_vehicles.getCurrentOwn()
     if not own or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING or
         own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then
         return false, status("vehicle_unavailable")
     end
-    if current.restorePoseRound ~= state.round then
+    if not current.restorePose then
         local poseOk, pos, direction, up = pcall(function()
             return beamjoy_vehicles.getVehiclePositionRotation(own.veh)
         end)
@@ -702,9 +706,18 @@ end
 function M.apply(state)
     local id = type(state) == "table" and state.active and state.trackId
     local session = type(state) == "table" and state.sessionId
+    if type(state) == "table" and state.cleanupTrack == true then
+        if not cleanup() then return false, status("cleanup_failed") end
+        return true
+    end
     if not id or not session then
         if not cleanup() then return false, status("cleanup_failed") end
         return true
+    end
+    if current and current.sessionId == session and current.restorePoseRound ~= state.round
+        and state.phase == "COUNTDOWN" then
+        current.restorePose, current.returnedRound = nil, nil
+        current.restorePoseRound = state.round
     end
     local offsetX = state.offsetX
     if current and current.trackId == id and current.sessionId == session
