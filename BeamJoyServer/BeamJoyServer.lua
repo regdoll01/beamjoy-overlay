@@ -87,8 +87,8 @@ local function loadVersion()
     if file then
         local value = file:read("*a")
         file:close()
-        value = value and value:gsub("^" .. string.char(239, 187, 191), ""):match("^%s*([0-9a-f]+)%s*$")
-        M.OVERLAY_BUILD = value and #value == 64 and value or nil
+        M.OVERLAY_BUILD = value and #value == 65 and value:sub(65) == "\n" and
+            value:sub(1, 64):match("^[0-9a-f]+$") and value:sub(1, 64) or nil
     end
     if not M.OVERLAY_BUILD then
         LogWarn("BeamJoyServer overlay build marker missing or invalid; overlay unknown")

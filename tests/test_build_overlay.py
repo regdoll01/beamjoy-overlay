@@ -241,15 +241,15 @@ class BuildOverlayTests(unittest.TestCase):
         with zipfile.ZipFile(package) as bundle:
             self.assertEqual(bundle.read("Server/BeamJoyServer/keep.lua"), b"keep-upstream\n")
 
-    def test_lua_overlay_marker_readers_strip_utf8_bom_before_validation(self):
+    def test_lua_overlay_marker_readers_require_exact_lf_terminated_bytes(self):
         repo = Path(__file__).resolve().parents[1]
         server = (repo / "BeamJoyServer/BeamJoyServer.lua").read_text(encoding="utf-8")
         client = (repo / "BeamJoyClient/lua/ge/extensions/beamjoy/main.lua").read_text(encoding="utf-8")
-        bom_strip = 'gsub("^" .. string.char(239, 187, 191), "")'
-        self.assertIn(bom_strip, server)
-        self.assertIn(bom_strip, client)
-        self.assertIn("^%s*([0-9a-f]+)%s*$", server)
-        self.assertIn("^%s*([0-9a-f]+)%s*$", client)
+        exact_rule = 'value and #value == 65 and value:sub(65) == "\\n" and'
+        self.assertIn(exact_rule, server)
+        self.assertIn(exact_rule, client)
+        self.assertIn('value:sub(1, 64):match("^[0-9a-f]+$")', server)
+        self.assertIn('value:sub(1, 64):match("^[0-9a-f]+$")', client)
 
 
     def test_legacy_sha1_overlay_commit_is_supported(self):

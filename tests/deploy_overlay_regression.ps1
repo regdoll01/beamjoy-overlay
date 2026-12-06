@@ -18,6 +18,29 @@ function Assert-True([bool] $Condition, [string] $Message) {
     if (-not $Condition) { throw $Message }
 }
 
+function Get-OverlayMarkerVector([string] $Transform) {
+    $id = 'a' * 64
+    $canonical = [Text.Encoding]::ASCII.GetBytes($id + "`n")
+    switch ($Transform) {
+        'canonical' { return ,$canonical }
+        'no-final-lf' { return ,[Text.Encoding]::ASCII.GetBytes($id) }
+        'crlf' { return ,[Text.Encoding]::ASCII.GetBytes($id + "`r`n") }
+        'leading-space' { return ,[Text.Encoding]::ASCII.GetBytes(' ' + $id + "`n") }
+        'trailing-tab' { return ,[Text.Encoding]::ASCII.GetBytes($id + "`t`n") }
+        'nbsp' { return ,[Text.Encoding]::UTF8.GetBytes($id + [char]0x00a0 + "`n") }
+        'utf8-bom' { return ,([byte[]]@(0xef, 0xbb, 0xbf) + $canonical) }
+        'utf16le' { return ,([Text.Encoding]::Unicode.GetPreamble() + [Text.Encoding]::Unicode.GetBytes($id + "`n")) }
+        'utf16be' { $encoding = [Text.Encoding]::BigEndianUnicode; return ,($encoding.GetPreamble() + $encoding.GetBytes($id + "`n")) }
+        'utf32le' { $encoding = [Text.UTF32Encoding]::new($false, $true); return ,($encoding.GetPreamble() + $encoding.GetBytes($id + "`n")) }
+        'utf32be' { $encoding = [Text.UTF32Encoding]::new($true, $true); return ,($encoding.GetPreamble() + $encoding.GetBytes($id + "`n")) }
+        'nul' { return ,[Text.Encoding]::ASCII.GetBytes(('a' * 32) + [char]0 + ('a' * 32) + "`n") }
+        'uppercase' { return ,[Text.Encoding]::ASCII.GetBytes(('A' * 64) + "`n") }
+        'short' { return ,[Text.Encoding]::ASCII.GetBytes(('a' * 63) + "`n") }
+        'long' { return ,[Text.Encoding]::ASCII.GetBytes(('a' * 65) + "`n") }
+        default { throw "Unknown overlay marker vector: $Transform" }
+    }
+}
+
 function Write-Fixture([string] $Path, [string] $Value) {
     $parent = Split-Path -Parent $Path
     [IO.Directory]::CreateDirectory($parent) | Out-Null
@@ -50,7 +73,7 @@ function Get-PackageFileHashes([string] $Path) {
     return $files
 }
 
-function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [string] $ServerMarker, [bool] $ClientMarkerUtf16Le = $false, [bool] $ServerMarkerUtf16Le = $false) {
+function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [string] $ServerMarker, [bool] $ClientMarkerUtf16Le = $false, [bool] $ServerMarkerUtf16Le = $false, [byte[]] $ClientMarkerBytes = $null, [byte[]] $ServerMarkerBytes = $null) {
     $fixtureOverlayId = ('a' * 64)
     if (-not $ClientMarker) { $ClientMarker = $fixtureOverlayId }
     if (-not $ServerMarker) { $ServerMarker = $fixtureOverlayId }
@@ -71,7 +94,10 @@ function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [st
             'avalancheRunner.lua' = 'avalanche'
         }.GetEnumerator()) {
             $zipEntry = $inner.CreateEntry($entry.Key)
-            if (($entry.Key -eq 'lua/ge/extensions/beamjoy/overlaybuild' -and $ClientMarkerUtf16Le) -or
+            if ($entry.Key -eq 'lua/ge/extensions/beamjoy/overlaybuild' -and $null -ne $ClientMarkerBytes) {
+                $stream = $zipEntry.Open()
+                try { $stream.Write($ClientMarkerBytes, 0, $ClientMarkerBytes.Length) } finally { $stream.Dispose() }
+            } elseif (($entry.Key -eq 'lua/ge/extensions/beamjoy/overlaybuild' -and $ClientMarkerUtf16Le) -or
                 ($entry.Key -eq 'Server/BeamJoyServer/overlaybuild' -and $ServerMarkerUtf16Le)) {
                 $stream = $zipEntry.Open()
                 try {
@@ -82,19 +108,22 @@ function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [st
                 } finally { $stream.Dispose() }
             } else {
                 $writer = [IO.StreamWriter]::new($zipEntry.Open(), [Text.UTF8Encoding]::new($false))
-                try { $writer.Write($entry.Value) } finally { $writer.Dispose() }
+                try { $writer.Write($(if ($entry.Key -eq 'lua/ge/extensions/beamjoy/overlaybuild') { $entry.Value + "`n" } else { $entry.Value })) } finally { $writer.Dispose() }
             }
         }
     } finally { $inner.Dispose() }
 
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/buildversion') '2511'
     $serverMarkerPath = Join-Path $packageRoot 'Server/BeamJoyServer/overlaybuild'
-    if ($ServerMarkerUtf16Le) {
+    if ($null -ne $ServerMarkerBytes) {
+        [IO.Directory]::CreateDirectory((Split-Path -Parent $serverMarkerPath)) | Out-Null
+        [IO.File]::WriteAllBytes($serverMarkerPath, $ServerMarkerBytes)
+    } elseif ($ServerMarkerUtf16Le) {
         [IO.Directory]::CreateDirectory((Split-Path -Parent $serverMarkerPath)) | Out-Null
         $encoding = [Text.Encoding]::Unicode
-        $markerBytes = $encoding.GetPreamble() + $encoding.GetBytes($ServerMarker)
+        $markerBytes = $encoding.GetPreamble() + $encoding.GetBytes($ServerMarker + "`n")
         [IO.File]::WriteAllBytes($serverMarkerPath, $markerBytes)
-    } else { Write-Fixture $serverMarkerPath $ServerMarker }
+    } else { [IO.File]::WriteAllBytes($serverMarkerPath, [Text.Encoding]::ASCII.GetBytes($ServerMarker + "`n")) }
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/BeamJoyServer.lua') 'overlay server'
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/new.lua') 'new server file'
     Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServerHooks/hook.lua') 'original hook'
@@ -172,6 +201,20 @@ try {
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Server/BeamJoyServer/BeamJoyServer.lua')) -eq 'old server entry') 'Dry-run changed the fixture server.'
     Assert-True (@(Get-ChildItem -LiteralPath $backupRoot -Force).Count -eq 0) 'Dry-run created a backup.'
 
+    foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'overlay_marker_vectors.tsv') -Encoding UTF8) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        $vectorName, $transform, $expectedText = $line.Split('|')
+        $expectedValid = $expectedText -eq 'true'
+        $markerBytes = Get-OverlayMarkerVector $transform
+        New-TestPackage $false $null $null $false $false $markerBytes (Get-OverlayMarkerVector 'canonical')
+        $clientVectorResult = Invoke-Deploy 'Install'
+        Assert-True (($clientVectorResult.ExitCode -eq 0) -eq $expectedValid) "Client marker vector '$vectorName' had unexpected result: $($clientVectorResult.Output)"
+        New-TestPackage $false $null $null $false $false (Get-OverlayMarkerVector 'canonical') $markerBytes
+        $serverVectorResult = Invoke-Deploy 'Install'
+        Assert-True (($serverVectorResult.ExitCode -eq 0) -eq $expectedValid) "Server marker vector '$vectorName' had unexpected result: $($serverVectorResult.Output)"
+    }
+    New-TestPackage
+
     $badHash = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
     $badHash.package_sha256 = '0' * 64
     $badHash | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
@@ -190,22 +233,22 @@ try {
 
     New-TestPackage $false ('A' * 64) ('a' * 64)
     $uppercaseClientResult = Invoke-Deploy 'Install'
-    Assert-True ($uppercaseClientResult.ExitCode -ne 0 -and $uppercaseClientResult.Output.Contains('lowercase')) 'An uppercase client marker was accepted.'
+    Assert-True ($uppercaseClientResult.ExitCode -ne 0 -and $uppercaseClientResult.Output.Contains('overlay build marker')) 'An uppercase client marker was accepted.'
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Uppercase client marker changed the server.'
 
     New-TestPackage $false ('a' * 64) ('A' * 64)
     $uppercaseServerResult = Invoke-Deploy 'Install'
-    Assert-True ($uppercaseServerResult.ExitCode -ne 0 -and $uppercaseServerResult.Output.Contains('lowercase')) 'An uppercase server marker was accepted.'
+    Assert-True ($uppercaseServerResult.ExitCode -ne 0 -and $uppercaseServerResult.Output.Contains('overlay build marker')) 'An uppercase server marker was accepted.'
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'Uppercase server marker changed the server.'
 
     New-TestPackage $false $null $null $true $false
     $utf16ClientResult = Invoke-Deploy 'Install'
-    Assert-True ($utf16ClientResult.ExitCode -ne 0 -and $utf16ClientResult.Output.Contains('valid UTF-8')) 'A UTF-16LE client marker was accepted.'
+    Assert-True ($utf16ClientResult.ExitCode -ne 0 -and $utf16ClientResult.Output.Contains('overlay build marker')) 'A UTF-16LE client marker was accepted.'
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'UTF-16LE client marker changed the server.'
 
     New-TestPackage $false $null $null $false $true
     $utf16ServerResult = Invoke-Deploy 'Install'
-    Assert-True ($utf16ServerResult.ExitCode -ne 0 -and $utf16ServerResult.Output.Contains('valid UTF-8')) 'A UTF-16LE server marker was accepted.'
+    Assert-True ($utf16ServerResult.ExitCode -ne 0 -and $utf16ServerResult.Output.Contains('overlay build marker')) 'A UTF-16LE server marker was accepted.'
     Assert-True ((Read-Fixture (Join-Path $serverRoot 'Resources/Client/BJ.zip')) -eq 'old client package') 'UTF-16LE server marker changed the server.'
     New-TestPackage
 
