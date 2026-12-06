@@ -316,14 +316,14 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     propSpawnOptions[#propSpawnOptions + 1] = options
     return object
 end }
-local countdown = lobby("props", 8, 0)
+local countdown = lobby("props", 15, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize = 4
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(countdown)
 expect("the owner spawns the exact four tracked props during countdown",
     #propSpawnOptions == 4 and #freezeCommands == 4)
-local activeProps = lobby("props", 9, 0)
+local activeProps = lobby("props", 16, 0)
 activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
 activeProps.propPoolSize = 4
 activeProps.participants = countdown.participants
@@ -339,7 +339,7 @@ expect("registered props release onto the incline for standard physics",
     allReleased and correctSlope and #freezeCommands == 8
         and freezeCommands[5].command == "controller.setFreeze(0)")
 denyPropSpawn = true
-local capCountdown = lobby("vehicle-cap", 10, 0)
+local capCountdown = lobby("vehicle-cap", 17, 0)
 capCountdown.phase, capCountdown.round, capCountdown.hostID, capCountdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 capCountdown.propPoolSize = 4
 capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
