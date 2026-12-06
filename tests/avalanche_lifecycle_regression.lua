@@ -151,10 +151,11 @@ check("finish records winner and results", state().phase == "RESULTS"
     and state().winner and state().winner.playerID == 3 and state().winnerTimeMs == 1200)
 handlers.avalancheReturnReady(context(3), sessionId, currentRound)
 check("return acknowledgement keeps results visible until the display window ends", state().phase == "RESULTS")
+handlers.avalancheStart(context(3), sessionId)
+check("host cannot restart while the prior round is still in RESULTS", state().phase == "RESULTS")
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. sessionId .. "-" .. currentRound)
-check("returned players end the session and release their lobby state",
-    state().active == false and state().phase == "INACTIVE")
+check("confirmed return resets the same session to lobby", state().active == true and state().phase == "LOBBY")
 
 settleProps()
 handlers.avalancheCreate(context(1), "Bumps")
@@ -167,7 +168,7 @@ mockTime = mockTime + 5
 runTask("avalanche-results-" .. lateSession .. "-" .. lateRound)
 check("late participant return does not replace the bounded timeout task", state().phase == "RESULTS")
 handlers.avalancheReturnReady(context(2), lateSession, lateRound)
-check("late return confirmation closes after the minimum results display", state().active == false)
+check("late return confirmation releases the same lobby after results display", state().phase == "LOBBY")
 
 settleProps()
 handlers.avalancheCreate(context(1), "Bumps")
@@ -192,17 +193,19 @@ handlers.avalancheFinish(context(1), repeatSession, firstRepeatRound, 1000)
 handlers.avalancheReturnReady(context(1), repeatSession, firstRepeatRound)
 handlers.avalancheReturnReady(context(2), repeatSession, firstRepeatRound)
 mockTime = mockTime + 5
+runTask("avalanche-results-" .. repeatSession .. "-" .. firstRepeatRound)
+check("all return acknowledgements move the session back to lobby", state().phase == "LOBBY")
+settleProps()
 local repeatCountdown, secondRepeatRound = beginRound(1, repeatSession)
 finishCountdown(repeatCountdown)
 check("same-lobby restart advances to a new round", state().phase == "ACTIVE"
     and secondRepeatRound == firstRepeatRound + 1)
 handlers.avalancheFinish(context(1), repeatSession, secondRepeatRound, 900)
-mockTime = mockTime + 5
-runTask("avalanche-results-" .. repeatSession .. "-" .. secondRepeatRound)
-check("previous round return acknowledgements are not reused", state().phase == "RESULTS")
 handlers.avalancheReturnReady(context(1), repeatSession, secondRepeatRound)
 handlers.avalancheReturnReady(context(2), repeatSession, secondRepeatRound)
-check("new round closes after its own return acknowledgements", state().active == false)
+mockTime = mockTime + 5
+runTask("avalanche-results-" .. repeatSession .. "-" .. secondRepeatRound)
+check("second round completes using only its own acknowledgements", state().phase == "LOBBY")
 
 settleProps()
 handlers.avalancheCreate(context(3), "Straight Up")

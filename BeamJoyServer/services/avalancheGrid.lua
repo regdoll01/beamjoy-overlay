@@ -360,7 +360,8 @@ function M.avalancheStart(ctxt, sessionId)
     local session = playerSessions[ctxt.senderID]
     if not session or session.id ~= sessionId then return sendTo(ctxt.senderID, "not_in_lobby") end
     if session.hostID ~= ctxt.senderID then return sendTo(ctxt.senderID, "host_only") end
-    if session.phase ~= "LOBBY" and session.phase ~= "RESULTS" then return sendTo(ctxt.senderID, "round_in_progress") end
+    -- RESULTS belongs to the previous round until its return completes or times out.
+    if session.phase ~= "LOBBY" then return sendTo(ctxt.senderID, "round_in_progress") end
     if isSlotDraining(session.slot) then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
     local capacity = trackCapacity(session.trackId)
     if capacity and participantCount(session) > capacity then return sendTo(ctxt.senderID, "lobby_full") end
@@ -446,7 +447,12 @@ local function finishReturnedSession(sessionId, round)
     local session = sessions[sessionId]
     if not session or session.round ~= round or session.phase ~= "RESULTS" then return end
     if os.time() < (session.resultsDisplayEndsAt or 0) then return end
-    if not allParticipantsReturned(session) and os.time() < (session.returnDeadlineAt or math.huge) then return end
+    if allParticipantsReturned(session) then
+        resetRound(session)
+        broadcast(session)
+        return
+    end
+    if os.time() < (session.returnDeadlineAt or math.huge) then return end
     local ids = {}
     for playerID in pairs(session.participants) do ids[#ids + 1] = playerID end
     sessions[sessionId] = nil

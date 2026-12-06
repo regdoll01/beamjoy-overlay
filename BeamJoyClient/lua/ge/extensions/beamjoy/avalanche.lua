@@ -8,6 +8,7 @@ local finishReported
 local propAckKey, propAckValue
 local startReadyReported
 local returnReadyReportedAtMs
+local pendingReturnSnapshot
 local lobbyList = {}
 local lastSnapshotSequence = 0
 
@@ -74,25 +75,30 @@ local function returnAfterResults()
         beamjoy_communications.send("avalancheReturnReady", M.state.sessionId, M.state.round)
     end
 end
-local function onState(state)
-    if type(state) ~= "table" or type(state.sequence) ~= "number"
-        or state.sequence <= lastSnapshotSequence then return end
-    lastSnapshotSequence = state.sequence
+local function applySnapshot(state)
     local previousState = M.state
-    -- Leaving a lobby during a live round sends an INACTIVE snapshot immediately.
-    -- Restore the participant's pre-race pose while the track/vehicle snapshot is
-    -- still available; runner.apply(INACTIVE) tears that state down and removes the track.
-    if type(previousState) == "table" and previousState.active == true
-        and previousState.phase ~= "LOBBY" and state.active ~= true then
+    -- Round cancellation, leaving, and normal return all restore the car before the
+    -- runner tears down the route. Keep the one incoming snapshot pending if the car
+    -- is temporarily unavailable; the server may not send it again.
+    local needsReturn = type(previousState) == "table" and previousState.active == true
+        and (previousState.phase == "COUNTDOWN" or previousState.phase == "ACTIVE")
+        and (state.active ~= true or state.phase == "LOBBY" or
+            (state.sessionId == previousState.sessionId and state.round ~= previousState.round))
+    if needsReturn then
         local returned, result = runner.returnToSavedPosition(previousState)
         if not returned then
-            LogError("beamjoy_avalanche: failed to restore vehicle on lobby exit: " ..
+            LogError("beamjoy_avalanche: failed to restore vehicle before round teardown: " ..
                 tostring(result and result.code or "unknown"))
+            pendingReturnSnapshot = state
             M.state.runtimeErrorCode = result and result.code or "return_failed"
             return
         end
     end
+    pendingReturnSnapshot = nil
     M.state = state
+    if extensions and type(extensions.hook) == "function" then
+        pcall(extensions.hook, "onBJScenarioChanged")
+    end
     -- Runtime route is derived locally; never trust a wire/UI-provided snapshot.
     M.state.runtimeRoute = nil
     local mapOk, clientMap = pcall(function() return getCurrentLevelIdentifier and getCurrentLevelIdentifier() end)
@@ -119,8 +125,26 @@ local function onState(state)
     M.state.runtimeRoute = ok and runner.getRouteSnapshot() or nil
     notifyState()
 end
+local function onState(state)
+    if type(state) ~= "table" or type(state.sequence) ~= "number"
+        or state.sequence <= lastSnapshotSequence then return end
+    lastSnapshotSequence = state.sequence
+    applySnapshot(state)
+end
 
 function M.onUpdate()
+    if pendingReturnSnapshot then
+        local returned, result = runner.returnToSavedPosition(M.state)
+        if returned then
+            local pending = pendingReturnSnapshot
+            pendingReturnSnapshot = nil
+            applySnapshot(pending)
+        elseif result and M.state.runtimeErrorCode ~= result.code then
+            M.state.runtimeErrorCode = result.code
+            push()
+        end
+        if pendingReturnSnapshot then return end
+    end
     if M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS" then
         updatePropsAndReport()
     end
@@ -245,6 +269,7 @@ function M.onClientEndMission()
     M.state.runtimeRoute = nil
     propAckKey, propAckValue, startReadyReported = nil, nil, nil
     returnReadyReportedAtMs = nil
+    pendingReturnSnapshot = nil
     notifyState()
 end
 function M.onServerLeave()
@@ -257,6 +282,7 @@ function M.onServerLeave()
     M.state.runtimeRoute = nil
     propAckKey, propAckValue, startReadyReported = nil, nil, nil
     returnReadyReportedAtMs = nil
+    pendingReturnSnapshot = nil
     notifyState()
 end
 M.onInit = onInit

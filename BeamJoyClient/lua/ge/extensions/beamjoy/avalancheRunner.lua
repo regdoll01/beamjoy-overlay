@@ -145,13 +145,6 @@ local function spawnProp(model, opt)
     local ok, object = pcall(core_vehicles.spawnNewVehicle, model, opt)
     if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
     if ok and object then return object end
-    local selector = extensions and extensions.vehicleSelector
-    local fallback = selector and selector.baseFunctions and selector.baseFunctions.core_vehicles and
-        selector.baseFunctions.core_vehicles.spawnNewVehicle
-    if fallback then
-        local fallbackOk, fallbackObject = pcall(fallback, model, opt)
-        if fallbackOk and fallbackObject then return fallbackObject end
-    end
 end
 
 function M.isSpawningProp(model, config)
@@ -539,7 +532,7 @@ function M.placeForRound(state)
         own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then
         return false, status("vehicle_unavailable")
     end
-    if not current.restorePose then
+    if current.restorePoseRound ~= state.round then
         local poseOk, pos, direction, up = pcall(function()
             return beamjoy_vehicles.getVehiclePositionRotation(own.veh)
         end)
@@ -553,6 +546,8 @@ function M.placeForRound(state)
             direction = direction,
             up = up,
         }
+        current.restorePoseRound = state.round
+        current.returnedRound = nil
     end
     local route = current.route
     local fixedSpawn = route.spawns and route.spawns[slot]
@@ -611,7 +606,8 @@ function M.returnToSavedPosition(state)
     end
     local pose = current.restorePose
     if not pose then return true end
-    if current.returned then return true end
+    if current.returnedRound == state.round then return true end
+    if current.restorePoseRound ~= state.round then return false, status("return_pose_unavailable") end
     local own = beamjoy_vehicles.getCurrentOwn()
     if not own or own.vid ~= pose.vid or own.veh ~= pose.vehicle then
         return false, status("return_vehicle_unavailable")
@@ -624,7 +620,7 @@ function M.returnToSavedPosition(state)
         cleanupError("return to saved position", result)
         return false, status("return_failed")
     end
-    current.returned = true
+    current.returnedRound = state.round
     return true
 end
 

@@ -5,6 +5,8 @@ local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
 local movesBuilder, movesTriggers = true, true
 local removed = {}
+local mode, filteredActions, restrictionsModule
+local returnAcks = {}
 local function expect(label, result)
     assert(result, "FAIL " .. label)
     print("PASS " .. label)
@@ -36,7 +38,26 @@ extensions = { util_trackBuilder_splineTrack = {
     removeTrack = function() builderOrigin = nil; return true end,
     getSegmentInfo = makeSegment,
     getEndOfTrack = makeSegment,
+}, core_input_actionFilter = {
+    setGroup = function(_, name, actions) filteredActions = actions end,
+    addAction = function() end,
 } }
+-- BeamJoy v2.0.1 restrictions.lua calls update() on onBJScenarioChanged and
+-- replaces the action filter only when the computed list changes.
+restrictionsModule = { update = function()
+    local nextActions = {}
+    mode.onBJRequestRestrictions({ addAll = function(_, actions)
+        for _, action in ipairs(actions) do nextActions[#nextActions + 1] = action end
+    end })
+    table.sort(nextActions)
+    if not filteredActions or table.concat(filteredActions, ",") ~= table.concat(nextActions, ",") then
+        filteredActions = nextActions
+        extensions.core_input_actionFilter.setGroup("bj_restrictions", filteredActions)
+    end
+end }
+extensions.hook = function(name)
+    if name == "onBJScenarioChanged" then restrictionsModule.update() end
+end
 spawnPrefab = function(name, _, position)
     assert(not activePrefab)
     prefabOffset = tonumber(position:match("^(-?%d+)"))
@@ -68,10 +89,14 @@ package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
 local callbacks = {}
 beamjoy_communications = {
     addHandler = function(name, fn) callbacks[name] = fn end,
-    send = function() end,
+    send = function(name, sessionId, round)
+        if name == "avalancheReturnReady" then
+            returnAcks[#returnAcks + 1] = { sessionId = sessionId, round = round }
+        end
+    end,
 }
 beamjoy_communications_ui = { send = function() end, addHandler = function() end }
-local mode = dofile(clientDir .. "avalanche.lua")
+mode = dofile(clientDir .. "avalanche.lua")
 mode.onInit()
 local function lobby(id, sequence, offset)
     return { active = true, sessionId = id, sequence = sequence, map = "west_coast_usa",
@@ -120,14 +145,16 @@ vec3 = vector
 GetCurrentTimeMillis = function() return nowMs end
 local playerVehicle = { jbeam = "pickup", getID = function() return 55 end }
 local savedPosition, savedDirection, savedUp = vector(12, 34, 56), vector(0, 1, 0), vector(0, 0, 1)
+local currentPosition, currentDirection, currentUp = savedPosition, savedDirection, savedUp
 beamjoy_vehicles = {
     WALKING = "unicycle",
     TYPES = { PROP = "prop" },
     getCurrentOwn = function() return currentVehicleAvailable and { vid = 55, veh = playerVehicle, type = "car" } or nil end,
-    getVehiclePositionRotation = function() return savedPosition, savedDirection, savedUp end,
+    getVehiclePositionRotation = function() return currentPosition, currentDirection, currentUp end,
     setVehiclePositionRotation = function(veh, position, direction, up, options)
         vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position,
             direction = direction, up = up, options = options }
+        currentPosition, currentDirection, currentUp = position, direction, up
         return true
     end,
 }
@@ -137,7 +164,13 @@ be = {
     getObjectByID = function(_, vid) return vid == 55 and playerVehicle or nil end,
 }
 callbacks.avalancheState(lobby("restore", 1, 0))
-local active = lobby("restore", 2, 0)
+local countdownPose = lobby("restore", 2, 0)
+countdownPose.phase, countdownPose.round, countdownPose.hostID = "COUNTDOWN", 1, 7
+countdownPose.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(countdownPose)
+expect("real v2.0.1 restrictions filter blocks node grabber during COUNTDOWN",
+    table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true) ~= nil)
+local active = lobby("restore", 3, 0)
 active.phase, active.round, active.hostID, active.propOwnerID = "ACTIVE", 1, 7, false
 active.startCount = 1
 active.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
@@ -156,16 +189,38 @@ mode.onBJRequestCurrentVehicleReset(resetRequest, "repair")
 expect("active racers cannot move props by hand or spawn another vehicle",
     restrictions.nodegrabberGrab and restrictions.nodegrabberPadMode and spawnRequest.state == false
         and resetRequest.state == false)
-local result = lobby("restore", 3, 0)
+expect("real v2.0.1 restrictions filter blocks node grabber during ACTIVE",
+    table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true) ~= nil)
+local result = lobby("restore", 4, 0)
 result.phase, result.round, result.winner = "RESULTS", 1, { playerID = 7, playerName = "local player" }
 result.participants = active.participants
 callbacks.avalancheState(result)
 local returned = vehicleMoves[#vehicleMoves]
 expect("results return the same vehicle to its saved position and orientation",
     returned and returned.position == savedPosition and returned.direction == savedDirection
-        and returned.up == savedUp and returned.options.cling == false)
-callbacks.avalancheState(lobby("leave-test", 4, 0))
-local leavingRound = lobby("leave-test", 5, 0)
+        and returned.up == savedUp and returned.options.cling == false
+        and #returnAcks == 1 and returnAcks[1].round == 1)
+currentPosition = vector(17, 34, 56)
+currentDirection, currentUp = vector(0, 1, 0), vector(0, 0, 1)
+local activeAgain = lobby("restore", 5, 0)
+activeAgain.phase, activeAgain.round, activeAgain.hostID, activeAgain.propOwnerID = "ACTIVE", 2, 7, false
+activeAgain.startCount = 1
+activeAgain.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(activeAgain)
+local placedAgain = runner.placeForRound(activeAgain)
+local resultsAgain = lobby("restore", 6, 0)
+resultsAgain.phase, resultsAgain.round = "RESULTS", 2
+resultsAgain.participants = activeAgain.participants
+callbacks.avalancheState(resultsAgain)
+expect("second round captures and restores a new round-specific pose",
+    placedAgain and currentPosition.x == 17 and vehicleMoves[#vehicleMoves].position.x == 17
+        and #returnAcks == 2 and returnAcks[2].round == 2)
+local inactive = { active = false, sequence = 7 }
+callbacks.avalancheState(inactive)
+expect("real restrictions module removes node grabber filter after session exit",
+    not table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true))
+callbacks.avalancheState(lobby("leave-test", 8, 0))
+local leavingRound = lobby("leave-test", 9, 0)
 leavingRound.phase, leavingRound.round, leavingRound.hostID = "ACTIVE", 1, 7
 leavingRound.startCount = 1
 leavingRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
@@ -173,12 +228,12 @@ callbacks.avalancheState(leavingRound)
 local leavingPlaced = runner.placeForRound(leavingRound)
 local movesBeforeLeave = #vehicleMoves
 currentVehicleAvailable = false
-callbacks.avalancheState({ active = false, sequence = 6 })
+callbacks.avalancheState({ active = false, sequence = 10 })
 expect("failed exit return keeps the track loaded while the player vehicle is unavailable",
     leavingPlaced and #vehicleMoves == movesBeforeLeave and mode.state.active == true
         and activePrefab == "beamjoy-avalanche-leave-test" and builderOrigin ~= nil)
 currentVehicleAvailable = true
-callbacks.avalancheState({ active = false, sequence = 7 })
+mode.onUpdate()
 local leaveReturn = vehicleMoves[#vehicleMoves]
 expect("leaving an active lobby restores the saved pose before the track is removed",
     #vehicleMoves == movesBeforeLeave + 1 and leaveReturn
@@ -188,6 +243,20 @@ local freeRequest = { state = true }
 mode.state.phase = "LOBBY"
 mode.onBJRequestCanSpawnVehicle(freeRequest, "pickup", nil, "spawn")
 expect("spawn permission remains unchanged outside the race", freeRequest.state == true)
+callbacks.avalancheState(lobby("cancel-test", 11, 0))
+local cancelRound = lobby("cancel-test", 12, 0)
+cancelRound.phase, cancelRound.round, cancelRound.hostID = "ACTIVE", 1, 7
+cancelRound.startCount = 1
+cancelRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(cancelRound)
+local cancelPlaced = runner.placeForRound(cancelRound)
+local cancelledToLobby = lobby("cancel-test", 13, 0)
+callbacks.avalancheState(cancelledToLobby)
+expect("ACTIVE cancellation restores the car before returning the session to lobby",
+    cancelPlaced and currentPosition == savedPosition and activePrefab == "beamjoy-avalanche-cancel-test")
+callbacks.avalancheState({ active = false, sequence = 14 })
+expect("later lobby exit removes the track after the canceled round's car return",
+    not activePrefab and not builderOrigin)
 
 segmentRise = 30
 local propObjects, propRegistry, propSpawnOptions, freezeCommands = {}, {}, {}, {}
@@ -215,11 +284,17 @@ be = {
     enterVehicle = function() return true end,
 }
 quatFromDir = function(direction, up) return { direction = direction, up = up } end
+local denyPropSpawn, fallbackSpawnCalls = false, 0
+extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function()
+    fallbackSpawnCalls = fallbackSpawnCalls + 1
+    return { jbeam = "rocks", getID = function() return 999 end }
+end } } }
 core_vehicles = { spawnNewVehicle = function(model, options)
     local request = { state = false }
     beamjoy_vehicles.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     mode.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     assert(request.state == true, "Avalanche system prop spawn was denied")
+    if denyPropSpawn then return nil end
     local vid = 100 + #propSpawnOptions + 1
     local object
     object = {
@@ -258,5 +333,12 @@ end
 expect("registered props release onto the incline for standard physics",
     allReleased and correctSlope and #freezeCommands == 8
         and freezeCommands[5].command == "controller.setFreeze(0)")
+denyPropSpawn = true
+local capCountdown = lobby("vehicle-cap", 10, 0)
+capCountdown.phase, capCountdown.round, capCountdown.hostID, capCountdown.propOwnerID = "COUNTDOWN", 1, 7, 7
+capCountdown.propPoolSize = 4
+capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(capCountdown)
+expect("failed native vehicleCap spawn never calls the selector base spawner", fallbackSpawnCalls == 0)
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")
