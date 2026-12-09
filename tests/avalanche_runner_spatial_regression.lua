@@ -4,7 +4,7 @@ local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
 local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
 local movesBuilder, movesTriggers = true, true
-local removed, failNextRemove = {}, false
+local removed, failNextRemove, removeAttempts = {}, false, 0
 local failRemoveCount = 0
 local mode, filteredActions, restrictionsModule
 local returnAcks, propReadyReports = {}, {}
@@ -70,6 +70,7 @@ spawnPrefab = function(name, _, position)
     return true
 end
 removePrefab = function(name)
+    removeAttempts = removeAttempts + 1
     assert(activePrefab == name)
     if failNextRemove or failRemoveCount > 0 then
         failNextRemove = false
@@ -146,6 +147,7 @@ mode.onServerLeave()
 
 local nowMs, vehicleMoves = 1000, {}
 local currentVehicleAvailable = true
+local ignoreNextVehicleMove = false
 local function vector(x, y, z)
     local value = { x = x, y = y, z = z }
     function value:length() return math.sqrt(self.x * self.x + self.y * self.y + self.z * self.z) end
@@ -168,7 +170,11 @@ beamjoy_vehicles = {
     setVehiclePositionRotation = function(veh, position, direction, up, options)
         vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position,
             direction = direction, up = up, options = options }
-        currentPosition, currentDirection, currentUp = position, direction, up
+        if ignoreNextVehicleMove then
+            ignoreNextVehicleMove = false
+        else
+            currentPosition, currentDirection, currentUp = position, direction, up
+        end
         return true
     end,
 }
@@ -469,5 +475,49 @@ capCountdown.propPoolSize = 4
 capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(capCountdown)
 expect("failed native vehicleCap spawn never calls the selector base spawner", fallbackSpawnCalls == 0)
+
+-- Exercise the complete RESULTS -> single INACTIVE -> replacement LOBBY path.
+-- Cleanup retries are owned by one backoff even when network snapshots arrive.
+mode.onServerLeave()
+denyPropSpawn = false
+local resultsSession = lobby("results-cleanup", 1, 0)
+callbacks.avalancheState(resultsSession)
+local resultsRound = lobby("results-cleanup", 2, 0)
+resultsRound.phase, resultsRound.round, resultsRound.hostID = "ACTIVE", 1, 7
+resultsRound.startCount = 1
+resultsRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(resultsRound)
+expect("results cleanup scenario captures this round's vehicle pose", runner.placeForRound(resultsRound))
+local results = lobby("results-cleanup", 3, 0)
+results.phase, results.round, results.participants = "RESULTS", 1, resultsRound.participants
+local acksBeforeUnconfirmedReturn = #returnAcks
+ignoreNextVehicleMove = true
+callbacks.avalancheState(results)
+expect("RESULTS does not ACK until the vehicle reaches the saved pose",
+    #returnAcks == acksBeforeUnconfirmedReturn)
+currentPosition, currentDirection, currentUp = savedPosition, savedDirection, savedUp
+mode.onUpdate()
+expect("confirmed pose readback sends the round return ACK",
+    #returnAcks == acksBeforeUnconfirmedReturn + 1 and returnAcks[#returnAcks].round == 1)
+failRemoveCount = 1
+callbacks.avalancheState({ active = false, sequence = 4 })
+expect("one INACTIVE snapshot retains arena geometry after transient cleanup failure",
+    mode.state.runtimeErrorCode == "cleanup_failed" and activePrefab == "beamjoy-avalanche-results-cleanup")
+local attemptsAfterFailure = removeAttempts
+local replacementLobby = lobby("replacement-lobby", 5, 2600)
+callbacks.avalancheState(replacementLobby)
+for sequence = 6, 10 do
+    replacementLobby.sequence = sequence
+    callbacks.avalancheState(replacementLobby)
+end
+mode.onUpdate()
+expect("replacement and duplicate snapshots respect cleanup backoff",
+    removeAttempts == attemptsAfterFailure and activePrefab == "beamjoy-avalanche-results-cleanup"
+        and mode.state.runtimeErrorCode == "cleanup_failed")
+nowMs = nowMs + 251
+mode.onUpdate()
+expect("retry cleans the old arena and applies the newest lobby snapshot",
+    removeAttempts == attemptsAfterFailure + 1
+        and activePrefab == "beamjoy-avalanche-replacement-lobby" and builderOrigin == 2800)
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")

@@ -528,7 +528,7 @@ function M.placeForRound(state)
         return false, status("spawn_failed")
     end
     if current.restorePoseRound ~= state.round then
-        current.restorePose, current.returnedRound = nil, nil
+        current.restorePose, current.returnedRound, current.returnIssuedRound = nil, nil, nil
         current.restorePoseRound = state.round
     end
     local own = beamjoy_vehicles.getCurrentOwn()
@@ -551,7 +551,7 @@ function M.placeForRound(state)
             up = up,
         }
         current.restorePoseRound = state.round
-        current.returnedRound = nil
+        current.returnedRound, current.returnIssuedRound = nil, nil
     end
     local route = current.route
     local fixedSpawn = route.spawns and route.spawns[slot]
@@ -618,11 +618,31 @@ function M.returnToSavedPosition(state)
     end
     local objectOk, object = pcall(function() return be:getObjectByID(pose.vid) end)
     if not objectOk or object ~= pose.vehicle then return false, status("return_vehicle_unavailable") end
-    local ok, result = pcall(beamjoy_vehicles.setVehiclePositionRotation,
-        pose.vehicle, pose.position, pose.direction, pose.up, { cling = false })
-    if not ok or result == false then
-        cleanupError("return to saved position", result)
-        return false, status("return_failed")
+    if current.returnIssuedRound ~= state.round then
+        local ok, result = pcall(beamjoy_vehicles.setVehiclePositionRotation,
+            pose.vehicle, pose.position, pose.direction, pose.up, { cling = false })
+        if not ok or result == false then
+            cleanupError("return to saved position", result)
+            return false, status("return_failed")
+        end
+        current.returnIssuedRound = state.round
+    end
+    -- The v2.0.1 teleport API returns nil on success and updates the vehicle
+    -- through the engine. Confirm the live pose before acknowledging the return;
+    -- keep polling this round without issuing a new teleport every frame.
+    local poseOk, position, direction, up = pcall(beamjoy_vehicles.getVehiclePositionRotation, pose.vehicle)
+    if not poseOk or not position or not direction or not up then
+        return false, status("return_pending")
+    end
+    local function dot(a, b)
+        return a.x * b.x + a.y * b.y + a.z * b.z
+    end
+    local dx, dy, dz = position.x - pose.position.x, position.y - pose.position.y, position.z - pose.position.z
+    if not finite(dx) or not finite(dy) or not finite(dz)
+        or math.sqrt(dx * dx + dy * dy + dz * dz) > 1
+        or dot(direction, pose.direction) < 0.999
+        or dot(up, pose.up) < 0.999 then
+        return false, status("return_pending")
     end
     current.returnedRound = state.round
     return true
@@ -721,7 +741,7 @@ function M.apply(state)
     end
     if current and current.sessionId == session and current.restorePoseRound ~= state.round
         and state.phase == "COUNTDOWN" then
-        current.restorePose, current.returnedRound = nil, nil
+        current.restorePose, current.returnedRound, current.returnIssuedRound = nil, nil, nil
         current.restorePoseRound = state.round
     end
     local offsetX = state.offsetX

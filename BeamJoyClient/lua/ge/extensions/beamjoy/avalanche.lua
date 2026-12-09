@@ -111,6 +111,13 @@ local function applySnapshot(state, skipReturn)
             return
         end
     end
+    -- All cleanup attempts share one backoff. Network snapshots can arrive much
+    -- faster than onUpdate ticks (including UI state refreshes), so they must not
+    -- turn a transient removePrefab/removeTrack failure into a retry storm.
+    local now = GetCurrentTimeMillis()
+    local cleanupRetryPending = type(M.state) == "table"
+        and M.state.runtimeErrorCode == "cleanup_failed"
+    local deferCleanup = cleanupRetryPending and now < cleanupRetryAtMs
     pendingReturnSnapshot = nil
     pendingReturnSource, pendingReturnStartedAtMs = nil, nil
     M.state = state
@@ -141,12 +148,23 @@ local function applySnapshot(state, skipReturn)
         roundStartedAtMs = GetCurrentTimeMillis()
     end
     if M.state.phase ~= "RESULTS" then returnReadyReportedAtMs = nil end
-    M.state.runtimeErrorCode = nil
+    M.state.runtimeErrorCode = deferCleanup and "cleanup_failed" or nil
+    if deferCleanup then
+        M.state.runtimeRoute = nil
+        notifyState()
+        return
+    end
     local ok, result = runner.apply(M.state)
     if ok and M.state.cleanupTrack ~= true then M.state.cleanupTrack = nil end
     if not ok then
         resetDebounce = {}
         M.state.runtimeErrorCode = result and result.code or "track_load_failed"
+        if M.state.runtimeErrorCode == "cleanup_failed" then
+            cleanupRetryAtMs = now + cleanupRetryDelayMs
+            cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
+        end
+    else
+        cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
     end
     if ok then updatePropsAndReport(true) end
     if ok and M.state.phase == "RESULTS" then returnAfterResults() end
@@ -182,8 +200,7 @@ function M.onUpdate()
             return
         end
     end
-    if M.state.runtimeErrorCode == "cleanup_failed" and GetCurrentTimeMillis() >= cleanupRetryAtMs
-        and (M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS") then
+    if M.state.runtimeErrorCode == "cleanup_failed" and GetCurrentTimeMillis() >= cleanupRetryAtMs then
         local ok, result = runner.apply(M.state)
         if ok then
             cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
@@ -197,20 +214,16 @@ function M.onUpdate()
     end
     if M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS" then
         updatePropsAndReport()
-    elseif M.state.active ~= true or M.state.cleanupTrack == true then
-        if M.state.runtimeErrorCode ~= "cleanup_failed" or GetCurrentTimeMillis() >= cleanupRetryAtMs then
-            local ok, result = runner.apply(M.state)
-            if not ok and result and M.state.runtimeErrorCode ~= result.code then
-                M.state.runtimeErrorCode = result.code
-                push()
-            elseif not ok and M.state.runtimeErrorCode == "cleanup_failed" then
+    elseif M.state.runtimeErrorCode ~= "cleanup_failed"
+        and (M.state.active ~= true or M.state.cleanupTrack == true) then
+        local ok, result = runner.apply(M.state)
+        if not ok and result and M.state.runtimeErrorCode ~= result.code then
+            M.state.runtimeErrorCode = result.code
+            if result.code == "cleanup_failed" then
                 cleanupRetryAtMs = GetCurrentTimeMillis() + cleanupRetryDelayMs
                 cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
-            elseif ok and M.state.runtimeErrorCode == "cleanup_failed" then
-                cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
-                M.state.runtimeErrorCode = nil
-                push()
             end
+            push()
         end
     end
     if M.state.phase == "COUNTDOWN" then
