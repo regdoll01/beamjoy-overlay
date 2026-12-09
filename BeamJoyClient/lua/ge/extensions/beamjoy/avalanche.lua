@@ -17,6 +17,24 @@ local loadRequested
 local returnError, trackError, roundError
 local lobbyList = {}
 local lastSnapshotSequence = 0
+local lastSnapshotAtMs
+local lastStateRequestAtMs
+local STATE_WATCHDOG_INTERVAL_MS = 5000
+
+local function requestStateIfStale(now)
+    local state = M.state
+    if type(state) ~= "table" or state.active ~= true
+        or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE" and state.phase ~= "RESULTS")
+        or type(state.sessionId) ~= "string" or state.sessionId == "" then
+        lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
+        return
+    end
+    if not lastSnapshotAtMs then lastSnapshotAtMs = now end
+    if now - lastSnapshotAtMs < STATE_WATCHDOG_INTERVAL_MS then return end
+    if lastStateRequestAtMs and now - lastStateRequestAtMs < STATE_WATCHDOG_INTERVAL_MS then return end
+    lastStateRequestAtMs = now
+    beamjoy_communications.send("avalancheStateRequest")
+end
 
 local function getSelfParticipant(state)
     local ok, selfName = pcall(function() return MPConfig.getNickname() end)
@@ -144,6 +162,8 @@ local function onState(state)
     if type(state) ~= "table" or type(state.sequence) ~= "number"
         or state.sequence <= lastSnapshotSequence then return end
     lastSnapshotSequence = state.sequence
+    lastSnapshotAtMs = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
+    lastStateRequestAtMs = nil
     local previousState = M.state
     local sessionChanged = state.sessionId ~= lastSessionId
     if sessionChanged or state.round ~= currentRound or not state.active then resetDebounce = {} end
@@ -173,6 +193,8 @@ local function onState(state)
 end
 
 function M.onUpdate()
+    local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
+    if now then requestStateIfStale(now) end
     if advanceLifecycle() then push() end
     if M.state.phase == "COUNTDOWN" then
         if not startReadyReported and isRacingParticipant() then
@@ -294,6 +316,7 @@ function M.onClientEndMission()
     propAckKey, propAckValue, startReadyReported = nil, nil, nil
     returnReadyReportedAtMs, cleanupReadyReportedAtMs, returnDeadlineAtMs = nil, nil, nil
     loadRequested, returnError, trackError, roundError = false, nil, nil, nil
+    lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
     M.state = { active = false }
     advanceLifecycle()
     notifyState()

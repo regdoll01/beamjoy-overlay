@@ -3,11 +3,12 @@ local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
 local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
+local nowMs = 0
 local movesBuilder, movesTriggers = true, true
 local removed, failNextRemove, removeAttempts = {}, false, 0
 local failRemoveCount = 0
 local mode, filteredActions, restrictionsModule
-local returnAcks, cleanupAcks, propReadyReports = {}, {}, {}
+local returnAcks, cleanupAcks, propReadyReports, stateRequests = {}, {}, {}, 0
 Table = function()
     local value = {}
     function value:addAll(actions)
@@ -101,7 +102,9 @@ local callbacks = {}
 beamjoy_communications = {
     addHandler = function(name, fn) callbacks[name] = fn end,
     send = function(name, sessionId, round, ready)
-        if name == "avalancheReturnReady" then
+        if name == "avalancheStateRequest" then
+            stateRequests = stateRequests + 1
+        elseif name == "avalancheReturnReady" then
             returnAcks[#returnAcks + 1] = { sessionId = sessionId, round = round }
         elseif name == "avalancheCleanupReady" then
             cleanupAcks[#cleanupAcks + 1] = { sessionId = sessionId, round = round, ticket = ready }
@@ -132,6 +135,45 @@ callbacks.avalancheState({ active = false, sequence = 2 })
 expect("stale private snapshots cannot replace or clean up the second route",
     mode.state.sessionId == "b" and activePrefab == "beamjoy-avalanche-b")
 
+local function runningState(id, sequence, phase)
+    local state = lobby(id, sequence, 0)
+    state.phase, state.round = phase, 4
+    return state
+end
+callbacks.avalancheState(runningState("host-left", 10, "ACTIVE"))
+nowMs = nowMs + 4999
+mode.onUpdate()
+expect("watchdog waits five seconds before requesting state", stateRequests == 0)
+nowMs = nowMs + 1
+mode.onUpdate()
+expect("lost host-leave INACTIVE triggers recovery request", stateRequests == 1)
+nowMs = nowMs + 4999
+mode.onUpdate()
+expect("state watchdog rate-limits recovery requests", stateRequests == 1)
+nowMs = nowMs + 1
+mode.onUpdate()
+expect("state watchdog retries at bounded interval", stateRequests == 2)
+callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 11 })
+nowMs = nowMs + 20000
+mode.onUpdate()
+expect("fresh INACTIVE stops recovery polling", stateRequests == 2)
+callbacks.avalancheState(runningState("results-timeout", 12, "RESULTS"))
+nowMs = nowMs + 5000
+mode.onUpdate()
+expect("lost RESULTS timeout transition is recovered", stateRequests == 3)
+callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 13 })
+callbacks.avalancheState(runningState("neighbor", 14, "ACTIVE"))
+nowMs = nowMs + 5000
+mode.onUpdate()
+expect("watchdog recovery is scoped to current session", stateRequests == 4
+    and mode.state.sessionId == "neighbor")
+callbacks.avalancheState(runningState("neighbor", 13, "RESULTS"))
+expect("stale phase transition is ignored", mode.state.phase == "ACTIVE")
+callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 15 })
+nowMs = nowMs + 10000
+mode.onUpdate()
+expect("inactive session leaves watchdog stopped", stateRequests == 4)
+
 movesTriggers = false
 callbacks.avalancheState(lobby("c", 4, 2600))
 expect("untranslated triggers fail closed before admitting the client",
@@ -147,7 +189,8 @@ callbacks.avalancheState(lobby("d", 1, 0))
 expect("new server connection accepts a fresh snapshot sequence", activePrefab == "beamjoy-avalanche-d")
 mode.onServerLeave()
 
-local nowMs, vehicleMoves = 1000, {}
+nowMs = 1000
+local vehicleMoves = {}
 local currentVehicleAvailable = true
 local ignoreNextVehicleMove = false
 local function vector(x, y, z)
