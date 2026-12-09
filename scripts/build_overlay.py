@@ -67,12 +67,13 @@ def overlay_content_sha256(client_root: Path, server_root: Path, hooks_root: Pat
 
 def capture_verified_overlay(overlay_root: Path, overlay_commit: str) -> tuple[str, dict[str, bytes]]:
     """Read and verify the exact component bytes that a package must contain."""
-    def git(*args: str, binary: bool = False):
+    def git(*args: str, binary: bool = False, input_bytes: bytes | None = None):
         result = subprocess.run(
             ["git", "-C", str(overlay_root), *args],
             check=False,
             capture_output=True,
             text=not binary,
+            input=input_bytes,
         )
         if result.returncode != 0:
             detail = result.stderr.strip() if not binary else "git command failed"
@@ -85,11 +86,6 @@ def capture_verified_overlay(overlay_root: Path, overlay_commit: str) -> tuple[s
     resolved_commit = git("rev-parse", "--verify", f"{overlay_commit}^{{commit}}").strip()
     if resolved_commit != overlay_commit:
         raise BuildError("Overlay provenance must use a canonical full commit SHA")
-    object_format = git("rev-parse", "--show-object-format").strip()
-    try:
-        hashlib.new(object_format)
-    except ValueError as exc:
-        raise BuildError(f"Unsupported Git object format: {object_format}") from exc
     records = git("ls-tree", "-r", "-z", "--full-tree", overlay_commit, "--", "BeamJoyClient", "BeamJoyServer", binary=True)
     tracked: dict[str, str] = {}
     for record in records.split(b"\0"):
@@ -107,13 +103,19 @@ def capture_verified_overlay(overlay_root: Path, overlay_commit: str) -> tuple[s
         raise BuildError("Overlay Git commit file list does not match the files that would be packaged")
     contents: dict[str, bytes] = {}
     for name, path in actual.items():
-        # `core.autocrlf` may expand Git's LF blobs in the working tree. Ask Git
-        # to apply the configured clean filters when checking the checkout, then
-        # package the canonical blob bytes so the digest is checkout independent.
-        blob = git("hash-object", f"--path={name}", str(path)).strip()
-        if blob != tracked[name]:
-            raise BuildError(f"Overlay Git commit content does not match the packaged source: {name}")
-        contents[name] = git("cat-file", "blob", tracked[name], binary=True)
+        object_id = tracked[name]
+        committed = git("cat-file", "blob", object_id, binary=True)
+        try:
+            checkout = path.read_bytes()
+        except OSError as exc:
+            raise BuildError(f"Cannot read overlay source: {name}") from exc
+        if checkout != committed:
+            # Git may expand LF in a checkout. Filter only nonidentical bytes:
+            # an existing CRLF blob can already match the checkout byte for byte.
+            filtered = git("hash-object", f"--path={name}", "--stdin", binary=True, input_bytes=checkout)
+            if filtered.strip().decode("ascii") != object_id:
+                raise BuildError(f"Overlay Git commit content does not match the packaged source: {name}")
+        contents[name] = committed
     return git("rev-parse", f"{overlay_commit}^{{tree}}").strip(), contents
 
 
