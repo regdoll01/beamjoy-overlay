@@ -78,7 +78,7 @@ local function returnAfterResults()
         return
     end
     M.state.runtimeErrorCode = nil
-    local now = GetCurrentTimeMillis()
+    local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
     if not returnReadyReportedAtMs or now - returnReadyReportedAtMs >= 1000 then
         returnReadyReportedAtMs = now
         beamjoy_communications.send("avalancheReturnReady", M.state.sessionId, M.state.round)
