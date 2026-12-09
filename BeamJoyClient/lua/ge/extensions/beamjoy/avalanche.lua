@@ -114,7 +114,7 @@ local function applySnapshot(state, skipReturn)
     -- All cleanup attempts share one backoff. Network snapshots can arrive much
     -- faster than onUpdate ticks (including UI state refreshes), so they must not
     -- turn a transient removePrefab/removeTrack failure into a retry storm.
-    local now = GetCurrentTimeMillis()
+    local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
     local cleanupRetryPending = type(M.state) == "table"
         and M.state.runtimeErrorCode == "cleanup_failed"
     local deferCleanup = cleanupRetryPending and now < cleanupRetryAtMs
