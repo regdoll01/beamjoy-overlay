@@ -218,6 +218,26 @@ class BuildOverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(build_overlay.BuildError, "does not match the packaged source"):
             build_overlay.verify_git_provenance(self.overlay, commit)
 
+    def test_git_provenance_and_package_bytes_are_stable_across_autocrlf_checkouts(self):
+        captures = {}
+        digests = {}
+        for setting in ("false", "true"):
+            checkout = self.root / f"autocrlf-{setting}"
+            subprocess.run(["git", "clone", "--quiet", "--no-checkout", str(self.overlay), str(checkout)], check=True)
+            subprocess.run(["git", "-C", str(checkout), "config", "core.autocrlf", setting], check=True)
+            subprocess.run(["git", "-C", str(checkout), "checkout", "--quiet", self.overlay_commit], check=True)
+            _, captured = build_overlay.capture_verified_overlay(checkout, self.overlay_commit)
+            captures[setting] = captured
+            _, manifest_path = build_overlay.build_package(
+                self.archive, self.archive_sha, None, self.compatibility, checkout,
+                self.overlay_commit, self.root / f"dist-autocrlf-{setting}",
+            )
+            digests[setting] = json.loads(manifest_path.read_text(encoding="utf-8"))["overlay_content_sha256"]
+
+        self.assertEqual(captures["false"], captures["true"])
+        self.assertEqual(captures["true"]["BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua"], b"overlay-client\n")
+        self.assertEqual(digests["false"], digests["true"])
+
     def test_package_uses_the_same_bytes_that_passed_provenance_check(self):
         source = self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua"
         original_capture = build_overlay.capture_verified_overlay

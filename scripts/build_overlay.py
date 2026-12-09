@@ -107,11 +107,13 @@ def capture_verified_overlay(overlay_root: Path, overlay_commit: str) -> tuple[s
         raise BuildError("Overlay Git commit file list does not match the files that would be packaged")
     contents: dict[str, bytes] = {}
     for name, path in actual.items():
-        content = path.read_bytes()
-        blob = hashlib.new(object_format, b"blob " + str(len(content)).encode("ascii") + b"\0" + content).hexdigest()
+        # `core.autocrlf` may expand Git's LF blobs in the working tree. Ask Git
+        # to apply the configured clean filters when checking the checkout, then
+        # package the canonical blob bytes so the digest is checkout independent.
+        blob = git("hash-object", f"--path={name}", str(path)).strip()
         if blob != tracked[name]:
             raise BuildError(f"Overlay Git commit content does not match the packaged source: {name}")
-        contents[name] = content
+        contents[name] = git("cat-file", "blob", tracked[name], binary=True)
     return git("rev-parse", f"{overlay_commit}^{{tree}}").strip(), contents
 
 
