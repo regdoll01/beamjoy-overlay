@@ -408,6 +408,14 @@ beamjoy_vehicles = {
     TYPES = { PROP = "prop" },
     getCurrentOwn = function() return { vid = 55, veh = baseVehicle, type = "car" } end,
     getVehiclePositionRotation = function() return savedPosition, savedDirection, savedUp end,
+    setVehiclePositionRotation = function(_, position, direction, up)
+        if ignoreNextVehicleMove then
+            ignoreNextVehicleMove = false
+        else
+            currentPosition, currentDirection, currentUp = position, direction, up
+        end
+        return true
+    end,
     getVehicle = function(vid) return propRegistry[vid] end,
     setFreeze = function(vid, frozen)
         local object = propObjects[vid]
