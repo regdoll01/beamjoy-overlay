@@ -39,15 +39,28 @@ def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
-def overlay_content_sha256(client_root: Path, server_root: Path) -> str:
-    """Hash the merged client/server file contents, independent of timestamps and checkout paths."""
+def overlay_content_sha256(client_root: Path, server_root: Path, hooks_root: Path, source_root: Path) -> str:
+    """Hash every distributable file except the two generated markers."""
     entries = []
-    for component, root in (("BeamJoyClient", client_root), ("BeamJoyServer", server_root)):
+    roots = (
+        ("Client/BJ.zip/", client_root),
+        ("Server/BeamJoyServer/", server_root),
+        ("Server/BeamJoyServerHooks/", hooks_root),
+    )
+    generated_markers = {
+        "Client/BJ.zip/lua/ge/extensions/beamjoy/overlaybuild",
+        "Server/BeamJoyServer/overlaybuild",
+    }
+    for package_prefix, root in roots:
         for rel, path in sorted(collect_files(root).items()):
-            marker = "lua/ge/extensions/beamjoy/overlaybuild" if component == "BeamJoyClient" else "overlaybuild"
-            if rel == marker:
+            package_path = f"{package_prefix}{rel}"
+            if package_path in generated_markers:
                 continue
-            entries.append([f"{component}/{rel}", sha256_file(path)])
+            entries.append([package_path, sha256_file(path)])
+    for name, path in collect_files(source_root).items():
+        if "/" not in name and Path(name).name.casefold() in LICENSE_NAMES:
+            entries.append([name, sha256_file(path)])
+    entries.sort(key=lambda item: item[0])
     canonical = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return sha256_bytes(canonical)
 
@@ -332,7 +345,7 @@ def build_package(
         # Derive provenance from actual merged bytes; never trust a marker supplied by source trees.
         client_root = merged / "BeamJoyClient"
         server_root = merged / "BeamJoyServer"
-        overlay_digest = overlay_content_sha256(client_root, server_root)
+        overlay_digest = overlay_content_sha256(client_root, server_root, hooks_root, source_root)
         (client_root / "lua/ge/extensions/beamjoy/overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
         (server_root / "overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
 

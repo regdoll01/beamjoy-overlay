@@ -127,6 +127,21 @@ class BuildOverlayTests(unittest.TestCase):
         self.assertEqual(manifest["overlay_commit"], self.overlay_commit)
         self.assertEqual(manifest["overlay_tree"], self.overlay_tree)
         self.assertEqual(manifest["overlay_content_sha256"], server_marker)
+        logical_files = []
+        with zipfile.ZipFile(package) as bundle:
+            for name in bundle.namelist():
+                if name == "Client/BJ.zip":
+                    with zipfile.ZipFile(bundle.open(name)) as client_zip:
+                        for client_name in client_zip.namelist():
+                            if client_name != "lua/ge/extensions/beamjoy/overlaybuild":
+                                logical_files.append([f"Client/BJ.zip/{client_name}", hashlib.sha256(client_zip.read(client_name)).hexdigest()])
+                elif name == "Server/BeamJoyServer/overlaybuild":
+                    continue
+                else:
+                    logical_files.append([name, hashlib.sha256(bundle.read(name)).hexdigest()])
+        logical_files.sort(key=lambda item: item[0])
+        canonical = json.dumps(logical_files, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(hashlib.sha256(canonical).hexdigest(), server_marker)
         self.assertEqual(manifest["buildversions"], {"client": "2793", "server": "2511"})
         self.assertEqual(manifest["upstream_file_count"], manifest["preserved_upstream_file_count"])
         changes = {item["path"]: item["status"] for item in manifest["overlay_changes"]}
@@ -154,16 +169,41 @@ class BuildOverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(build_overlay.BuildError, "pinned to BeamJoy-Revived v2.0.1"):
             build_overlay.validate_compatibility(manifest_path, self.archive_sha, self.overlay_commit, None)
 
-    def test_overlay_content_id_is_deterministic_and_tracks_client_and_server_bytes(self):
-        original = build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer")
-        self.assertEqual(original, build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer"))
+    def test_content_id_covers_all_packaged_bytes_and_excludes_only_generated_markers(self):
+        original = build_overlay.overlay_content_sha256(
+            self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
+        )
+        self.assertEqual(original, build_overlay.overlay_content_sha256(
+            self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
+        ))
         client_file = self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua"
         client_file.write_text("changed client bytes\n", encoding="utf-8")
-        changed_client = build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer")
+        changed_client = build_overlay.overlay_content_sha256(
+            self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
+        )
         self.assertNotEqual(original, changed_client)
         server_file = self.overlay / "BeamJoyServer/services/newMode.lua"
         server_file.write_text("changed server bytes\n", encoding="utf-8")
-        self.assertNotEqual(changed_client, build_overlay.overlay_content_sha256(self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer"))
+        changed_server = build_overlay.overlay_content_sha256(
+            self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
+        )
+        self.assertNotEqual(changed_client, changed_server)
+        (self.hooks / "hook.lua").write_text("changed hook bytes\n", encoding="utf-8")
+        changed_hook = build_overlay.overlay_content_sha256(
+            self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
+        )
+        self.assertNotEqual(changed_server, changed_hook)
+        (self.source / "LICENSE").write_text("changed license bytes\n", encoding="utf-8")
+        changed_license = build_overlay.overlay_content_sha256(
+            self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
+        )
+        self.assertNotEqual(changed_hook, changed_license)
+        for path in (self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/overlaybuild", self.overlay / "BeamJoyServer/overlaybuild"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"generated marker content\n")
+        self.assertEqual(changed_license, build_overlay.overlay_content_sha256(
+            self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
+        ))
 
     def test_git_provenance_requires_source_bytes_to_match_commit(self):
         def git(*args):
@@ -248,6 +288,8 @@ class BuildOverlayTests(unittest.TestCase):
         exact_rule = 'value and #value == 65 and value:sub(65) == "\\n" and'
         self.assertIn(exact_rule, server)
         self.assertIn(exact_rule, client)
+        self.assertIn('io.open(BJSPluginPath .. "/overlaybuild", "rb")', server)
+        self.assertIn('io.open("/lua/ge/extensions/beamjoy/overlaybuild", "rb")', client)
         self.assertIn('value:sub(1, 64):match("^[0-9a-f]+$")', server)
         self.assertIn('value:sub(1, 64):match("^[0-9a-f]+$")', client)
 

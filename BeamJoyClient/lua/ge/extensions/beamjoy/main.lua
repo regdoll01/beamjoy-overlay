@@ -69,7 +69,7 @@ local function loadVersion()
         file:close()
     end
 
-    file = io.open("/lua/ge/extensions/beamjoy/overlaybuild", "r")
+    file = io.open("/lua/ge/extensions/beamjoy/overlaybuild", "rb")
     if file then
         local value = file:read("*a")
         file:close()

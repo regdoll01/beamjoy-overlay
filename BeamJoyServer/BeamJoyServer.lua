@@ -83,7 +83,7 @@ local function loadVersion()
         LogError("version file not found")
     end
 
-    file = io.open(BJSPluginPath .. "/overlaybuild", "r")
+    file = io.open(BJSPluginPath .. "/overlaybuild", "rb")
     if file then
         local value = file:read("*a")
         file:close()

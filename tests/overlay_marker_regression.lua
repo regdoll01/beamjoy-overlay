@@ -40,6 +40,7 @@ end
 
 local file = assert(io.open("tests/overlay_marker_vectors.tsv", "rb"))
 for line in file:lines() do
+    line = line:gsub("\r$", "")
     local name, transform, expected = line:match("^([^|]+)|([^|]+)|([^|]+)$")
     assert(name and transform and expected, "malformed marker vector row")
     local accepted = markerFromBytes(vector(transform)) ~= nil
