@@ -20,11 +20,19 @@ local lastSnapshotSequence = 0
 local lastSnapshotAtMs
 local lastStateRequestAtMs
 local STATE_WATCHDOG_INTERVAL_MS = 5000
+local pendingLobbyLeaveSessionId
+
+local function isPendingLobbyLeave(state)
+    return pendingLobbyLeaveSessionId ~= nil and state.sessionId == pendingLobbyLeaveSessionId
+        and state.phase == "LOBBY" and tonumber(state.round) == 0
+end
 
 local function requestStateIfStale(now)
     local state = M.state
+    local lobbyLeavePending = type(state) == "table" and isPendingLobbyLeave(state)
     if type(state) ~= "table" or state.active ~= true
-        or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE" and state.phase ~= "RESULTS")
+        or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE" and state.phase ~= "RESULTS"
+            and not lobbyLeavePending)
         or type(state.sessionId) ~= "string" or state.sessionId == "" then
         lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
         return
@@ -164,6 +172,11 @@ local function onState(state)
     lastSnapshotSequence = state.sequence
     lastSnapshotAtMs = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
     lastStateRequestAtMs = nil
+    if pendingLobbyLeaveSessionId and (state.active ~= true
+        or state.sessionId ~= pendingLobbyLeaveSessionId or state.phase ~= "LOBBY"
+        or tonumber(state.round) ~= 0 or not getSelfParticipant(state)) then
+        pendingLobbyLeaveSessionId = nil
+    end
     local previousState = M.state
     local sessionChanged = state.sessionId ~= lastSessionId
     if sessionChanged or state.round ~= currentRound or not state.active then resetDebounce = {} end
@@ -283,7 +296,14 @@ local function onInit()
         beamjoy_communications.send("avalancheConfigSave", config)
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheLeave", function(sessionId)
-        if sessionId == M.state.sessionId then beamjoy_communications.send("avalancheLeave", sessionId) end
+        if sessionId == M.state.sessionId then
+            if M.state.active == true and M.state.phase == "LOBBY" and tonumber(M.state.round) == 0 then
+                pendingLobbyLeaveSessionId = sessionId
+                lastSnapshotAtMs = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
+                lastStateRequestAtMs = nil
+            end
+            beamjoy_communications.send("avalancheLeave", sessionId)
+        end
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheStateRequest", function()
         beamjoy_communications.send("avalancheStateRequest")
@@ -317,6 +337,7 @@ function M.onClientEndMission()
     returnReadyReportedAtMs, cleanupReadyReportedAtMs, returnDeadlineAtMs = nil, nil, nil
     loadRequested, returnError, trackError, roundError = false, nil, nil, nil
     lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
+    pendingLobbyLeaveSessionId = nil
     M.state = { active = false }
     advanceLifecycle()
     notifyState()

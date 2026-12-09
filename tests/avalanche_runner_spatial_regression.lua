@@ -9,6 +9,7 @@ local movesBuilder, movesTriggers = true, true
 local removed, failNextRemove, removeAttempts = {}, false, 0
 local failRemoveCount = 0
 local mode, filteredActions, restrictionsModule
+local uiHandlers, leaveRequests = {}, 0
 local returnAcks, cleanupAcks, propReadyReports, stateRequests = {}, {}, {}, 0
 Table = function()
     local value = {}
@@ -105,6 +106,8 @@ beamjoy_communications = {
     send = function(name, sessionId, round, ready)
         if name == "avalancheStateRequest" then
             stateRequests = stateRequests + 1
+        elseif name == "avalancheLeave" then
+            leaveRequests = leaveRequests + 1
         elseif name == "avalancheReturnReady" then
             returnAcks[#returnAcks + 1] = { sessionId = sessionId, round = round }
         elseif name == "avalancheCleanupReady" then
@@ -114,7 +117,10 @@ beamjoy_communications = {
         end
     end,
 }
-beamjoy_communications_ui = { send = function() end, addHandler = function() end }
+beamjoy_communications_ui = {
+    send = function() end,
+    addHandler = function(name, fn) uiHandlers[name] = fn end,
+}
 mode = dofile(clientDir .. "avalanche.lua")
 mode.onInit()
 restrictionsModule = dofile(testsDir .. "/fixtures/beamjoy_v2_0_1/restrictions.lua")
@@ -124,17 +130,62 @@ local function lobby(id, sequence, offset)
         phase = "LOBBY", trackId = "Bumps", offsetX = offset, round = 0, participants = {} }
 end
 
-callbacks.avalancheState(lobby("a", 1, 0))
+local previewLobby = lobby("a", 1, 0)
+previewLobby.participants = { { playerID = 7, playerName = "local player", status = "WAITING" } }
+callbacks.avalancheState(previewLobby)
 expect("first client track uses authored geometry", builderOrigin == 200 and prefabOffset == 0)
-callbacks.avalancheState({ active = false, sequence = 2 })
-callbacks.avalancheState(lobby("b", 3, 2600))
+for _ = 1, 6 do
+    nowMs = nowMs + 5000
+    mode.onUpdate()
+end
+expect("ordinary pre-round lobby wait does not poll for state", stateRequests == 0)
+uiHandlers.BJAvalancheLeave("a")
+expect("leaving a pre-round lobby sends the leave request", leaveRequests == 1)
+nowMs = nowMs + 5000
+mode.onUpdate()
+expect("pending lobby exit requests state after five seconds", stateRequests == 1)
+local stillInPreview = lobby("a", 2, 0)
+stillInPreview.participants = previewLobby.participants
+callbacks.avalancheState(stillInPreview)
+nowMs = nowMs + 4999
+mode.onUpdate()
+expect("fresh lobby snapshot preserves the pending exit rate limit", stateRequests == 1)
+nowMs = nowMs + 1
+mode.onUpdate()
+expect("pending lobby exit retries after another five seconds", stateRequests == 2)
+for _ = 1, 4 do
+    nowMs = nowMs + 5000
+    mode.onUpdate()
+end
+expect("lost pre-round INACTIVE triggers automatic state recovery", stateRequests > 0)
+expect("preview track remains until the server confirms departure", activePrefab == "beamjoy-avalanche-a")
+callbacks.avalancheState({ active = false, sequence = 3 })
+expect("confirmed pre-round departure cleans the preview track", activePrefab == nil and builderOrigin == nil)
+callbacks.avalancheState(lobby("b", 4, 2600))
 expect("joining the second session translates track, prefab and finish",
     builderOrigin == 2800 and prefabOffset == 2600 and mode.state.runtimeRoute.finish.x == 2800)
 expect("first client prefab was released by its own name", removed[1] == "beamjoy-avalanche-a")
+local preRoundRecoveryRequests = stateRequests
+for _ = 1, 6 do
+    nowMs = nowMs + 5000
+    mode.onUpdate()
+end
+expect("re-entered lobby does not inherit the prior leave watchdog",
+    stateRequests == preRoundRecoveryRequests and activePrefab == "beamjoy-avalanche-b")
 callbacks.avalancheState(lobby("a", 1, 0))
 callbacks.avalancheState({ active = false, sequence = 2 })
 expect("stale private snapshots cannot replace or clean up the second route",
     mode.state.sessionId == "b" and activePrefab == "beamjoy-avalanche-b")
+local startedLobby = lobby("b", 5, 2600)
+startedLobby.phase = "COUNTDOWN"
+callbacks.avalancheState(startedLobby)
+local requestsBeforeLobbyStart = stateRequests
+nowMs = nowMs + 4999
+mode.onUpdate()
+expect("started lobby keeps the watchdog's five-second delay", stateRequests == requestsBeforeLobbyStart)
+nowMs = nowMs + 1
+mode.onUpdate()
+expect("started lobby resumes normal state recovery", stateRequests == requestsBeforeLobbyStart + 1)
 
 local function runningState(id, sequence, phase)
     local state = lobby(id, sequence, 0)
@@ -142,38 +193,39 @@ local function runningState(id, sequence, phase)
     return state
 end
 callbacks.avalancheState(runningState("host-left", 10, "ACTIVE"))
+local phaseWatchdogRequests = stateRequests
 nowMs = nowMs + 4999
 mode.onUpdate()
-expect("watchdog waits five seconds before requesting state", stateRequests == 0)
+expect("watchdog waits five seconds before requesting state", stateRequests == phaseWatchdogRequests)
 nowMs = nowMs + 1
 mode.onUpdate()
-expect("lost host-leave INACTIVE triggers recovery request", stateRequests == 1)
+expect("lost host-leave INACTIVE triggers recovery request", stateRequests == phaseWatchdogRequests + 1)
 nowMs = nowMs + 4999
 mode.onUpdate()
-expect("state watchdog rate-limits recovery requests", stateRequests == 1)
+expect("state watchdog rate-limits recovery requests", stateRequests == phaseWatchdogRequests + 1)
 nowMs = nowMs + 1
 mode.onUpdate()
-expect("state watchdog retries at bounded interval", stateRequests == 2)
+expect("state watchdog retries at bounded interval", stateRequests == phaseWatchdogRequests + 2)
 callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 11 })
 nowMs = nowMs + 20000
 mode.onUpdate()
-expect("fresh INACTIVE stops recovery polling", stateRequests == 2)
+expect("fresh INACTIVE stops recovery polling", stateRequests == phaseWatchdogRequests + 2)
 callbacks.avalancheState(runningState("results-timeout", 12, "RESULTS"))
 nowMs = nowMs + 5000
 mode.onUpdate()
-expect("lost RESULTS timeout transition is recovered", stateRequests == 3)
+expect("lost RESULTS timeout transition is recovered", stateRequests == phaseWatchdogRequests + 3)
 callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 13 })
 callbacks.avalancheState(runningState("neighbor", 14, "ACTIVE"))
 nowMs = nowMs + 5000
 mode.onUpdate()
-expect("watchdog recovery is scoped to current session", stateRequests == 4
+expect("watchdog recovery is scoped to current session", stateRequests == phaseWatchdogRequests + 4
     and mode.state.sessionId == "neighbor")
 callbacks.avalancheState(runningState("neighbor", 13, "RESULTS"))
 expect("stale phase transition is ignored", mode.state.phase == "ACTIVE")
 callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 15 })
 nowMs = nowMs + 10000
 mode.onUpdate()
-expect("inactive session leaves watchdog stopped", stateRequests == 4)
+expect("inactive session leaves watchdog stopped", stateRequests == phaseWatchdogRequests + 4)
 returnAcks = {}
 nowMs = 1000
 
