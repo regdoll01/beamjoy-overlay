@@ -351,6 +351,7 @@ callbacks.avalancheState(trackForCleanup)
 failNextRemove = true
 callbacks.avalancheState({ active = false, sequence = 31 })
 expect("transient prefab removal failure remains retryable", activePrefab == "beamjoy-avalanche-retry-cleanup")
+nowMs = nowMs + 251
 mode.onUpdate()
 expect("inactive update retries prefab removal until cleanup succeeds", not activePrefab and not builderOrigin)
 
