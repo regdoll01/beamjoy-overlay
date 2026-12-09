@@ -390,6 +390,11 @@ expect("repeated cleanup failures do not report a false prop readiness",
     #propReadyReports == propReportsBeforeCleanupRetry)
 nowMs = nowMs + 251
 mode.onUpdate()
+expect("second cleanup failure remains pending during the longer backoff",
+    mode.state.runtimeErrorCode == "cleanup_failed"
+        and activePrefab == "beamjoy-avalanche-cleanup-old")
+nowMs = nowMs + 501
+mode.onUpdate()
 expect("new countdown retries prior cleanup and then loads its own route",
     activePrefab == "beamjoy-avalanche-cleanup-next"
         and builderOrigin == 2800)
