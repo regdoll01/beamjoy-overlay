@@ -611,6 +611,13 @@ function M.abandonReturn()
     placement = nil
 end
 
+function M.isReturnVehicleGone()
+    if not placement then return true end
+    local ok, vehicle = pcall(function() return be:getObjectByID(placement.vid) end)
+    local own = beamjoy_vehicles.getVehicle(placement.vid, true)
+    return ok and vehicle ~= placement.vehicle and (not own or own.veh ~= placement.vehicle)
+end
+
 local function atSavedPose(pose)
     local ok, position, direction, up =
         pcall(beamjoy_vehicles.getVehiclePositionRotation, pose.vehicle)

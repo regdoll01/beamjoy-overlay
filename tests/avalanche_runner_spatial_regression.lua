@@ -104,7 +104,7 @@ beamjoy_communications = {
         if name == "avalancheReturnReady" then
             returnAcks[#returnAcks + 1] = { sessionId = sessionId, round = round }
         elseif name == "avalancheCleanupReady" then
-            cleanupAcks[#cleanupAcks + 1] = { sessionId = sessionId, round = round }
+            cleanupAcks[#cleanupAcks + 1] = { sessionId = sessionId, round = round, ticket = ready }
         elseif name == "avalanchePropsReady" then
             propReadyReports[#propReadyReports + 1] = { sessionId = sessionId, round = round, ready = ready }
         end
@@ -290,7 +290,8 @@ local cancelSavedPosition = currentPosition
 local cancelSavedDirection, cancelSavedUp = currentDirection, currentUp
 local cancelPlaced = runner.placeForRound(cancelRound)
 local cancelledToLobby = lobby("cancel-test", 13, 0)
-cancelledToLobby.round, cancelledToLobby.awaitingCleanup = 1, true
+cancelledToLobby.round = 1
+cancelledToLobby.cleanupSessionId, cancelledToLobby.cleanupRound, cancelledToLobby.cleanupTicket = "cancel-test", 1, 1
 local cleanupsBeforeCancel = #cleanupAcks
 failNextRemove = true
 callbacks.avalancheState(cancelledToLobby)
@@ -302,7 +303,8 @@ nowMs = nowMs + 251
 mode.onUpdate()
 expect("canceled round acknowledges cleanup once track and prefab are removed",
     not activePrefab and not builderOrigin and #cleanupAcks == cleanupsBeforeCancel + 1
-        and cleanupAcks[#cleanupAcks].sessionId == "cancel-test" and cleanupAcks[#cleanupAcks].round == 1)
+        and cleanupAcks[#cleanupAcks].sessionId == "cancel-test" and cleanupAcks[#cleanupAcks].round == 1
+        and cleanupAcks[#cleanupAcks].ticket == 1)
 callbacks.avalancheState({ active = false, sequence = 14 })
 expect("later lobby exit removes the track after the canceled round's car return",
     not activePrefab and not builderOrigin)
@@ -526,7 +528,8 @@ local propResults = lobby("props", 39, 0)
 propResults.phase, propResults.round, propResults.participants = "RESULTS", 1, countdown.participants
 callbacks.avalancheState(propResults)
 local propLobby = lobby("props", 40, 0)
-propLobby.round, propLobby.awaitingCleanup = 1, true
+propLobby.round = 1
+propLobby.cleanupSessionId, propLobby.cleanupRound, propLobby.cleanupTicket = "props", 1, 2
 local acksBeforePropDeletion = #cleanupAcks
 callbacks.avalancheState(propLobby)
 expect("clean geometry alone cannot ACK while the engine still holds retired props",
@@ -635,7 +638,8 @@ expect("old prefab blocks start placement while COUNTDOWN restrictions apply",
     #vehicleMoves == movesBeforeBlockedResults and activePrefab == "beamjoy-avalanche-before-cancel"
         and table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true))
 local cancelUnplaced = lobby("unplaced-cancel", 18, 0)
-cancelUnplaced.round, cancelUnplaced.awaitingCleanup = 1, true
+cancelUnplaced.round = 1
+cancelUnplaced.cleanupSessionId, cancelUnplaced.cleanupRound, cancelUnplaced.cleanupTicket = "unplaced-cancel", 1, 3
 local acksBeforeCancel = #cleanupAcks
 callbacks.avalancheState(cancelUnplaced)
 local spawnAfterCancellation = { state = true }
@@ -661,16 +665,34 @@ expect("exit retry scenario places the vehicle", runner.placeForRound(exitRound)
 local exitResults = lobby("exit-move-retry", 20, 0)
 exitResults.phase, exitResults.round, exitResults.participants = "RESULTS", 1, exitRound.participants
 local exitAcks, exitMoves = #returnAcks, #vehicleMoves
+local cleanupBeforeExit = #cleanupAcks
 ignoreNextVehicleMove = true
 callbacks.avalancheState(exitResults)
-callbacks.avalancheState({ active = false, sequence = 21 })
+callbacks.avalancheState({
+    active = false, phase = "INACTIVE", sequence = 21,
+    cleanupSessionId = "exit-move-retry", cleanupRound = 1, cleanupTicket = 4,
+})
 expect("single INACTIVE keeps geometry after an ignored return command",
     #returnAcks == exitAcks and #vehicleMoves == exitMoves + 1 and activePrefab and builderOrigin)
+nowMs = nowMs + 25001
+ignoreNextVehicleMove = true
+mode.onUpdate()
+expect("timeout keeps a live car's geometry and sends no cleanup ACK",
+    runner.hasPendingReturn() and activePrefab and builderOrigin and #cleanupAcks == cleanupBeforeExit)
 nowMs = nowMs + 501
 mode.onUpdate()
 expect("single INACTIVE retries the move and cleans only after the car returns",
-    #vehicleMoves == exitMoves + 2 and currentPosition == exitPose
-        and not activePrefab and not builderOrigin and #returnAcks == exitAcks)
+    #vehicleMoves == exitMoves + 3 and currentPosition == exitPose
+        and not activePrefab and not builderOrigin and #returnAcks == exitAcks
+        and #cleanupAcks == cleanupBeforeExit + 1 and cleanupAcks[#cleanupAcks].ticket == 4)
+nowMs = nowMs + 1000
+mode.onUpdate()
+expect("departed client retries cleanup ACK after a missing server response",
+    #cleanupAcks == cleanupBeforeExit + 2 and cleanupAcks[#cleanupAcks].ticket == 4)
+callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 22 })
+nowMs = nowMs + 1000
+mode.onUpdate()
+expect("confirmed detached cleanup stops ACK retries", #cleanupAcks == cleanupBeforeExit + 2)
 
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")

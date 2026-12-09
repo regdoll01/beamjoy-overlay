@@ -70,6 +70,12 @@ end
 local function state(target)
     return lastMessage("avalancheState", target)
 end
+local function confirmCleanup(id)
+    local snapshot = state(id)
+    assert(snapshot.awaitingCleanup and snapshot.cleanupTicket)
+    handlers.avalancheCleanupReady(context(id), snapshot.cleanupSessionId, snapshot.cleanupRound, snapshot.cleanupTicket)
+    return snapshot.cleanupTicket
+end
 local function check(label, condition)
     assert(condition, "FAIL " .. label)
     print("PASS " .. label)
@@ -124,9 +130,13 @@ check("countdown host leave waits for replacement props", not afterCountdownLeav
 
 handlers.avalancheStart(context(2), sessionId)
 check("replacement host waits while old round props drain", state(2).errorCode == "prop_cleanup_pending")
-handlers.avalancheCleanupReady(context(2), sessionId, oldRound)
-handlers.avalancheCleanupReady(context(3), sessionId, oldRound)
+confirmCleanup(2)
+confirmCleanup(3)
 settleProps()
+handlers.avalancheStart(context(2), sessionId)
+check("countdown host's detached cleanup still blocks after prop drain",
+    state(2).errorCode == "prop_cleanup_pending" and state(1).phase == "INACTIVE")
+confirmCleanup(1)
 local newTask, newRound = beginRound(2, sessionId)
 check("replacement countdown gets a new round generation", newRound == oldRound + 1)
 finishCountdown(oldTask)
@@ -143,8 +153,11 @@ check("host leave releases prop ownership", afterLeave.propOwnerID == false and 
 check("host leave resets participant state", playerStatus(afterLeave, 3) == "WAITING")
 check("left host removed from lobby", playerStatus(afterLeave, 2) == nil)
 
-handlers.avalancheCleanupReady(context(3), sessionId, newRound)
+confirmCleanup(3)
 settleProps()
+handlers.avalancheStart(context(3), sessionId)
+check("active host's detached cleanup still blocks after prop drain", state(3).errorCode == "prop_cleanup_pending")
+confirmCleanup(2)
 local currentRound = startRound(3, sessionId)
 check("promoted host can start next round", state().phase == "ACTIVE")
 handlers.avalancheFinish(context(3), sessionId, newRound, 1200)
@@ -160,6 +173,7 @@ mockTime = mockTime + 5
 runTask("avalanche-results-" .. sessionId .. "-" .. currentRound)
 check("confirmed return resets the same session to lobby", state().active == true and state().phase == "LOBBY")
 handlers.avalancheLeave(context(3), sessionId)
+confirmCleanup(3)
 
 settleProps()
 handlers.avalancheCreate(context(1), "Bumps")
@@ -178,21 +192,29 @@ check("return and cleanup acknowledgements are independent",
 handlers.avalancheStart(context(1), lateSession)
 check("late return does not permit start after the props drain has elapsed",
     state(1).phase == "LOBBY" and state(1).errorCode == "prop_cleanup_pending")
-handlers.avalancheCleanupReady(context(1), lateSession, lateRound)
-handlers.avalancheCleanupReady(context(1), lateSession, lateRound)
-handlers.avalancheCleanupReady(context(2), lateSession, lateRound - 1)
-handlers.avalancheCleanupReady(context(2), "another-session", lateRound)
-handlers.avalancheCleanupReady(context(3), lateSession, lateRound)
+local firstTicket = confirmCleanup(1)
+handlers.avalancheCleanupReady(context(1), lateSession, lateRound, firstTicket)
+local secondTicket = state(2).cleanupTicket
+handlers.avalancheCleanupReady(context(2), lateSession, lateRound - 1, secondTicket)
+handlers.avalancheCleanupReady(context(2), "another-session", lateRound, secondTicket)
+handlers.avalancheCleanupReady(context(3), lateSession, lateRound, secondTicket)
 handlers.avalancheStart(context(1), lateSession)
 check("a duplicate, stale or foreign cleanup ACK cannot release another participant",
     not state(1).awaitingCleanup and state(2).awaitingCleanup and state(1).cleanupPending
         and state(1).phase == "LOBBY")
-handlers.avalancheCleanupReady(context(2), lateSession, lateRound)
+confirmCleanup(2)
 check("all participants see when cleanup is complete", not state(1).cleanupPending and not state(2).cleanupPending)
+local ackSnapshot, peerSnapshot = state(1), state(2)
+handlers.avalancheCleanupReady(context(1), lateSession, lateRound, firstTicket)
+check("repeating an accepted ACK returns the current snapshot only to its sender",
+    state(1).sequence > ackSnapshot.sequence and not state(1).cleanupPending
+        and state(2) == peerSnapshot)
 local _, cleanedRound = beginRound(1, lateSession)
 check("only completed cleanup permits the next round", cleanedRound == lateRound + 1)
 handlers.avalancheLeave(context(1), lateSession)
 handlers.avalancheLeave(context(2), lateSession)
+confirmCleanup(1)
+confirmCleanup(2)
 
 settleProps()
 handlers.avalancheCreate(context(1), "Bumps")
@@ -207,6 +229,11 @@ check("missing return confirmation preserves RESULTS until timeout", state().pha
 mockTime = timeoutDeadline
 runTask("avalanche-return-timeout-" .. timeoutSession .. "-" .. timeoutRound)
 check("missing return confirmation ends within the bounded timeout", state().active == false)
+local bounds = { minX = 0, maxX = 2, minY = 10, maxY = 20, minZ = 250, maxZ = 260 }
+check("timed-out results keep the slot reserved while connected clients clean up", grid.conflictsWithArenaBounds(bounds))
+confirmCleanup(1)
+grid.onPlayerDisconnect(2)
+check("a disconnect releases the last detached cleanup and frees timed-out slot", not grid.conflictsWithArenaBounds(bounds))
 
 settleProps()
 handlers.avalancheCreate(context(1), "Bumps")
@@ -219,8 +246,8 @@ handlers.avalancheReturnReady(context(2), repeatSession, firstRepeatRound)
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. repeatSession .. "-" .. firstRepeatRound)
 check("all return acknowledgements move the session back to lobby", state().phase == "LOBBY")
-handlers.avalancheCleanupReady(context(1), repeatSession, firstRepeatRound)
-handlers.avalancheCleanupReady(context(2), repeatSession, firstRepeatRound)
+confirmCleanup(1)
+confirmCleanup(2)
 settleProps()
 local repeatCountdown, secondRepeatRound = beginRound(1, repeatSession)
 finishCountdown(repeatCountdown)
@@ -234,6 +261,8 @@ runTask("avalanche-results-" .. repeatSession .. "-" .. secondRepeatRound)
 check("second round completes using only its own acknowledgements", state().phase == "LOBBY")
 handlers.avalancheLeave(context(1), repeatSession)
 handlers.avalancheLeave(context(2), repeatSession)
+confirmCleanup(1)
+confirmCleanup(2)
 
 settleProps()
 handlers.avalancheCreate(context(3), "Straight Up")
@@ -251,7 +280,7 @@ check("disconnect resets props and racer state", afterDisconnect.propOwnerID == 
 handlers.avalancheJoin(context(1), disconnectSession)
 handlers.avalancheJoin(context(2), disconnectSession)
 for _, id in ipairs({ 1, 2, 4 }) do
-    handlers.avalancheCleanupReady(context(id), disconnectSession, disconnectRound)
+    confirmCleanup(id)
 end
 settleProps()
 handlers.avalancheStart(context(4), disconnectSession)
@@ -276,9 +305,13 @@ handlers.avalancheReturnReady(context(4), disconnectSession, placementRound)
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. disconnectSession .. "-" .. placementRound)
 for _, id in ipairs({ 2, 4 }) do
-    handlers.avalancheCleanupReady(context(id), disconnectSession, placementRound)
+    confirmCleanup(id)
 end
 settleProps()
+handlers.avalancheStart(context(4), disconnectSession)
+check("non-host can leave during countdown without ending it, but must clean before reuse",
+    state(4).errorCode == "prop_cleanup_pending" and state(1).cleanupRound == placementRound)
+confirmCleanup(1)
 handlers.avalancheStart(context(4), disconnectSession)
 handlers.avalanchePropsReady(context(4), disconnectSession, nextRound, true)
 handlers.avalancheStartReady(context(2), disconnectSession, nextRound)
@@ -330,12 +363,30 @@ handlers.avalancheLeave(context(1), firstSession)
 check("first cleanup leaves the second race and props owner intact", not state(1).active
     and state(3) == secondActive and grid.findSessionByParticipant(3).propOwnerID == 3)
 handlers.avalancheCreate(context(1), "Straight Up")
-check("Avalanche excludes a released slot while its old props drain", state(1).errorCode == "no_spatial_slot")
+check("departed player cannot create another arena until their own cleanup", state(1).errorCode == "prop_cleanup_pending")
 settleProps()
+grid.onPlayerDisconnect(1)
 handlers.avalancheCreate(context(1), "Straight Up")
 check("released horizontal slot is reusable", state(1).offsetX == 0 and state(1).sessionId ~= firstSession)
 finishCountdown(aTask)
 check("old timers cannot mutate the new occupant of a released slot", state(1).phase == "LOBBY")
+local previewSession = state(1).sessionId
+handlers.avalancheJoin(context(2), previewSession)
+handlers.avalancheLeave(context(2), previewSession)
+local previewTicket = confirmCleanup(2)
+handlers.avalancheJoin(context(2), previewSession)
+handlers.avalancheLeave(context(2), previewSession)
+local replacementTicket = state(2).cleanupTicket
+handlers.avalancheCleanupReady(context(2), previewSession, 0, previewTicket)
+check("old ACK cannot confirm a second departure in the same preview",
+    state(2).awaitingCleanup and state(2).cleanupTicket == replacementTicket and previewTicket ~= replacementTicket)
+handlers.avalancheLeave(context(1), previewSession)
+confirmCleanup(1)
+handlers.avalancheCreate(context(1), "Straight Up")
+check("closed preview keeps its slot until the last client removes it", state(1).errorCode == "no_spatial_slot")
+confirmCleanup(2)
+handlers.avalancheCreate(context(1), "Straight Up")
+check("closed preview releases its slot on final cleanup ACK", state(1).offsetX == 0)
 service.onMapChanged()
 check("map transition clears both membership indexes", not grid.findSessionByParticipant(1)
     and not grid.findSessionByParticipant(3) and #lastMessage("avalancheLobbies", "all").lobbies == 0)

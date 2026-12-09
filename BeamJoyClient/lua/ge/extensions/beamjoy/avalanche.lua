@@ -88,8 +88,8 @@ local function advanceLifecycle()
         returnDeadlineAtMs = returnDeadlineAtMs or now + RETURN_WAIT_TIMEOUT_MS
         local returned, result = runner.returnToSavedPosition()
         returnError = not returned and result.code or nil
-        if not returned and now >= returnDeadlineAtMs then
-            LogError("beamjoy_avalanche: return wait expired; releasing old track")
+        -- The wait can expire for a vanished car. A live car still needs its track.
+        if not returned and now >= returnDeadlineAtMs and runner.isReturnVehicleGone() then
             runner.abandonReturn()
         end
     end
@@ -119,10 +119,15 @@ local function advanceLifecycle()
     end
     if not needsCleanup then
         updatePropsAndReport()
-        if state.phase == "LOBBY" and state.awaitingCleanup and
-            (not cleanupReadyReportedAtMs or now - cleanupReadyReportedAtMs >= 1000) then
+        if (state.cleanupPending or state.cleanupTicket) and not runner.hasPendingReturn()
+            and (not cleanupReadyReportedAtMs or now - cleanupReadyReportedAtMs >= 1000) then
             cleanupReadyReportedAtMs = now
-            beamjoy_communications.send("avalancheCleanupReady", state.sessionId, state.round)
+            if state.cleanupTicket then
+                beamjoy_communications.send("avalancheCleanupReady",
+                    state.cleanupSessionId, state.cleanupRound, state.cleanupTicket)
+            else
+                beamjoy_communications.send("avalancheStateRequest")
+            end
         end
     end
     local previousError, previousRoute = state.runtimeErrorCode, state.runtimeRoute
