@@ -407,7 +407,7 @@ beamjoy_vehicles = {
     WALKING = "unicycle",
     TYPES = { PROP = "prop" },
     getCurrentOwn = function() return { vid = 55, veh = baseVehicle, type = "car" } end,
-    getVehiclePositionRotation = function() return savedPosition, savedDirection, savedUp end,
+    getVehiclePositionRotation = function() return currentPosition, currentDirection, currentUp end,
     setVehiclePositionRotation = function(_, position, direction, up)
         if ignoreNextVehicleMove then
             ignoreNextVehicleMove = false
@@ -500,6 +500,7 @@ local resultsRound = lobby("results-cleanup", 2, 0)
 resultsRound.phase, resultsRound.round, resultsRound.hostID = "ACTIVE", 1, 7
 resultsRound.startCount = 1
 resultsRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local resultsSavedPosition, resultsSavedDirection, resultsSavedUp = currentPosition, currentDirection, currentUp
 callbacks.avalancheState(resultsRound)
 expect("results cleanup scenario captures this round's vehicle pose", runner.placeForRound(resultsRound))
 local results = lobby("results-cleanup", 3, 0)
@@ -509,7 +510,7 @@ ignoreNextVehicleMove = true
 callbacks.avalancheState(results)
 expect("RESULTS does not ACK until the vehicle reaches the saved pose",
     #returnAcks == acksBeforeUnconfirmedReturn)
-currentPosition, currentDirection, currentUp = savedPosition, savedDirection, savedUp
+currentPosition, currentDirection, currentUp = resultsSavedPosition, resultsSavedDirection, resultsSavedUp
 mode.onUpdate()
 expect("confirmed pose readback sends the round return ACK",
     #returnAcks == acksBeforeUnconfirmedReturn + 1 and returnAcks[#returnAcks].round == 1)
