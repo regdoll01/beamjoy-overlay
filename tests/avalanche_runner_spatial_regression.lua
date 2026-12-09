@@ -500,6 +500,7 @@ local resultsRound = lobby("results-cleanup", 2, 0)
 resultsRound.phase, resultsRound.round, resultsRound.hostID = "ACTIVE", 1, 7
 resultsRound.startCount = 1
 resultsRound.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+currentPosition, currentDirection, currentUp = vector(-100, -100, 50), vector(1, 0, 0), vector(0, 0, 1)
 local resultsSavedPosition, resultsSavedDirection, resultsSavedUp = currentPosition, currentDirection, currentUp
 callbacks.avalancheState(resultsRound)
 expect("results cleanup scenario captures this round's vehicle pose", runner.placeForRound(resultsRound))
