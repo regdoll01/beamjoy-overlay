@@ -54,6 +54,8 @@ local M = {
     client_connected = false,
 }
 
+M.OVERLAY_BUILD = nil
+
 local function loadVersion()
     local file = io.open("/lua/ge/extensions/beamjoy/buildversion", "r")
     if file then
@@ -66,12 +68,23 @@ local function loadVersion()
         M.VERSION = file:read("*a"):gsub("\n", ""):gsub(" ", "")
         file:close()
     end
+
+    file = io.open("/lua/ge/extensions/beamjoy/overlaybuild", "rb")
+    if file then
+        local value = file:read("*a")
+        file:close()
+        M.OVERLAY_BUILD = value and #value == 65 and value:sub(65) == "\n" and
+            value:sub(1, 64):match("^[0-9a-f]+$") and value:sub(1, 64) or nil
+    end
+    if not M.OVERLAY_BUILD then
+        log("W", "BeamJoy", "BeamJoyClient overlay build marker missing or invalid; overlay unknown")
+    end
 end
 
 M.onInit = function()
     loadVersion()
     setExtensionUnloadMode(M, "manual")
-    LogInfo(string.format("BeamJoyClient loaded (v%s, build %d)", M.VERSION, M.BUILD))
+    LogInfo(string.format("BeamJoyClient loaded (v%s, build %d, overlay %s)", M.VERSION, M.BUILD, M.OVERLAY_BUILD and M.OVERLAY_BUILD:sub(1, 12) or "unknown"))
 end
 
 M.onWorldReadyState = function(state)
