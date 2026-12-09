@@ -8,13 +8,13 @@ local finishReported
 local propAckKey, propAckValue
 local startReadyReported
 local returnReadyReportedAtMs
-local pendingReturnSnapshot
-local pendingReturnSource
-local pendingReturnStartedAtMs
+local cleanupReadyReportedAtMs
+local returnDeadlineAtMs
 local RETURN_WAIT_TIMEOUT_MS = 25000
-local completedTrackSessionId
 local cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
 local CLEANUP_RETRY_MAX_MS = 5000
+local loadRequested
+local returnError, trackError, roundError
 local lobbyList = {}
 local lastSnapshotSequence = 0
 
@@ -41,12 +41,11 @@ local function notifyState()
         pcall(extensions.hook, "onBJAvalancheState", M.state)
     end
 end
-local function updatePropsAndReport(silent)
+local function updatePropsAndReport()
     local state = M.state
     -- A previous session may still own an object while its teardown is retrying.
     -- Never interpret that missing current-session track as a prop readiness failure.
-    if not runner.isTrackReady(state) then return false, { code = "track_unavailable" } end
-    local previousError = state.runtimeErrorCode
+    if not runner.isTrackReady(state) then return end
     local ok, result = runner.updateProps(state)
     local self = getSelfParticipant(state)
     local owner = self and tonumber(state.propOwnerID) ~= nil and
@@ -65,190 +64,133 @@ local function updatePropsAndReport(silent)
         propAckKey, propAckValue = nil, nil
     end
     if not ok and result and result.code ~= "prop_sync_pending" and result.code ~= "track_unavailable" then
-        state.runtimeErrorCode = result.code == "prop_pool_lost" and "prop_spawn_failed" or result.code
-    end
-    if not silent and previousError ~= state.runtimeErrorCode then push() end
-    return ok, result
-end
-local function returnAfterResults()
-    if not M.state or M.state.phase ~= "RESULTS" then return end
-    local ok, result = runner.returnToSavedPosition(M.state)
-    if not ok then
-        M.state.runtimeErrorCode = result and result.code or "return_failed"
-        return
-    end
-    M.state.runtimeErrorCode = nil
-    local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
-    if not returnReadyReportedAtMs or now - returnReadyReportedAtMs >= 1000 then
-        returnReadyReportedAtMs = now
-        beamjoy_communications.send("avalancheReturnReady", M.state.sessionId, M.state.round)
+        roundError = result.code == "prop_pool_lost" and "prop_spawn_failed" or result.code
     end
 end
-local function applySnapshot(state, skipReturn)
-    if pendingReturnSnapshot then
-        pendingReturnSnapshot = state
-        return
-    end
-    local previousState = M.state
-    -- Round cancellation, leaving, and normal return all restore the car before the
-    -- runner tears down the route. Keep the one incoming snapshot pending if the car
-    -- is temporarily unavailable; the server may not send it again.
-    local needsReturn = type(previousState) == "table" and previousState.active == true
-        and (previousState.phase == "COUNTDOWN" or previousState.phase == "ACTIVE" or previousState.phase == "RESULTS")
-        and (state.active ~= true or state.phase == "LOBBY" or
-            (state.sessionId == previousState.sessionId and state.round ~= previousState.round))
-    if needsReturn and not skipReturn then
-        local returned, result = runner.returnToSavedPosition(previousState)
-        if not returned then
-            LogError("beamjoy_avalanche: failed to restore vehicle before round teardown: " ..
-                tostring(result and result.code or "unknown"))
-            if not pendingReturnSnapshot then
-                pendingReturnSource = previousState
-                pendingReturnStartedAtMs = GetCurrentTimeMillis()
-            end
-            pendingReturnSnapshot = state
-            M.state.runtimeErrorCode = result and result.code or "return_failed"
-            return
-        end
-    end
-    -- All cleanup attempts share one backoff. Network snapshots can arrive much
-    -- faster than onUpdate ticks (including UI state refreshes), so they must not
-    -- turn a transient removePrefab/removeTrack failure into a retry storm.
-    local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
-    local cleanupRetryPending = type(M.state) == "table"
-        and M.state.runtimeErrorCode == "cleanup_failed"
-    local deferCleanup = cleanupRetryPending and now < cleanupRetryAtMs
-    pendingReturnSnapshot = nil
-    pendingReturnSource, pendingReturnStartedAtMs = nil, nil
-    M.state = state
-    if previousState and previousState.phase == "RESULTS" and state.phase == "LOBBY"
-        and previousState.sessionId == state.sessionId then
-        completedTrackSessionId = previousState.sessionId
-    end
-    if state.phase == "LOBBY" and state.sessionId == completedTrackSessionId then
-        M.state.cleanupTrack = true
-    elseif state.phase == "COUNTDOWN" then
-        completedTrackSessionId = nil
-    end
-    if extensions and type(extensions.hook) == "function" then
-        pcall(extensions.hook, "onBJScenarioChanged")
-    end
-    -- Runtime route is derived locally; never trust a wire/UI-provided snapshot.
-    M.state.runtimeRoute = nil
-    local mapOk, clientMap = pcall(function() return getCurrentLevelIdentifier and getCurrentLevelIdentifier() end)
-    M.state.clientMap = mapOk and type(clientMap) == "string" and clientMap or nil
-    local sessionChanged = M.state.sessionId ~= lastSessionId
-    if sessionChanged or M.state.round ~= currentRound or not M.state.active then resetDebounce = {} end
-    lastSessionId = M.state.sessionId
-    if sessionChanged or M.state.round ~= currentRound then
-        currentRound = M.state.round
-        roundStartedAtMs, finishReported, startReadyReported = nil, false, false
-    end
-    if M.state.phase == "ACTIVE" and not roundStartedAtMs then
-        roundStartedAtMs = GetCurrentTimeMillis()
-    end
-    if M.state.phase ~= "RESULTS" then returnReadyReportedAtMs = nil end
-    M.state.runtimeErrorCode = deferCleanup and "cleanup_failed" or nil
-    if deferCleanup then
-        M.state.runtimeRoute = nil
-        notifyState()
-        return
-    end
-    local ok, result = runner.apply(M.state)
-    if ok and M.state.cleanupTrack ~= true then M.state.cleanupTrack = nil end
-    if not ok then
-        resetDebounce = {}
-        M.state.runtimeErrorCode = result and result.code or "track_load_failed"
-        if M.state.runtimeErrorCode == "cleanup_failed" then
-            cleanupRetryAtMs = now + cleanupRetryDelayMs
-            cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
-        end
-    else
+local function cleanupTrack(now)
+    if now < cleanupRetryAtMs then return false end
+    if runner.stop() then
         cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
+        return true
     end
-    if ok then updatePropsAndReport(true) end
-    if ok and M.state.phase == "RESULTS" then returnAfterResults() end
-    M.state.runtimeRoute = ok and runner.getRouteSnapshot() or nil
-    notifyState()
+    cleanupRetryAtMs = now + cleanupRetryDelayMs
+    cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
+    return false
 end
+
+local function advanceLifecycle()
+    local state = M.state
+    local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
+    local needsCleanup = runner.needsCleanup(state)
+    -- Only the placement that owns the old geometry can delay its removal.
+    local results = state.phase == "RESULTS"
+    if needsCleanup and runner.hasPendingReturn() and not (results and runner.hasPendingReturn(state)) then
+        returnDeadlineAtMs = returnDeadlineAtMs or now + RETURN_WAIT_TIMEOUT_MS
+        local returned, result = runner.returnToSavedPosition()
+        returnError = not returned and result.code or nil
+        if not returned and now >= returnDeadlineAtMs then
+            LogError("beamjoy_avalanche: return wait expired; releasing old track")
+            runner.abandonReturn()
+        end
+    end
+    if not runner.hasPendingReturn() then returnDeadlineAtMs = nil end
+
+    -- A player never placed in this round can ACK even if an older arena is
+    -- still being removed. Return and cleanup each keep their own progress.
+    if results then
+        local returned, result = runner.returnToSavedPosition(state)
+        if not returned then
+            returnError = result.code
+        elseif not returnReadyReportedAtMs or now - returnReadyReportedAtMs >= 1000 then
+            returnReadyReportedAtMs = now
+            beamjoy_communications.send("avalancheReturnReady", state.sessionId, state.round)
+        end
+    end
+    if not runner.hasPendingReturn() then returnError = nil end
+
+    if needsCleanup and not runner.hasPendingReturn() then
+        needsCleanup = not cleanupTrack(now)
+    end
+    if not needsCleanup and loadRequested then
+        loadRequested = false
+        local ok, result = runner.apply(state)
+        trackError = not ok and result.code or nil
+        if not ok and runner.needsCleanup(state) then needsCleanup = not cleanupTrack(now) end
+    end
+    if not needsCleanup then
+        updatePropsAndReport()
+        if state.phase == "LOBBY" and state.awaitingCleanup and
+            (not cleanupReadyReportedAtMs or now - cleanupReadyReportedAtMs >= 1000) then
+            cleanupReadyReportedAtMs = now
+            beamjoy_communications.send("avalancheCleanupReady", state.sessionId, state.round)
+        end
+    end
+    local previousError, previousRoute = state.runtimeErrorCode, state.runtimeRoute
+    state.runtimeErrorCode = returnError or (needsCleanup and "cleanup_failed") or trackError or roundError
+    if not runner.isTrackReady(state) or needsCleanup then
+        state.runtimeRoute = nil
+    elseif not previousRoute then
+        state.runtimeRoute = runner.getRouteSnapshot()
+    end
+    return previousError ~= state.runtimeErrorCode or previousRoute ~= state.runtimeRoute
+end
+
 local function onState(state)
     if type(state) ~= "table" or type(state.sequence) ~= "number"
         or state.sequence <= lastSnapshotSequence then return end
     lastSnapshotSequence = state.sequence
-    applySnapshot(state)
+    local previousState = M.state
+    local sessionChanged = state.sessionId ~= lastSessionId
+    if sessionChanged or state.round ~= currentRound or not state.active then resetDebounce = {} end
+    lastSessionId = state.sessionId
+    if sessionChanged or state.round ~= currentRound then
+        currentRound = state.round
+        roundStartedAtMs, finishReported, startReadyReported = nil, false, false
+        returnReadyReportedAtMs, cleanupReadyReportedAtMs = nil, nil
+    end
+    if previousState.phase ~= state.phase then
+        returnReadyReportedAtMs, cleanupReadyReportedAtMs = nil, nil
+    end
+    if state.phase == "ACTIVE" and not roundStartedAtMs then roundStartedAtMs = GetCurrentTimeMillis() end
+    -- Route and teardown state are derived locally.
+    state.cleanupTrack = state.phase == "LOBBY" and (state.round or 0) > 0
+    state.runtimeRoute, state.runtimeErrorCode = nil, nil
+    loadRequested = state.active == true and not state.cleanupTrack and state.phase ~= "RESULTS"
+    trackError, roundError = nil, nil
+    local mapOk, clientMap = pcall(function() return getCurrentLevelIdentifier and getCurrentLevelIdentifier() end)
+    state.clientMap = mapOk and type(clientMap) == "string" and clientMap or nil
+    M.state = state
+    if extensions and type(extensions.hook) == "function" then
+        pcall(extensions.hook, "onBJScenarioChanged")
+    end
+    advanceLifecycle()
+    notifyState()
 end
 
 function M.onUpdate()
-    if pendingReturnSnapshot then
-        local returned, result = runner.returnToSavedPosition(pendingReturnSource)
-        if returned then
-            local pending = pendingReturnSnapshot
-            pendingReturnSnapshot = nil
-            pendingReturnSource, pendingReturnStartedAtMs = nil, nil
-            applySnapshot(pending, true)
-        elseif result and M.state.runtimeErrorCode ~= result.code then
-            M.state.runtimeErrorCode = result.code
-            push()
-        end
-        if pendingReturnSnapshot and GetCurrentTimeMillis() - pendingReturnStartedAtMs < RETURN_WAIT_TIMEOUT_MS then return end
-        if pendingReturnSnapshot then
-            local pending = pendingReturnSnapshot
-            pendingReturnSnapshot = nil
-            pendingReturnSource, pendingReturnStartedAtMs = nil, nil
-            LogError("beamjoy_avalanche: return wait expired; releasing pending snapshot")
-            applySnapshot(pending, true)
-            return
-        end
-    end
-    if M.state.runtimeErrorCode == "cleanup_failed" and GetCurrentTimeMillis() >= cleanupRetryAtMs then
-        local ok, result = runner.apply(M.state)
-        if ok then
-            cleanupRetryAtMs, cleanupRetryDelayMs = 0, 250
-            M.state.runtimeErrorCode = nil
-            M.state.runtimeRoute = runner.getRouteSnapshot()
-            push()
-        else
-            cleanupRetryAtMs = GetCurrentTimeMillis() + cleanupRetryDelayMs
-            cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
-        end
-    end
-    if M.state.phase == "COUNTDOWN" or M.state.phase == "ACTIVE" or M.state.phase == "RESULTS" then
-        updatePropsAndReport()
-    elseif M.state.runtimeErrorCode ~= "cleanup_failed"
-        and (M.state.active ~= true or M.state.cleanupTrack == true) then
-        local ok, result = runner.apply(M.state)
-        if not ok and result and M.state.runtimeErrorCode ~= result.code then
-            M.state.runtimeErrorCode = result.code
-            if result.code == "cleanup_failed" then
-                cleanupRetryAtMs = GetCurrentTimeMillis() + cleanupRetryDelayMs
-                cleanupRetryDelayMs = math.min(cleanupRetryDelayMs * 2, CLEANUP_RETRY_MAX_MS)
-            end
-            push()
-        end
-    end
+    if advanceLifecycle() then push() end
     if M.state.phase == "COUNTDOWN" then
         if not startReadyReported and isRacingParticipant() then
             local ok, result = runner.placeForRound(M.state)
             if ok then
                 startReadyReported = true
                 beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round)
-                if M.state.runtimeErrorCode == "spawn_failed" then
+                if roundError == "spawn_failed" then
+                    roundError = nil
                     M.state.runtimeErrorCode = nil
                     push()
                 end
             elseif result and result.code ~= "vehicle_unavailable" and result.code ~= "track_unavailable"
-                and M.state.runtimeErrorCode ~= result.code then
-                M.state.runtimeErrorCode = result.code
+                and roundError ~= result.code then
+                roundError = result.code
+                M.state.runtimeErrorCode = roundError
                 push()
             end
         end
         return
     end
-    if M.state.phase == "RESULTS" then
-        returnAfterResults()
-        return
-    end
-    if M.state.phase ~= "ACTIVE" or finishReported or not isRacingParticipant() then return end
+    if M.state.phase ~= "ACTIVE" or finishReported or not isRacingParticipant()
+        or not runner.isTrackReady(M.state) then return end
     if runner.crossedFinish() then
         finishReported = true
         local elapsed = roundStartedAtMs and math.max(0, GetCurrentTimeMillis() - roundStartedAtMs) or 0
@@ -299,7 +241,10 @@ local function onInit()
         beamjoy_communications.send("avalancheJoin", id)
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheStart", function(sessionId)
-        if sessionId == M.state.sessionId then beamjoy_communications.send("avalancheStart", sessionId) end
+        if sessionId == M.state.sessionId and M.state.phase == "LOBBY" and not M.state.cleanupPending
+            and not runner.needsCleanup(M.state) then
+            beamjoy_communications.send("avalancheStart", sessionId)
+        end
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheSetTrack", function(sessionId, id)
         if sessionId == M.state.sessionId then beamjoy_communications.send("avalancheSetTrack", sessionId, id) end
@@ -338,32 +283,20 @@ function M.onWorldReadyState(state)
     if state == 2 then beamjoy_communications.send("avalancheStateRequest") end
 end
 function M.onClientEndMission()
-    runner.stop()
-    completedTrackSessionId = nil
-    lobbyList = {}
-    resetDebounce = {}
-    lastSessionId = nil
-    currentRound, roundStartedAtMs, finishReported = nil, nil, nil
-    M.state = { active = false }
-    M.state.runtimeRoute = nil
+    runner.abandonReturn()
+    lobbyList, resetDebounce = {}, {}
+    lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
     propAckKey, propAckValue, startReadyReported = nil, nil, nil
-    returnReadyReportedAtMs = nil
-    pendingReturnSnapshot = nil
+    returnReadyReportedAtMs, cleanupReadyReportedAtMs, returnDeadlineAtMs = nil, nil, nil
+    loadRequested, returnError, trackError, roundError = false, nil, nil, nil
+    M.state = { active = false }
+    advanceLifecycle()
     notifyState()
 end
+
 function M.onServerLeave()
     lastSnapshotSequence = 0
-    runner.stop()
-    completedTrackSessionId = nil
-    lobbyList = {}
-    resetDebounce = {}
-    lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
-    M.state = { active = false }
-    M.state.runtimeRoute = nil
-    propAckKey, propAckValue, startReadyReported = nil, nil, nil
-    returnReadyReportedAtMs = nil
-    pendingReturnSnapshot = nil
-    notifyState()
+    M.onClientEndMission()
 end
 M.onInit = onInit
 return M

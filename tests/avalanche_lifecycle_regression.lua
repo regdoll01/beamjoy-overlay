@@ -124,6 +124,8 @@ check("countdown host leave waits for replacement props", not afterCountdownLeav
 
 handlers.avalancheStart(context(2), sessionId)
 check("replacement host waits while old round props drain", state(2).errorCode == "prop_cleanup_pending")
+handlers.avalancheCleanupReady(context(2), sessionId, oldRound)
+handlers.avalancheCleanupReady(context(3), sessionId, oldRound)
 settleProps()
 local newTask, newRound = beginRound(2, sessionId)
 check("replacement countdown gets a new round generation", newRound == oldRound + 1)
@@ -141,6 +143,7 @@ check("host leave releases prop ownership", afterLeave.propOwnerID == false and 
 check("host leave resets participant state", playerStatus(afterLeave, 3) == "WAITING")
 check("left host removed from lobby", playerStatus(afterLeave, 2) == nil)
 
+handlers.avalancheCleanupReady(context(3), sessionId, newRound)
 settleProps()
 local currentRound = startRound(3, sessionId)
 check("promoted host can start next round", state().phase == "ACTIVE")
@@ -170,6 +173,24 @@ runTask("avalanche-results-" .. lateSession .. "-" .. lateRound)
 check("late participant return does not replace the bounded timeout task", state().phase == "RESULTS")
 handlers.avalancheReturnReady(context(2), lateSession, lateRound)
 check("late return confirmation releases the same lobby after results display", state().phase == "LOBBY")
+check("return and cleanup acknowledgements are independent",
+    state(1).cleanupPending and state(1).awaitingCleanup and state(2).awaitingCleanup)
+handlers.avalancheStart(context(1), lateSession)
+check("late return does not permit start after the props drain has elapsed",
+    state(1).phase == "LOBBY" and state(1).errorCode == "prop_cleanup_pending")
+handlers.avalancheCleanupReady(context(1), lateSession, lateRound)
+handlers.avalancheCleanupReady(context(1), lateSession, lateRound)
+handlers.avalancheCleanupReady(context(2), lateSession, lateRound - 1)
+handlers.avalancheCleanupReady(context(2), "another-session", lateRound)
+handlers.avalancheCleanupReady(context(3), lateSession, lateRound)
+handlers.avalancheStart(context(1), lateSession)
+check("a duplicate, stale or foreign cleanup ACK cannot release another participant",
+    not state(1).awaitingCleanup and state(2).awaitingCleanup and state(1).cleanupPending
+        and state(1).phase == "LOBBY")
+handlers.avalancheCleanupReady(context(2), lateSession, lateRound)
+check("all participants see when cleanup is complete", not state(1).cleanupPending and not state(2).cleanupPending)
+local _, cleanedRound = beginRound(1, lateSession)
+check("only completed cleanup permits the next round", cleanedRound == lateRound + 1)
 handlers.avalancheLeave(context(1), lateSession)
 handlers.avalancheLeave(context(2), lateSession)
 
@@ -198,6 +219,8 @@ handlers.avalancheReturnReady(context(2), repeatSession, firstRepeatRound)
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. repeatSession .. "-" .. firstRepeatRound)
 check("all return acknowledgements move the session back to lobby", state().phase == "LOBBY")
+handlers.avalancheCleanupReady(context(1), repeatSession, firstRepeatRound)
+handlers.avalancheCleanupReady(context(2), repeatSession, firstRepeatRound)
 settleProps()
 local repeatCountdown, secondRepeatRound = beginRound(1, repeatSession)
 finishCountdown(repeatCountdown)
@@ -216,7 +239,7 @@ settleProps()
 handlers.avalancheCreate(context(3), "Straight Up")
 local disconnectSession = state().sessionId
 handlers.avalancheJoin(context(4), disconnectSession)
-startRound(3, disconnectSession)
+local disconnectRound = startRound(3, disconnectSession)
 check("disconnect scenario reaches active round", state().phase == "ACTIVE")
 grid.onPlayerDisconnect(3)
 local afterDisconnect = state()
@@ -227,6 +250,9 @@ check("disconnect resets props and racer state", afterDisconnect.propOwnerID == 
 
 handlers.avalancheJoin(context(1), disconnectSession)
 handlers.avalancheJoin(context(2), disconnectSession)
+for _, id in ipairs({ 1, 2, 4 }) do
+    handlers.avalancheCleanupReady(context(id), disconnectSession, disconnectRound)
+end
 settleProps()
 handlers.avalancheStart(context(4), disconnectSession)
 local placementRound = state().round
@@ -249,6 +275,9 @@ handlers.avalancheReturnReady(context(2), disconnectSession, placementRound)
 handlers.avalancheReturnReady(context(4), disconnectSession, placementRound)
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. disconnectSession .. "-" .. placementRound)
+for _, id in ipairs({ 2, 4 }) do
+    handlers.avalancheCleanupReady(context(id), disconnectSession, placementRound)
+end
 settleProps()
 handlers.avalancheStart(context(4), disconnectSession)
 handlers.avalanchePropsReady(context(4), disconnectSession, nextRound, true)

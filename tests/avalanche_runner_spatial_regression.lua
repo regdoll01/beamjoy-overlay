@@ -7,7 +7,7 @@ local movesBuilder, movesTriggers = true, true
 local removed, failNextRemove, removeAttempts = {}, false, 0
 local failRemoveCount = 0
 local mode, filteredActions, restrictionsModule
-local returnAcks, propReadyReports = {}, {}
+local returnAcks, cleanupAcks, propReadyReports = {}, {}, {}
 Table = function()
     local value = {}
     function value:addAll(actions)
@@ -103,6 +103,8 @@ beamjoy_communications = {
     send = function(name, sessionId, round, ready)
         if name == "avalancheReturnReady" then
             returnAcks[#returnAcks + 1] = { sessionId = sessionId, round = round }
+        elseif name == "avalancheCleanupReady" then
+            cleanupAcks[#cleanupAcks + 1] = { sessionId = sessionId, round = round }
         elseif name == "avalanchePropsReady" then
             propReadyReports[#propReadyReports + 1] = { sessionId = sessionId, round = round, ready = ready }
         end
@@ -160,28 +162,41 @@ end
 vec3 = vector
 GetCurrentTimeMillis = function() return nowMs end
 local playerVehicle = { jbeam = "pickup", getID = function() return 55 end }
+local otherVehicle = { jbeam = "pickup", getID = function() return 56 end }
+local originalObject = playerVehicle
+local selectedVehicle = playerVehicle
 local savedPosition, savedDirection, savedUp = vector(12, 34, 56), vector(0, 1, 0), vector(0, 0, 1)
 local currentPosition, currentDirection, currentUp = savedPosition, savedDirection, savedUp
 beamjoy_vehicles = {
     WALKING = "unicycle",
     TYPES = { PROP = "prop" },
-    getCurrentOwn = function() return currentVehicleAvailable and { vid = 55, veh = playerVehicle, type = "car" } or nil end,
+    getCurrentOwn = function()
+        if selectedVehicle == otherVehicle or currentVehicleAvailable then
+            return { vid = selectedVehicle:getID(), veh = selectedVehicle, type = "car" }
+        end
+    end,
+    getVehicle = function(vid)
+        if vid == 55 and currentVehicleAvailable then return { isLocal = true, veh = originalObject } end
+        if vid == 56 then return { isLocal = true, veh = otherVehicle } end
+    end,
     getVehiclePositionRotation = function() return currentPosition, currentDirection, currentUp end,
     setVehiclePositionRotation = function(veh, position, direction, up, options)
         vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position,
             direction = direction, up = up, options = options }
         if ignoreNextVehicleMove then
             ignoreNextVehicleMove = false
-        else
-            currentPosition, currentDirection, currentUp = position, direction, up
+            return
         end
-        return true
+        currentPosition, currentDirection, currentUp = position, direction, up
     end,
 }
 be = {
     getSurfaceHeightBelow = function(_, point) return point.z - 5 end,
     getPlayerVehicle = function() return playerVehicle end,
-    getObjectByID = function(_, vid) return vid == 55 and playerVehicle or nil end,
+    getObjectByID = function(_, vid)
+        if vid == 55 and currentVehicleAvailable then return originalObject end
+        if vid == 56 then return otherVehicle end
+    end,
 }
 callbacks.avalancheState(lobby("restore", 1, 0))
 local countdownPose = lobby("restore", 2, 0)
@@ -252,7 +267,7 @@ local movesBeforeLeave = #vehicleMoves
 currentVehicleAvailable = false
 callbacks.avalancheState({ active = false, sequence = 10 })
 expect("failed exit return keeps the track loaded while the player vehicle is unavailable",
-    leavingPlaced and #vehicleMoves == movesBeforeLeave and mode.state.active == true
+    leavingPlaced and #vehicleMoves == movesBeforeLeave and mode.state.active == false
         and activePrefab == "beamjoy-avalanche-leave-test" and builderOrigin ~= nil)
 currentVehicleAvailable = true
 mode.onUpdate()
@@ -275,10 +290,19 @@ local cancelSavedPosition = currentPosition
 local cancelSavedDirection, cancelSavedUp = currentDirection, currentUp
 local cancelPlaced = runner.placeForRound(cancelRound)
 local cancelledToLobby = lobby("cancel-test", 13, 0)
+cancelledToLobby.round, cancelledToLobby.awaitingCleanup = 1, true
+local cleanupsBeforeCancel = #cleanupAcks
+failNextRemove = true
 callbacks.avalancheState(cancelledToLobby)
-expect("ACTIVE cancellation restores the car before returning the session to lobby",
+expect("ACTIVE cancellation restores the car before attempting to clean the track",
     cancelPlaced and currentPosition == cancelSavedPosition and currentDirection == cancelSavedDirection
-        and currentUp == cancelSavedUp and activePrefab == "beamjoy-avalanche-cancel-test")
+        and currentUp == cancelSavedUp and activePrefab == "beamjoy-avalanche-cancel-test"
+        and #cleanupAcks == cleanupsBeforeCancel)
+nowMs = nowMs + 251
+mode.onUpdate()
+expect("canceled round acknowledges cleanup once track and prefab are removed",
+    not activePrefab and not builderOrigin and #cleanupAcks == cleanupsBeforeCancel + 1
+        and cleanupAcks[#cleanupAcks].sessionId == "cancel-test" and cleanupAcks[#cleanupAcks].round == 1)
 callbacks.avalancheState({ active = false, sequence = 14 })
 expect("later lobby exit removes the track after the canceled round's car return",
     not activePrefab and not builderOrigin)
@@ -296,6 +320,7 @@ local lateResults = lobby("late-results", 17, 0)
 lateResults.phase, lateResults.round, lateResults.participants = "RESULTS", 1, lateRound.participants
 callbacks.avalancheState(lateResults)
 local movesBeforeLateExit = #vehicleMoves
+selectedVehicle = otherVehicle
 callbacks.avalancheState({ active = false, sequence = 18 })
 expect("single inactive snapshot retains route while RESULTS vehicle is unavailable",
     latePlaced and #vehicleMoves == movesBeforeLateExit and activePrefab == "beamjoy-avalanche-late-results")
@@ -304,10 +329,17 @@ local replacementCountdown = lobby("replacement-session", 20, 2600)
 replacementCountdown.phase, replacementCountdown.round = "COUNTDOWN", 1
 callbacks.avalancheState(replacementCountdown)
 currentVehicleAvailable = true
+originalObject = { jbeam = "pickup" }
 mode.onUpdate()
-expect("delayed return survives a replacement session snapshot before loading its track",
-    currentPosition == lateReturnPosition and activePrefab == "beamjoy-avalanche-replacement-session"
+expect("a different object reusing the original ID cannot be returned",
+    #vehicleMoves == movesBeforeLateExit and activePrefab == "beamjoy-avalanche-late-results")
+originalObject = playerVehicle
+mode.onUpdate()
+expect("delayed return moves the original car despite selection of a second local car",
+    #vehicleMoves == movesBeforeLateExit + 1 and vehicleMoves[#vehicleMoves].vehicle == playerVehicle
+        and currentPosition == lateReturnPosition and activePrefab == "beamjoy-avalanche-replacement-session"
         and builderOrigin ~= nil)
+selectedVehicle = playerVehicle
 callbacks.avalancheState({ active = false, sequence = 21 })
 
 callbacks.avalancheState(lobby("waiting-round", 22, 0))
@@ -321,10 +353,12 @@ local waitingResults1 = lobby("waiting-round", 24, 0)
 waitingResults1.phase, waitingResults1.round, waitingResults1.participants = "RESULTS", 1, waitingRound1.participants
 callbacks.avalancheState(waitingResults1)
 local waitingLobby = lobby("waiting-round", 25, 0)
+waitingLobby.round = 1
 callbacks.avalancheState(waitingLobby)
 expect("normal RESULTS to LOBBY transition removes the completed arena geometry",
     not activePrefab and not builderOrigin)
 local refreshedWaitingLobby = lobby("waiting-round", 26, 0)
+refreshedWaitingLobby.round = 1
 callbacks.avalancheState(refreshedWaitingLobby)
 expect("reopening Avalanche in the completed lobby does not reload its route",
     not activePrefab and not builderOrigin and mode.state.cleanupTrack == true)
@@ -408,15 +442,18 @@ beamjoy_vehicles = {
     TYPES = { PROP = "prop" },
     getCurrentOwn = function() return { vid = 55, veh = baseVehicle, type = "car" } end,
     getVehiclePositionRotation = function() return currentPosition, currentDirection, currentUp end,
-    setVehiclePositionRotation = function(_, position, direction, up)
+    setVehiclePositionRotation = function(veh, position, direction, up)
+        vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position }
         if ignoreNextVehicleMove then
             ignoreNextVehicleMove = false
-        else
-            currentPosition, currentDirection, currentUp = position, direction, up
+            return
         end
-        return true
+        currentPosition, currentDirection, currentUp = position, direction, up
     end,
-    getVehicle = function(vid) return propRegistry[vid] end,
+    getVehicle = function(vid)
+        if vid == 55 then return { isLocal = true, veh = baseVehicle } end
+        return propRegistry[vid]
+    end,
     setFreeze = function(vid, frozen)
         local object = propObjects[vid]
         local command = frozen and "controller.setFreeze(1)" or "controller.setFreeze(0)"
@@ -433,7 +470,7 @@ be = {
     enterVehicle = function() return true end,
 }
 quatFromDir = function(direction, up) return { direction = direction, up = up } end
-local denyPropSpawn, fallbackSpawnCalls = false, 0
+local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls = false, false, 0
 extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function()
     fallbackSpawnCalls = fallbackSpawnCalls + 1
     return { jbeam = "rocks", getID = function() return 999 end }
@@ -453,7 +490,9 @@ core_vehicles = { spawnNewVehicle = function(model, options)
         getPosition = function() return options.pos end,
         getVelocity = function() return { x = 0, y = 0, z = 0 } end,
         queueLuaCommand = function(_, command) object.lastCommand = command end,
-        delete = function() object.deleted = true end,
+        delete = function()
+            if not holdPropDeletion then propObjects[vid], propRegistry[vid] = nil, nil end
+        end,
     }
     propObjects[vid] = object
     propRegistry[vid] = { isLocal = true, type = "prop", veh = object, serverVID = vid, remoteVID = vid }
@@ -482,8 +521,23 @@ end
 expect("registered props release onto the incline for standard physics",
     allReleased and correctSlope and #freezeCommands == 8
         and freezeCommands[5].command == "controller.setFreeze(0)")
+holdPropDeletion = true
+local propResults = lobby("props", 39, 0)
+propResults.phase, propResults.round, propResults.participants = "RESULTS", 1, countdown.participants
+callbacks.avalancheState(propResults)
+local propLobby = lobby("props", 40, 0)
+propLobby.round, propLobby.awaitingCleanup = 1, true
+local acksBeforePropDeletion = #cleanupAcks
+callbacks.avalancheState(propLobby)
+expect("clean geometry alone cannot ACK while the engine still holds retired props",
+    not activePrefab and not builderOrigin and next(propObjects) and #cleanupAcks == acksBeforePropDeletion)
+holdPropDeletion = false
+nowMs = nowMs + 251
+mode.onUpdate()
+expect("cleanup ACK follows confirmed prop removal as well as geometry removal",
+    not next(propObjects) and #cleanupAcks == acksBeforePropDeletion + 1)
 denyPropSpawn = true
-local capCountdown = lobby("vehicle-cap", 39, 0)
+local capCountdown = lobby("vehicle-cap", 41, 0)
 capCountdown.phase, capCountdown.round, capCountdown.hostID, capCountdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 capCountdown.propPoolSize = 4
 capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
@@ -511,10 +565,16 @@ ignoreNextVehicleMove = true
 callbacks.avalancheState(results)
 expect("RESULTS does not ACK until the vehicle reaches the saved pose",
     #returnAcks == acksBeforeUnconfirmedReturn)
-currentPosition, currentDirection, currentUp = resultsSavedPosition, resultsSavedDirection, resultsSavedUp
+local movesAfterFirstCommand = #vehicleMoves
 mode.onUpdate()
-expect("confirmed pose readback sends the round return ACK",
-    #returnAcks == acksBeforeUnconfirmedReturn + 1 and returnAcks[#returnAcks].round == 1)
+expect("pending return does not send another move every frame",
+    #vehicleMoves == movesAfterFirstCommand and #returnAcks == acksBeforeUnconfirmedReturn)
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("an ignored nil-returning move is repeated and ACK follows confirmed pose",
+    #vehicleMoves == movesAfterFirstCommand + 1 and currentPosition == resultsSavedPosition
+        and currentDirection == resultsSavedDirection and currentUp == resultsSavedUp
+        and #returnAcks == acksBeforeUnconfirmedReturn + 1 and returnAcks[#returnAcks].round == 1)
 failRemoveCount = 1
 callbacks.avalancheState({ active = false, sequence = 4 })
 expect("one INACTIVE snapshot retains arena geometry after transient cleanup failure",
@@ -535,5 +595,82 @@ mode.onUpdate()
 expect("retry cleans the old arena and applies the newest lobby snapshot",
     removeAttempts == attemptsAfterFailure + 1
         and activePrefab == "beamjoy-avalanche-replacement-lobby" and builderOrigin == 2800)
+-- The next round can reach RESULTS while older prefab cleanup is still retrying.
+failRemoveCount = 2
+callbacks.avalancheState({ active = false, sequence = 11 })
+local blockedCountdown = lobby("unplaced-next", 12, 0)
+blockedCountdown.phase, blockedCountdown.round, blockedCountdown.startCount = "COUNTDOWN", 1, 1
+blockedCountdown.participants = resultsRound.participants
+callbacks.avalancheState(blockedCountdown)
+mode.onUpdate()
+local blockedActive = lobby("unplaced-next", 13, 0)
+blockedActive.phase, blockedActive.round = "ACTIVE", 1
+blockedActive.participants = { { playerID = 7, playerName = "local player", status = "WAITING" } }
+callbacks.avalancheState(blockedActive)
+local blockedResults = lobby("unplaced-next", 14, 0)
+blockedResults.phase, blockedResults.round, blockedResults.participants = "RESULTS", 1, blockedActive.participants
+local acksBeforeBlockedResults, movesBeforeBlockedResults = #returnAcks, #vehicleMoves
+callbacks.avalancheState(blockedResults)
+mode.onUpdate()
+expect("unplaced RESULTS ACK survives errors in cleanup of the previous session",
+    #vehicleMoves == movesBeforeBlockedResults and #returnAcks == acksBeforeBlockedResults + 1
+        and returnAcks[#returnAcks].sessionId == "unplaced-next"
+        and mode.state.runtimeErrorCode == "cleanup_failed")
+nowMs = nowMs + 251
+mode.onUpdate()
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("previous prefab is still retried and removed while the new session is in RESULTS",
+    not activePrefab and not builderOrigin and mode.state.runtimeErrorCode == nil)
+
+callbacks.avalancheState(lobby("before-cancel", 15, 2600))
+failRemoveCount = 2
+callbacks.avalancheState({ active = false, sequence = 16 })
+local beforeCancel = lobby("unplaced-cancel", 17, 0)
+beforeCancel.phase, beforeCancel.round, beforeCancel.startCount = "COUNTDOWN", 1, 1
+beforeCancel.participants = resultsRound.participants
+callbacks.avalancheState(beforeCancel)
+mode.onUpdate()
+expect("old prefab blocks start placement while COUNTDOWN restrictions apply",
+    #vehicleMoves == movesBeforeBlockedResults and activePrefab == "beamjoy-avalanche-before-cancel"
+        and table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true))
+local cancelUnplaced = lobby("unplaced-cancel", 18, 0)
+cancelUnplaced.round, cancelUnplaced.awaitingCleanup = 1, true
+local acksBeforeCancel = #cleanupAcks
+callbacks.avalancheState(cancelUnplaced)
+local spawnAfterCancellation = { state = true }
+mode.onBJRequestCanSpawnVehicle(spawnAfterCancellation, "pickup")
+expect("canceling before placement immediately clears race restrictions and keeps cleanup pending",
+    mode.state.phase == "LOBBY" and spawnAfterCancellation.state
+        and not table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true)
+        and mode.state.runtimeErrorCode == "cleanup_failed" and #cleanupAcks == acksBeforeCancel)
+nowMs = nowMs + 251
+mode.onUpdate()
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("unplaced cancellation completes cleanup without the return timeout",
+    #vehicleMoves == movesBeforeBlockedResults and #cleanupAcks == acksBeforeCancel + 1
+        and cleanupAcks[#cleanupAcks].sessionId == "unplaced-cancel" and not activePrefab and not builderOrigin)
+
+local exitRound = lobby("exit-move-retry", 19, 0)
+exitRound.phase, exitRound.round, exitRound.startCount = "ACTIVE", 1, 1
+exitRound.participants = resultsRound.participants
+local exitPose = currentPosition
+callbacks.avalancheState(exitRound)
+expect("exit retry scenario places the vehicle", runner.placeForRound(exitRound))
+local exitResults = lobby("exit-move-retry", 20, 0)
+exitResults.phase, exitResults.round, exitResults.participants = "RESULTS", 1, exitRound.participants
+local exitAcks, exitMoves = #returnAcks, #vehicleMoves
+ignoreNextVehicleMove = true
+callbacks.avalancheState(exitResults)
+callbacks.avalancheState({ active = false, sequence = 21 })
+expect("single INACTIVE keeps geometry after an ignored return command",
+    #returnAcks == exitAcks and #vehicleMoves == exitMoves + 1 and activePrefab and builderOrigin)
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("single INACTIVE retries the move and cleans only after the car returns",
+    #vehicleMoves == exitMoves + 2 and currentPosition == exitPose
+        and not activePrefab and not builderOrigin and #returnAcks == exitAcks)
+
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")

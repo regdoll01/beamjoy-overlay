@@ -1,5 +1,6 @@
 local M = {}
 local current
+local placement
 -- Adapted from BeamJoy footballRunner's network-PROP lifecycle (BeamMP wraps
 -- core_vehicles.spawnNewVehicle). Avalanche reset semantics originate in
 -- https://github.com/SaltySnail/BeamMP-Avalanche/tree/b9b61ec2f624ae19a9d7e4eac651bdd0b701c1ed
@@ -8,7 +9,8 @@ local current
 local PROP_MODEL, PROP_CONFIG, PROP_POOL_SIZE = "rocks", "rock2", 4
 local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
 local PROP_HEALTH_INTERVAL_MS = 500
-local cleanupProps
+local RETURN_MOVE_INTERVAL_MS = 500
+local cleanupProps, pollRetiredProps
 
 local function status(code)
     return { code = code }
@@ -20,7 +22,7 @@ local function cleanup()
     local old = current
     if not old then return true end
     old.ready = false
-    if cleanupProps then cleanupProps("track cleanup") end
+    if cleanupProps then cleanupProps() end
     local failed = false
     if old.prefabSpawned and not old.prefabRemoved then
         if type(removePrefab) == "function" then
@@ -40,7 +42,8 @@ local function cleanup()
             failed = true; cleanupError("builder.removeTrack", "API unavailable")
         end
     end
-    if failed then return false end
+    local propsRemoved = pollRetiredProps(old)
+    if failed or not propsRemoved then return false end
     current = nil
     return true
 end
@@ -98,32 +101,35 @@ local function applyPropFreeze(entry, freeze)
     return true
 end
 
-local function deleteOwnedProp(entry, deadline)
-    local object, registry = propEntryAlive(entry)
-    if not object then return end
-    if registry and registry.serverVID then
-        pcall(function() object:delete() end)
-        entry.deleted = true
-        return
+-- Keep retired entries until the engine removes the exact objects. A late
+-- spawn echo must not outlive teardown or allow a new round to reuse the pool.
+pollRetiredProps = function(record)
+    if not record.retiredProps then return true end
+    local now = GetCurrentTimeMillis()
+    for entry, deadline in pairs(record.retiredProps) do
+        local checked, object = pcall(function() return be:getObjectByID(entry.vid) end)
+        if checked and object ~= entry.object then
+            record.retiredProps[entry] = nil
+        elseif checked and now >= (entry.nextDeleteAt or 0) then
+            local ownedObject, registry = propEntryAlive(entry)
+            if ownedObject and (registry and registry.serverVID or now >= deadline) then
+                entry.nextDeleteAt = now + PROP_DELETE_POLL_MS
+                pcall(function() ownedObject:delete() end)
+                local verified, remaining = pcall(function() return be:getObjectByID(entry.vid) end)
+                if verified and remaining ~= entry.object then record.retiredProps[entry] = nil end
+            end
+        end
     end
-    if GetCurrentTimeMillis() >= deadline then
-        -- Bounded fallback; retain exact-object/model checks so VID reuse cannot delete an outsider.
-        pcall(function() object:delete() end)
-        entry.deleted = true
-        return
-    end
-    async.delayTask(function() deleteOwnedProp(entry, deadline) end, PROP_DELETE_POLL_MS,
-        "avalanchePropSafeDelete-" .. tostring(entry.vid) .. "-" .. tostring(entry.object))
+    return next(record.retiredProps) == nil
 end
 
-cleanupProps = function(reason)
+cleanupProps = function()
     local old = current
-    if not old or type(old.props) ~= "table" then return end
+    if not old or not old.props or #old.props == 0 then return end
+    old.retiredProps = old.retiredProps or {}
+    local deadline = GetCurrentTimeMillis() + PROP_DELETE_TIMEOUT_MS
     for _, entry in ipairs(old.props) do
-        if not entry.deleted then
-            local object = propEntryAlive(entry)
-            if object then deleteOwnedProp(entry, GetCurrentTimeMillis() + PROP_DELETE_TIMEOUT_MS) end
-        end
+        old.retiredProps[entry] = deadline
     end
     old.props = {}
     old.propsReady = false
@@ -192,9 +198,10 @@ end
 local function updateProps(state)
     local old = current
     if not old then return false, status("track_unavailable") end
+    pollRetiredProps(old)
     if type(state) ~= "table" or not old.ready or state.sessionId ~= old.sessionId or
         state.trackId ~= old.trackId then
-        if old.props and #old.props > 0 then cleanupProps("stale route state") end
+        if old.props and #old.props > 0 then cleanupProps() end
         return false, status("track_unavailable")
     end
     local ownerValue = state.propOwnerID
@@ -202,24 +209,25 @@ local function updateProps(state)
     local ownerID, localID = tonumber(ownerValue), ownPlayerID(state)
     local isOwner = ownerID ~= nil and localID ~= nil and ownerID == localID
     if not state.active or not isOwner or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE") then
-        if old.props and #old.props > 0 then cleanupProps("inactive or ownership changed") end
+        if old.props and #old.props > 0 then cleanupProps() end
         old.propOwner = isOwner
         return true
     end
     if old.propOwner ~= true then
-        cleanupProps("owner acquired")
+        cleanupProps()
         old.propOwner = true
     end
     old.props = old.props or {}
     if old.propsRound ~= state.round then
-        if old.props and #old.props > 0 then cleanupProps("new round") end
+        if old.props and #old.props > 0 then cleanupProps() end
         old.propsRound, old.propsFailed = state.round, false
     end
     if old.propsFailed then return false, status("prop_spawn_failed") end
+    if not pollRetiredProps(old) then return false, status("prop_sync_pending") end
     local declaredPoolSize = tonumber(state.propPoolSize)
     if declaredPoolSize ~= PROP_POOL_SIZE then
         old.propsFailed = true
-        cleanupProps("unexpected pool size")
+        cleanupProps()
         return false, status("prop_spawn_failed")
     end
     local points = inclineSpawnPoints(old.route)
@@ -284,11 +292,11 @@ local function updateProps(state)
         if before and currentVehicleOk and currentVehicle ~= before then
             pcall(function() be:enterVehicle(0, before) end)
             old.propsFailed = true
-            cleanupProps("prop spawn changed player's current vehicle")
+            cleanupProps()
             return false, status("prop_spawn_failed")
         end
         if old.propsFailed or #old.props ~= PROP_POOL_SIZE then
-            cleanupProps("partial spawn failure")
+            cleanupProps()
             old.propsFailed = true
             return false, status("prop_spawn_failed")
         end
@@ -297,7 +305,7 @@ local function updateProps(state)
         old.propsReady = false
         if #old.props ~= PROP_POOL_SIZE then
             old.propsFailed = true
-            cleanupProps("pool size mismatch")
+            cleanupProps()
             return false, status("prop_spawn_failed")
         end
         local allConfirmed, pending = true, false
@@ -307,7 +315,7 @@ local function updateProps(state)
                 pending = true
                 allConfirmed = false
             elseif not object or not registry then
-                cleanupProps("invalid pool identity")
+                cleanupProps()
                 old.propsFailed = true
                 return false, status("prop_spawn_failed")
             elseif not applyPropFreeze(entry, true) then
@@ -320,7 +328,7 @@ local function updateProps(state)
     elseif state.phase == "ACTIVE" and not old.propsReleased then
         if #old.props ~= PROP_POOL_SIZE then
             old.propsFailed = true
-            cleanupProps("pool size mismatch before release")
+            cleanupProps()
             return false, status("prop_pool_lost")
         end
         -- ACTIVE may be the first client snapshot after reconnect/restart. The pool starts frozen
@@ -332,7 +340,7 @@ local function updateProps(state)
                 pending, allConfirmed = true, false
             elseif not object or not registry then
                 old.propsFailed = true
-                cleanupProps("invalid pool identity before release")
+                cleanupProps()
                 return false, status("prop_pool_lost")
             elseif not old.propsReady and not applyPropFreeze(entry, true) then
                 pending, allConfirmed = true, false
@@ -343,7 +351,7 @@ local function updateProps(state)
         for _, entry in ipairs(old.props) do
             if not applyPropFreeze(entry, false) then
                 old.propsFailed = true
-                cleanupProps("pool identity lost before release")
+                cleanupProps()
                 return false, status("prop_pool_lost")
             end
         end
@@ -355,7 +363,7 @@ local function updateProps(state)
             old.propsHealthCheckAtMs = now + PROP_HEALTH_INTERVAL_MS
             if #old.props ~= PROP_POOL_SIZE then
                 old.propsFailed = true
-                cleanupProps("active pool size mismatch")
+                cleanupProps()
                 return false, status("prop_pool_lost")
             end
             local minZ, maxZ, maxWidth = math.huge, -math.huge, 0
@@ -370,7 +378,7 @@ local function updateProps(state)
                 if object then ok, pos = pcall(function() return object:getPosition() end) end
                 if not object or not ok or not pos then
                     old.propsFailed = true
-                    cleanupProps("active pool object lost")
+                    cleanupProps()
                     return false, status("prop_pool_lost")
                 end
                 pos = vec3(pos)
@@ -381,7 +389,7 @@ local function updateProps(state)
                 if progress < -20 or progress > old.route.length + 20 or lateral > lateralLimit or
                     pos.z < minZ - 50 or pos.z > maxZ + 50 then
                     old.propsFailed = true
-                    cleanupProps("active pool left route bounds")
+                    cleanupProps()
                     return false, status("prop_pool_lost")
                 end
             end
@@ -514,10 +522,13 @@ local function ownPlayerName()
 end
 
 function M.placeForRound(state)
-    if not current or not current.ready or type(state) ~= "table" or not state.round then
+    if not M.isTrackReady(state) or not state.round then
         return false, status("track_unavailable")
     end
-    if current.placedRound == state.round then return true end
+    if placement then
+        if placement.sessionId == state.sessionId and placement.round == state.round then return true end
+        return false, status("return_pending")
+    end
     local selfName = ownPlayerName()
     local slot
     for _, participant in ipairs(state.participants or {}) do
@@ -527,31 +538,10 @@ function M.placeForRound(state)
     if type(slot) ~= "number" or type(startCount) ~= "number" or slot < 1 or slot > startCount then
         return false, status("spawn_failed")
     end
-    if current.restorePoseRound ~= state.round then
-        current.restorePose, current.returnedRound, current.returnIssuedRound = nil, nil, nil
-        current.restorePoseRound = state.round
-    end
     local own = beamjoy_vehicles.getCurrentOwn()
     if not own or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING or
         own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then
         return false, status("vehicle_unavailable")
-    end
-    if not current.restorePose then
-        local poseOk, pos, direction, up = pcall(function()
-            return beamjoy_vehicles.getVehiclePositionRotation(own.veh)
-        end)
-        if not poseOk or not pos or not direction or not up then
-            return false, status("vehicle_unavailable")
-        end
-        current.restorePose = {
-            vid = own.vid,
-            vehicle = own.veh,
-            position = pos,
-            direction = direction,
-            up = up,
-        }
-        current.restorePoseRound = state.round
-        current.returnedRound, current.returnIssuedRound = nil, nil
     end
     local route = current.route
     local fixedSpawn = route.spawns and route.spawns[slot]
@@ -594,57 +584,72 @@ function M.placeForRound(state)
     local slope = (b.z - a.z) / (b.progress - a.progress)
     local dir = vec3(route.forward.x, route.forward.y, slope)
     local up = vec3(-route.forward.x * slope, -route.forward.y * slope, 1)
+    local poseOk, savedPosition, direction, savedUp =
+        pcall(beamjoy_vehicles.getVehiclePositionRotation, own.veh)
+    if not poseOk or not savedPosition or not direction or not savedUp then
+        return false, status("vehicle_unavailable")
+    end
     local ok, result = pcall(beamjoy_vehicles.setVehiclePositionRotation, own.veh, pos, dir,
         up, { cling = false })
     if not ok or result == false then
         cleanupError("start placement", result)
         return false, status("spawn_failed")
     end
-    current.placedRound = state.round
+    placement = {
+        sessionId = state.sessionId, round = state.round, vid = own.vid, vehicle = own.veh,
+        position = savedPosition, direction = direction, up = savedUp,
+    }
     return true
 end
 
-function M.returnToSavedPosition(state)
-    if not current or type(state) ~= "table" or state.sessionId ~= current.sessionId then
-        return false, status("track_unavailable")
-    end
-    local pose = current.restorePose
-    if not pose then return true end
-    if current.returnedRound == state.round then return true end
-    if current.restorePoseRound ~= state.round then return false, status("return_pose_unavailable") end
-    local own = beamjoy_vehicles.getCurrentOwn()
-    if not own or own.vid ~= pose.vid or own.veh ~= pose.vehicle then
-        return false, status("return_vehicle_unavailable")
-    end
-    local objectOk, object = pcall(function() return be:getObjectByID(pose.vid) end)
-    if not objectOk or object ~= pose.vehicle then return false, status("return_vehicle_unavailable") end
-    if current.returnIssuedRound ~= state.round then
-        local ok, result = pcall(beamjoy_vehicles.setVehiclePositionRotation,
-            pose.vehicle, pose.position, pose.direction, pose.up, { cling = false })
-        if not ok or result == false then
-            cleanupError("return to saved position", result)
-            return false, status("return_failed")
-        end
-        current.returnIssuedRound = state.round
-    end
-    -- The v2.0.1 teleport API returns nil on success and updates the vehicle
-    -- through the engine. Confirm the live pose before acknowledging the return;
-    -- keep polling this round without issuing a new teleport every frame.
-    local poseOk, position, direction, up = pcall(beamjoy_vehicles.getVehiclePositionRotation, pose.vehicle)
-    if not poseOk or not position or not direction or not up then
-        return false, status("return_pending")
-    end
+function M.hasPendingReturn(state)
+    return placement ~= nil and (not state or
+        (placement.sessionId == state.sessionId and placement.round == state.round))
+end
+
+function M.abandonReturn()
+    placement = nil
+end
+
+local function atSavedPose(pose)
+    local ok, position, direction, up =
+        pcall(beamjoy_vehicles.getVehiclePositionRotation, pose.vehicle)
+    if not ok or not position or not direction or not up then return false end
     local function dot(a, b)
         return a.x * b.x + a.y * b.y + a.z * b.z
     end
     local dx, dy, dz = position.x - pose.position.x, position.y - pose.position.y, position.z - pose.position.z
-    if not finite(dx) or not finite(dy) or not finite(dz)
-        or math.sqrt(dx * dx + dy * dy + dz * dz) > 1
-        or dot(direction, pose.direction) < 0.999
-        or dot(up, pose.up) < 0.999 then
-        return false, status("return_pending")
+    return dx * dx + dy * dy + dz * dz <= 1
+        and dot(direction, pose.direction) >= 0.999 and dot(up, pose.up) >= 0.999
+end
+
+-- With no round specified, finish the outstanding placement before releasing
+-- its geometry. A RESULTS snapshot can ask about a different, unplaced round.
+function M.returnToSavedPosition(state)
+    if not M.hasPendingReturn(state) then return true end
+    local pose = placement
+    local objectOk, object = pcall(function() return be:getObjectByID(pose.vid) end)
+    local own = beamjoy_vehicles.getVehicle(pose.vid, true)
+    if not objectOk or object ~= pose.vehicle or not own or own.isLocal ~= true or own.veh ~= object then
+        return false, status("return_vehicle_unavailable")
     end
-    current.returnedRound = state.round
+    if atSavedPose(pose) then
+        placement = nil
+        return true
+    end
+    local now = GetCurrentTimeMillis()
+    if now < (pose.nextMoveAt or 0) then return false, status("return_pending") end
+    pose.nextMoveAt = now + RETURN_MOVE_INTERVAL_MS
+    local ok, result = pcall(beamjoy_vehicles.setVehiclePositionRotation,
+        pose.vehicle, pose.position, pose.direction, pose.up, { cling = false })
+    if not ok or result == false then
+        cleanupError("return to saved position", result)
+        return false, status("return_failed")
+    end
+    -- v2.0.1 returns nil. Confirm the live pose, then retry the command at a
+    -- bounded interval if the engine has yet to apply it.
+    if not atSavedPose(pose) then return false, status("return_pending") end
+    placement = nil
     return true
 end
 
@@ -693,9 +698,13 @@ function M.getRouteSnapshot()
     return snapshot
 end
 function M.isTrackReady(state)
-    return type(state) == "table" and current ~= nil and current.ready == true
+    return current ~= nil and current.ready == true and state.active == true
         and current.sessionId == state.sessionId and current.trackId == state.trackId
-        and current.offsetX == state.offsetX
+        and current.offsetX == state.offsetX and (current.round == 0 or current.round == state.round)
+end
+
+function M.needsCleanup(state)
+    return current ~= nil and (state.cleanupTrack or not M.isTrackReady(state))
 end
 function M.updateProps(state)
     return updateProps(type(state) == "table" and state or {})
@@ -704,7 +713,7 @@ function M.getActiveOwnedProp(state, vehicleId)
     if not current or not current.ready or current.sessionId ~= state.sessionId
         or current.propsRound ~= state.round or state.phase ~= "ACTIVE" or not current.propOwner then return nil end
     for _, entry in ipairs(current.props or {}) do
-        if entry.vid == vehicleId and not entry.deleted then return registeredProp(entry) end
+        if entry.vid == vehicleId then return registeredProp(entry) end
     end
 end
 
@@ -731,23 +740,12 @@ end
 function M.apply(state)
     local id = type(state) == "table" and state.active and state.trackId
     local session = type(state) == "table" and state.sessionId
-    if type(state) == "table" and state.cleanupTrack == true then
-        if not cleanup() then return false, status("cleanup_failed") end
+    if current then
+        if not M.isTrackReady(state) then return false, status("cleanup_failed") end
+        current.round = state.round
         return true
-    end
-    if not id or not session then
-        if not cleanup() then return false, status("cleanup_failed") end
-        return true
-    end
-    if current and current.sessionId == session and current.restorePoseRound ~= state.round
-        and state.phase == "COUNTDOWN" then
-        current.restorePose, current.returnedRound, current.returnIssuedRound = nil, nil, nil
-        current.restorePoseRound = state.round
     end
     local offsetX = state.offsetX
-    if current and current.trackId == id and current.sessionId == session
-        and current.offsetX == offsetX and current.ready then return true end
-    if not cleanup() then return false, status("cleanup_failed") end
     if offsetX ~= 0 and offsetX ~= 2600 then return false, status("unsupported_track_geometry") end
     if type(id) ~= "string" or #id < 1 or #id > 64 or id:find("..", 1, true)
         or id:find("/", 1, true) or id:find("\\", 1, true) or not id:match("^[A-Za-z0-9 _%-]+$") then
@@ -782,23 +780,23 @@ function M.apply(state)
     if not builder or type(builder.load) ~= "function" or type(builder.removeTrack) ~= "function" then
         return false, status("builder_unavailable")
     end
-    local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder, offsetX = offsetX }
+    local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder, offsetX = offsetX, round = state.round }
     current = record
     local loaded, result = pcall(builder.load, trackData, true, nil, nil, true, false)
-    if not loaded or result == false then cleanup(); return false, status("track_load_failed") end
+    if not loaded or result == false then return false, status("track_load_failed") end
     local measured, route = pcall(routeFromBuilder, builder)
     record.route = measured and route or nil
-    if not record.route then cleanup(); return false, status("unsupported_track_geometry") end
+    if not record.route then return false, status("unsupported_track_geometry") end
     if not applyLayout(record.route, trackData.beamjoyLayout) then
-        cleanup(); return false, status("unsupported_track_geometry")
+        return false, status("unsupported_track_geometry")
     end
     record.prefabSpawned = true
     local spawned, result = pcall(spawnPrefab, trackName, art .. ".prefab.json",
         tostring(offsetX) .. " 0 0", "0 0 1", "1 1 1")
-    if not spawned or result == nil or result == false then cleanup(); return false, status("prefab_spawn_failed") end
+    if not spawned or result == nil or result == false then return false, status("prefab_spawn_failed") end
     if offsetX ~= 0 then
         local checked, correct = pcall(prefabTriggersMatch, id, offsetX)
-        if not checked or not correct then cleanup(); return false, status("prefab_spawn_failed") end
+        if not checked or not correct then return false, status("prefab_spawn_failed") end
     end
     record.ready = true
     return true
