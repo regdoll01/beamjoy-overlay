@@ -4,6 +4,7 @@ local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
 local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
 local nowMs = 0
+GetCurrentTimeMillis = function() return nowMs end
 local movesBuilder, movesTriggers = true, true
 local removed, failNextRemove, removeAttempts = {}, false, 0
 local failRemoveCount = 0
@@ -173,13 +174,15 @@ callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 15 })
 nowMs = nowMs + 10000
 mode.onUpdate()
 expect("inactive session leaves watchdog stopped", stateRequests == 4)
+returnAcks = {}
+nowMs = 1000
 
 movesTriggers = false
-callbacks.avalancheState(lobby("c", 4, 2600))
+callbacks.avalancheState(lobby("c", 16, 2600))
 expect("untranslated triggers fail closed before admitting the client",
     mode.state.runtimeErrorCode == "prefab_spawn_failed" and not activePrefab and not builderOrigin)
 movesTriggers, movesBuilder = true, false
-callbacks.avalancheState(lobby("c", 5, 2600))
+callbacks.avalancheState(lobby("c", 17, 2600))
 expect("untranslated builder fails closed before spawning a prefab",
     mode.state.runtimeErrorCode == "unsupported_track_geometry" and not activePrefab and not builderOrigin)
 
@@ -189,7 +192,6 @@ callbacks.avalancheState(lobby("d", 1, 0))
 expect("new server connection accepts a fresh snapshot sequence", activePrefab == "beamjoy-avalanche-d")
 mode.onServerLeave()
 
-nowMs = 1000
 local vehicleMoves = {}
 local currentVehicleAvailable = true
 local ignoreNextVehicleMove = false
@@ -203,7 +205,6 @@ local function vector(x, y, z)
     return value
 end
 vec3 = vector
-GetCurrentTimeMillis = function() return nowMs end
 local playerVehicle = { jbeam = "pickup", getID = function() return 55 end }
 local otherVehicle = { jbeam = "pickup", getID = function() return 56 end }
 local originalObject = playerVehicle
@@ -319,6 +320,7 @@ expect("leaving an active lobby restores the saved pose before the track is remo
     #vehicleMoves == movesBeforeLeave + 1 and leaveReturn
         and leaveReturn.position == leavingSavedPosition and leaveReturn.direction == leavingSavedDirection
         and leaveReturn.up == leavingSavedUp and not activePrefab and not builderOrigin)
+
 local freeRequest = { state = true }
 mode.state.phase = "LOBBY"
 mode.onBJRequestCanSpawnVehicle(freeRequest, "pickup", nil, "spawn")
@@ -736,6 +738,55 @@ callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 22 })
 nowMs = nowMs + 1000
 mode.onUpdate()
 expect("confirmed detached cleanup stops ACK retries", #cleanupAcks == cleanupBeforeExit + 2)
+
+local function startRecoveryRound(id, sequence)
+    callbacks.avalancheState(lobby(id, sequence, 0))
+    local snapshot = lobby(id, sequence + 1, 0)
+    snapshot.phase, snapshot.round, snapshot.hostID, snapshot.startCount = "ACTIVE", 1, 7, 1
+    snapshot.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    callbacks.avalancheState(snapshot)
+    return runner.placeForRound(snapshot)
+end
+local beforeHostRecovery = #vehicleMoves
+local hostRecoveryPosition = currentPosition
+nowMs = 100000
+local hostRecoveryPlaced = startRecoveryRound("watchdog-host-leave", 23)
+local crossedFinish = runner.crossedFinish
+runner.crossedFinish = function() return false end
+local requestsBeforeHostLeave = stateRequests
+nowMs = nowMs + 5000
+mode.onUpdate()
+expect("host-leave watchdog requests current state", stateRequests == requestsBeforeHostLeave + 1)
+callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 25,
+    cleanupSessionId = "watchdog-host-leave", cleanupRound = 1, cleanupTicket = 7001,
+    awaitingCleanup = true })
+expect("recovered host-leave snapshot returns vehicle and acknowledges cleanup",
+    hostRecoveryPlaced and #vehicleMoves == beforeHostRecovery + 2
+        and currentPosition == hostRecoveryPosition and not activePrefab and not builderOrigin
+        and cleanupAcks[#cleanupAcks].sessionId == "watchdog-host-leave"
+        and cleanupAcks[#cleanupAcks].ticket == 7001)
+
+local resultsReturnPosition = currentPosition
+local resultsPlaced = startRecoveryRound("watchdog-results-timeout", 26)
+local resultsSnapshot = lobby("watchdog-results-timeout", 28, 0)
+resultsSnapshot.phase, resultsSnapshot.round = "RESULTS", 1
+resultsSnapshot.participants = { { playerID = 7, playerName = "local player", status = "RACING" } }
+currentVehicleAvailable = false
+callbacks.avalancheState(resultsSnapshot)
+local requestsBeforeTimeout = stateRequests
+nowMs = nowMs + 5000
+mode.onUpdate()
+expect("RESULTS timeout watchdog requests state while return is unavailable",
+    stateRequests == requestsBeforeTimeout + 1 and activePrefab == "beamjoy-avalanche-watchdog-results-timeout")
+currentVehicleAvailable = true
+callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 29,
+    cleanupSessionId = "watchdog-results-timeout", cleanupRound = 1, cleanupTicket = 7002,
+    awaitingCleanup = true })
+expect("timeout recovery returns vehicle before cleanup ACK",
+    resultsPlaced and currentPosition == resultsReturnPosition and not activePrefab and not builderOrigin
+        and cleanupAcks[#cleanupAcks].sessionId == "watchdog-results-timeout"
+        and cleanupAcks[#cleanupAcks].ticket == 7002)
+runner.crossedFinish = crossedFinish
 
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")
