@@ -594,9 +594,25 @@ beamjoy_vehicles = {
     getVehicle = function(vid)
         if vid == 55 then return { isLocal = true, veh = baseVehicle } end
         if propFault == "registry_lookup_failed" then error("registry read failed") end
-        if propFault == "registration_invalid" then
+        if propFault == "registration_not_local" then
             local invalid = propRegistry[vid]
             if invalid then return { isLocal = false, type = "prop", veh = invalid.veh } end
+        end
+        if propFault == "registration_wrong_type" then
+            local invalid = propRegistry[vid]
+            if invalid then return { isLocal = true, type = "car", veh = invalid.veh } end
+        end
+        if propFault == "registration_locality_invalid" then
+            local invalid = propRegistry[vid]
+            if invalid then return { type = "prop", veh = invalid.veh, serverVID = vid, remoteVID = vid } end
+        end
+        if propFault == "registration_type_invalid" then
+            local invalid = propRegistry[vid]
+            if invalid then return { isLocal = true, veh = invalid.veh, serverVID = vid, remoteVID = vid } end
+        end
+        if propFault == "registration_object_mismatch" then
+            local invalid = propRegistry[vid]
+            if invalid then return { isLocal = true, type = "prop", veh = {}, serverVID = vid, remoteVID = vid } end
         end
         if propFault == "registration_pending" and propRegistry[vid] then
             local pending = {}
@@ -800,7 +816,7 @@ local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize
         expect(fault .. " retries deletion without a usable VID before cleanup ACK",
             next(propObjects) == nil and #cleanupAcks == cleanupBefore + 1)
     end
-    if fault == "registration_invalid" then
+    if fault == "registration_not_local" then
         local cleanupState = lobby(id, diagnosticSequence + 1, 0)
         diagnosticSequence = diagnosticSequence + 1
         cleanupState.round, cleanupState.cleanupSessionId, cleanupState.cleanupRound, cleanupState.cleanupTicket =
@@ -822,10 +838,10 @@ end
 
 propDiagnosticCase("pool-size-invalid", "prop_pool_size_invalid", "expected", 3)
 segmentRise = 0
-propDiagnosticCase("no-uphill-segment", "prop_incline_unavailable", "reason")
+propDiagnosticCase("no-uphill-segment", "prop_incline_no_uphill_segment", "reason")
 segmentRise = 30
 segmentWidth = 4
-propDiagnosticCase("incline-too-narrow", "prop_incline_unavailable", "reason")
+propDiagnosticCase("incline-too-narrow", "prop_incline_too_narrow", "reason")
 segmentWidth = 20
 propDiagnosticCase("surface_query_failed", "prop_surface_query_failed", "index")
 propDiagnosticCase("surface_height_invalid", "prop_surface_height_invalid", "valueType")
@@ -841,7 +857,11 @@ propDiagnosticCase("player_vehicle_missing", "prop_player_vehicle_missing")
 propDiagnosticCase("player_vehicle_is_prop", "prop_player_vehicle_is_prop")
 propDiagnosticCase("player_vehicle_changed", "prop_player_vehicle_changed")
 propDiagnosticCase("registry_lookup_failed", "prop_registry_lookup_failed", "vid")
-propDiagnosticCase("registration_invalid", "prop_registration_invalid", "vid")
+propDiagnosticCase("registration_not_local", "prop_registry_not_local", "vid")
+propDiagnosticCase("registration_wrong_type", "prop_registry_wrong_type", "vid")
+propDiagnosticCase("registration_locality_invalid", "prop_registration_locality_invalid", "vid")
+propDiagnosticCase("registration_type_invalid", "prop_registration_type_invalid", "vid")
+propDiagnosticCase("registration_object_mismatch", "prop_registration_object_mismatch", "vid")
 propDiagnosticCase("object_lookup_failed", "prop_object_lookup_failed", "vid")
 propDiagnosticCase("object_replaced", "prop_object_replaced", "vid")
 propDiagnosticCase("model_changed", "prop_model_changed", "vid")

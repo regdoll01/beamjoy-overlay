@@ -25,7 +25,11 @@ local function identityFailureCode(identity)
         prop_object_replaced = "prop_object_replaced",
         prop_model_changed = "prop_model_changed",
         prop_registry_lookup_failed = "prop_registry_lookup_failed",
-        prop_registry_invalid = "prop_registration_invalid",
+        prop_registry_not_local = "prop_registry_not_local",
+        prop_registry_wrong_type = "prop_registry_wrong_type",
+        prop_registration_locality_invalid = "prop_registration_locality_invalid",
+        prop_registration_type_invalid = "prop_registration_type_invalid",
+        prop_registration_object_mismatch = "prop_registration_object_mismatch",
     }
     return codes[identity] or "prop_object_identity_invalid"
 end
@@ -89,9 +93,9 @@ local function propEntryAlive(entry)
         return beamjoy_vehicles and beamjoy_vehicles.getVehicle(entry.vid, true)
     end)
     if not registryOk then return nil, nil, "prop_registry_lookup_failed" end
-    if registry and registry.isLocal == false then return nil, nil, "prop_registry_invalid" end
+    if registry and registry.isLocal == false then return nil, nil, "prop_registry_not_local" end
     if registry and registry.type and registry.type ~= beamjoy_vehicles.TYPES.PROP then
-        return nil, nil, "prop_registry_invalid"
+        return nil, nil, "prop_registry_wrong_type"
     end
     return object, registry
 end
@@ -100,9 +104,9 @@ local function registeredProp(entry)
     local object, registry, failure = propEntryAlive(entry)
     if not object then return nil, nil, failure end
     if not registry then return object, nil, "pending" end
-    if registry.isLocal ~= true or registry.type ~= beamjoy_vehicles.TYPES.PROP or registry.veh ~= object then
-        return nil, nil, "invalid"
-    end
+    if registry.isLocal ~= true then return nil, nil, "prop_registration_locality_invalid" end
+    if registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil, nil, "prop_registration_type_invalid" end
+    if registry.veh ~= object then return nil, nil, "prop_registration_object_mismatch" end
     if not registry.serverVID or not registry.remoteVID then return object, registry, "pending" end
     return object, registry
 end
@@ -296,7 +300,12 @@ local function updateProps(state)
     end
     local points, inclineError = inclineSpawnPoints(old.route)
     if not points then
-        propFailure(old, "prop_incline_unavailable", {
+        local inclineCodes = {
+            route_data_invalid = "prop_incline_route_invalid",
+            no_uphill_segment = "prop_incline_no_uphill_segment",
+            incline_too_narrow = "prop_incline_too_narrow",
+        }
+        propFailure(old, inclineCodes[inclineError] or "prop_incline_unavailable", {
             reason = inclineError, sampleCount = old.route and old.route.samples and #old.route.samples or 0,
             trackLength = old.route and old.route.length or nil,
         })
@@ -335,7 +344,7 @@ local function updateProps(state)
                 break
             end
             if type(surface) ~= "number" or surface ~= surface or surface == math.huge or surface == -math.huge then
-                pointContext.valueType = type(surface)
+                pointContext.valueType, pointContext.value = type(surface), boundedError(surface)
                 propFailure(old, "prop_surface_height_invalid", pointContext)
                 break
             end

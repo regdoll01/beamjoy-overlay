@@ -117,7 +117,7 @@ local function updatePropsAndReport()
             local fields = {}
             for _, name in ipairs({ "reason", "index", "vid", "model", "config", "expected", "actual",
                 "delta", "phase", "progress", "lateral", "z", "x", "y", "minZ", "maxZ",
-                "trackLength", "lateralLimit", "sampleCount", "valueType", "beforeVID", "currentVID",
+                "trackLength", "lateralLimit", "sampleCount", "valueType", "value", "beforeVID", "currentVID",
                 "error", "detail" }) do
                 local value = context[name]
                 if value ~= nil then
