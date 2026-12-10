@@ -67,7 +67,8 @@
 
     <div class="controls">
         <button type="button" class="bjr-btn primary" data-pad-a
-            ng-if="$ctrl.me() && $ctrl.isHost() && ($ctrl.state.phase === 'LOBBY' || $ctrl.state.phase === 'RESULTS')"
+            ng-if="$ctrl.me() && $ctrl.isHost() && $ctrl.state.phase === 'LOBBY'"
+            ng-disabled="$ctrl.state.cleanupPending"
             ng-click="$ctrl.start()">{{'beamjoy.window.main.tabs.avalanche.start' | translate}}</button>
         <button type="button" class="bjr-btn danger" data-pad-b ng-if="$ctrl.me()"
             ng-click="$ctrl.leave()">{{'beamjoy.window.main.tabs.avalanche.leave' | translate}}</button>
