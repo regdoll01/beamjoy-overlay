@@ -56,6 +56,7 @@ pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
 - [Карта файлов и точек входа](docs/FILE_MAP.md)
 - [Исходная база и совместимость](docs/COMPATIBILITY.md)
 - [Сборка пакета](docs/BUILD.md) и [локальная установка и откат](docs/DEPLOY.md)
+- [Запуск игровой среды и подключение BeamMP/BeamMCP](docs/game-acceptance/launch-and-connect.md)
 
 ---
 

@@ -11,6 +11,7 @@
 | [COMPATIBILITY.md](COMPATIBILITY.md) | Закреплённая база upstream, аудит совместимости и лицензия |
 | [BUILD.md](BUILD.md) | Воспроизводимая сборка пакета поверх upstream |
 | [DEPLOY.md](DEPLOY.md) | Ручная установка на Windows, резервная копия и откат |
+| [game-acceptance/launch-and-connect.md](game-acceptance/launch-and-connect.md) | Подготовка BeamMP-среды, подключение клиента и BeamMCP |
 
 ## Полезные ссылки
 
