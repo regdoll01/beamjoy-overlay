@@ -70,6 +70,14 @@ end
 local function state(target)
     return lastMessage("avalancheState", target)
 end
+local leaveHandler = function(ctxt, sessionId, generation)
+    if generation == nil then
+        for _, participant in ipairs((state(ctxt.senderID) or {}).participants or {}) do
+            if participant.playerID == ctxt.senderID then generation = participant.membershipGeneration end
+        end
+    end
+    return handlers._avalancheLeave(ctxt, sessionId, generation)
+end
 local function confirmCleanup(id)
     local snapshot = state(id)
     assert(snapshot.awaitingCleanup and snapshot.cleanupTicket)
@@ -83,6 +91,11 @@ end
 local function playerStatus(snapshot, id)
     for _, participant in ipairs(snapshot.participants or {}) do
         if participant.playerID == id then return participant.status end
+    end
+end
+local function membershipGeneration(target)
+    for _, participant in ipairs((state(target) or {}).participants or {}) do
+        if participant.playerID == target then return participant.membershipGeneration end
     end
 end
 local function beginRound(id, sessionId, readyIDs)
@@ -114,6 +127,8 @@ end
 
 grid.onInit()
 service.onInit()
+handlers._avalancheLeave = handlers.avalancheLeave
+handlers.avalancheLeave = leaveHandler
 handlers.avalancheCreate(context(1), "Bumps")
 local sessionId = state().sessionId
 handlers.avalancheJoin(context(2), sessionId)
@@ -121,6 +136,7 @@ handlers.avalancheJoin(context(3), sessionId)
 
 -- Regression: a stale countdown callback from the old host must not activate the replacement round.
 local oldTask, oldRound = beginRound(1, sessionId)
+local oldHostMembership = membershipGeneration(1)
 handlers.avalancheLeave(context(1), sessionId)
 local afterCountdownLeave = state()
 check("host leave during countdown returns to lobby", afterCountdownLeave.phase == "LOBBY")
@@ -172,6 +188,13 @@ check("host cannot restart while the prior round is still in RESULTS", state().p
 mockTime = mockTime + 5
 runTask("avalanche-results-" .. sessionId .. "-" .. currentRound)
 check("confirmed return resets the same session to lobby", state().active == true and state().phase == "LOBBY")
+handlers.avalancheJoin(context(1), sessionId)
+local replacementMembership = membershipGeneration(1)
+handlers._avalancheLeave(context(1), sessionId, oldHostMembership)
+check("stale Leave cannot remove a rejoined member after a later round",
+    replacementMembership ~= oldHostMembership and membershipGeneration(1) == replacementMembership)
+handlers.avalancheLeave(context(1), sessionId)
+confirmCleanup(1)
 handlers.avalancheLeave(context(3), sessionId)
 confirmCleanup(3)
 
@@ -372,14 +395,20 @@ finishCountdown(aTask)
 check("old timers cannot mutate the new occupant of a released slot", state(1).phase == "LOBBY")
 local previewSession = state(1).sessionId
 handlers.avalancheJoin(context(2), previewSession)
+local firstPreviewMembership = membershipGeneration(2)
 handlers.avalancheLeave(context(2), previewSession)
 local previewTicket = confirmCleanup(2)
 handlers.avalancheJoin(context(2), previewSession)
+local secondPreviewMembership = membershipGeneration(2)
+handlers._avalancheLeave(context(2), previewSession, firstPreviewMembership)
+check("stale round-0 Leave cannot remove a same-lobby rejoin",
+    secondPreviewMembership ~= firstPreviewMembership and membershipGeneration(2) == secondPreviewMembership)
 handlers.avalancheLeave(context(2), previewSession)
 local replacementTicket = state(2).cleanupTicket
 handlers.avalancheCleanupReady(context(2), previewSession, 0, previewTicket)
 check("old ACK cannot confirm a second departure in the same preview",
-    state(2).awaitingCleanup and state(2).cleanupTicket == replacementTicket and previewTicket ~= replacementTicket)
+    state(2).awaitingCleanup and state(2).cleanupTicket == replacementTicket
+        and previewTicket ~= replacementTicket)
 handlers.avalancheLeave(context(1), previewSession)
 confirmCleanup(1)
 handlers.avalancheCreate(context(1), "Straight Up")

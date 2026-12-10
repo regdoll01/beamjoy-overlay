@@ -11,6 +11,7 @@ local failRemoveCount = 0
 local mode, filteredActions, restrictionsModule
 local uiHandlers, leaveRequests = {}, 0
 local returnAcks, cleanupAcks, propReadyReports, stateRequests = {}, {}, {}, 0
+local leaveMessages, startReadyReports, finishReports = {}, {}, {}
 Table = function()
     local value = {}
     function value:addAll(actions)
@@ -103,11 +104,16 @@ package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
 local callbacks = {}
 beamjoy_communications = {
     addHandler = function(name, fn) callbacks[name] = fn end,
-    send = function(name, sessionId, round, ready)
+    send = function(name, sessionId, round, ready, extra)
         if name == "avalancheStateRequest" then
             stateRequests = stateRequests + 1
         elseif name == "avalancheLeave" then
             leaveRequests = leaveRequests + 1
+            leaveMessages[#leaveMessages + 1] = { sessionId = sessionId, generation = round }
+        elseif name == "avalancheStartReady" then
+            startReadyReports[#startReadyReports + 1] = { sessionId = sessionId, round = round }
+        elseif name == "avalancheFinish" then
+            finishReports[#finishReports + 1] = { sessionId = sessionId, round = round, elapsed = ready }
         elseif name == "avalancheReturnReady" then
             returnAcks[#returnAcks + 1] = { sessionId = sessionId, round = round }
         elseif name == "avalancheCleanupReady" then
@@ -131,7 +137,7 @@ local function lobby(id, sequence, offset)
 end
 
 local previewLobby = lobby("a", 1, 0)
-previewLobby.participants = { { playerID = 7, playerName = "local player", status = "WAITING" } }
+previewLobby.participants = { { playerID = 7, playerName = "local player", status = "WAITING", membershipGeneration = 101 } }
 callbacks.avalancheState(previewLobby)
 expect("first client track uses authored geometry", builderOrigin == 200 and prefabOffset == 0)
 for _ = 1, 6 do
@@ -141,7 +147,11 @@ end
 expect("ordinary pre-round lobby wait does not poll for state", stateRequests == 0)
 uiHandlers.BJAvalancheLeave("a")
 expect("leaving a pre-round lobby sends the leave request", leaveRequests == 1)
-nowMs = nowMs + 5000
+nowMs = nowMs + 1000
+mode.onUpdate()
+expect("dropped lobby Leave is retransmitted with its membership generation", leaveRequests == 2
+    and leaveMessages[2].generation == 101)
+nowMs = nowMs + 4000
 mode.onUpdate()
 expect("pending lobby exit requests state after five seconds", stateRequests == 1)
 local stillInPreview = lobby("a", 2, 0)
@@ -839,6 +849,71 @@ expect("timeout recovery returns vehicle before cleanup ACK",
         and cleanupAcks[#cleanupAcks].sessionId == "watchdog-results-timeout"
         and cleanupAcks[#cleanupAcks].ticket == 7002)
 runner.crossedFinish = crossedFinish
+
+local placeForRound, isTrackReady = runner.placeForRound, runner.isTrackReady
+runner.placeForRound = function() return true end
+runner.isTrackReady = function() return true end
+local eventLobby = lobby("retry-events", 30, 0)
+callbacks.avalancheState(eventLobby)
+local eventCountdown = lobby("retry-events", 31, 0)
+eventCountdown.phase, eventCountdown.round, eventCountdown.hostID = "COUNTDOWN", 3, 7
+eventCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(eventCountdown)
+local readyBeforeRetry = #startReadyReports
+mode.onUpdate()
+local firstStartReady = startReadyReports[#startReadyReports]
+nowMs = nowMs + 1000
+mode.onUpdate()
+expect("lost StartReady is retried for the same session and round",
+    #startReadyReports == readyBeforeRetry + 2 and firstStartReady.round == 3
+        and startReadyReports[#startReadyReports].round == 3)
+local eventActive = lobby("retry-events", 32, 0)
+eventActive.phase, eventActive.round, eventActive.hostID = "ACTIVE", 3, 7
+eventActive.participants = eventCountdown.participants
+callbacks.avalancheState(eventActive)
+runner.crossedFinish = function() return true end
+local finishBeforeRetry = #finishReports
+mode.onUpdate()
+local firstFinish = finishReports[#finishReports]
+nowMs = nowMs + 1000
+mode.onUpdate()
+expect("lost Finish is retried with its original elapsed time",
+    #finishReports == finishBeforeRetry + 2 and firstFinish.round == 3
+        and finishReports[#finishReports].round == 3
+        and finishReports[#finishReports].elapsed == firstFinish.elapsed)
+local eventResults = lobby("retry-events", 33, 0)
+eventResults.phase, eventResults.round = "RESULTS", 3
+eventResults.participants = eventCountdown.participants
+callbacks.avalancheState(eventResults)
+local finishAfterResults = #finishReports
+nowMs = nowMs + 5000
+mode.onUpdate()
+expect("confirmed RESULTS stops old Finish retries", #finishReports == finishAfterResults)
+runner.placeForRound, runner.isTrackReady = placeForRound, isTrackReady
+
+local afterRoundLeave = lobby("retry-events", 34, 0)
+afterRoundLeave.round = 3
+afterRoundLeave.participants = { { playerID = 7, playerName = "local player",
+    status = "WAITING", membershipGeneration = 303 } }
+callbacks.avalancheState(afterRoundLeave)
+local leaveCountAfterRound = leaveRequests
+local stateRequestsAfterRound = stateRequests
+uiHandlers.BJAvalancheLeave("retry-events")
+nowMs = nowMs + 1000
+mode.onUpdate()
+expect("post-round Leave retries after its INACTIVE response is lost", leaveRequests == leaveCountAfterRound + 2)
+for _ = 1, 4 do
+    nowMs = nowMs + 1000
+    mode.onUpdate()
+end
+expect("post-round lost INACTIVE also triggers a bounded state request",
+    leaveRequests == leaveCountAfterRound + 6 and stateRequests == stateRequestsAfterRound + 1)
+callbacks.avalancheState({ active = false, phase = "INACTIVE", sequence = 35 })
+local leaveCountAfterInactive, stateRequestsAfterInactive = leaveRequests, stateRequests
+nowMs = nowMs + 5000
+mode.onUpdate()
+expect("confirmed post-round INACTIVE stops Leave and state retries",
+    leaveRequests == leaveCountAfterInactive and stateRequests == stateRequestsAfterInactive)
 
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")

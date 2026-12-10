@@ -5,8 +5,10 @@ local lastSessionId
 local currentRound
 local roundStartedAtMs
 local finishReported
+local finishElapsedMs, finishRetryAtMs
 local propAckKey, propAckValue
 local startReadyReported
+local startReadyRetryAtMs
 local returnReadyReportedAtMs
 local cleanupReadyReportedAtMs
 local returnDeadlineAtMs
@@ -20,19 +22,16 @@ local lastSnapshotSequence = 0
 local lastSnapshotAtMs
 local lastStateRequestAtMs
 local STATE_WATCHDOG_INTERVAL_MS = 5000
-local pendingLobbyLeaveSessionId
-
-local function isPendingLobbyLeave(state)
-    return pendingLobbyLeaveSessionId ~= nil and state.sessionId == pendingLobbyLeaveSessionId
-        and state.phase == "LOBBY" and tonumber(state.round) == 0
-end
+local pendingLeaveSessionId, pendingLeaveGeneration, pendingLeaveRetryAtMs
+local EVENT_RETRY_INTERVAL_MS = 1000
 
 local function requestStateIfStale(now)
     local state = M.state
-    local lobbyLeavePending = type(state) == "table" and isPendingLobbyLeave(state)
+    local leavePending = type(state) == "table" and pendingLeaveSessionId ~= nil
+        and state.sessionId == pendingLeaveSessionId and state.phase == "LOBBY"
     if type(state) ~= "table" or state.active ~= true
         or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE" and state.phase ~= "RESULTS"
-            and not lobbyLeavePending)
+            and not (leavePending and state.phase == "LOBBY"))
         or type(state.sessionId) ~= "string" or state.sessionId == "" then
         lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
         return
@@ -50,6 +49,11 @@ local function getSelfParticipant(state)
     for _, participant in ipairs((state and state.participants) or {}) do
         if participant.playerName == selfName then return participant end
     end
+end
+local function isPendingLeave(state)
+    if pendingLeaveSessionId == nil or state.sessionId ~= pendingLeaveSessionId then return false end
+    local self = getSelfParticipant(state)
+    return self ~= nil and tonumber(self.membershipGeneration) == pendingLeaveGeneration
 end
 
 local function isRacingParticipant()
@@ -172,10 +176,9 @@ local function onState(state)
     lastSnapshotSequence = state.sequence
     lastSnapshotAtMs = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
     lastStateRequestAtMs = nil
-    if pendingLobbyLeaveSessionId and (state.active ~= true
-        or state.sessionId ~= pendingLobbyLeaveSessionId or state.phase ~= "LOBBY"
-        or tonumber(state.round) ~= 0 or not getSelfParticipant(state)) then
-        pendingLobbyLeaveSessionId = nil
+    if pendingLeaveSessionId and (state.active ~= true or state.sessionId ~= pendingLeaveSessionId
+        or not isPendingLeave(state)) then
+        pendingLeaveSessionId, pendingLeaveGeneration, pendingLeaveRetryAtMs = nil, nil, nil
     end
     local previousState = M.state
     local sessionChanged = state.sessionId ~= lastSessionId
@@ -184,6 +187,7 @@ local function onState(state)
     if sessionChanged or state.round ~= currentRound then
         currentRound = state.round
         roundStartedAtMs, finishReported, startReadyReported = nil, false, false
+        finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil
         returnReadyReportedAtMs, cleanupReadyReportedAtMs = nil, nil
     end
     if previousState.phase ~= state.phase then
@@ -207,14 +211,25 @@ end
 
 function M.onUpdate()
     local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
-    if now then requestStateIfStale(now) end
+    if now then
+        if pendingLeaveSessionId and isPendingLeave(M.state) and now >= (pendingLeaveRetryAtMs or 0) then
+            beamjoy_communications.send("avalancheLeave", pendingLeaveSessionId, pendingLeaveGeneration)
+            pendingLeaveRetryAtMs = now + EVENT_RETRY_INTERVAL_MS
+        end
+        requestStateIfStale(now)
+    end
     if advanceLifecycle() then push() end
     if M.state.phase == "COUNTDOWN" then
-        if not startReadyReported and isRacingParticipant() then
+        if startReadyReported and startReadyRetryAtMs and now and now >= startReadyRetryAtMs
+            and isRacingParticipant() then
+            beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round)
+            startReadyRetryAtMs = now + EVENT_RETRY_INTERVAL_MS
+        elseif not startReadyReported and isRacingParticipant() then
             local ok, result = runner.placeForRound(M.state)
             if ok then
                 startReadyReported = true
                 beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round)
+                startReadyRetryAtMs = now and now + EVENT_RETRY_INTERVAL_MS or nil
                 if roundError == "spawn_failed" then
                     roundError = nil
                     M.state.runtimeErrorCode = nil
@@ -229,12 +244,19 @@ function M.onUpdate()
         end
         return
     end
+    if M.state.phase == "ACTIVE" and finishReported and finishElapsedMs and finishRetryAtMs
+        and now and now >= finishRetryAtMs and isRacingParticipant() then
+        beamjoy_communications.send("avalancheFinish", M.state.sessionId, M.state.round, finishElapsedMs)
+        finishRetryAtMs = now + EVENT_RETRY_INTERVAL_MS
+        return
+    end
     if M.state.phase ~= "ACTIVE" or finishReported or not isRacingParticipant()
         or not runner.isTrackReady(M.state) then return end
     if runner.crossedFinish() then
         finishReported = true
-        local elapsed = roundStartedAtMs and math.max(0, GetCurrentTimeMillis() - roundStartedAtMs) or 0
-        beamjoy_communications.send("avalancheFinish", M.state.sessionId, M.state.round, elapsed)
+        finishElapsedMs = roundStartedAtMs and math.max(0, GetCurrentTimeMillis() - roundStartedAtMs) or 0
+        beamjoy_communications.send("avalancheFinish", M.state.sessionId, M.state.round, finishElapsedMs)
+        finishRetryAtMs = now and now + EVENT_RETRY_INTERVAL_MS or nil
     end
 end
 
@@ -297,12 +319,16 @@ local function onInit()
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheLeave", function(sessionId)
         if sessionId == M.state.sessionId then
-            if M.state.active == true and M.state.phase == "LOBBY" and tonumber(M.state.round) == 0 then
-                pendingLobbyLeaveSessionId = sessionId
-                lastSnapshotAtMs = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
-                lastStateRequestAtMs = nil
+            local participant = getSelfParticipant(M.state)
+            local generation = participant and tonumber(participant.membershipGeneration)
+            if M.state.active == true and generation then
+                pendingLeaveSessionId, pendingLeaveGeneration = sessionId, generation
+                pendingLeaveRetryAtMs = (type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0)
+                lastSnapshotAtMs, lastStateRequestAtMs = pendingLeaveRetryAtMs, nil
             end
-            beamjoy_communications.send("avalancheLeave", sessionId)
+            beamjoy_communications.send("avalancheLeave", sessionId, generation)
+            if generation then pendingLeaveRetryAtMs = (type(GetCurrentTimeMillis) == "function"
+                and GetCurrentTimeMillis() or 0) + EVENT_RETRY_INTERVAL_MS end
         end
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheStateRequest", function()
@@ -335,9 +361,10 @@ function M.onClientEndMission()
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
     propAckKey, propAckValue, startReadyReported = nil, nil, nil
     returnReadyReportedAtMs, cleanupReadyReportedAtMs, returnDeadlineAtMs = nil, nil, nil
+    finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil
     loadRequested, returnError, trackError, roundError = false, nil, nil, nil
     lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
-    pendingLobbyLeaveSessionId = nil
+    pendingLeaveSessionId, pendingLeaveGeneration, pendingLeaveRetryAtMs = nil, nil, nil
     M.state = { active = false }
     advanceLifecycle()
     notifyState()

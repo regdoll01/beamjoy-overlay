@@ -10,6 +10,7 @@ local sessions, playerSessions = {}, {}
 -- A slot outlives its lobby while a connected client still owns its geometry.
 local slotCleanup, playerCleanup, cleanupReceipts = {}, {}, {}
 local cleanupSequence = 0
+local membershipSequence = 0
 local snapshotSequence = 0
 local slotOffsets = { 0, 2600 }
 -- Match the Runner's bounded wait for BeamMP's spawn echo before deleting props.
@@ -84,6 +85,7 @@ local function participantRows(session)
             playerName = participant.playerName,
             status = participant.status,
             startSlot = participant.startSlot,
+            membershipGeneration = participant.membershipGeneration,
         }
     end
     table.sort(rows, function(a, b) return a.playerID < b.playerID end)
@@ -243,12 +245,14 @@ function M.findSessionByParticipant(playerID)
 end
 
 local function addParticipant(session, ctxt)
+    membershipSequence = membershipSequence + 1
     playerSessions[ctxt.senderID] = session
     if session.round then requireCleanup(session, ctxt.senderID) end
     session.participants[ctxt.senderID] = {
         playerID = ctxt.senderID,
         playerName = tostring(ctxt.sender.playerName or ("Player " .. tostring(ctxt.senderID))),
         status = "WAITING",
+        membershipGeneration = membershipSequence,
     }
 end
 
@@ -597,10 +601,17 @@ local function removeParticipant(session, playerID, disconnected)
     return true
 end
 
-function M.avalancheLeave(ctxt, sessionId)
+function M.avalancheLeave(ctxt, sessionId, membershipGeneration)
     if not ctxt or not ctxt.sender then return end
     local session = playerSessions[ctxt.senderID]
-    if not session or session.id ~= sessionId then return end
+    local participant = session and session.participants[ctxt.senderID]
+    local generation = tonumber(membershipGeneration)
+    if not participant or session.id ~= sessionId
+        or generation == nil or generation ~= participant.membershipGeneration then
+        -- A repeated Leave is also the client's acknowledgement probe. Always
+        -- return its current state, but never apply an older membership's intent.
+        return sendTo(ctxt.senderID)
+    end
     removeParticipant(session, ctxt.senderID)
     sendTo(ctxt.senderID)
     broadcast(session)
