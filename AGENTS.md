@@ -34,6 +34,7 @@
 
 - Офлайн-проверка: `python -B scripts/check.py` и `git diff --check` ([docs/verification.md](docs/verification.md)).
 - Автотесты, моки и зелёный CI проверяют исходники, но **не заменяют проверку в игре BeamNG.drive / BeamMP**. Никогда не выдавай статические проверки за игровую приёмку.
+- Порядок подготовки среды и подключения к BeamMP/BeamMCP см. в [docs/game-acceptance/launch-and-connect.md](docs/game-acceptance/launch-and-connect.md).
 - Если в задаче требуется независимое ревью и оно недоступно, прямо сообщи об этом — самопроверка его не заменяет.
 
 ## Тексты и документы
