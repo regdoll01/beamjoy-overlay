@@ -61,6 +61,14 @@ local function isRacingParticipant()
     local participant = getSelfParticipant(M.state)
     return participant ~= nil and participant.status == "RACING"
 end
+local function isExcludedReturnPending()
+    if not M.state or M.state.phase ~= "ACTIVE" then return false end
+    local participant = getSelfParticipant(M.state)
+    return participant ~= nil and participant.status == "WAITING" and runner.hasPendingReturn(M.state)
+end
+local function controlsRestricted()
+    return isRacingParticipant() or isExcludedReturnPending()
+end
 local function push()
     M.state.lobbies = lobbyList
     beamjoy_communications_ui.send("BJAvalancheState", M.state)
@@ -112,9 +120,22 @@ local function advanceLifecycle()
     local state = M.state
     local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
     local needsCleanup = runner.needsCleanup(state)
+    local participant = getSelfParticipant(state)
+    local excludedPlacement = state.phase == "ACTIVE" and participant ~= nil
+        and participant.status == "WAITING" and runner.hasPendingReturn(state)
     -- Only the placement that owns the old geometry can delay its removal.
     local results = state.phase == "RESULTS"
-    if needsCleanup and runner.hasPendingReturn() and not (results and runner.hasPendingReturn(state)) then
+    if excludedPlacement then
+        -- A placed racer whose StartReady never reached the server is excluded
+        -- at the countdown boundary. Restore their car but keep the shared race
+        -- geometry and props alive for the participants who did start.
+        local hadPendingReturn = runner.hasPendingReturn(state)
+        local returned, result = runner.returnToSavedPosition(state)
+        returnError = not returned and result.code or nil
+        if returned and hadPendingReturn and extensions and type(extensions.hook) == "function" then
+            pcall(extensions.hook, "onBJScenarioChanged")
+        end
+    elseif needsCleanup and runner.hasPendingReturn() and not (results and runner.hasPendingReturn(state)) then
         returnDeadlineAtMs = returnDeadlineAtMs or now + RETURN_WAIT_TIMEOUT_MS
         local returned, result = runner.returnToSavedPosition()
         returnError = not returned and result.code or nil
@@ -261,7 +282,7 @@ function M.onUpdate()
 end
 
 function M.onBJRequestRestrictions(restrictions)
-    if not isRacingParticipant() then return end
+    if not controlsRestricted() then return end
     restrictions:addAll({
         "nodegrabberAction", "nodegrabberGrab", "nodegrabberRender",
         "nodegrabberStrength", "nodegrabberPadGrab", "nodegrabberPadMode",
@@ -274,11 +295,11 @@ function M.onBJRequestRestrictions(restrictions)
 end
 
 function M.onBJRequestCurrentVehicleReset(req)
-    if isRacingParticipant() then req.state = false end
+    if controlsRestricted() then req.state = false end
 end
 
 function M.onBJRequestCanSpawnVehicle(req, model, config)
-    if not isRacingParticipant() or runner.isSpawningProp(model, config) then return end
+    if not controlsRestricted() or runner.isSpawningProp(model, config) then return end
     req.state = false
 end
 local function onInit()

@@ -319,6 +319,22 @@ callbacks.avalancheState(active)
 local placed, placeError = runner.placeForRound(active)
 expect("round placement saves the player's original vehicle pose", placed and vehicleMoves[1]
     and vehicleMoves[1].position.x == 200 and placeError == nil)
+local waitingAfterMissedReady = lobby("restore", 3.5, 0)
+waitingAfterMissedReady.phase, waitingAfterMissedReady.round = "ACTIVE", 1
+waitingAfterMissedReady.participants = { { playerID = 7, playerName = "local player", status = "WAITING", startSlot = 1 } }
+currentVehicleAvailable = false
+callbacks.avalancheState(waitingAfterMissedReady)
+expect("excluded placed racer stays restricted while return waits for its vehicle",
+    table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true) ~= nil
+        and runner.isTrackReady(waitingAfterMissedReady) and activePrefab == "beamjoy-avalanche-restore")
+currentVehicleAvailable = true
+mode.onUpdate()
+expect("excluded racer returns before restrictions clear and shared track stays active",
+    vehicleMoves[#vehicleMoves].position == savedPosition
+        and not table.concat(filteredActions, ","):find("nodegrabberGrab", 1, true)
+        and runner.isTrackReady(waitingAfterMissedReady) and activePrefab == "beamjoy-avalanche-restore")
+active.sequence = 3.6
+callbacks.avalancheState(active)
 local restrictions = {}
 mode.onBJRequestRestrictions({ addAll = function(_, actions)
     for _, action in ipairs(actions) do restrictions[action] = true end
