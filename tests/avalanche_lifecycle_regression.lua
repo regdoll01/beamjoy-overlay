@@ -1,6 +1,7 @@
 -- Avalanche server lifecycle regressions. Run from the repository root:
 --   luajit tests/avalanche_lifecycle_regression.lua
-local scheduled, sent, players = {}, {}, {}
+local scheduled, sent, players, errorLogs = {}, {}, {}, {}
+LogError = function(message) errorLogs[#errorLogs + 1] = message end
 local mockTime = 100
 os.time = function() return mockTime end
 local function settleProps() mockTime = mockTime + 5 end
@@ -419,4 +420,56 @@ check("closed preview releases its slot on final cleanup ACK", state(1).offsetX 
 service.onMapChanged()
 check("map transition clears both membership indexes", not grid.findSessionByParticipant(1)
     and not grid.findSessionByParticipant(3) and #lastMessage("avalancheLobbies", "all").lobbies == 0)
+
+handlers.avalancheCreate(context(1), "Bumps")
+local diagnosticSession = state(1).sessionId
+handlers.avalancheStart(context(1), diagnosticSession)
+local diagnosticRound = state(1).round
+handlers.avalanchePropsReady(context(1), diagnosticSession, diagnosticRound, false, {
+    code = "prop_surface_height_mismatch", context = { index = 3, expected = 248, actual = 244, delta = -4 },
+})
+check("diagnostic false ACK returns its session to LOBBY and requires cleanup",
+    state(1).phase == "LOBBY" and state(1).awaitingCleanup)
+local diagnosticLog = errorLogs[#errorLogs]
+check("server log includes client reason and surface context",
+    diagnosticLog and diagnosticLog:find("prop_surface_height_mismatch", 1, true)
+        and diagnosticLog:find("index=3", 1, true) and diagnosticLog:find("actual=244", 1, true))
+confirmCleanup(1)
+settleProps()
+handlers.avalancheStart(context(1), diagnosticSession)
+local legacyRound = state(1).round
+handlers.avalanchePropsReady(context(1), diagnosticSession, legacyRound, false)
+check("legacy false ACK without optional diagnostics remains compatible",
+    state(1).phase == "LOBBY" and errorLogs[#errorLogs]:find("legacy_unspecified", 1, true))
+confirmCleanup(1)
+settleProps()
+handlers.avalancheStart(context(1), diagnosticSession)
+local pendingRound = state(1).round
+handlers.avalanchePropsReady(context(1), diagnosticSession, pendingRound, "pending", {
+    state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending", vid = 104 },
+})
+check("intermediate registration ACK does not activate or reset the countdown",
+    state(1).phase == "COUNTDOWN" and not state(1).propsReady)
+local timeoutTask = #scheduled
+finishCountdown(timeoutTask)
+check("pending registration times out distinctly with its last known cause",
+    state(1).phase == "LOBBY" and errorLogs[#errorLogs]:find("prop_registration_timeout", 1, true)
+        and errorLogs[#errorLogs]:find("network_registration_pending", 1, true)
+        and errorLogs[#errorLogs]:find("vid=104", 1, true))
+confirmCleanup(1)
+settleProps()
+handlers.avalancheStart(context(1), diagnosticSession)
+finishCountdown(#scheduled)
+check("missing readiness ACK uses the separate generic timeout diagnostic",
+    state(1).phase == "LOBBY" and errorLogs[#errorLogs]:find("prop_readiness_timeout", 1, true))
+confirmCleanup(1)
+settleProps()
+handlers.avalancheStart(context(1), diagnosticSession)
+local resumedRound = state(1).round
+handlers.avalanchePropsReady(context(1), diagnosticSession, resumedRound, "pending", {
+    state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending" },
+})
+handlers.avalanchePropsReady(context(1), diagnosticSession, resumedRound, true)
+check("successful ready ACK supersedes the intermediate pending state",
+    state(1).phase == "COUNTDOWN" and state(1).propsReady)
 print("All Avalanche lifecycle regression checks passed.")

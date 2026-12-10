@@ -3,6 +3,12 @@ local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
 local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
+local segmentWidth, propFault, playerVehicleReads = 20, nil, 0
+local vec3Calls = 0
+local spawnCallsThisBatch = 0
+local propQueueReleaseCalls = 0
+local propDeleteFailures = 0
+local clientLogs = {}
 local nowMs = 0
 GetCurrentTimeMillis = function() return nowMs end
 local movesBuilder, movesTriggers = true, true
@@ -44,8 +50,8 @@ jsonReadFile = function()
 end
 local function makeSegment()
     return { index = 2, points = {
-        { position = { x = builderOrigin, y = 0, z = 250 }, width = 20 },
-        { position = { x = builderOrigin, y = 100, z = 250 + segmentRise }, width = 20 },
+        { position = { x = builderOrigin, y = 0, z = 250 }, width = segmentWidth },
+        { position = { x = builderOrigin, y = 100, z = 250 + segmentRise }, width = segmentWidth },
     } }
 end
 extensions = { util_trackBuilder_splineTrack = {
@@ -98,6 +104,9 @@ scenetree = { findObject = function(name)
 end }
 MPConfig = { getNickname = function() return "local player" end }
 LogError = function() end
+log = function(level, category, message)
+    clientLogs[#clientLogs + 1] = { level = level, category = category, message = message }
+end
 
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
@@ -119,7 +128,9 @@ beamjoy_communications = {
         elseif name == "avalancheCleanupReady" then
             cleanupAcks[#cleanupAcks + 1] = { sessionId = sessionId, round = round, ticket = ready }
         elseif name == "avalanchePropsReady" then
-            propReadyReports[#propReadyReports + 1] = { sessionId = sessionId, round = round, ready = ready }
+            propReadyReports[#propReadyReports + 1] = {
+                sessionId = sessionId, round = round, ready = ready, diagnostic = extra,
+            }
         end
     end,
 }
@@ -266,7 +277,12 @@ local function vector(x, y, z)
     end
     return value
 end
-vec3 = vector
+vec3 = function(x, y, z)
+    vec3Calls = vec3Calls + 1
+    if propFault == "transform_failed" and vec3Calls >= 2 then error("transform vector failed") end
+    if type(x) == "table" then return vector(x.x, x.y, x.z) end
+    return vector(x, y, z)
+end
 local playerVehicle = { jbeam = "pickup", getID = function() return 55 end }
 local otherVehicle = { jbeam = "pickup", getID = function() return 56 end }
 local originalObject = playerVehicle
@@ -577,9 +593,22 @@ beamjoy_vehicles = {
     end,
     getVehicle = function(vid)
         if vid == 55 then return { isLocal = true, veh = baseVehicle } end
+        if propFault == "registry_lookup_failed" then error("registry read failed") end
+        if propFault == "registration_invalid" then
+            local invalid = propRegistry[vid]
+            if invalid then return { isLocal = false, type = "prop", veh = invalid.veh } end
+        end
+        if propFault == "registration_pending" and propRegistry[vid] then
+            local pending = {}
+            for key, value in pairs(propRegistry[vid]) do pending[key] = value end
+            pending.serverVID, pending.remoteVID = nil, nil
+            return pending
+        end
         return propRegistry[vid]
     end,
     setFreeze = function(vid, frozen)
+        if propFault == "freeze_request_failed" then error("freeze request rejected") end
+        if propFault == "freeze_not_applied" then return end
         local object = propObjects[vid]
         local command = frozen and "controller.setFreeze(1)" or "controller.setFreeze(0)"
         freezeCommands[#freezeCommands + 1] = { vid = vid, command = command }
@@ -589,9 +618,32 @@ beamjoy_vehicles = {
     onBJRequestCanSpawnVehicle = function(req) req.state = false end,
 }
 be = {
-    getSurfaceHeightBelow = function(_, point) return point.z - 5 end,
-    getPlayerVehicle = function() return baseVehicle end,
-    getObjectByID = function(_, vid) return propObjects[vid] or (vid == 55 and baseVehicle or nil) end,
+    getSurfaceHeightBelow = function(_, point)
+        if propFault == "surface_query_failed" then error("surface query rejected") end
+        if propFault == "surface_height_invalid" then return "unknown" end
+        if propFault == "surface_height_mismatch" then return point.z - 2 end
+        return point.z - 5
+    end,
+    getPlayerVehicle = function()
+        playerVehicleReads = playerVehicleReads + 1
+        if propFault == "player_vehicle_query_failed" then error("vehicle lookup rejected") end
+        if propFault == "player_vehicle_missing" then return nil end
+        if propFault == "player_vehicle_is_prop" then return { jbeam = "rocks" } end
+        if propFault == "player_vehicle_changed" and playerVehicleReads > 1 then
+            return { jbeam = "pickup", getID = function() return 56 end }
+        end
+        return baseVehicle
+    end,
+    getObjectByID = function(_, vid)
+        if propFault == "object_lookup_failed" and propObjects[vid] then error("object lookup failed") end
+        if propFault == "object_replaced" and propObjects[vid] then return { jbeam = "rocks" } end
+        if propFault == "model_changed" and propObjects[vid] then
+            propObjects[vid].jbeam = "different_model"
+            return propObjects[vid]
+        end
+        if propFault == "object_missing" and propObjects[vid] then return nil end
+        return propObjects[vid] or (vid == 55 and baseVehicle or nil)
+    end,
     enterVehicle = function() return true end,
 }
 quatFromDir = function(direction, up) return { direction = direction, up = up } end
@@ -601,6 +653,10 @@ extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehic
     return { jbeam = "rocks", getID = function() return 999 end }
 end } } }
 core_vehicles = { spawnNewVehicle = function(model, options)
+    spawnCallsThisBatch = spawnCallsThisBatch + 1
+    if propFault == "spawn_exception" then error("native spawn raised") end
+    if propFault == "spawn_rejected_after_one" and spawnCallsThisBatch > 1 then return nil end
+    if propFault == "spawn_rejected" then return nil end
     local request = { state = false }
     beamjoy_vehicles.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     mode.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
@@ -611,11 +667,41 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     object = {
         jbeam = model,
         froze = "0",
-        getID = function() return vid end,
-        getPosition = function() return options.pos end,
-        getVelocity = function() return { x = 0, y = 0, z = 0 } end,
-        queueLuaCommand = function(_, command) object.lastCommand = command end,
+        getID = function()
+            if propFault == "vid_unavailable" then error("VID lookup failed") end
+            if propFault == "vid_invalid" then return "bad-vid" end
+            return vid
+        end,
+        getPosition = function()
+            if propFault == "position_query_failed" then error("position lookup failed") end
+            if propFault == "position_unavailable" then return nil end
+            if propFault == "position_invalid" then return vector(0 / 0, 0, 0) end
+            if propFault == "outside_track_bounds" then return vector(100000, 100000, 100000) end
+            return options.pos
+        end,
+        getVelocity = function()
+            if propFault == "velocity_unavailable" then error("velocity unavailable") end
+            if propFault == "velocity_nonzero" then return { x = 1, y = 0, z = 0 } end
+            if propFault == "velocity_invalid" then return { x = 0 / 0, y = 0, z = 0 } end
+            return { x = 0, y = 0, z = 0 }
+        end,
+        queueLuaCommand = function(_, command)
+            if propFault == "release_command_failed" and command:find("0", 1, true) then
+                propQueueReleaseCalls = propQueueReleaseCalls + 1
+                if propQueueReleaseCalls >= 2 then error("Lua release command rejected") end
+            end
+            if (propFault == "initial_freeze_command_failed" and command:find("1", 1, true))
+                then
+                error("Lua command rejected")
+            end
+            if propFault == "freeze_not_applied" then return end
+            object.lastCommand = command
+        end,
         delete = function()
+            if propDeleteFailures > 0 then
+                propDeleteFailures = propDeleteFailures - 1
+                error("temporary prop deletion failure")
+            end
             if not holdPropDeletion then propObjects[vid], propRegistry[vid] = nil, nil end
         end,
     }
@@ -669,6 +755,197 @@ capCountdown.propPoolSize = 4
 capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(capCountdown)
 expect("failed native vehicleCap spawn never calls the selector base spawner", fallbackSpawnCalls == 0)
+local failedPropsAck = propReadyReports[#propReadyReports]
+expect("spawn rejection reports its specific ACK code and context",
+    failedPropsAck and failedPropsAck.ready == false and failedPropsAck.diagnostic
+        and failedPropsAck.diagnostic.code == "prop_spawn_rejected"
+        and failedPropsAck.diagnostic.context.index == 1
+        and failedPropsAck.diagnostic.context.model == "rocks"
+        and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+
+local diagnosticSequence = 60
+local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize)
+    propFault, playerVehicleReads, vec3Calls = fault, 0, 0
+    spawnCallsThisBatch = 0
+    propDeleteFailures = (fault == "vid_unavailable" or fault == "vid_invalid") and 1 or 0
+    denyPropSpawn = false
+    diagnosticSequence = diagnosticSequence + 1
+    local id = "prop-diagnostic-" .. fault
+    local state = lobby(id, diagnosticSequence, 0)
+    state.phase, state.round, state.hostID, state.propOwnerID, state.propPoolSize = "COUNTDOWN", 1, 7, 7, poolSize or 4
+    state.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    local before = #propReadyReports
+    callbacks.avalancheState(state)
+    local report = propReadyReports[#propReadyReports]
+    expect(fault .. " returns its specific terminal diagnostic",
+        #propReadyReports == before + 1 and report.ready == false and report.diagnostic
+            and report.diagnostic.code == expectedCode and mode.state.runtimeErrorCode == expectedCode)
+    expect(fault .. " writes the diagnostic to the client log",
+        clientLogs[#clientLogs] and clientLogs[#clientLogs].message:find("code=" .. expectedCode, 1, true))
+    if expectedContext then
+        expect(fault .. " includes the locating context",
+            report.diagnostic.context and report.diagnostic.context[expectedContext] ~= nil)
+    end
+    if fault == "vid_unavailable" or fault == "vid_invalid" then
+        local cleanupState = lobby(id, diagnosticSequence + 1, 0)
+        diagnosticSequence = diagnosticSequence + 1
+        cleanupState.round, cleanupState.cleanupSessionId, cleanupState.cleanupRound, cleanupState.cleanupTicket =
+            1, id, 1, 9003
+        local cleanupBefore = #cleanupAcks
+        callbacks.avalancheState(cleanupState)
+        expect(fault .. " failed delete retains the object for another cleanup pass",
+            next(propObjects) ~= nil and #cleanupAcks == cleanupBefore)
+        nowMs = nowMs + 501
+        mode.onUpdate()
+        expect(fault .. " retries deletion without a usable VID before cleanup ACK",
+            next(propObjects) == nil and #cleanupAcks == cleanupBefore + 1)
+    end
+    if fault == "registration_invalid" then
+        local cleanupState = lobby(id, diagnosticSequence + 1, 0)
+        diagnosticSequence = diagnosticSequence + 1
+        cleanupState.round, cleanupState.cleanupSessionId, cleanupState.cleanupRound, cleanupState.cleanupTicket =
+            1, id, 1, 9002
+        local cleanupBefore = #cleanupAcks
+        callbacks.avalancheState(cleanupState)
+        nowMs = nowMs + 5001
+        mode.onUpdate()
+        expect("registration failure deletes the exact partial pool before cleanup ACK",
+            next(propObjects) == nil and #cleanupAcks == cleanupBefore + 1)
+    end
+    if fault == "model_changed" then
+        for _, object in pairs(propObjects) do object.jbeam = "rocks" end
+    end
+    propFault = nil
+    mode.onServerLeave()
+    expect(fault .. " teardown leaves no spawned prop object behind", next(propObjects) == nil)
+end
+
+propDiagnosticCase("pool-size-invalid", "prop_pool_size_invalid", "expected", 3)
+segmentRise = 0
+propDiagnosticCase("no-uphill-segment", "prop_incline_unavailable", "reason")
+segmentRise = 30
+segmentWidth = 4
+propDiagnosticCase("incline-too-narrow", "prop_incline_unavailable", "reason")
+segmentWidth = 20
+propDiagnosticCase("surface_query_failed", "prop_surface_query_failed", "index")
+propDiagnosticCase("surface_height_invalid", "prop_surface_height_invalid", "valueType")
+propDiagnosticCase("surface_height_mismatch", "prop_surface_height_mismatch", "delta")
+propDiagnosticCase("transform_failed", "prop_transform_failed", "index")
+propDiagnosticCase("spawn_exception", "prop_spawn_exception", "error")
+propDiagnosticCase("spawn_rejected", "prop_spawn_rejected", "model")
+propDiagnosticCase("vid_unavailable", "prop_vid_unavailable", "index")
+propDiagnosticCase("vid_invalid", "prop_vid_invalid", "valueType")
+propDiagnosticCase("initial_freeze_command_failed", "prop_initial_freeze_command_failed", "vid")
+propDiagnosticCase("player_vehicle_query_failed", "prop_player_vehicle_query_failed")
+propDiagnosticCase("player_vehicle_missing", "prop_player_vehicle_missing")
+propDiagnosticCase("player_vehicle_is_prop", "prop_player_vehicle_is_prop")
+propDiagnosticCase("player_vehicle_changed", "prop_player_vehicle_changed")
+propDiagnosticCase("registry_lookup_failed", "prop_registry_lookup_failed", "vid")
+propDiagnosticCase("registration_invalid", "prop_registration_invalid", "vid")
+propDiagnosticCase("object_lookup_failed", "prop_object_lookup_failed", "vid")
+propDiagnosticCase("object_replaced", "prop_object_replaced", "vid")
+propDiagnosticCase("model_changed", "prop_model_changed", "vid")
+propDiagnosticCase("object_missing", "prop_object_missing", "vid")
+propDiagnosticCase("freeze_request_failed", "prop_freeze_request_failed", "vid")
+
+propFault, playerVehicleReads, vec3Calls, spawnCallsThisBatch = "spawn_rejected_after_one", 0, 0, 0
+diagnosticSequence = diagnosticSequence + 1
+local partialProps = lobby("partial-prop-pool", diagnosticSequence, 0)
+partialProps.phase, partialProps.round, partialProps.hostID, partialProps.propOwnerID, partialProps.propPoolSize =
+    "COUNTDOWN", 1, 7, 7, 4
+partialProps.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(partialProps)
+expect("partial pool failure identifies the failing spawn and retains the created object for teardown",
+    propReadyReports[#propReadyReports].diagnostic.code == "prop_spawn_rejected"
+        and propReadyReports[#propReadyReports].diagnostic.context.index == 2 and next(propObjects) ~= nil)
+propFault = nil
+local partialLobby = lobby(partialProps.sessionId, diagnosticSequence + 1, 0)
+diagnosticSequence = diagnosticSequence + 1
+partialLobby.round, partialLobby.cleanupSessionId, partialLobby.cleanupRound, partialLobby.cleanupTicket =
+    1, partialProps.sessionId, 1, 9001
+local cleanupCountBeforePartialFailure = #cleanupAcks
+callbacks.avalancheState(partialLobby)
+expect("partial pool cleanup deletes spawned props before cleanup ACK",
+    next(propObjects) == nil and #cleanupAcks == cleanupCountBeforePartialFailure + 1)
+mode.onServerLeave()
+
+local function pendingPropCase(fault, id, label)
+    propFault = fault
+    diagnosticSequence = diagnosticSequence + 1
+    local state = lobby(id, diagnosticSequence, 0)
+    state.phase, state.round, state.hostID, state.propOwnerID, state.propPoolSize = "COUNTDOWN", 1, 7, 7, 4
+    state.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    local before = #propReadyReports
+    callbacks.avalancheState(state)
+    expect(label .. " does not emit an early ready or failure ACK",
+        #propReadyReports == before + 1 and propReadyReports[#propReadyReports].ready == "pending"
+            and propReadyReports[#propReadyReports].diagnostic.code == "prop_sync_pending"
+            and mode.state.runtimeErrorCode == nil)
+    expect(label .. " is written as an informational pending event",
+        clientLogs[#clientLogs] and clientLogs[#clientLogs].level == "I"
+            and clientLogs[#clientLogs].message:find("prop preparation pending", 1, true))
+    propFault = nil
+    mode.onUpdate()
+    expect(label .. " resolves without a false failure ACK",
+        #propReadyReports == before + 2 and propReadyReports[#propReadyReports].ready == true)
+    mode.onServerLeave()
+end
+pendingPropCase("registration_pending", "prop-registration-pending", "registration pending")
+pendingPropCase("freeze_not_applied", "prop-freeze-pending", "freeze confirmation pending")
+pendingPropCase("velocity_unavailable", "prop-velocity-pending", "velocity confirmation pending")
+propDiagnosticCase("velocity_invalid", "prop_velocity_invalid", "vid")
+
+propFault = "release_command_failed"
+propQueueReleaseCalls = 0
+diagnosticSequence = diagnosticSequence + 1
+local releaseProps = lobby("prop-release-failure", diagnosticSequence, 0)
+releaseProps.phase, releaseProps.round, releaseProps.hostID, releaseProps.propOwnerID = "COUNTDOWN", 1, 7, 7
+releaseProps.propPoolSize = 4
+releaseProps.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+pendingReports = #propReadyReports
+callbacks.avalancheState(releaseProps)
+expect("countdown success ACK is sent before active release", #propReadyReports == pendingReports + 1
+    and propReadyReports[#propReadyReports].ready == true)
+releaseProps = lobby(releaseProps.sessionId, diagnosticSequence + 1, 0)
+diagnosticSequence = diagnosticSequence + 1
+releaseProps.phase, releaseProps.round, releaseProps.hostID, releaseProps.propOwnerID = "ACTIVE", 1, 7, 7
+releaseProps.propPoolSize = 4
+releaseProps.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(releaseProps)
+local releaseReport = propReadyReports[#propReadyReports]
+expect("release command failure has a distinct diagnostic",
+    releaseReport.ready == false and releaseReport.diagnostic.code == "prop_release_command_failed")
+propFault = nil
+mode.onServerLeave()
+
+local function activePropDiagnosticCase(fault, expectedCode)
+    propFault = fault
+    diagnosticSequence = diagnosticSequence + 1
+    local id = "active-prop-diagnostic-" .. fault
+    local countdownState = lobby(id, diagnosticSequence, 0)
+    countdownState.phase, countdownState.round, countdownState.hostID, countdownState.propOwnerID = "COUNTDOWN", 1, 7, 7
+    countdownState.propPoolSize = 4
+    countdownState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    local before = #propReadyReports
+    callbacks.avalancheState(countdownState)
+    local activeState = lobby(id, diagnosticSequence + 1, 0)
+    diagnosticSequence = diagnosticSequence + 1
+    activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
+    activeState.propPoolSize, activeState.participants = 4, countdownState.participants
+    callbacks.avalancheState(activeState)
+    nowMs = nowMs + 501
+    mode.onUpdate()
+    local report = propReadyReports[#propReadyReports]
+    expect(fault .. " active-pool health failure has a specific diagnostic",
+        #propReadyReports == before + 2 and report.ready == false
+            and report.diagnostic.code == expectedCode and mode.state.runtimeErrorCode == expectedCode)
+    propFault = nil
+    mode.onServerLeave()
+end
+activePropDiagnosticCase("position_query_failed", "prop_position_query_failed")
+activePropDiagnosticCase("position_unavailable", "prop_position_unavailable")
+activePropDiagnosticCase("position_invalid", "prop_position_invalid")
+activePropDiagnosticCase("outside_track_bounds", "prop_outside_track_bounds")
 
 -- Exercise the complete RESULTS -> single INACTIVE -> replacement LOBBY path.
 -- Cleanup retries are owned by one backoff even when network snapshots arrive.
