@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import urllib.parse
@@ -24,6 +25,9 @@ MAX_COMPRESSED_BYTES = 256 * 1024 * 1024
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 100_000
 FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+CLIENT_MARKER = "BeamJoyClient/lua/ge/extensions/beamjoy/overlaybuild"
+SERVER_MARKER = "BeamJoyServer/overlaybuild"
+OVERLAY_MARKER = "overlaybuild"
 LICENSE_NAMES = {"license", "license.md", "license.txt", "copying", "copying.md", "notice", "notice.md", "authors", "credits"}
 
 
@@ -35,11 +39,107 @@ def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
+def overlay_content_sha256(client_root: Path, server_root: Path, hooks_root: Path, source_root: Path) -> str:
+    """Hash every distributable file except the two generated markers."""
+    entries = []
+    roots = (
+        ("Client/BJ.zip/", client_root),
+        ("Server/BeamJoyServer/", server_root),
+        ("Server/BeamJoyServerHooks/", hooks_root),
+    )
+    generated_markers = {
+        "Client/BJ.zip/lua/ge/extensions/beamjoy/overlaybuild",
+        "Server/BeamJoyServer/overlaybuild",
+    }
+    for package_prefix, root in roots:
+        for rel, path in sorted(collect_files(root).items()):
+            package_path = f"{package_prefix}{rel}"
+            if package_path in generated_markers:
+                continue
+            entries.append([package_path, sha256_file(path)])
+    for name, path in collect_files(source_root).items():
+        if "/" not in name and Path(name).name.casefold() in LICENSE_NAMES:
+            entries.append([name, sha256_file(path)])
+    entries.sort(key=lambda item: item[0])
+    canonical = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return sha256_bytes(canonical)
+
+
+def capture_verified_overlay(overlay_root: Path, overlay_commit: str) -> tuple[str, dict[str, bytes]]:
+    """Read and verify the exact component bytes that a package must contain."""
+    def git(*args: str, binary: bool = False, input_bytes: bytes | None = None):
+        result = subprocess.run(
+            ["git", "-C", str(overlay_root), *args],
+            check=False,
+            capture_output=True,
+            text=not binary,
+            input=input_bytes,
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() if not binary else "git command failed"
+            raise BuildError(f"Could not verify overlay Git provenance: {detail}")
+        return result.stdout
+
+    repo_root = Path(git("rev-parse", "--show-toplevel").strip()).resolve()
+    if repo_root != overlay_root.resolve():
+        raise BuildError("Overlay root must be the root of its Git repository for provenance verification")
+    resolved_commit = git("rev-parse", "--verify", f"{overlay_commit}^{{commit}}").strip()
+    if resolved_commit != overlay_commit:
+        raise BuildError("Overlay provenance must use a canonical full commit SHA")
+    records = git("ls-tree", "-r", "-z", "--full-tree", overlay_commit, "--", "BeamJoyClient", "BeamJoyServer", binary=True)
+    tracked: dict[str, str] = {}
+    for record in records.split(b"\0"):
+        if not record:
+            continue
+        header, raw_path = record.split(b"\t", 1)
+        mode, kind, object_id = header.decode("ascii").split()
+        if kind != "blob" or mode == "120000":
+            raise BuildError("Overlay Git source may contain only regular files")
+        tracked[raw_path.decode("utf-8")] = object_id
+    actual: dict[str, Path] = {}
+    for component in ("BeamJoyClient", "BeamJoyServer"):
+        actual.update({f"{component}/{name}": path for name, path in collect_files(overlay_root / component).items()})
+    if set(actual) != set(tracked):
+        raise BuildError("Overlay Git commit file list does not match the files that would be packaged")
+    contents: dict[str, bytes] = {}
+    for name, path in actual.items():
+        object_id = tracked[name]
+        committed = git("cat-file", "blob", object_id, binary=True)
+        try:
+            checkout = path.read_bytes()
+        except OSError as exc:
+            raise BuildError(f"Cannot read overlay source: {name}") from exc
+        if checkout != committed:
+            # Git may expand LF in a checkout. Filter only nonidentical bytes:
+            # an existing CRLF blob can already match the checkout byte for byte.
+            filtered = git("hash-object", f"--path={name}", "--stdin", binary=True, input_bytes=checkout)
+            if filtered.strip().decode("ascii") != object_id:
+                raise BuildError(f"Overlay Git commit content does not match the packaged source: {name}")
+        contents[name] = committed
+    return git("rev-parse", f"{overlay_commit}^{{tree}}").strip(), contents
+
+
+def verify_git_provenance(overlay_root: Path, overlay_commit: str) -> str:
+    """Require packaged component bytes to match a canonical Git commit; return its tree SHA."""
+    tree, _ = capture_verified_overlay(overlay_root, overlay_commit)
+    return tree
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
+    return digest.hexdigest()
+
+
+def snapshot_archive(source: Path, destination: Path) -> str:
+    """Copy one stable read of an input archive and return the digest of those bytes."""
+    digest = hashlib.sha256()
+    with source.open("rb") as input_stream, destination.open("xb") as output_stream:
+        for chunk in iter(lambda: input_stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+            output_stream.write(chunk)
     return digest.hexdigest()
 
 
@@ -192,7 +292,13 @@ def build_package(
     overlay_root: Path,
     overlay_commit: str,
     output_dir: Path,
+    overlay_tree: str | None = None,
+    verified_overlay: tuple[str, dict[str, bytes]] | None = None,
 ) -> tuple[Path, Path]:
+    verified_tree, verified_files = verified_overlay or capture_verified_overlay(overlay_root, overlay_commit)
+    if overlay_tree is not None and overlay_tree != verified_tree:
+        raise BuildError("Supplied overlay Git tree does not match the verified commit")
+    overlay_tree = verified_tree
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="beamjoy-overlay-build-") as temp_name:
         work = Path(temp_name)
@@ -211,16 +317,21 @@ def build_package(
             if not overlay_component.is_dir():
                 raise BuildError(f"Overlay component is missing: {overlay_component}")
             destination = merged / component
-            for rel, source in sorted(collect_files(overlay_component).items()):
+            component_files = {
+                name.removeprefix(f"{component}/"): content
+                for name, content in verified_files.items()
+                if name.startswith(f"{component}/")
+            }
+            for rel, content in sorted(component_files.items()):
                 overlay_paths.append(f"{component}/{rel}")
                 if component == "BeamJoyClient":
                     overlay_client_paths.append(rel)
                 target = destination.joinpath(*PurePosixPath(rel).parts)
-                status = "added" if not target.exists() else ("unchanged" if sha256_file(target) == sha256_file(source) else "replaced")
+                status = "added" if not target.exists() else ("unchanged" if sha256_file(target) == sha256_bytes(content) else "replaced")
                 target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, target)
+                target.write_bytes(content)
                 if status != "unchanged":
-                    overlay_changes.append({"path": f"{component}/{rel}", "status": status, "sha256": sha256_file(target)})
+                    overlay_changes.append({"path": f"{component}/{rel}", "status": status, "sha256": sha256_bytes(content)})
 
         client_root = merged / "BeamJoyClient"
         server_root = merged / "BeamJoyServer"
@@ -234,6 +345,13 @@ def build_package(
         hook_files = collect_files(hooks_root)
         if not hook_files:
             raise BuildError("BeamJoyServerHooks must contain at least one file")
+
+        # Derive provenance from actual merged bytes; never trust a marker supplied by source trees.
+        client_root = merged / "BeamJoyClient"
+        server_root = merged / "BeamJoyServer"
+        overlay_digest = overlay_content_sha256(client_root, server_root, hooks_root, source_root)
+        (client_root / "lua/ge/extensions/beamjoy/overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
+        (server_root / "overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
 
         overlay_paths_text = "\n".join(path.casefold() for path in overlay_paths)
         for mode in ("football", "escort", "avalanche"):
@@ -286,6 +404,8 @@ def build_package(
                 "confirmed_at": compatibility["confirmed_at"],
             },
             "overlay_commit": overlay_commit,
+            **({"overlay_tree": overlay_tree} if overlay_tree else {}),
+            "overlay_content_sha256": overlay_digest,
             "buildversions": {
                 "client": read_buildversion(client_root / "lua/ge/extensions/beamjoy/buildversion"),
                 "server": read_buildversion(server_root / "buildversion"),
@@ -374,12 +494,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise BuildError(f"Upstream archive does not exist: {args.archive}") from exc
             if archive_path.stat().st_size > MAX_COMPRESSED_BYTES:
                 raise BuildError("Upstream archive exceeds the 256 MiB limit")
-        actual_sha = sha256_file(archive_path)
+        # Hash and unpack the same private snapshot so a local archive cannot
+        # change between verification and extraction.
+        verified_archive = Path(temp_name) / "verified-upstream.zip"
+        actual_sha = snapshot_archive(archive_path, verified_archive)
         expected_sha = args.archive_sha256.lower()
         if actual_sha != expected_sha:
             raise BuildError(f"Upstream archive SHA-256 mismatch: expected {expected_sha}, got {actual_sha}")
+        overlay_tree = verify_git_provenance(overlay_root, args.overlay_commit)
         compatibility = validate_compatibility(manifest_path, actual_sha, args.overlay_commit, archive_url)
-        package, manifest = build_package(archive_path, actual_sha, archive_url, compatibility, overlay_root, args.overlay_commit, args.output_dir.resolve())
+        package, manifest = build_package(verified_archive, actual_sha, archive_url, compatibility, overlay_root, args.overlay_commit, args.output_dir.resolve(), overlay_tree)
         print(f"Built {package}")
         print(f"Manifest {manifest}")
         print(f"SHA-256 {sha256_file(package)}")
