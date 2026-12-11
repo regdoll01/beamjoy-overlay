@@ -36,7 +36,7 @@ pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
 | :--- | :--- | :--- |
 | Python (`test_*.py`) | `test_build_overlay.py`, `test_check.py`, `test_task.py` | Сборка overlay поверх fixture upstream, офлайн-проверщик и ограничители `task.py` |
 | Node UI (`*_test.cjs`) | `football_ui_static_test.cjs`, `football_leaderboard_ui_test.cjs`, `escort_leaderboard_ui_test.cjs` | Статические и контроллерные проверки UI Football и Escort leaderboard (включая event bridge) |
-| LuaJIT (`*.lua`) | `football_spawn_regression.lua`, `football_fixedball_bundling.lua`, `football-regression-2779.lua`, `football_resetreason_regression.lua`, `football_leaderboard_regression.lua`, `football_leaderboard_grid_integration.lua`, `football_multisession_regression.lua`, `escort_leaderboard_regression.lua`, `avalanche_lifecycle_regression.lua`, `avalanche_runner_spatial_regression.lua` | Серверная и клиентская логика режимов Football, Escort и Avalanche на моках BeamNG/BeamMP |
+| LuaJIT (`*.lua`) | `football_spawn_regression.lua`, `football_fixedball_bundling.lua`, `football-regression-2779.lua`, `football_resetreason_regression.lua`, `football_leaderboard_regression.lua`, `football_leaderboard_grid_integration.lua`, `football_multisession_regression.lua`, `escort_leaderboard_regression.lua`, `avalanche_lifecycle_regression.lua`, `avalanche_runner_spatial_regression.lua` | Серверная и клиентская логика режимов Football, Escort и Avalanche на моках BeamNG/BeamMP; диагностика отказов пула пропов, совместимость ACK, ожидание регистрации и cleanup частично созданного пула |
 | PowerShell 7 (Windows) | `deploy_overlay_regression.ps1` | Dry-run, валидация путей и хешей, блокировка параллельного запуска, установка и откат |
 
 ### Ручные браузерные харнессы

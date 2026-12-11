@@ -15,6 +15,40 @@ local cleanupProps, pollRetiredProps
 local function status(code)
     return { code = code }
 end
+local function diagnostic(code, context)
+    return { code = code, context = context }
+end
+local function identityFailureCode(identity)
+    local codes = {
+        prop_object_lookup_failed = "prop_object_lookup_failed",
+        prop_object_missing = "prop_object_missing",
+        prop_object_replaced = "prop_object_replaced",
+        prop_model_changed = "prop_model_changed",
+        prop_registry_lookup_failed = "prop_registry_lookup_failed",
+        prop_registry_not_local = "prop_registry_not_local",
+        prop_registry_wrong_type = "prop_registry_wrong_type",
+        prop_registration_locality_invalid = "prop_registration_locality_invalid",
+        prop_registration_type_invalid = "prop_registration_type_invalid",
+        prop_registration_object_mismatch = "prop_registration_object_mismatch",
+    }
+    return codes[identity] or "prop_object_identity_invalid"
+end
+local function propFailure(record, code, context)
+    record.propsFailed = true
+    record.propFailure = diagnostic(code, context)
+    return record.propFailure
+end
+local function boundedError(value)
+    local message = tostring(value or "unknown")
+    message = message:gsub("[%c]", " ")
+    return message:sub(1, 160)
+end
+local function finiteNumber(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+local function usableVehicleID(value)
+    return finiteNumber(value) and value >= 0 and value % 1 == 0
+end
 local function cleanupError(operation, err)
     if type(log) == "function" then pcall(log, "E", "BeamJoy Avalanche", operation .. " failed: " .. tostring(err)) end
 end
@@ -49,22 +83,30 @@ local function cleanup()
 end
 
 local function propEntryAlive(entry)
-    if not entry or not entry.vid then return nil end
+    if not entry or not usableVehicleID(entry.vid) then return nil, nil, "prop_object_identity_invalid" end
     local ok, object = pcall(function() return be:getObjectByID(entry.vid) end)
-    if not ok or not object or object ~= entry.object or object.jbeam ~= entry.model then return nil end
-    local registry = beamjoy_vehicles and beamjoy_vehicles.getVehicle(entry.vid, true)
-    if registry and registry.isLocal == false then return nil end
-    if registry and registry.type and registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil end
+    if not ok then return nil, nil, "prop_object_lookup_failed" end
+    if not object then return nil, nil, "prop_object_missing" end
+    if object ~= entry.object then return nil, nil, "prop_object_replaced" end
+    if object.jbeam ~= entry.model then return nil, nil, "prop_model_changed" end
+    local registryOk, registry = pcall(function()
+        return beamjoy_vehicles and beamjoy_vehicles.getVehicle(entry.vid, true)
+    end)
+    if not registryOk then return nil, nil, "prop_registry_lookup_failed" end
+    if registry and registry.isLocal == false then return nil, nil, "prop_registry_not_local" end
+    if registry and registry.type and registry.type ~= beamjoy_vehicles.TYPES.PROP then
+        return nil, nil, "prop_registry_wrong_type"
+    end
     return object, registry
 end
 
 local function registeredProp(entry)
-    local object, registry = propEntryAlive(entry)
-    if not object then return nil, nil, "lost" end
+    local object, registry, failure = propEntryAlive(entry)
+    if not object then return nil, nil, failure end
     if not registry then return object, nil, "pending" end
-    if registry.isLocal ~= true or registry.type ~= beamjoy_vehicles.TYPES.PROP or registry.veh ~= object then
-        return nil, nil, "invalid"
-    end
+    if registry.isLocal ~= true then return nil, nil, "prop_registration_locality_invalid" end
+    if registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil, nil, "prop_registration_type_invalid" end
+    if registry.veh ~= object then return nil, nil, "prop_registration_object_mismatch" end
     if not registry.serverVID or not registry.remoteVID then return object, registry, "pending" end
     return object, registry
 end
@@ -81,22 +123,28 @@ local function frozenVelocity(object)
 end
 
 local function applyPropFreeze(entry, freeze)
-    local object, registry = registeredProp(entry)
-    if not object then return false end
+    local object, registry, identity = registeredProp(entry)
+    if not object then return false, identityFailureCode(identity) end
+    if not registry then return false, "prop_sync_pending" end
     local expected = freeze and "1" or "0"
-    if registry.veh.froze ~= expected then beamjoy_vehicles.setFreeze(entry.vid, freeze) end
+    if registry.veh.froze ~= expected then
+        local ok, err = pcall(beamjoy_vehicles.setFreeze, entry.vid, freeze)
+        if not ok then return false, "prop_freeze_request_failed", boundedError(err) end
+    end
     -- setFreeze is a no-op before the native BeamMP registration, and only queues the VE command;
     -- the native `froze` field plus zero velocity are the observable post-registration confirmation.
-    if registry.veh.froze ~= expected then return false end
+    if registry.veh.froze ~= expected then return false, "prop_freeze_not_applied" end
     if not freeze then
         -- The pool's initial freeze can be queued before BeamMP assigns its network identity.
         -- Queue a final release on the exact object after registration so the last VE command wins.
         local queued, err = pcall(function() object:queueLuaCommand("controller.setFreeze(0)") end)
-        if not queued then cleanupError("prop release", err); return false end
+        if not queued then cleanupError("prop release", err); return false, "prop_release_command_failed", boundedError(err) end
     end
     if freeze then
         local speed = frozenVelocity(object)
-        if speed == nil or speed > 0.05 then return false end
+        if speed == nil then return false, "prop_velocity_unavailable" end
+        if not finiteNumber(speed) then return false, "prop_velocity_invalid" end
+        if speed > 0.05 then return false, "prop_velocity_nonzero", speed end
     end
     return true
 end
@@ -107,16 +155,31 @@ pollRetiredProps = function(record)
     if not record.retiredProps then return true end
     local now = GetCurrentTimeMillis()
     for entry, deadline in pairs(record.retiredProps) do
-        local checked, object = pcall(function() return be:getObjectByID(entry.vid) end)
-        if checked and object ~= entry.object then
-            record.retiredProps[entry] = nil
-        elseif checked and now >= (entry.nextDeleteAt or 0) then
-            local ownedObject, registry = propEntryAlive(entry)
-            if ownedObject and (registry and registry.serverVID or now >= deadline) then
+        if not usableVehicleID(entry.vid) then
+            if now >= (entry.nextDeleteAt or 0) then
                 entry.nextDeleteAt = now + PROP_DELETE_POLL_MS
-                pcall(function() ownedObject:delete() end)
-                local verified, remaining = pcall(function() return be:getObjectByID(entry.vid) end)
-                if verified and remaining ~= entry.object then record.retiredProps[entry] = nil end
+                local deleted, result = pcall(function() return entry.object:delete() end)
+                if deleted and result ~= false then
+                    record.retiredProps[entry] = nil
+                else
+                    cleanupError("delete prop without usable VID", deleted and "returned false" or result)
+                end
+            end
+        else
+            local checked, object = pcall(function() return be:getObjectByID(entry.vid) end)
+            if checked and object ~= entry.object then
+                record.retiredProps[entry] = nil
+            elseif checked and now >= (entry.nextDeleteAt or 0) then
+                local ownedObject, registry = propEntryAlive(entry)
+                -- The registry may be the exact validation failure that caused teardown. The object
+                -- reference plus the native ID lookup still proves this is the object this batch spawned.
+                if not ownedObject and object == entry.object then ownedObject = entry.object end
+                if ownedObject and (registry and registry.serverVID or now >= deadline) then
+                    entry.nextDeleteAt = now + PROP_DELETE_POLL_MS
+                    pcall(function() ownedObject:delete() end)
+                    local verified, remaining = pcall(function() return be:getObjectByID(entry.vid) end)
+                    if verified and remaining ~= entry.object then record.retiredProps[entry] = nil end
+                end
             end
         end
     end
@@ -151,6 +214,7 @@ local function spawnProp(model, opt)
     local ok, object = pcall(core_vehicles.spawnNewVehicle, model, opt)
     if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
     if ok and object then return object end
+    return nil, ok and "prop_spawn_rejected" or "prop_spawn_exception", boundedError(object)
 end
 
 function M.isSpawningProp(model, config)
@@ -167,6 +231,8 @@ local function ownPlayerID(state)
 end
 
 local function inclineSpawnPoints(route)
+    if type(route) ~= "table" or type(route.samples) ~= "table" or type(route.forward) ~= "table"
+        or type(route.start) ~= "table" then return nil, "route_data_invalid" end
     local best, bestZ
     for i = 2, #route.samples do
         local a, b = route.samples[i - 1], route.samples[i]
@@ -176,9 +242,9 @@ local function inclineSpawnPoints(route)
         -- inclined spline segment, never editor-space or the flat finish plateau.
         if slope > 0.12 and (not bestZ or b.z > bestZ) then best, bestZ = { a = a, b = b, slope = slope }, b.z end
     end
-    if not best then return nil end
+    if not best then return nil, "no_uphill_segment" end
     local width = math.min(best.a.width or route.width or 10, best.b.width or route.width or 10)
-    if width < 5 then return nil end
+    if width < 5 then return nil, "incline_too_narrow" end
     local points = {}
     for i = 1, PROP_POOL_SIZE do
         local fraction = 0.78 - (i - 1) * 0.12
@@ -220,18 +286,32 @@ local function updateProps(state)
     old.props = old.props or {}
     if old.propsRound ~= state.round then
         if old.props and #old.props > 0 then cleanupProps() end
-        old.propsRound, old.propsFailed = state.round, false
+        old.propsRound, old.propsFailed, old.propFailure = state.round, false, nil
     end
-    if old.propsFailed then return false, status("prop_spawn_failed") end
-    if not pollRetiredProps(old) then return false, status("prop_sync_pending") end
+    if old.propsFailed then return false, old.propFailure or status("prop_pool_failed") end
+    if not pollRetiredProps(old) then
+        return false, diagnostic("prop_sync_pending", { reason = "retired_prop_cleanup_pending" })
+    end
     local declaredPoolSize = tonumber(state.propPoolSize)
     if declaredPoolSize ~= PROP_POOL_SIZE then
-        old.propsFailed = true
+        propFailure(old, "prop_pool_size_invalid", { expected = PROP_POOL_SIZE, actual = declaredPoolSize })
         cleanupProps()
-        return false, status("prop_spawn_failed")
+        return false, old.propFailure
     end
-    local points = inclineSpawnPoints(old.route)
-    if not points then return false, status("prop_incline_unavailable") end
+    local points, inclineError = inclineSpawnPoints(old.route)
+    if not points then
+        local inclineCodes = {
+            route_data_invalid = "prop_incline_route_invalid",
+            no_uphill_segment = "prop_incline_no_uphill_segment",
+            incline_too_narrow = "prop_incline_too_narrow",
+        }
+        propFailure(old, inclineCodes[inclineError] or "prop_incline_unavailable", {
+            reason = inclineError, sampleCount = old.route and old.route.samples and #old.route.samples or 0,
+            trackLength = old.route and old.route.length or nil,
+        })
+        cleanupProps()
+        return false, old.propFailure
+    end
     if #old.props == 0 and not old.propsFailed then
         old.props = {}
         old.spawningProps = true
@@ -245,31 +325,62 @@ local function updateProps(state)
                 (identityOk and identity and identity.type == beamjoy_vehicles.TYPES.PROP)
         end
         if not playerVehicleOk or not playerVehicle or playerVehicleIsProp then
-            old.propsFailed = true
+            local code = not playerVehicleOk and "prop_player_vehicle_query_failed"
+                or not playerVehicle and "prop_player_vehicle_missing" or "prop_player_vehicle_is_prop"
+            propFailure(old, code, { error = not playerVehicleOk and "getPlayerVehicle failed" or nil })
             old.spawningProps = false
-            return false, status("prop_spawn_failed")
+            return false, old.propFailure
         end
         -- Capture per spawn batch, not per track. The player may select another car between rounds.
         old.playerVehicleBeforeProps = playerVehicle
         for i, point in ipairs(points) do
-            local surface = be:getSurfaceHeightBelow(vec3(point.x, point.y, point.z + 5))
-            if type(surface) ~= "number" or math.abs(surface - point.z) > 2 then
-                old.propsFailed = true
+            local pointContext = { index = i, x = point.x, y = point.y, z = point.z }
+            local surfaceOk, surface = pcall(function()
+                return be:getSurfaceHeightBelow(vec3(point.x, point.y, point.z + 5))
+            end)
+            if not surfaceOk then
+                pointContext.error = boundedError(surface)
+                propFailure(old, "prop_surface_query_failed", pointContext)
                 break
             end
-            local downhill = vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
-            local pos = vec3(point.x, point.y, surface + 2.5)
-            local opt = { pos = pos, config = PROP_CONFIG, autoEnterVehicle = false }
-            local slopeUp = vec3(-old.route.forward.x * point.slope,
-                -old.route.forward.y * point.slope, 1)
-            opt.rot = quatFromDir(downhill:normalized(), slopeUp:normalized())
-            local object = spawnProp(PROP_MODEL, opt)
-            if not object then old.propsFailed = true; break end
+            if type(surface) ~= "number" or surface ~= surface or surface == math.huge or surface == -math.huge then
+                pointContext.valueType, pointContext.value = type(surface), boundedError(surface)
+                propFailure(old, "prop_surface_height_invalid", pointContext)
+                break
+            end
+            local surfaceDelta = surface - point.z
+            if math.abs(surfaceDelta) > 2 then
+                pointContext.expected, pointContext.actual, pointContext.delta = point.z, surface, surfaceDelta
+                propFailure(old, "prop_surface_height_mismatch", pointContext)
+                break
+            end
+            local transformOk, opt = pcall(function()
+                local downhill = vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
+                local pos = vec3(point.x, point.y, surface + 2.5)
+                local slopeUp = vec3(-old.route.forward.x * point.slope,
+                    -old.route.forward.y * point.slope, 1)
+                return { pos = pos, rot = quatFromDir(downhill:normalized(), slopeUp:normalized()),
+                    config = PROP_CONFIG, autoEnterVehicle = false }
+            end)
+            if not transformOk then
+                pointContext.error = boundedError(opt)
+                propFailure(old, "prop_transform_failed", pointContext)
+                break
+            end
+            local object, spawnCode, spawnError = spawnProp(PROP_MODEL, opt)
+            if not object then
+                pointContext.model, pointContext.config, pointContext.error = PROP_MODEL, PROP_CONFIG, spawnError
+                propFailure(old, spawnCode, pointContext)
+                break
+            end
             -- Own the exact object before any fallible post-spawn operation so cleanup can always
             -- remove it, including when the initial VE freeze command fails.
             local idOk, vid = pcall(function() return object:getID() end)
-            if not idOk or type(vid) ~= "number" then
-                old.propsFailed = true
+            if not idOk or not usableVehicleID(vid) then
+                old.props[#old.props + 1] = { vid = vid, object = object, model = PROP_MODEL }
+                propFailure(old, idOk and "prop_vid_invalid" or "prop_vid_unavailable", {
+                    index = i, valueType = type(vid), error = not idOk and boundedError(vid) or nil,
+                })
                 cleanupError("track spawned prop", idOk and "invalid object id" or vid)
                 break
             end
@@ -281,7 +392,7 @@ local function updateProps(state)
                 object:queueLuaCommand("controller.setFreeze(1)")
             end)
             if not freezeQueued then
-                old.propsFailed = true
+                propFailure(old, "prop_initial_freeze_command_failed", { index = i, vid = vid, error = boundedError(freezeErr) })
                 cleanupError("initial prop freeze", freezeErr)
                 break
             end
@@ -291,68 +402,120 @@ local function updateProps(state)
         local currentVehicleOk, currentVehicle = pcall(function() return be:getPlayerVehicle(0) end)
         if before and currentVehicleOk and currentVehicle ~= before then
             pcall(function() be:enterVehicle(0, before) end)
-            old.propsFailed = true
+            propFailure(old, "prop_player_vehicle_changed", {
+                beforeVID = type(before.getID) == "function" and select(2, pcall(before.getID, before)) or nil,
+                currentVID = currentVehicle and type(currentVehicle.getID) == "function"
+                    and select(2, pcall(currentVehicle.getID, currentVehicle)) or nil,
+            })
             cleanupProps()
-            return false, status("prop_spawn_failed")
+            return false, old.propFailure
         end
         if old.propsFailed or #old.props ~= PROP_POOL_SIZE then
             cleanupProps()
-            old.propsFailed = true
-            return false, status("prop_spawn_failed")
+            if not old.propFailure then
+                propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props })
+            end
+            return false, old.propFailure
         end
     end
     if state.phase == "COUNTDOWN" then
         old.propsReady = false
         if #old.props ~= PROP_POOL_SIZE then
-            old.propsFailed = true
+            propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props, phase = state.phase })
             cleanupProps()
-            return false, status("prop_spawn_failed")
+            return false, old.propFailure
         end
-        local allConfirmed, pending = true, false
+        local allConfirmed, pending, pendingReason, pendingVID = true, false, nil, nil
         for _, entry in ipairs(old.props) do
             local object, registry, identity = registeredProp(entry)
             if identity == "pending" then
                 pending = true
+                pendingReason = pendingReason or "network_registration_pending"
+                pendingVID = pendingVID or entry.vid
                 allConfirmed = false
             elseif not object or not registry then
+                local code = identityFailureCode(identity)
+                propFailure(old, code, { vid = entry.vid, phase = state.phase })
                 cleanupProps()
-                old.propsFailed = true
-                return false, status("prop_spawn_failed")
-            elseif not applyPropFreeze(entry, true) then
-                pending = true
-                allConfirmed = false
+                return false, old.propFailure
+            else
+                local frozen, freezeCode, detail = applyPropFreeze(entry, true)
+                if not frozen then
+                    if freezeCode == "prop_sync_pending" or freezeCode == "prop_freeze_not_applied"
+                        or freezeCode == "prop_velocity_unavailable" or freezeCode == "prop_velocity_nonzero" then
+                        pending = true
+                        pendingReason = pendingReason or freezeCode
+                        pendingVID = pendingVID or entry.vid
+                        allConfirmed = false
+                    else
+                        propFailure(old, freezeCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                        cleanupProps()
+                        return false, old.propFailure
+                    end
+                end
             end
         end
-        if not allConfirmed then return false, status(pending and "prop_sync_pending" or "prop_spawn_failed") end
+        if not allConfirmed then
+            return false, diagnostic("prop_sync_pending", {
+                reason = pendingReason or "pool_confirmation_pending",
+                vid = pendingVID,
+            })
+        end
         old.propsReady = true
     elseif state.phase == "ACTIVE" and not old.propsReleased then
         if #old.props ~= PROP_POOL_SIZE then
-            old.propsFailed = true
+            propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props, phase = state.phase })
             cleanupProps()
-            return false, status("prop_pool_lost")
+            return false, old.propFailure
         end
         -- ACTIVE may be the first client snapshot after reconnect/restart. The pool starts frozen
         -- but still must pass the same exact-identity/registration gate before release.
-        local allConfirmed, pending = true, false
+        local allConfirmed, pending, pendingReason, pendingVID = true, false, nil, nil
         for _, entry in ipairs(old.props) do
             local object, registry, identity = registeredProp(entry)
             if identity == "pending" then
                 pending, allConfirmed = true, false
+                pendingReason = pendingReason or "network_registration_pending"
+                pendingVID = pendingVID or entry.vid
             elseif not object or not registry then
-                old.propsFailed = true
+                local code = identityFailureCode(identity)
+                propFailure(old, code, { vid = entry.vid, phase = state.phase })
                 cleanupProps()
-                return false, status("prop_pool_lost")
-            elseif not old.propsReady and not applyPropFreeze(entry, true) then
-                pending, allConfirmed = true, false
+                return false, old.propFailure
+            elseif not old.propsReady then
+                local frozen, freezeCode, detail = applyPropFreeze(entry, true)
+                if not frozen then
+                    if freezeCode == "prop_sync_pending" or freezeCode == "prop_freeze_not_applied"
+                        or freezeCode == "prop_velocity_unavailable" or freezeCode == "prop_velocity_nonzero" then
+                        pending, allConfirmed = true, false
+                        pendingReason = pendingReason or freezeCode
+                        pendingVID = pendingVID or entry.vid
+                    else
+                        propFailure(old, freezeCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                        cleanupProps()
+                        return false, old.propFailure
+                    end
+                end
             end
         end
-        if not allConfirmed then return false, status(pending and "prop_sync_pending" or "prop_pool_lost") end
+        if not allConfirmed then
+            return false, diagnostic("prop_sync_pending", {
+                reason = pendingReason or "pool_confirmation_pending",
+                vid = pendingVID,
+            })
+        end
         old.propsReady = true
         for _, entry in ipairs(old.props) do
-            if not applyPropFreeze(entry, false) then
-                old.propsFailed = true
+            local released, releaseCode, detail = applyPropFreeze(entry, false)
+            if not released then
+                if releaseCode == "prop_sync_pending" then
+                    return false, diagnostic("prop_sync_pending", {
+                        reason = "network_registration_pending", vid = entry.vid, phase = state.phase,
+                    })
+                end
+                propFailure(old, releaseCode, { vid = entry.vid, phase = state.phase, detail = detail })
                 cleanupProps()
-                return false, status("prop_pool_lost")
+                return false, old.propFailure
             end
         end
         old.propsReleased = true
@@ -362,9 +525,9 @@ local function updateProps(state)
         if not old.propsHealthCheckAtMs or now >= old.propsHealthCheckAtMs then
             old.propsHealthCheckAtMs = now + PROP_HEALTH_INTERVAL_MS
             if #old.props ~= PROP_POOL_SIZE then
-                old.propsFailed = true
+                propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props, phase = state.phase })
                 cleanupProps()
-                return false, status("prop_pool_lost")
+                return false, old.propFailure
             end
             local minZ, maxZ, maxWidth = math.huge, -math.huge, 0
             for _, sample in ipairs(old.route.samples) do
@@ -373,24 +536,48 @@ local function updateProps(state)
             end
             for _, entry in ipairs(old.props) do
                 local object, _, identity = registeredProp(entry)
-                if identity == "pending" then return false, status("prop_sync_pending") end
-                local ok, pos = false, nil
-                if object then ok, pos = pcall(function() return object:getPosition() end) end
-                if not object or not ok or not pos then
-                    old.propsFailed = true
-                    cleanupProps()
-                    return false, status("prop_pool_lost")
+                if identity == "pending" then
+                    return false, diagnostic("prop_sync_pending", {
+                        reason = "network_registration_pending", vid = entry.vid, phase = state.phase,
+                    })
                 end
-                pos = vec3(pos)
+                local ok, pos = false, nil
+                if object then ok, pos = pcall(function()
+                    local rawPosition = object:getPosition()
+                    return rawPosition and vec3(rawPosition) or nil
+                end) end
+                if not object then
+                    propFailure(old, identityFailureCode(identity), { vid = entry.vid, phase = state.phase })
+                    cleanupProps()
+                    return false, old.propFailure
+                end
+                if not ok then
+                    propFailure(old, "prop_position_query_failed", { vid = entry.vid, phase = state.phase })
+                    cleanupProps()
+                    return false, old.propFailure
+                end
+                if not pos then
+                    propFailure(old, "prop_position_unavailable", { vid = entry.vid, phase = state.phase })
+                    cleanupProps()
+                    return false, old.propFailure
+                end
+                if not finiteNumber(pos.x) or not finiteNumber(pos.y) or not finiteNumber(pos.z) then
+                    propFailure(old, "prop_position_invalid", { vid = entry.vid, phase = state.phase })
+                    cleanupProps()
+                    return false, old.propFailure
+                end
                 local dx, dy = pos.x - old.route.start.x, pos.y - old.route.start.y
                 local progress = dx * old.route.forward.x + dy * old.route.forward.y
                 local lateral = math.abs(dx * old.route.forward.y - dy * old.route.forward.x)
                 local lateralLimit = math.max(30, maxWidth / 2 + 20)
                 if progress < -20 or progress > old.route.length + 20 or lateral > lateralLimit or
                     pos.z < minZ - 50 or pos.z > maxZ + 50 then
-                    old.propsFailed = true
+                    propFailure(old, "prop_outside_track_bounds", {
+                        vid = entry.vid, phase = state.phase, progress = progress, lateral = lateral, z = pos.z,
+                        minZ = minZ, maxZ = maxZ, trackLength = old.route.length, lateralLimit = lateralLimit,
+                    })
                     cleanupProps()
-                    return false, status("prop_pool_lost")
+                    return false, old.propFailure
                 end
             end
         end

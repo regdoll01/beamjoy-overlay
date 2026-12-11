@@ -19,6 +19,37 @@ local RESULTS_DISPLAY_SECONDS = 5
 local RESULTS_RETURN_TIMEOUT_SECONDS = 20
 local drainingSlots = {}
 
+local function boundedDiagnosticValue(value)
+    local rendered = tostring(value):gsub("[%c]", " ")
+    return rendered:sub(1, 160)
+end
+
+local function propDiagnosticText(diagnostic)
+    if type(diagnostic) ~= "table" then return "legacy_unspecified" end
+    local code = type(diagnostic.code) == "string" and diagnostic.code:match("^[%w_%-]+$")
+        and diagnostic.code:sub(1, 64) or "invalid_diagnostic"
+    local context = type(diagnostic.context) == "table" and diagnostic.context or {}
+    local fields = {}
+    local count = 0
+    for key, value in pairs(context) do
+        if count < 12 and type(key) == "string" and key:match("^[%w_]+$")
+            and (type(value) == "string" or type(value) == "number" or type(value) == "boolean") then
+            fields[#fields + 1] = key .. "=" .. boundedDiagnosticValue(value)
+            count = count + 1
+        end
+    end
+    table.sort(fields)
+    return code .. (#fields > 0 and (" " .. table.concat(fields, " ")) or "")
+end
+
+local function logPropFailure(code, session, playerID, detail)
+    if type(LogError) ~= "function" then return end
+    pcall(LogError, string.format(
+        "Avalanche prop preparation failed code=%s session=%s round=%s track=%s owner=%s%s",
+        tostring(code), tostring(session and session.id), tostring(session and session.round),
+        tostring(session and session.trackId), tostring(playerID), detail and (" " .. detail) or ""))
+end
+
 local function isSlotDraining(slot)
     local releaseAt = drainingSlots[slot]
     return slotCleanup[slot] ~= nil or (releaseAt ~= nil and os.time() < releaseAt)
@@ -387,7 +418,7 @@ local function resetRound(session)
     session.phase = "LOBBY"
     session.countdownEndsAt, session.startedAt = nil, nil
     session.propOwnerID, session.propBaselineVIDs = nil, nil
-    session.propBaselineReady, session.propsReady = false, false
+    session.propBaselineReady, session.propsReady, session.propPendingDiagnostic = false, false, nil
     session.winner, session.winnerTimeMs = nil, nil
     session.returnReady, session.resultsDisplayEndsAt, session.returnDeadlineAt = {}, nil, nil
     session.startCount = nil
@@ -419,6 +450,7 @@ function M.avalancheStart(ctxt, sessionId)
     session.phase = "COUNTDOWN"
     session.round = (session.round or 0) + 1
     session.propsReady = false
+    session.propPendingDiagnostic = nil
     session.winner, session.winnerTimeMs = nil, nil
     session.returnReady, session.resultsDisplayEndsAt, session.returnDeadlineAt = {}, nil, nil
     session.countdownEndsAt = os.time() + settings.countdownSeconds
@@ -433,6 +465,14 @@ function M.avalancheStart(ctxt, sessionId)
     utils_async.delayTask(function()
         if sessions[sessionId] == session and session.round == round and session.phase == "COUNTDOWN" then
             if not session.propsReady then
+                local pendingDetail = session.propPendingDiagnostic and propDiagnosticText(session.propPendingDiagnostic)
+                    or "reason=no_ready_ack"
+                local pendingContext = session.propPendingDiagnostic and session.propPendingDiagnostic.context
+                local timeoutCode = not session.propPendingDiagnostic and "prop_readiness_timeout"
+                    or type(pendingContext) == "table" and pendingContext.reason == "network_registration_pending"
+                        and "prop_registration_timeout" or "prop_preparation_timeout"
+                logPropFailure(timeoutCode, session, session.propOwnerID,
+                    pendingDetail .. " countdownSeconds=" .. tostring(settings.countdownSeconds))
                 resetRound(session)
                 broadcast(session, "props_not_ready")
                 return
@@ -458,19 +498,28 @@ function M.avalancheStart(ctxt, sessionId)
     end, settings.countdownSeconds, "avalanche-countdown-" .. sessionId .. "-" .. round)
 end
 
-function M.avalanchePropsReady(ctxt, sessionId, round, ready)
-    if type(ready) ~= "boolean" then return end
+function M.avalanchePropsReady(ctxt, sessionId, round, ready, diagnostic)
+    local pending = ready == "pending" and type(diagnostic) == "table" and diagnostic.state == "pending"
+    if type(ready) ~= "boolean" and not pending then return end
     local session = sessions[sessionId]
     if not ctxt or not ctxt.sender or not session or session.id ~= sessionId
-        or (session.phase ~= "COUNTDOWN" and not (ready == false and session.phase == "ACTIVE"))
+        or (session.phase ~= "COUNTDOWN" and not (ready == false and session.phase == "ACTIVE")
+            and not (pending and session.phase == "ACTIVE"))
         or tonumber(round) ~= tonumber(session.round)
         or ctxt.senderID ~= session.propOwnerID then return end
+    if pending then
+        session.propPendingDiagnostic = diagnostic
+        return
+    end
     if ready ~= true then
+        logPropFailure("client_rejected_pool", session, ctxt.senderID, propDiagnosticText(diagnostic))
+        session.propPendingDiagnostic = nil
         resetRound(session)
         broadcast(session, "props_not_ready")
         return
     end
     session.propsReady = true
+    session.propPendingDiagnostic = nil
     broadcast(session)
 end
 
