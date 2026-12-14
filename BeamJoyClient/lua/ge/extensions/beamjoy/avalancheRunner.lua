@@ -243,11 +243,22 @@ pollRetiredProps = function(record)
         if not usableVehicleID(entry.vid) then
             if now >= (entry.nextDeleteAt or 0) then
                 entry.nextDeleteAt = now + PROP_DELETE_POLL_MS
-                local deleted, result = pcall(function() return entry.object:delete() end)
-                if deleted and result ~= false then
-                    record.retiredProps[entry] = nil
+                local idOk, recoveredVID = pcall(function() return entry.object:getID() end)
+                if idOk and usableVehicleID(recoveredVID) then
+                    entry.vid = recoveredVID
+                    local checked, live = pcall(function() return be:getObjectByID(recoveredVID) end)
+                    if checked and live ~= entry.object then
+                        record.retiredProps[entry] = nil
+                    elseif checked then
+                        pcall(function() entry.object:delete() end)
+                        local verified, remaining = pcall(function() return be:getObjectByID(recoveredVID) end)
+                        if verified and remaining ~= entry.object then record.retiredProps[entry] = nil end
+                    end
                 else
-                    cleanupError("delete prop without usable VID", deleted and "returned false" or result)
+                    local deleted, result = pcall(function() return entry.object:delete() end)
+                    if not deleted or result == false then
+                        cleanupError("delete prop without usable VID", deleted and "returned false" or result)
+                    end
                 end
             end
         else
@@ -317,8 +328,6 @@ local function spawnProp(model, opt)
         if authExtensions and authExtensions.hook ~= previousHook then authExtensions.hook = previousHook end
     end
     local function discardDeniedObject(deniedObject)
-        local deleted, result = pcall(function() return deniedObject:delete() end)
-        if deleted and result ~= false then return end
         local idOk, vid = pcall(function() return deniedObject:getID() end)
         if current then
             current.props = current.props or {}
@@ -326,7 +335,10 @@ local function spawnProp(model, opt)
                 vid = idOk and vid or nil, object = deniedObject, model = PROP_MODEL,
             }
         end
-        cleanupError("delete spawn denied by authorization hook", deleted and "returned false" or result)
+        local deleted, result = pcall(function() return deniedObject:delete() end)
+        if not deleted or result == false then
+            cleanupError("delete spawn denied by authorization hook", deleted and "returned false" or result)
+        end
     end
     if not ok then
         restoreAuthHook()

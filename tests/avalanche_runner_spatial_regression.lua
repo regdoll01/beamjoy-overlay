@@ -1029,6 +1029,7 @@ mode.onServerLeave()
 end)()
 ;(function()
 propFault, denyPropSpawn, spawnCallsThisBatch = "deny_base_after_spawn", false, 0
+holdPropDeletion = true
 diagnosticSequence = diagnosticSequence + 1
 local deniedBaseState = lobby("base-hook-denies-after-object", diagnosticSequence, 0)
 deniedBaseState.phase, deniedBaseState.round, deniedBaseState.hostID, deniedBaseState.propOwnerID = "COUNTDOWN", 1, 7, 7
@@ -1038,7 +1039,20 @@ local previousFallbacks = fallbackSpawnCalls
 callbacks.avalancheState(deniedBaseState)
 expect("object returned after fallback hook veto is deleted and rejected",
     fallbackSpawnCalls == previousFallbacks + 1
-        and next(propObjects) == nil and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+        and next(propObjects) ~= nil and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+local deniedCleanup = lobby(deniedBaseState.sessionId, diagnosticSequence + 1, 0)
+diagnosticSequence = diagnosticSequence + 1
+deniedCleanup.round, deniedCleanup.cleanupSessionId, deniedCleanup.cleanupRound, deniedCleanup.cleanupTicket =
+    1, deniedBaseState.sessionId, 1, 9011
+local deniedCleanupAcks = #cleanupAcks
+callbacks.avalancheState(deniedCleanup)
+expect("cleanup ACK waits while delete returns success but object remains",
+    next(propObjects) ~= nil and #cleanupAcks == deniedCleanupAcks)
+holdPropDeletion = false
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("cleanup ACK follows verified removal after a delayed delete",
+    next(propObjects) == nil and #cleanupAcks == deniedCleanupAcks + 1)
 propFault = nil
 mode.onServerLeave()
 end)()
@@ -1089,6 +1103,7 @@ local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize
         callbacks.avalancheState(cleanupState)
         expect(fault .. " failed delete retains the object for another cleanup pass",
             next(propObjects) ~= nil and #cleanupAcks == cleanupBefore)
+        propFault = nil
         nowMs = nowMs + 501
         mode.onUpdate()
         expect(fault .. " retries deletion without a usable VID before cleanup ACK",
