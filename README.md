@@ -34,20 +34,7 @@
 
 ## Проверка
 
-Из корня репозитория:
-
-```sh
-python -B scripts/check.py
-git diff --check
-```
-
-На Windows дополнительно проверяется установщик:
-
-```powershell
-pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
-```
-
-Подробнее о слоях проверки и ручной игровой приёмке — в [docs/verification.md](docs/verification.md).
+Команды офлайн-проверки, проверки установщика на Windows и сценарии игровой приёмки — в [docs/verification.md](docs/verification.md).
 
 ## Документация
 

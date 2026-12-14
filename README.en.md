@@ -34,18 +34,7 @@ Integration branch: `development`, release branch: `main`. Agent rules live in [
 
 ## Verification
 
-From the repository root:
-
-```sh
-python -B scripts/check.py
-git diff --check
-```
-
-On Windows, also run the deployment fixture tests in PowerShell 7:
-
-```powershell
-pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
-```
+Offline checks, Windows deployment fixture tests and in-game acceptance scenarios: [docs/verification.md](docs/verification.md).
 
 ## Documentation
 
@@ -54,6 +43,7 @@ pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
 - [File map and entry points](docs/FILE_MAP.md)
 - [Upstream base and compatibility](docs/COMPATIBILITY.md)
 - [Build guide](docs/BUILD.md) and [Local install and rollback](docs/DEPLOY.md)
+- [Game environment startup and BeamMP/BeamMCP connection](docs/game-acceptance/launch-and-connect.md)
 
 ---
 
