@@ -842,8 +842,9 @@ expect("Straight Up release remains pending until VE confirms thaw", #releaseImp
 for i = straightFirstAck, straightFirstAck + 3 do confirmReleaseAck(i) end
 runner.updateProps(straightActive)
 expect("Straight Up profile points down its diagonal route at 18 m/s",
-    #releaseImpulses == 4 and releaseImpulses[1].vx > 12 and releaseImpulses[1].vy > 12
-        and releaseImpulses[1].vz == 0)
+    #releaseImpulses == 4 and releaseImpulses[1].vx > 0 and releaseImpulses[1].vy > 0
+        and math.abs(math.sqrt(releaseImpulses[1].vx ^ 2 + releaseImpulses[1].vy ^ 2
+            + releaseImpulses[1].vz ^ 2) - 18) < 0.01)
 mode.onServerLeave()
 
 local unknownActive, unknownFirstAck = startReleaseTest("unknown-release-profile", "Unknown Track")
@@ -907,6 +908,14 @@ nowMs = nowMs + 3001
 local timeoutResult, timeoutError = runner.updateProps(timeoutActive)
 expect("missing VE thaw confirmation cancels the round without an impulse",
     not timeoutResult and timeoutError.code == "prop_release_ack_timeout" and #releaseImpulses == 0)
+mode.onServerLeave()
+
+local lateAckActive, lateAckFirst = startReleaseTest("late-release-ack", "Bumps")
+nowMs = nowMs + 3001
+confirmReleaseAck(lateAckFirst)
+local lateAckResult, lateAckError = runner.updateProps(lateAckActive)
+expect("VE ACK delivered after deadline cancels before the next release update",
+    not lateAckResult and lateAckError.code == "prop_release_ack_timeout" and #releaseImpulses == 0)
 mode.onServerLeave()
 
 local ownerExitActive, ownerExitFirstAck = startReleaseTest("owner-exits-during-release", "Bumps")

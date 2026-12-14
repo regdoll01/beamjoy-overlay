@@ -216,6 +216,13 @@ function M.onPropReleaseAck(vehicleId, token)
                 entry.releaseAckRejected = true
                 return false
             end
+            local receivedAt = GetCurrentTimeMillis()
+            if type(receivedAt) ~= "number" or type(entry.releaseQueuedAtMs) ~= "number"
+                or receivedAt - entry.releaseQueuedAtMs >= RELEASE_ACK_TIMEOUT_MS then
+                propFailure(record, "prop_release_ack_timeout", { vid = entry.vid, phase = "ACTIVE" })
+                cleanupProps()
+                return false
+            end
             entry.releaseAck = true
             return true
         end
