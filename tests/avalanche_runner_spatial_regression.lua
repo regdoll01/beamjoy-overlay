@@ -76,6 +76,9 @@ extensions.hook = function(name, ...)
         restrictionsModule.onBJScenarioChanged()
     elseif name == "onBJRequestRestrictions" and mode then
         mode.onBJRequestRestrictions(select(1, ...))
+    elseif name == "onBJRequestCanSpawnVehicle" and propFault == "other_hook_denies" then
+        local request = select(1, ...)
+        request.state = false
     end
 end
 spawnPrefab = function(name, _, position)
@@ -689,6 +692,8 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     beamjoy_vehicles.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     mode.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     assert(request.state == true, "Avalanche system prop spawn was denied")
+    extensions.hook("onBJRequestCanSpawnVehicle", request, model, options.config, "spawn")
+    if propFault == "other_hook_denies" then return nil end
     if propFault == "selector_fallback_after_hook" or propFault == "selector_global_cap" then return nil end
     if propFault == "spawn_rejected_after_one" and spawnCallsThisBatch > 1 then return nil end
     if propFault == "spawn_rejected" then return nil end
@@ -1002,6 +1007,21 @@ expect("spawn rejection reports its specific ACK code and context",
         and failedPropsAck.diagnostic.context.index == 1
         and failedPropsAck.diagnostic.context.model == "rocks"
         and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+;(function()
+propFault, denyPropSpawn, spawnCallsThisBatch = "other_hook_denies", false, 0
+diagnosticSequence = diagnosticSequence + 1
+local deniedState = lobby("other-hook-denies-system-prop", diagnosticSequence, 0)
+deniedState.phase, deniedState.round, deniedState.hostID, deniedState.propOwnerID = "COUNTDOWN", 1, 7, 7
+deniedState.propPoolSize = 4
+deniedState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local previousFallbacks, previousProps = fallbackSpawnCalls, #propSpawnOptions
+callbacks.avalancheState(deniedState)
+expect("explicit second-hook denial is not bypassed by selector fallback",
+    fallbackSpawnCalls == previousFallbacks and #propSpawnOptions == previousProps
+        and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+propFault = nil
+mode.onServerLeave()
+end)()
 ;(function()
 propFault, denyPropSpawn, spawnCallsThisBatch = "selector_global_cap", false, 0
 diagnosticSequence = diagnosticSequence + 1

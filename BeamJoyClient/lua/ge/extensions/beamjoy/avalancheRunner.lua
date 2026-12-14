@@ -287,6 +287,9 @@ end
 local function spawnProp(model, opt)
     local vehicles = beamjoy_vehicles
     local previousHandler = vehicles and vehicles.onBJRequestCanSpawnVehicle
+    local authExtensions = extensions
+    local previousHook = authExtensions and authExtensions.hook
+    local authorizationDenied = false
     if vehicles then
         vehicles.onBJRequestCanSpawnVehicle = function(req, requestedModel, config, action)
             if current and current.spawningProps and requestedModel == PROP_MODEL
@@ -297,7 +300,18 @@ local function spawnProp(model, opt)
             if previousHandler then return previousHandler(req, requestedModel, config, action) end
         end
     end
+    if type(previousHook) == "function" then
+        authExtensions.hook = function(name, request, requestedModel, requestedConfig, action, ...)
+            local result = previousHook(name, request, requestedModel, requestedConfig, action, ...)
+            if name == "onBJRequestCanSpawnVehicle" and requestedModel == PROP_MODEL
+                and requestedConfig == PROP_CONFIG and type(request) == "table" and request.state == false then
+                authorizationDenied = true
+            end
+            return result
+        end
+    end
     local ok, object = pcall(core_vehicles.spawnNewVehicle, model, opt)
+    if authExtensions and authExtensions.hook ~= previousHook then authExtensions.hook = previousHook end
     if ok and object then
         if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
         return object
@@ -305,6 +319,10 @@ local function spawnProp(model, opt)
     if not ok then
         if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
         return nil, "prop_spawn_exception", boundedError(object)
+    end
+    if authorizationDenied then
+        if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
+        return nil, "prop_spawn_rejected", "vehicle authorization hook denied request"
     end
     -- vehicleSelector may call a pre-captured BeamMP wrapper, bypassing our temporary
     -- BeamJoy authorization hook. Retry that same networked wrapper while the exact
