@@ -672,23 +672,24 @@ be = {
     enterVehicle = function() return true end,
 }
 quatFromDir = function(direction, up) return { direction = direction, up = up } end
-local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls, selectorFallbackMode = false, false, 0, false
+local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls = false, false, 0
 extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function(model, options)
     fallbackSpawnCalls = fallbackSpawnCalls + 1
-    if selectorFallbackMode then
-        selectorFallbackMode = false
+    if propFault == "selector_fallback_after_hook" then
+        propFault = "selector_fallback_retry"
         return core_vehicles.spawnNewVehicle(model, options)
     end
+    if propFault == "selector_global_cap" then return nil end
     return nil
 end } } }
 core_vehicles = { spawnNewVehicle = function(model, options)
     spawnCallsThisBatch = spawnCallsThisBatch + 1
     if propFault == "spawn_exception" then error("native spawn raised") end
-    if selectorFallbackMode then return nil end
     local request = { state = false }
     beamjoy_vehicles.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     mode.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     assert(request.state == true, "Avalanche system prop spawn was denied")
+    if propFault == "selector_fallback_after_hook" or propFault == "selector_global_cap" then return nil end
     if propFault == "spawn_rejected_after_one" and spawnCallsThisBatch > 1 then return nil end
     if propFault == "spawn_rejected" then return nil end
     if denyPropSpawn then return nil end
@@ -761,10 +762,17 @@ local countdown = lobby("props", 37, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize = 4
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
-selectorFallbackMode = true
+propFault = "selector_fallback_after_hook"
 callbacks.avalancheState(countdown)
-expect("the owner spawns the exact four tracked props during countdown",
+expect("cap=1 nil after the allowed hook uses the base wrapper for the exact four props",
     #propSpawnOptions == 4 and #freezeCommands == 4 and fallbackSpawnCalls == 1)
+expect("system prop authorization does not cover a user config or model", (function()
+    local wrongConfig, wrongModel = { state = true }, { state = true }
+    mode.onBJRequestCanSpawnVehicle(wrongConfig, "rocks", "user-config")
+    mode.onBJRequestCanSpawnVehicle(wrongModel, "unknown_model", "rock2")
+    return wrongConfig.state == false and wrongModel.state == false
+end)())
+propFault = nil
 local activeProps = lobby("props", 38, 0)
 activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
 activeProps.propPoolSize = 4
@@ -994,6 +1002,21 @@ expect("spawn rejection reports its specific ACK code and context",
         and failedPropsAck.diagnostic.context.index == 1
         and failedPropsAck.diagnostic.context.model == "rocks"
         and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+;(function()
+propFault, denyPropSpawn, spawnCallsThisBatch = "selector_global_cap", false, 0
+diagnosticSequence = diagnosticSequence + 1
+local globalCapState = lobby("prop-global-cap", diagnosticSequence, 0)
+globalCapState.phase, globalCapState.round, globalCapState.hostID, globalCapState.propOwnerID = "COUNTDOWN", 1, 7, 7
+globalCapState.propPoolSize = 4
+globalCapState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local previousFallbackCount, previousPropCount = fallbackSpawnCalls, #propSpawnOptions
+callbacks.avalancheState(globalCapState)
+expect("captured wrapper still enforces BeamMP global vehicle cap",
+    fallbackSpawnCalls == previousFallbackCount + 1 and #propSpawnOptions == previousPropCount
+        and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+propFault = nil
+mode.onServerLeave()
+end)()
 
 local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize)
     propFault, playerVehicleReads, vec3Calls = fault, 0, 0
