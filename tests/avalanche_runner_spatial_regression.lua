@@ -76,7 +76,8 @@ extensions.hook = function(name, ...)
         restrictionsModule.onBJScenarioChanged()
     elseif name == "onBJRequestRestrictions" and mode then
         mode.onBJRequestRestrictions(select(1, ...))
-    elseif name == "onBJRequestCanSpawnVehicle" and propFault == "other_hook_denies" then
+    elseif name == "onBJRequestCanSpawnVehicle" and (propFault == "other_hook_denies"
+        or (propFault == "deny_base_after_spawn" and spawnCallsThisBatch > 1)) then
         local request = select(1, ...)
         request.state = false
     end
@@ -678,6 +679,9 @@ quatFromDir = function(direction, up) return { direction = direction, up = up } 
 local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls = false, false, 0
 extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function(model, options)
     fallbackSpawnCalls = fallbackSpawnCalls + 1
+    if propFault == "deny_base_after_spawn" then
+        return core_vehicles.spawnNewVehicle(model, options)
+    end
     if propFault == "selector_fallback_after_hook" then
         propFault = "selector_fallback_retry"
         return core_vehicles.spawnNewVehicle(model, options)
@@ -694,6 +698,7 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     assert(request.state == true, "Avalanche system prop spawn was denied")
     extensions.hook("onBJRequestCanSpawnVehicle", request, model, options.config, "spawn")
     if propFault == "other_hook_denies" then return nil end
+    if propFault == "deny_base_after_spawn" and spawnCallsThisBatch == 1 then return nil end
     if propFault == "selector_fallback_after_hook" or propFault == "selector_global_cap" then return nil end
     if propFault == "spawn_rejected_after_one" and spawnCallsThisBatch > 1 then return nil end
     if propFault == "spawn_rejected" then return nil end
@@ -1019,6 +1024,21 @@ callbacks.avalancheState(deniedState)
 expect("explicit second-hook denial is not bypassed by selector fallback",
     fallbackSpawnCalls == previousFallbacks and #propSpawnOptions == previousProps
         and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+propFault = nil
+mode.onServerLeave()
+end)()
+;(function()
+propFault, denyPropSpawn, spawnCallsThisBatch = "deny_base_after_spawn", false, 0
+diagnosticSequence = diagnosticSequence + 1
+local deniedBaseState = lobby("base-hook-denies-after-object", diagnosticSequence, 0)
+deniedBaseState.phase, deniedBaseState.round, deniedBaseState.hostID, deniedBaseState.propOwnerID = "COUNTDOWN", 1, 7, 7
+deniedBaseState.propPoolSize = 4
+deniedBaseState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local previousFallbacks = fallbackSpawnCalls
+callbacks.avalancheState(deniedBaseState)
+expect("object returned after fallback hook veto is deleted and rejected",
+    fallbackSpawnCalls == previousFallbacks + 1
+        and next(propObjects) == nil and mode.state.runtimeErrorCode == "prop_spawn_rejected")
 propFault = nil
 mode.onServerLeave()
 end)()

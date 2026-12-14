@@ -304,38 +304,59 @@ local function spawnProp(model, opt)
         authExtensions.hook = function(name, request, requestedModel, requestedConfig, action, ...)
             local result = previousHook(name, request, requestedModel, requestedConfig, action, ...)
             if name == "onBJRequestCanSpawnVehicle" and requestedModel == PROP_MODEL
-                and requestedConfig == PROP_CONFIG and type(request) == "table" and request.state == false then
+                and requestedConfig == PROP_CONFIG and action == "spawn"
+                and type(request) == "table" and request.state == false then
                 authorizationDenied = true
             end
             return result
         end
     end
     local ok, object = pcall(core_vehicles.spawnNewVehicle, model, opt)
-    if authExtensions and authExtensions.hook ~= previousHook then authExtensions.hook = previousHook end
-    if ok and object then
+    local function restoreAuthHook()
         if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
-        return object
+        if authExtensions and authExtensions.hook ~= previousHook then authExtensions.hook = previousHook end
+    end
+    local function discardDeniedObject(deniedObject)
+        local deleted, result = pcall(function() return deniedObject:delete() end)
+        if deleted and result ~= false then return end
+        local idOk, vid = pcall(function() return deniedObject:getID() end)
+        if current then
+            current.props = current.props or {}
+            current.props[#current.props + 1] = {
+                vid = idOk and vid or nil, object = deniedObject, model = PROP_MODEL,
+            }
+        end
+        cleanupError("delete spawn denied by authorization hook", deleted and "returned false" or result)
     end
     if not ok then
-        if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
+        restoreAuthHook()
         return nil, "prop_spawn_exception", boundedError(object)
     end
     if authorizationDenied then
-        if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
+        if object then discardDeniedObject(object) end
+        restoreAuthHook()
         return nil, "prop_spawn_rejected", "vehicle authorization hook denied request"
     end
-    -- vehicleSelector may call a pre-captured BeamMP wrapper, bypassing our temporary
-    -- BeamJoy authorization hook. Retry that same networked wrapper while the exact
-    -- system prop authorization window is still open.
+    if object then
+        restoreAuthHook()
+        return object
+    end
+    -- A nil result is ambiguous until the full extension hook chain confirms it was not an
+    -- explicit denial. Never turn a hook veto into a system-owned spawn retry.
     local selector = extensions and extensions.vehicleSelector
     local baseSpawn = selector and selector.baseFunctions and selector.baseFunctions.core_vehicles
         and selector.baseFunctions.core_vehicles.spawnNewVehicle
     if baseSpawn then
         local baseOk, baseObject = pcall(baseSpawn, model, opt)
-        if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
+        if authorizationDenied then
+            if baseOk and baseObject then discardDeniedObject(baseObject) end
+            restoreAuthHook()
+            return nil, "prop_spawn_rejected", "vehicle authorization hook denied request"
+        end
+        restoreAuthHook()
         if baseOk and baseObject then return baseObject end
-    elseif vehicles then
-        vehicles.onBJRequestCanSpawnVehicle = previousHandler
+    else
+        restoreAuthHook()
     end
     return nil, "prop_spawn_rejected", boundedError(object)
 end
