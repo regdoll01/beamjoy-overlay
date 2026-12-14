@@ -575,7 +575,7 @@ expect("new countdown retries prior cleanup and then loads its own route",
         and builderOrigin == 2800)
 
 segmentRise = 30
-local propObjects, propRegistry, propSpawnOptions, freezeCommands = {}, {}, {}, {}
+local propObjects, propRegistry, propSpawnOptions, freezeCommands, releaseImpulses = {}, {}, {}, {}, {}
 local baseVehicle = { jbeam = "pickup", getID = function() return 55 end,
     getPosition = function() return vector(12, 34, 56) end }
 beamjoy_vehicles = {
@@ -701,6 +701,13 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             if propFault == "velocity_invalid" then return { x = 0 / 0, y = 0, z = 0 } end
             return { x = 0, y = 0, z = 0 }
         end,
+        getRefNodeId = function() return 42 end,
+        applyClusterVelocityScaleAdd = function(_, refNodeId, scale, vx, vy, vz)
+            if propFault == "impulse_exception" then error("velocity addition rejected") end
+            releaseImpulses[#releaseImpulses + 1] = {
+                object = object, refNodeId = refNodeId, scale = scale, vx = vx, vy = vy, vz = vz,
+            }
+        end,
         queueLuaCommand = function(_, command)
             if propFault == "release_command_failed" and command:find("0", 1, true) then
                 propQueueReleaseCalls = propQueueReleaseCalls + 1
@@ -747,7 +754,13 @@ for _, object in pairs(propObjects) do
 end
 expect("registered props release onto the incline for standard physics",
     allReleased and correctSlope and #freezeCommands == 8
-        and freezeCommands[5].command == "controller.setFreeze(0)")
+        and freezeCommands[5].command == "controller.setFreeze(0)"
+        and #releaseImpulses == 4
+        and releaseImpulses[1].scale == 1 and releaseImpulses[1].refNodeId == 42
+        and releaseImpulses[1].vx == 0 and releaseImpulses[1].vy == -12
+        and releaseImpulses[1].vz == 0)
+runner.updateProps(activeProps)
+expect("repeated ACTIVE snapshots cannot add a second release impulse", #releaseImpulses == 4)
 holdPropDeletion = true
 local propResults = lobby("props", 39, 0)
 propResults.phase, propResults.round, propResults.participants = "RESULTS", 1, countdown.participants

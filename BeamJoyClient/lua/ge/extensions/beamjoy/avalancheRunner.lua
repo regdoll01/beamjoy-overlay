@@ -10,6 +10,8 @@ local PROP_MODEL, PROP_CONFIG, PROP_POOL_SIZE = "rocks", "rock2", 4
 local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
 local PROP_HEALTH_INTERVAL_MS = 500
 local RETURN_MOVE_INTERVAL_MS = 500
+-- Experimental release speeds pending in-game calibration (m/s).
+local PROP_RELEASE_SPEEDS = { Bumps = 12, ["Straight Up"] = 18 }
 local cleanupProps, pollRetiredProps
 
 local function status(code)
@@ -146,6 +148,38 @@ local function applyPropFreeze(entry, freeze)
         if not finiteNumber(speed) then return false, "prop_velocity_invalid" end
         if speed > 0.05 then return false, "prop_velocity_nonzero", speed end
     end
+    return true
+end
+
+local function applyPropReleaseImpulse(record, entry)
+    local speed = PROP_RELEASE_SPEEDS[record.trackId]
+    if speed == nil then return true end -- Unrecognized tracks keep the normal gravity-only release.
+    local attempt = entry.releaseImpulseAttempt
+    if attempt then
+        if attempt.sessionId == record.sessionId and attempt.round == record.propsRound
+            and attempt.vid == entry.vid and attempt.object == entry.object then
+            return false, "prop_impulse_already_attempted"
+        end
+        return false, "prop_impulse_identity_changed"
+    end
+    -- Mark before entering the engine API: an exception or ambiguous result must never be retried.
+    entry.releaseImpulseAttempt = {
+        sessionId = record.sessionId, round = record.propsRound,
+        vid = entry.vid, object = entry.object,
+    }
+    local _, registry, identity = registeredProp(entry)
+    if not registry then return false, identityFailureCode(identity or "prop_registration_locality_invalid") end
+    if registry.isLocal ~= true or registry.type ~= beamjoy_vehicles.TYPES.PROP
+        or registry.veh ~= entry.object then
+        return false, "prop_registration_locality_invalid"
+    end
+    local ok, result = pcall(function()
+        local refNodeId = entry.object:getRefNodeId()
+        return entry.object:applyClusterVelocityScaleAdd(refNodeId, 1,
+            -record.route.forward.x * speed, -record.route.forward.y * speed, 0)
+    end)
+    if not ok then return false, "prop_impulse_failed", boundedError(result) end
+    if result == false then return false, "prop_impulse_result_ambiguous" end
     return true
 end
 
@@ -514,6 +548,12 @@ local function updateProps(state)
                     })
                 end
                 propFailure(old, releaseCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                cleanupProps()
+                return false, old.propFailure
+            end
+            local impulseApplied, impulseCode, impulseDetail = applyPropReleaseImpulse(old, entry)
+            if not impulseApplied then
+                propFailure(old, impulseCode, { vid = entry.vid, phase = state.phase, detail = impulseDetail })
                 cleanupProps()
                 return false, old.propFailure
             end
