@@ -9,6 +9,7 @@ local placement
 local PROP_MODEL, PROP_CONFIG, PROP_POOL_SIZE = "rocks", "rock2", 4
 local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
 local PROP_HEALTH_INTERVAL_MS = 500
+local PROP_COLLISION_WAIT_MS, PROP_COLLISION_POLL_MS = 1500, 75
 local RETURN_MOVE_INTERVAL_MS = 500
 -- Experimental release speeds pending in-game calibration (m/s).
 local PROP_RELEASE_SPEEDS = { Bumps = 12, ["Straight Up"] = 18 }
@@ -286,9 +287,12 @@ end
 local function spawnProp(model, opt)
     local vehicles = beamjoy_vehicles
     local previousHandler = vehicles and vehicles.onBJRequestCanSpawnVehicle
+    local authorizationSeen = false
     if vehicles then
         vehicles.onBJRequestCanSpawnVehicle = function(req, requestedModel, config, action)
-            if current and current.spawningProps and requestedModel == model then
+            authorizationSeen = true
+            if current and current.spawningProps and requestedModel == PROP_MODEL
+                and config == PROP_CONFIG then
                 req.state = true
                 return
             end
@@ -298,7 +302,19 @@ local function spawnProp(model, opt)
     local ok, object = pcall(core_vehicles.spawnNewVehicle, model, opt)
     if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
     if ok and object then return object end
-    return nil, ok and "prop_spawn_rejected" or "prop_spawn_exception", boundedError(object)
+    if not ok then return nil, "prop_spawn_exception", boundedError(object) end
+    -- vehicleSelector may call a pre-captured BeamMP wrapper, bypassing our temporary
+    -- BeamJoy authorization hook. Retry that same networked wrapper while the exact
+    -- system prop authorization window is still open.
+    if authorizationSeen then return nil, "prop_spawn_rejected", "native spawn policy rejected request" end
+    local selector = extensions and extensions.vehicleSelector
+    local baseSpawn = selector and selector.baseFunctions and selector.baseFunctions.core_vehicles
+        and selector.baseFunctions.core_vehicles.spawnNewVehicle
+    if baseSpawn then
+        local baseOk, baseObject = pcall(baseSpawn, model, opt)
+        if baseOk and baseObject then return baseObject end
+    end
+    return nil, "prop_spawn_rejected", boundedError(object)
 end
 
 function M.isSpawningProp(model, config)
@@ -367,10 +383,15 @@ local function updateProps(state)
         cleanupProps()
         old.propOwner = true
     end
+    if old.collisionWaitSessionId ~= state.sessionId then
+        old.collisionWaitSessionId = state.sessionId
+        old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
+    end
     old.props = old.props or {}
     if old.propsRound ~= state.round then
         if old.props and #old.props > 0 then cleanupProps() end
         old.propsRound, old.propsFailed, old.propFailure = state.round, false, nil
+        old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
     end
     if old.propsFailed then return false, old.propFailure or status("prop_pool_failed") end
     if not pollRetiredProps(old) then
@@ -417,6 +438,14 @@ local function updateProps(state)
         end
         -- Capture per spawn batch, not per track. The player may select another car between rounds.
         old.playerVehicleBeforeProps = playerVehicle
+        local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
+        old.collisionWaitStartedAt = old.collisionWaitStartedAt or now
+        local collisionDeadline = old.collisionWaitStartedAt + PROP_COLLISION_WAIT_MS
+        if old.collisionNextPollAt and now < old.collisionNextPollAt then
+            old.spawningProps = false
+            return false, diagnostic("prop_sync_pending", { reason = "collision_not_ready" })
+        end
+        local surfaces = {}
         for i, point in ipairs(points) do
             local pointContext = { index = i, x = point.x, y = point.y, z = point.z }
             local surfaceOk, surface = pcall(function()
@@ -434,10 +463,28 @@ local function updateProps(state)
             end
             local surfaceDelta = surface - point.z
             if math.abs(surfaceDelta) > 2 then
+                if now < collisionDeadline then
+                    old.collisionNextPollAt = math.min(now + PROP_COLLISION_POLL_MS, collisionDeadline)
+                    old.spawningProps = false
+                    return false, diagnostic("prop_sync_pending", { reason = "collision_not_ready", index = i })
+                end
+                old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
                 pointContext.expected, pointContext.actual, pointContext.delta = point.z, surface, surfaceDelta
                 propFailure(old, "prop_surface_height_mismatch", pointContext)
                 break
             end
+            surfaces[i] = surface
+        end
+        if old.propsFailed then
+            old.spawningProps = false
+            old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
+            cleanupProps()
+            return false, old.propFailure
+        end
+        old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
+        for i, point in ipairs(points) do
+            local pointContext = { index = i, x = point.x, y = point.y, z = point.z }
+            local surface = surfaces[i]
             local transformOk, opt = pcall(function()
                 local downhill = vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
                 local pos = vec3(point.x, point.y, surface + 2.5)
