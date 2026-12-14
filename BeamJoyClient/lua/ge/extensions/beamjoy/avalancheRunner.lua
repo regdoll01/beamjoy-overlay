@@ -10,7 +10,11 @@ local PROP_MODEL, PROP_CONFIG, PROP_POOL_SIZE = "rocks", "rock2", 4
 local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
 local PROP_HEALTH_INTERVAL_MS = 500
 local RETURN_MOVE_INTERVAL_MS = 500
+-- Experimental release speeds pending in-game calibration (m/s).
+local PROP_RELEASE_SPEEDS = { Bumps = 12, ["Straight Up"] = 18 }
 local cleanupProps, pollRetiredProps
+local nextReleaseToken = 0
+local RELEASE_ACK_TIMEOUT_MS = 3000
 
 local function status(code)
     return { code = code }
@@ -107,7 +111,9 @@ local function registeredProp(entry)
     if registry.isLocal ~= true then return nil, nil, "prop_registration_locality_invalid" end
     if registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil, nil, "prop_registration_type_invalid" end
     if registry.veh ~= object then return nil, nil, "prop_registration_object_mismatch" end
-    if not registry.serverVID or not registry.remoteVID then return object, registry, "pending" end
+    if not usableVehicleID(tonumber(registry.serverVID)) or not usableVehicleID(tonumber(registry.remoteVID)) then
+        return object, registry, "pending"
+    end
     return object, registry
 end
 
@@ -122,7 +128,7 @@ local function frozenVelocity(object)
     end
 end
 
-local function applyPropFreeze(entry, freeze)
+local function applyPropFreeze(entry, freeze, releaseToken)
     local object, registry, identity = registeredProp(entry)
     if not object then return false, identityFailureCode(identity) end
     if not registry then return false, "prop_sync_pending" end
@@ -131,13 +137,18 @@ local function applyPropFreeze(entry, freeze)
         local ok, err = pcall(beamjoy_vehicles.setFreeze, entry.vid, freeze)
         if not ok then return false, "prop_freeze_request_failed", boundedError(err) end
     end
-    -- setFreeze is a no-op before the native BeamMP registration, and only queues the VE command;
-    -- the native `froze` field plus zero velocity are the observable post-registration confirmation.
+    -- setFreeze only queues the VE command and writes the mirrored `froze` field. The field
+    -- confirms the freeze request; the zero velocity is checked for COUNTDOWN. Release execution
+    -- is confirmed separately by the VE callback queued after controller.setFreeze returns.
     if registry.veh.froze ~= expected then return false, "prop_freeze_not_applied" end
     if not freeze then
         -- The pool's initial freeze can be queued before BeamMP assigns its network identity.
         -- Queue a final release on the exact object after registration so the last VE command wins.
-        local queued, err = pcall(function() object:queueLuaCommand("controller.setFreeze(0)") end)
+        local queued, err = pcall(function()
+            object:queueLuaCommand(string.format(
+                "controller.setFreeze(0); obj:queueGameEngineLua('beamjoy_avalancheRunner.onPropReleaseAck(%d, %d)')",
+                entry.vid, releaseToken))
+        end)
         if not queued then cleanupError("prop release", err); return false, "prop_release_command_failed", boundedError(err) end
     end
     if freeze then
@@ -147,6 +158,79 @@ local function applyPropFreeze(entry, freeze)
         if speed > 0.05 then return false, "prop_velocity_nonzero", speed end
     end
     return true
+end
+
+local function applyPropReleaseImpulse(record, entry)
+    local speed = PROP_RELEASE_SPEEDS[record.trackId]
+    if speed == nil then return true end -- Unrecognized tracks keep the normal gravity-only release.
+    local release = entry.releaseAttempt
+    if entry.releaseAck ~= true or not release or release.sessionId ~= record.sessionId
+        or release.round ~= record.propsRound or release.vid ~= entry.vid or release.object ~= entry.object then
+        return false, "prop_release_confirmation_invalid"
+    end
+    local attempt = entry.releaseImpulseAttempt
+    if attempt then
+        if attempt.sessionId == record.sessionId and attempt.round == record.propsRound
+            and attempt.vid == entry.vid and attempt.object == entry.object then
+            return false, "prop_impulse_already_attempted"
+        end
+        return false, "prop_impulse_identity_changed"
+    end
+    -- Mark before entering the engine API: an exception or ambiguous result must never be retried.
+    entry.releaseImpulseAttempt = {
+        sessionId = record.sessionId, round = record.propsRound,
+        vid = entry.vid, object = entry.object,
+    }
+    local object, registry, identity = registeredProp(entry)
+    if not object or not registry or identity == "pending" then
+        return false, identity == "pending" and "prop_registration_lost_after_release"
+            or identityFailureCode(identity or "prop_registration_locality_invalid")
+    end
+    if registry.isLocal ~= true or registry.type ~= beamjoy_vehicles.TYPES.PROP
+        or registry.veh ~= entry.object then
+        return false, "prop_registration_locality_invalid"
+    end
+    local ok, result = pcall(function()
+        local refNodeId = entry.object:getRefNodeId()
+        return entry.object:applyClusterVelocityScaleAdd(refNodeId, 1,
+            -record.route.forward.x * speed, -record.route.forward.y * speed, 0)
+    end)
+    if not ok then return false, "prop_impulse_failed", boundedError(result) end
+    if result == false then return false, "prop_impulse_result_ambiguous" end
+    return true
+end
+
+function M.onPropReleaseAck(vehicleId, token)
+    local record = current
+    if not record or not usableVehicleID(vehicleId) or not usableVehicleID(token) then return false end
+    for _, entry in ipairs(record.props or {}) do
+        if entry.vid == vehicleId and entry.releaseToken == token then
+            local attempt = entry.releaseAttempt
+            if not attempt or attempt.sessionId ~= record.sessionId or attempt.round ~= record.propsRound
+                or attempt.vid ~= entry.vid or attempt.object ~= entry.object then
+                entry.releaseAckRejected = true
+                return false
+            end
+            local object, registry, identity = registeredProp(entry)
+            if object ~= entry.object or not registry or identity == "pending" then
+                entry.releaseAckRejected = true
+                return false
+            end
+            -- Once accepted, this ACK is idempotent for the lifetime of this exact
+            -- session/round/VID/object attempt, even if a duplicate arrives after deadline.
+            if entry.releaseAck == true then return true end
+            local receivedAt = GetCurrentTimeMillis()
+            if type(receivedAt) ~= "number" or type(entry.releaseQueuedAtMs) ~= "number"
+                or receivedAt - entry.releaseQueuedAtMs >= RELEASE_ACK_TIMEOUT_MS then
+                propFailure(record, "prop_release_ack_timeout", { vid = entry.vid, phase = "ACTIVE" })
+                cleanupProps()
+                return false
+            end
+            entry.releaseAck = true
+            return true
+        end
+    end
+    return false
 end
 
 -- Keep retired entries until the engine removes the exact objects. A late
@@ -474,6 +558,13 @@ local function updateProps(state)
         for _, entry in ipairs(old.props) do
             local object, registry, identity = registeredProp(entry)
             if identity == "pending" then
+                if entry.releaseToken then
+                    propFailure(old, "prop_registration_lost_after_release", {
+                        vid = entry.vid, phase = state.phase,
+                    })
+                    cleanupProps()
+                    return false, old.propFailure
+                end
                 pending, allConfirmed = true, false
                 pendingReason = pendingReason or "network_registration_pending"
                 pendingVID = pendingVID or entry.vid
@@ -505,15 +596,59 @@ local function updateProps(state)
             })
         end
         old.propsReady = true
+        local releasePending, pendingVID = false, nil
+        local now = GetCurrentTimeMillis()
         for _, entry in ipairs(old.props) do
-            local released, releaseCode, detail = applyPropFreeze(entry, false)
-            if not released then
-                if releaseCode == "prop_sync_pending" then
-                    return false, diagnostic("prop_sync_pending", {
-                        reason = "network_registration_pending", vid = entry.vid, phase = state.phase,
-                    })
+            if entry.releaseAckRejected then
+                propFailure(old, "prop_release_ack_identity_invalid", { vid = entry.vid, phase = state.phase })
+                cleanupProps()
+                return false, old.propFailure
+            end
+            if not entry.releaseToken then
+                nextReleaseToken = nextReleaseToken + 1
+                entry.releaseToken = nextReleaseToken
+                entry.releaseAttempt = {
+                    sessionId = old.sessionId, round = old.propsRound, vid = entry.vid, object = entry.object,
+                }
+                local released, releaseCode, detail = applyPropFreeze(entry, false, entry.releaseToken)
+                if not released then
+                    propFailure(old, releaseCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                    cleanupProps()
+                    return false, old.propFailure
                 end
-                propFailure(old, releaseCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                entry.releaseQueuedAtMs = now
+                releasePending, pendingVID = true, pendingVID or entry.vid
+            elseif not entry.releaseAck then
+                if now - (entry.releaseQueuedAtMs or now) >= RELEASE_ACK_TIMEOUT_MS then
+                    propFailure(old, "prop_release_ack_timeout", { vid = entry.vid, phase = state.phase })
+                    cleanupProps()
+                    return false, old.propFailure
+                end
+                releasePending, pendingVID = true, pendingVID or entry.vid
+            end
+        end
+        if releasePending then
+            return false, diagnostic("prop_sync_pending", {
+                reason = "vehicle_engine_release_pending", vid = pendingVID, phase = state.phase,
+            })
+        end
+        -- All VE release callbacks have arrived. Recheck every exact local object and its complete
+        -- BeamMP registration before applying any impulse, so a partial identity loss cancels the pool.
+        for _, entry in ipairs(old.props) do
+            local object, registry, identity = registeredProp(entry)
+            if object ~= entry.object or not registry or identity == "pending" or registry.isLocal ~= true
+                or registry.type ~= beamjoy_vehicles.TYPES.PROP or registry.veh ~= entry.object then
+                local code = identity == "pending" and "prop_registration_lost_after_release"
+                    or identityFailureCode(identity or "prop_registration_locality_invalid")
+                propFailure(old, code, { vid = entry.vid, phase = state.phase })
+                cleanupProps()
+                return false, old.propFailure
+            end
+        end
+        for _, entry in ipairs(old.props) do
+            local impulseApplied, impulseCode, impulseDetail = applyPropReleaseImpulse(old, entry)
+            if not impulseApplied then
+                propFailure(old, impulseCode, { vid = entry.vid, phase = state.phase, detail = impulseDetail })
                 cleanupProps()
                 return false, old.propFailure
             end
