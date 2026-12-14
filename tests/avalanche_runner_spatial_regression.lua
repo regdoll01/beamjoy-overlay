@@ -672,14 +672,19 @@ be = {
     enterVehicle = function() return true end,
 }
 quatFromDir = function(direction, up) return { direction = direction, up = up } end
-local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls = false, false, 0
-extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function()
+local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls, selectorFallbackMode = false, false, 0, false
+extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function(model, options)
     fallbackSpawnCalls = fallbackSpawnCalls + 1
+    if selectorFallbackMode then
+        selectorFallbackMode = false
+        return core_vehicles.spawnNewVehicle(model, options)
+    end
     return nil
 end } } }
 core_vehicles = { spawnNewVehicle = function(model, options)
     spawnCallsThisBatch = spawnCallsThisBatch + 1
     if propFault == "spawn_exception" then error("native spawn raised") end
+    if selectorFallbackMode then return nil end
     local request = { state = false }
     beamjoy_vehicles.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     mode.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
@@ -756,9 +761,10 @@ local countdown = lobby("props", 37, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize = 4
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+selectorFallbackMode = true
 callbacks.avalancheState(countdown)
 expect("the owner spawns the exact four tracked props during countdown",
-    #propSpawnOptions == 4 and #freezeCommands == 4)
+    #propSpawnOptions == 4 and #freezeCommands == 4 and fallbackSpawnCalls == 1)
 local activeProps = lobby("props", 38, 0)
 activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
 activeProps.propPoolSize = 4
@@ -980,7 +986,7 @@ capCountdown.phase, capCountdown.round, capCountdown.hostID, capCountdown.propOw
 capCountdown.propPoolSize = 4
 capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(capCountdown)
-expect("failed native vehicleCap spawn never calls the selector base spawner", fallbackSpawnCalls == 0)
+expect("native nil after authorized system request retries the selector base spawner", fallbackSpawnCalls == 2)
 local failedPropsAck = propReadyReports[#propReadyReports]
 expect("spawn rejection reports its specific ACK code and context",
     failedPropsAck and failedPropsAck.ready == false and failedPropsAck.diagnostic

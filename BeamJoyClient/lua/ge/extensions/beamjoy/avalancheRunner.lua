@@ -287,10 +287,8 @@ end
 local function spawnProp(model, opt)
     local vehicles = beamjoy_vehicles
     local previousHandler = vehicles and vehicles.onBJRequestCanSpawnVehicle
-    local authorizationSeen = false
     if vehicles then
         vehicles.onBJRequestCanSpawnVehicle = function(req, requestedModel, config, action)
-            authorizationSeen = true
             if current and current.spawningProps and requestedModel == PROP_MODEL
                 and config == PROP_CONFIG then
                 req.state = true
@@ -300,19 +298,26 @@ local function spawnProp(model, opt)
         end
     end
     local ok, object = pcall(core_vehicles.spawnNewVehicle, model, opt)
-    if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
-    if ok and object then return object end
-    if not ok then return nil, "prop_spawn_exception", boundedError(object) end
+    if ok and object then
+        if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
+        return object
+    end
+    if not ok then
+        if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
+        return nil, "prop_spawn_exception", boundedError(object)
+    end
     -- vehicleSelector may call a pre-captured BeamMP wrapper, bypassing our temporary
     -- BeamJoy authorization hook. Retry that same networked wrapper while the exact
     -- system prop authorization window is still open.
-    if authorizationSeen then return nil, "prop_spawn_rejected", "native spawn policy rejected request" end
     local selector = extensions and extensions.vehicleSelector
     local baseSpawn = selector and selector.baseFunctions and selector.baseFunctions.core_vehicles
         and selector.baseFunctions.core_vehicles.spawnNewVehicle
     if baseSpawn then
         local baseOk, baseObject = pcall(baseSpawn, model, opt)
+        if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
         if baseOk and baseObject then return baseObject end
+    elseif vehicles then
+        vehicles.onBJRequestCanSpawnVehicle = previousHandler
     end
     return nil, "prop_spawn_rejected", boundedError(object)
 end
