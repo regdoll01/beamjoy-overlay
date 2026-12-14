@@ -76,6 +76,10 @@ extensions.hook = function(name, ...)
         restrictionsModule.onBJScenarioChanged()
     elseif name == "onBJRequestRestrictions" and mode then
         mode.onBJRequestRestrictions(select(1, ...))
+    elseif name == "onBJRequestCanSpawnVehicle" and (propFault == "other_hook_denies"
+        or (propFault == "deny_base_after_spawn" and spawnCallsThisBatch > 1)) then
+        local request = select(1, ...)
+        request.state = false
     end
 end
 spawnPrefab = function(name, _, position)
@@ -284,7 +288,7 @@ local function vector(x, y, z)
 end
 vec3 = function(x, y, z)
     vec3Calls = vec3Calls + 1
-    if propFault == "transform_failed" and vec3Calls >= 2 then error("transform vector failed") end
+    if propFault == "transform_failed" and vec3Calls >= 5 then error("transform vector failed") end
     if type(x) == "table" then return vector(x.x, x.y, x.z) end
     return vector(x, y, z)
 end
@@ -643,6 +647,10 @@ be = {
         if propFault == "surface_query_failed" then error("surface query rejected") end
         if propFault == "surface_height_invalid" then return "unknown" end
         if propFault == "surface_height_mismatch" then return point.z - 2 end
+        if propFault == "surface_delayed_success" then
+            if nowMs < 400 then return point.z - 350 end
+            return point.z - 5
+        end
         return point.z - 5
     end,
     getPlayerVehicle = function()
@@ -669,19 +677,31 @@ be = {
 }
 quatFromDir = function(direction, up) return { direction = direction, up = up } end
 local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls = false, false, 0
-extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function()
+extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function(model, options)
     fallbackSpawnCalls = fallbackSpawnCalls + 1
-    return { jbeam = "rocks", getID = function() return 999 end }
+    if propFault == "deny_base_after_spawn" then
+        return core_vehicles.spawnNewVehicle(model, options)
+    end
+    if propFault == "selector_fallback_after_hook" then
+        propFault = "selector_fallback_retry"
+        return core_vehicles.spawnNewVehicle(model, options)
+    end
+    if propFault == "selector_global_cap" then return nil end
+    return nil
 end } } }
 core_vehicles = { spawnNewVehicle = function(model, options)
     spawnCallsThisBatch = spawnCallsThisBatch + 1
     if propFault == "spawn_exception" then error("native spawn raised") end
-    if propFault == "spawn_rejected_after_one" and spawnCallsThisBatch > 1 then return nil end
-    if propFault == "spawn_rejected" then return nil end
     local request = { state = false }
     beamjoy_vehicles.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     mode.onBJRequestCanSpawnVehicle(request, model, options.config, "spawn")
     assert(request.state == true, "Avalanche system prop spawn was denied")
+    extensions.hook("onBJRequestCanSpawnVehicle", request, model, options.config, "spawn")
+    if propFault == "other_hook_denies" then return nil end
+    if propFault == "deny_base_after_spawn" and spawnCallsThisBatch == 1 then return nil end
+    if propFault == "selector_fallback_after_hook" or propFault == "selector_global_cap" then return nil end
+    if propFault == "spawn_rejected_after_one" and spawnCallsThisBatch > 1 then return nil end
+    if propFault == "spawn_rejected" then return nil end
     if denyPropSpawn then return nil end
     local vid = 100 + #propSpawnOptions + 1
     local object
@@ -752,9 +772,17 @@ local countdown = lobby("props", 37, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize = 4
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+propFault = "selector_fallback_after_hook"
 callbacks.avalancheState(countdown)
-expect("the owner spawns the exact four tracked props during countdown",
-    #propSpawnOptions == 4 and #freezeCommands == 4)
+expect("cap=1 nil after the allowed hook uses the base wrapper for the exact four props",
+    #propSpawnOptions == 4 and #freezeCommands == 4 and fallbackSpawnCalls == 1)
+expect("system prop authorization does not cover a user config or model", (function()
+    local wrongConfig, wrongModel = { state = true }, { state = true }
+    mode.onBJRequestCanSpawnVehicle(wrongConfig, "rocks", "user-config")
+    mode.onBJRequestCanSpawnVehicle(wrongModel, "unknown_model", "rock2")
+    return wrongConfig.state == false and wrongModel.state == false
+end)())
+propFault = nil
 local activeProps = lobby("props", 38, 0)
 activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
 activeProps.propPoolSize = 4
@@ -976,7 +1004,7 @@ capCountdown.phase, capCountdown.round, capCountdown.hostID, capCountdown.propOw
 capCountdown.propPoolSize = 4
 capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 callbacks.avalancheState(capCountdown)
-expect("failed native vehicleCap spawn never calls the selector base spawner", fallbackSpawnCalls == 0)
+expect("native nil after authorized system request retries the selector base spawner", fallbackSpawnCalls == 2)
 local failedPropsAck = propReadyReports[#propReadyReports]
 expect("spawn rejection reports its specific ACK code and context",
     failedPropsAck and failedPropsAck.ready == false and failedPropsAck.diagnostic
@@ -984,6 +1012,65 @@ expect("spawn rejection reports its specific ACK code and context",
         and failedPropsAck.diagnostic.context.index == 1
         and failedPropsAck.diagnostic.context.model == "rocks"
         and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+;(function()
+propFault, denyPropSpawn, spawnCallsThisBatch = "other_hook_denies", false, 0
+diagnosticSequence = diagnosticSequence + 1
+local deniedState = lobby("other-hook-denies-system-prop", diagnosticSequence, 0)
+deniedState.phase, deniedState.round, deniedState.hostID, deniedState.propOwnerID = "COUNTDOWN", 1, 7, 7
+deniedState.propPoolSize = 4
+deniedState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local previousFallbacks, previousProps = fallbackSpawnCalls, #propSpawnOptions
+callbacks.avalancheState(deniedState)
+expect("explicit second-hook denial is not bypassed by selector fallback",
+    fallbackSpawnCalls == previousFallbacks and #propSpawnOptions == previousProps
+        and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+propFault = nil
+mode.onServerLeave()
+end)()
+;(function()
+propFault, denyPropSpawn, spawnCallsThisBatch = "deny_base_after_spawn", false, 0
+holdPropDeletion = true
+diagnosticSequence = diagnosticSequence + 1
+local deniedBaseState = lobby("base-hook-denies-after-object", diagnosticSequence, 0)
+deniedBaseState.phase, deniedBaseState.round, deniedBaseState.hostID, deniedBaseState.propOwnerID = "COUNTDOWN", 1, 7, 7
+deniedBaseState.propPoolSize = 4
+deniedBaseState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local previousFallbacks = fallbackSpawnCalls
+callbacks.avalancheState(deniedBaseState)
+expect("object returned after fallback hook veto is deleted and rejected",
+    fallbackSpawnCalls == previousFallbacks + 1
+        and next(propObjects) ~= nil and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+local deniedCleanup = lobby(deniedBaseState.sessionId, diagnosticSequence + 1, 0)
+diagnosticSequence = diagnosticSequence + 1
+deniedCleanup.round, deniedCleanup.cleanupSessionId, deniedCleanup.cleanupRound, deniedCleanup.cleanupTicket =
+    1, deniedBaseState.sessionId, 1, 9011
+local deniedCleanupAcks = #cleanupAcks
+callbacks.avalancheState(deniedCleanup)
+expect("cleanup ACK waits while delete returns success but object remains",
+    next(propObjects) ~= nil and #cleanupAcks == deniedCleanupAcks)
+holdPropDeletion = false
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("cleanup ACK follows verified removal after a delayed delete",
+    next(propObjects) == nil and #cleanupAcks == deniedCleanupAcks + 1)
+propFault = nil
+mode.onServerLeave()
+end)()
+;(function()
+propFault, denyPropSpawn, spawnCallsThisBatch = "selector_global_cap", false, 0
+diagnosticSequence = diagnosticSequence + 1
+local globalCapState = lobby("prop-global-cap", diagnosticSequence, 0)
+globalCapState.phase, globalCapState.round, globalCapState.hostID, globalCapState.propOwnerID = "COUNTDOWN", 1, 7, 7
+globalCapState.propPoolSize = 4
+globalCapState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+local previousFallbackCount, previousPropCount = fallbackSpawnCalls, #propSpawnOptions
+callbacks.avalancheState(globalCapState)
+expect("captured wrapper still enforces BeamMP global vehicle cap",
+    fallbackSpawnCalls == previousFallbackCount + 1 and #propSpawnOptions == previousPropCount
+        and mode.state.runtimeErrorCode == "prop_spawn_rejected")
+propFault = nil
+mode.onServerLeave()
+end)()
 
 local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize)
     propFault, playerVehicleReads, vec3Calls = fault, 0, 0
@@ -1016,6 +1103,7 @@ local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize
         callbacks.avalancheState(cleanupState)
         expect(fault .. " failed delete retains the object for another cleanup pass",
             next(propObjects) ~= nil and #cleanupAcks == cleanupBefore)
+        propFault = nil
         nowMs = nowMs + 501
         mode.onUpdate()
         expect(fault .. " retries deletion without a usable VID before cleanup ACK",
@@ -1050,7 +1138,6 @@ propDiagnosticCase("incline-too-narrow", "prop_incline_too_narrow", "reason")
 segmentWidth = 20
 propDiagnosticCase("surface_query_failed", "prop_surface_query_failed", "index")
 propDiagnosticCase("surface_height_invalid", "prop_surface_height_invalid", "valueType")
-propDiagnosticCase("surface_height_mismatch", "prop_surface_height_mismatch", "delta")
 propDiagnosticCase("transform_failed", "prop_transform_failed", "index")
 propDiagnosticCase("spawn_exception", "prop_spawn_exception", "error")
 propDiagnosticCase("spawn_rejected", "prop_spawn_rejected", "model")
@@ -1436,5 +1523,43 @@ mode.onUpdate()
 expect("confirmed post-round INACTIVE stops Leave and state retries",
     leaveRequests == leaveCountAfterInactive and stateRequests == stateRequestsAfterInactive)
 
+;(function()
+diagnosticSequence = diagnosticSequence + 10000
+-- A stale collision height remains pending, then becomes usable after roughly 400 ms.
+propFault, playerVehicleReads, vec3Calls = "surface_delayed_success", 0, 0
+spawnCallsThisBatch, denyPropSpawn = 0, false
+diagnosticSequence = diagnosticSequence + 1
+local delayedSurface = lobby("prop-surface-delayed", diagnosticSequence, 0)
+local delayedSpawnCount = #propSpawnOptions
+delayedSurface.phase, delayedSurface.round, delayedSurface.hostID, delayedSurface.propOwnerID = "COUNTDOWN", 1, 7, 7
+delayedSurface.propPoolSize = 4
+delayedSurface.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(delayedSurface)
+expect("stale collision height waits without rejecting", mode.state.runtimeErrorCode ~= "prop_surface_height_mismatch")
+nowMs = nowMs + 400
+local delayedOk = runner.updateProps(mode.state)
+expect("collision becoming ready after 400 ms spawns the system pool",
+    delayedOk == true and #propSpawnOptions == delayedSpawnCount + 4)
+propFault = nil
+mode.onServerLeave()
+
+-- Persistent mismatch remains pending before deadline and fails with the original diagnostic at deadline.
+propFault, playerVehicleReads, vec3Calls = "surface_height_mismatch", 0, 0
+spawnCallsThisBatch, denyPropSpawn = 0, false
+diagnosticSequence = diagnosticSequence + 1
+local staleSurface = lobby("prop-surface-timeout", diagnosticSequence, 0)
+staleSurface.phase, staleSurface.round, staleSurface.hostID, staleSurface.propOwnerID = "COUNTDOWN", 1, 7, 7
+staleSurface.propPoolSize = 4
+staleSurface.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+callbacks.avalancheState(staleSurface)
+expect("collision mismatch stays pending before deadline", mode.state.runtimeErrorCode ~= "prop_surface_height_mismatch")
+nowMs = nowMs + 1500
+local staleOk, staleResult = runner.updateProps(mode.state)
+expect("collision timeout preserves exact terminal height mismatch", staleOk == false
+    and staleResult.code == "prop_surface_height_mismatch" and staleResult.context.delta == 3)
+propFault = nil
+mode.onServerLeave()
+
+end)()
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")
