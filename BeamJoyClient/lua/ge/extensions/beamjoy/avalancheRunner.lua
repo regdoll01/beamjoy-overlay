@@ -216,6 +216,9 @@ function M.onPropReleaseAck(vehicleId, token)
                 entry.releaseAckRejected = true
                 return false
             end
+            -- Once accepted, this ACK is idempotent for the lifetime of this exact
+            -- session/round/VID/object attempt, even if a duplicate arrives after deadline.
+            if entry.releaseAck == true then return true end
             local receivedAt = GetCurrentTimeMillis()
             if type(receivedAt) ~= "number" or type(entry.releaseQueuedAtMs) ~= "number"
                 or receivedAt - entry.releaseQueuedAtMs >= RELEASE_ACK_TIMEOUT_MS then

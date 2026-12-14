@@ -768,6 +768,10 @@ local function confirmReleaseAck(index)
     return runner.onPropReleaseAck(pendingAck.vid, pendingAck.token)
 end
 for i = 1, 3 do confirmReleaseAck(i) end
+local staleTokenAck = pendingReleaseAcks[1]
+expect("stale release token is ignored without rejecting the valid attempt",
+    not runner.onPropReleaseAck(staleTokenAck.vid, staleTokenAck.token + 1))
+expect("duplicate accepted VE ACK before pool release is idempotent", confirmReleaseAck(1))
 runner.updateProps(activeProps)
 expect("a partial set of VE thaw confirmations cannot release any prop impulse", #releaseImpulses == 0)
 confirmReleaseAck(4)
@@ -788,6 +792,12 @@ expect("registered props release onto the incline for standard physics",
         and releaseImpulses[1].scale == 1 and releaseImpulses[1].refNodeId == 42
         and releaseImpulses[1].vx == 0 and releaseImpulses[1].vy == -12
         and releaseImpulses[1].vz == 0)
+local reportsBeforeDuplicate = #propReadyReports
+local impulsesBeforeDuplicate = #releaseImpulses
+nowMs = nowMs + 3000
+expect("duplicate accepted VE ACK at the deadline after release stays idempotent",
+    confirmReleaseAck(1) and #propReadyReports == reportsBeforeDuplicate
+        and #releaseImpulses == impulsesBeforeDuplicate and next(propObjects) ~= nil)
 runner.updateProps(activeProps)
 expect("repeated ACTIVE snapshots cannot add a second release impulse", #releaseImpulses == 4)
 holdPropDeletion = true
@@ -916,6 +926,34 @@ confirmReleaseAck(lateAckFirst)
 local lateAckResult, lateAckError = runner.updateProps(lateAckActive)
 expect("VE ACK delivered after deadline cancels before the next release update",
     not lateAckResult and lateAckError.code == "prop_release_ack_timeout" and #releaseImpulses == 0)
+mode.onServerLeave()
+
+local deadline2999Active, deadline2999First = startReleaseTest("release-ack-deadline-2999", "Bumps")
+nowMs = nowMs + 2999
+expect("first VE ACK at 2999 ms is accepted", confirmReleaseAck(deadline2999First))
+for i = deadline2999First + 1, deadline2999First + 3 do confirmReleaseAck(i) end
+local deadline2999Result = runner.updateProps(deadline2999Active)
+expect("all VE ACKs at 2999 ms allow release", deadline2999Result and #releaseImpulses == 4)
+mode.onServerLeave()
+
+local deadline3000Active, deadline3000First = startReleaseTest("release-ack-deadline-3000", "Bumps")
+nowMs = nowMs + 3000
+expect("first VE ACK at 3000 ms is rejected", not confirmReleaseAck(deadline3000First))
+local deadline3000Result, deadline3000Error = runner.updateProps(deadline3000Active)
+expect("deadline rejection reports timeout and releases no impulse",
+    not deadline3000Result and deadline3000Error.code == "prop_release_ack_timeout" and #releaseImpulses == 0)
+mode.onServerLeave()
+
+local replacedActive, replacedFirst = startReleaseTest("release-ack-object-replaced", "Bumps")
+local replacedAck = pendingReleaseAcks[replacedFirst]
+local originalProp = propObjects[replacedAck.vid]
+local replacementProp = { jbeam = "rocks", getVelocity = originalProp.getVelocity }
+propObjects[replacedAck.vid] = replacementProp
+expect("ACK for a substituted object is rejected", not confirmReleaseAck(replacedFirst))
+local replacedResult, replacedError = runner.updateProps(replacedActive)
+expect("object substitution cancels release without an impulse",
+    not replacedResult and replacedError.code == "prop_object_replaced" and #releaseImpulses == 0)
+propObjects[replacedAck.vid] = originalProp
 mode.onServerLeave()
 
 local ownerExitActive, ownerExitFirstAck = startReleaseTest("owner-exits-during-release", "Bumps")
