@@ -3,12 +3,14 @@ local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\\\][^/\\\\]+$") or "."
 local clientDir = testsDir .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
 local builderOrigin, prefabOffset, activePrefab, segmentRise = nil, nil, nil, 0
+local routeForwardX, routeForwardY = 0, 1
 local segmentWidth, propFault, playerVehicleReads = 20, nil, 0
 local vec3Calls = 0
 local spawnCallsThisBatch = 0
 local propQueueReleaseCalls = 0
 local propDeleteFailures = 0
 local clientLogs = {}
+local diagnosticSequence = 60
 local nowMs = 0
 GetCurrentTimeMillis = function() return nowMs end
 local movesBuilder, movesTriggers = true, true
@@ -38,20 +40,23 @@ end
 
 getCurrentLevelIdentifier = function() return "west_coast_usa" end
 jsonReadFile = function()
+    local startX, startY = 200, 0
     return {
         length = 100,
         beamjoyLayout = {
-            spawns = { { x = 200, y = 3, z = 250 } },
-            finish = { x = 200, y = 100, z = 250 + segmentRise, width = 20, height = 6 },
+            spawns = { { x = startX + routeForwardX * 3, y = startY + routeForwardY * 3, z = 250 } },
+            finish = { x = startX + routeForwardX * 100, y = startY + routeForwardY * 100,
+                z = 250 + segmentRise, width = 20, height = 6 },
         },
-        subTrackPositions = { { x = 50, y = 0, z = 250, hdg = 0 } },
+        subTrackPositions = { { x = startX / 4, y = startY, z = 250, hdg = 0 } },
         subPieces = { { { piece = "init" }, { piece = "freeForward", length = 100 } } },
     }
 end
 local function makeSegment()
     return { index = 2, points = {
         { position = { x = builderOrigin, y = 0, z = 250 }, width = segmentWidth },
-        { position = { x = builderOrigin, y = 100, z = 250 + segmentRise }, width = segmentWidth },
+        { position = { x = builderOrigin + routeForwardX * 100, y = routeForwardY * 100,
+            z = 250 + segmentRise }, width = segmentWidth },
     } }
 end
 extensions = { util_trackBuilder_splineTrack = {
@@ -575,7 +580,7 @@ expect("new countdown retries prior cleanup and then loads its own route",
         and builderOrigin == 2800)
 
 segmentRise = 30
-local propObjects, propRegistry, propSpawnOptions, freezeCommands, releaseImpulses = {}, {}, {}, {}, {}
+local propObjects, propRegistry, propSpawnOptions, freezeCommands, releaseImpulses, pendingReleaseAcks = {}, {}, {}, {}, {}, {}
 local baseVehicle = { jbeam = "pickup", getID = function() return 55 end,
     getPosition = function() return vector(12, 34, 56) end }
 beamjoy_vehicles = {
@@ -703,10 +708,14 @@ core_vehicles = { spawnNewVehicle = function(model, options)
         end,
         getRefNodeId = function() return 42 end,
         applyClusterVelocityScaleAdd = function(_, refNodeId, scale, vx, vy, vz)
-            if propFault == "impulse_exception" then error("velocity addition rejected") end
+            if not object.veThawed then error("impulse applied before VE thaw confirmation") end
             releaseImpulses[#releaseImpulses + 1] = {
                 object = object, refNodeId = refNodeId, scale = scale, vx = vx, vy = vy, vz = vz,
             }
+            if propFault == "impulse_false_after_effect" and #releaseImpulses == 2 then return false end
+            if propFault == "impulse_exception_after_effect" and #releaseImpulses == 2 then
+                error("velocity addition rejected after side effect")
+            end
         end,
         queueLuaCommand = function(_, command)
             if propFault == "release_command_failed" and command:find("0", 1, true) then
@@ -719,6 +728,12 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             end
             if propFault == "freeze_not_applied" then return end
             object.lastCommand = command
+            local releaseVID, releaseToken = command:match("onPropReleaseAck%((%d+), (%d+)%)")
+            if releaseVID then
+                pendingReleaseAcks[#pendingReleaseAcks + 1] = {
+                    object = object, vid = tonumber(releaseVID), token = tonumber(releaseToken),
+                }
+            end
         end,
         delete = function()
             if propDeleteFailures > 0 then
@@ -745,17 +760,31 @@ activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerI
 activeProps.propPoolSize = 4
 activeProps.participants = countdown.participants
 callbacks.avalancheState(activeProps)
+expect("ACTIVE queues VE release confirmations without applying an early impulse",
+    #releaseImpulses == 0 and #pendingReleaseAcks == 4)
+local function confirmReleaseAck(index)
+    local pendingAck = pendingReleaseAcks[index]
+    pendingAck.object.veThawed = true
+    return runner.onPropReleaseAck(pendingAck.vid, pendingAck.token)
+end
+for i = 1, 3 do confirmReleaseAck(i) end
+runner.updateProps(activeProps)
+expect("a partial set of VE thaw confirmations cannot release any prop impulse", #releaseImpulses == 0)
+confirmReleaseAck(4)
+runner.updateProps(activeProps)
 local allReleased, correctSlope = true, true
 for _, options in ipairs(propSpawnOptions) do
     if options.rot.up.y >= 0 then correctSlope = false end
 end
 for _, object in pairs(propObjects) do
-    if object.froze ~= "0" or object.lastCommand ~= "controller.setFreeze(0)" then allReleased = false end
+    if object.froze ~= "0" or not object.lastCommand:find("controller.setFreeze(0)", 1, true)
+        or not object.veThawed then allReleased = false end
 end
 expect("registered props release onto the incline for standard physics",
     allReleased and correctSlope and #freezeCommands == 8
         and freezeCommands[5].command == "controller.setFreeze(0)"
         and #releaseImpulses == 4
+        and releaseImpulses[1].object.jbeam == "rocks" and releaseImpulses[1].object ~= baseVehicle
         and releaseImpulses[1].scale == 1 and releaseImpulses[1].refNodeId == 42
         and releaseImpulses[1].vx == 0 and releaseImpulses[1].vy == -12
         and releaseImpulses[1].vz == 0)
@@ -777,6 +806,123 @@ nowMs = nowMs + 251
 mode.onUpdate()
 expect("cleanup ACK follows confirmed prop removal as well as geometry removal",
     not next(propObjects) and #cleanupAcks == acksBeforePropDeletion + 1)
+
+local function runReleaseRegressions()
+local function startReleaseTest(id, trackId)
+    propFault = nil
+    runner.stop()
+    if mode.state and mode.state.active then
+        callbacks.avalancheState({ active = false, sequence = (tonumber(mode.state.sequence) or 0) + 1 })
+        mode.onUpdate()
+    end
+    mode.onServerLeave()
+    releaseImpulses = {}
+    routeForwardX, routeForwardY = trackId == "Straight Up" and -math.sqrt(0.5) or 0,
+        trackId == "Straight Up" and -math.sqrt(0.5) or 1
+    spawnCallsThisBatch = 0
+    diagnosticSequence = diagnosticSequence + 1
+    local countdownState = lobby(id, diagnosticSequence, 0)
+    countdownState.trackId = trackId
+    countdownState.phase, countdownState.round, countdownState.hostID, countdownState.propOwnerID = "COUNTDOWN", 1, 7, 7
+    countdownState.propPoolSize = 4
+    countdownState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    callbacks.avalancheState(countdownState)
+    diagnosticSequence = diagnosticSequence + 1
+    local activeState = lobby(id, diagnosticSequence, 0)
+    activeState.trackId = trackId
+    activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
+    activeState.propPoolSize, activeState.participants = 4, countdownState.participants
+    local firstAck = #pendingReleaseAcks + 1
+    callbacks.avalancheState(activeState)
+    return activeState, firstAck
+end
+
+local straightActive, straightFirstAck = startReleaseTest("straight-release-profile", "Straight Up")
+expect("Straight Up release remains pending until VE confirms thaw", #releaseImpulses == 0)
+for i = straightFirstAck, straightFirstAck + 3 do confirmReleaseAck(i) end
+runner.updateProps(straightActive)
+expect("Straight Up profile points down its diagonal route at 18 m/s",
+    #releaseImpulses == 4 and releaseImpulses[1].vx > 12 and releaseImpulses[1].vy > 12
+        and releaseImpulses[1].vz == 0)
+mode.onServerLeave()
+
+local unknownActive, unknownFirstAck = startReleaseTest("unknown-release-profile", "Unknown Track")
+for i = unknownFirstAck, unknownFirstAck + 3 do confirmReleaseAck(i) end
+runner.updateProps(unknownActive)
+expect("unknown tracks thaw normally without a release impulse", #releaseImpulses == 0)
+mode.onServerLeave()
+
+local remoteActive = startReleaseTest("remote-prop-copy", "Bumps")
+propFault = "registration_not_local"
+local remoteResult, remoteError = runner.updateProps(remoteActive)
+expect("a remote network copy is rejected before release impulse", not remoteResult
+    and remoteError.code == "prop_registry_not_local" and #releaseImpulses == 0)
+mode.onServerLeave()
+
+local lostRegistrationActive, lostRegistrationFirstAck = startReleaseTest("release-registration-loss", "Bumps")
+propFault = "registration_pending"
+confirmReleaseAck(lostRegistrationFirstAck)
+local registrationResult, registrationError = runner.updateProps(lostRegistrationActive)
+expect("loss of complete network registration after release cancels before impulse",
+    not registrationResult and registrationError.code == "prop_registration_lost_after_release"
+        and #releaseImpulses == 0)
+propFault = nil
+local registrationCancel = lobby(lostRegistrationActive.sessionId, lostRegistrationActive.sequence + 1, 0)
+registrationCancel.phase, registrationCancel.round, registrationCancel.hostID, registrationCancel.propOwnerID = "ACTIVE", 1, 7, 7
+registrationCancel.propPoolSize, registrationCancel.participants = 4, lostRegistrationActive.participants
+callbacks.avalancheState(registrationCancel)
+expect("registration loss is reported through the existing round-cancel lifecycle",
+    propReadyReports[#propReadyReports].ready == false
+        and propReadyReports[#propReadyReports].diagnostic.code == "prop_registration_lost_after_release")
+registrationCancel.sequence = registrationCancel.sequence + 1
+callbacks.avalancheState(registrationCancel)
+expect("repeated ACTIVE after registration loss cannot add an impulse", #releaseImpulses == 0)
+mode.onServerLeave()
+
+for _, ambiguousResult in ipairs({ "impulse_false_after_effect", "impulse_exception_after_effect" }) do
+    local ambiguousActive, ambiguousFirstAck = startReleaseTest("partial-" .. ambiguousResult, "Bumps")
+    for i = ambiguousFirstAck, ambiguousFirstAck + 3 do confirmReleaseAck(i) end
+    propFault = ambiguousResult
+    local applied, failure = runner.updateProps(ambiguousActive)
+    local attemptsAfterFailure = #releaseImpulses
+    expect(ambiguousResult .. " after a second-prop side effect cancels the pool",
+        not applied and failure.code ~= nil and attemptsAfterFailure == 2)
+    propFault = nil
+    local cancelSnapshot = lobby(ambiguousActive.sessionId, ambiguousActive.sequence + 1, 0)
+    cancelSnapshot.phase, cancelSnapshot.round, cancelSnapshot.hostID, cancelSnapshot.propOwnerID = "ACTIVE", 1, 7, 7
+    cancelSnapshot.propPoolSize, cancelSnapshot.participants = 4, ambiguousActive.participants
+    callbacks.avalancheState(cancelSnapshot)
+    expect("ambiguous result is reported through the existing round-cancel lifecycle",
+        propReadyReports[#propReadyReports].ready == false
+            and propReadyReports[#propReadyReports].diagnostic.code == failure.code)
+    cancelSnapshot.sequence = cancelSnapshot.sequence + 1
+    callbacks.avalancheState(cancelSnapshot)
+    expect("repeated ACTIVE after partial release cannot repeat either impulse",
+        #releaseImpulses == attemptsAfterFailure)
+    mode.onServerLeave()
+end
+
+local timeoutActive = startReleaseTest("release-ack-timeout", "Bumps")
+nowMs = nowMs + 3001
+local timeoutResult, timeoutError = runner.updateProps(timeoutActive)
+expect("missing VE thaw confirmation cancels the round without an impulse",
+    not timeoutResult and timeoutError.code == "prop_release_ack_timeout" and #releaseImpulses == 0)
+mode.onServerLeave()
+
+local ownerExitActive, ownerExitFirstAck = startReleaseTest("owner-exits-during-release", "Bumps")
+local ownerExitState = lobby(ownerExitActive.sessionId, ownerExitActive.sequence + 1, 0)
+ownerExitState.phase, ownerExitState.round = "LOBBY", 1
+ownerExitState.hostID, ownerExitState.propOwnerID = 8, 8
+ownerExitState.propPoolSize, ownerExitState.participants = 4, ownerExitActive.participants
+callbacks.avalancheState(ownerExitState)
+expect("owner departure during pending VE release cancels without an impulse",
+    #releaseImpulses == 0)
+mode.onServerLeave()
+runner.stop()
+routeForwardX, routeForwardY = 0, 1
+end
+runReleaseRegressions()
+
 denyPropSpawn = true
 local capCountdown = lobby("vehicle-cap", 41, 0)
 capCountdown.phase, capCountdown.round, capCountdown.hostID, capCountdown.propOwnerID = "COUNTDOWN", 1, 7, 7
@@ -792,7 +938,6 @@ expect("spawn rejection reports its specific ACK code and context",
         and failedPropsAck.diagnostic.context.model == "rocks"
         and mode.state.runtimeErrorCode == "prop_spawn_rejected")
 
-local diagnosticSequence = 60
 local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize)
     propFault, playerVehicleReads, vec3Calls = fault, 0, 0
     spawnCallsThisBatch = 0
@@ -965,12 +1110,15 @@ local function activePropDiagnosticCase(fault, expectedCode)
     diagnosticSequence = diagnosticSequence + 1
     activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
     activeState.propPoolSize, activeState.participants = 4, countdownState.participants
+    local firstPendingAck = #pendingReleaseAcks + 1
     callbacks.avalancheState(activeState)
+    for i = firstPendingAck, #pendingReleaseAcks do confirmReleaseAck(i) end
+    runner.updateProps(activeState)
     nowMs = nowMs + 501
     mode.onUpdate()
     local report = propReadyReports[#propReadyReports]
     expect(fault .. " active-pool health failure has a specific diagnostic",
-        #propReadyReports == before + 2 and report.ready == false
+        #propReadyReports == before + 3 and report.ready == false
             and report.diagnostic.code == expectedCode and mode.state.runtimeErrorCode == expectedCode)
     propFault = nil
     mode.onServerLeave()
