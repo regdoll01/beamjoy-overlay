@@ -17,8 +17,8 @@
 ## Работа и Git
 
 - Постоянные ветки: `development` (интеграция задач) и `main` (выпуск).
-- Одна задача — одна короткая ветка `feature|fix|chore|docs/issue-<N>[-slug]` от свежей `development` — один PR в `development` (обычный; draft только при паузе, см. workflow).
-- Используй `python -B scripts/task.py start|checkpoint|closeout <N>` ([docs/workflow.md](docs/workflow.md)). При ручной работе перед PR обязательно выполни `python -B scripts/check.py` и `git diff --check`.
+- Задача с изменением отслеживаемых файлов — одна короткая ветка `feature|fix|chore|docs/issue-<N>[-slug]` от свежей `development` — один PR в `development` (обычный; draft только при паузе, см. workflow).
+- Для таких задач используй `python -B scripts/task.py start|checkpoint|closeout <N>` ([docs/workflow.md](docs/workflow.md)). При ручной работе перед PR обязательно выполни `python -B scripts/check.py` и `git diff --check`.
 - Для параллельных задач используй отдельный зарегистрированный `git worktree` этого репозитория, оставляя корневой каталог на `development`. Правила Orca и ограничения `task.py --worktree` — [docs/workflow.md](docs/workflow.md#ветки-и-рабочие-деревья).
 - Коммить только явными путями (`--path`), без `git add .`. Не расчищай рабочее дерево через `git reset --hard`, `git clean`, автоматический `stash` или `git push --force`.
 - Это самостоятельный репозиторий `regdoll01/beamjoy-overlay`. Исходный `foodcache3/BeamJoy-Revived` — только справочник и неизменяемая база для сборки: не добавляй его как `remote` и не сливай его ветки.
