@@ -1007,6 +1007,10 @@ local function footballStart(ctxt, arenaId, overrides)
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "You are already in a football session")
     end
+    if services_escortGrid and services_escortGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Escort session before entering Football")
+    end
     if services_avalancheGrid and services_avalancheGrid.findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "Leave your Avalanche session before entering Football")
@@ -1075,6 +1079,10 @@ local function footballJoin(ctxt, sessionId)
     if findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "You are already in a football session")
+    end
+    if services_escortGrid and services_escortGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Escort session before entering Football")
     end
     if services_avalancheGrid and services_avalancheGrid.findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",

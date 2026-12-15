@@ -14,6 +14,14 @@
     }
     #beamjoy-escort-hud .hud-header span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #beamjoy-escort-hud .hud-state { font-size: .78em; opacity: .85; }
+    #beamjoy-escort-hud .hud-countdown {
+        display: flex; align-items: center; justify-content: center; gap: .55em;
+        margin-top: .25em; color: #ffe082; font-size: .9em;
+    }
+    #beamjoy-escort-hud .hud-countdown strong {
+        min-width: 1.1em; font-size: 2.4em; line-height: 1;
+        font-variant-numeric: tabular-nums;
+    }
 
     #beamjoy-escort-hud .hud-role.cargo { color: #ffa726; }
     #beamjoy-escort-hud .hud-role.delivery { color: #64b5f6; }
@@ -91,7 +99,14 @@
             {{('beamjoy.window.escortHud.role.' + $ctrl.role) | translate}}
         </span>
     </div>
-    <div class="hud-state" ng-if="$ctrl.state">{{('beamjoy.window.main.tabs.escort.states.' + $ctrl.state) | translate}}</div>
+    <div class="hud-state" ng-if="$ctrl.state && $ctrl.state !== 'COUNTDOWN'">
+        {{('beamjoy.window.main.tabs.escort.states.' + $ctrl.state) | translate}}
+        <span ng-if="$ctrl.state === 'LOBBY'">· {{$ctrl.readyCount}}/{{$ctrl.participantCount}}</span>
+    </div>
+    <div class="hud-countdown" role="timer" ng-if="$ctrl.state === 'COUNTDOWN'">
+        <span>{{'beamjoy.window.main.tabs.escort.states.COUNTDOWN' | translate}}</span>
+        <strong ng-if="$ctrl.countdownSecondsLeft != null">{{$ctrl.countdownSecondsLeft}}</strong>
+    </div>
 
     <div class="hud-spectating" ng-if="$ctrl.spectatingCargoName">
         {{'beamjoy.window.escortHud.spectating' | translate}} {{$ctrl.spectatingCargoName}}

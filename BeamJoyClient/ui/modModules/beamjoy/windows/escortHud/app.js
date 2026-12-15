@@ -20,6 +20,9 @@ angular.module("beamjoy").component("bjEscortHud", {
         this.winReason = null;
         this.winner = null;
         this.spectatingCargoName = null;
+        this.readyCount = 0;
+        this.participantCount = 0;
+        this.countdownSecondsLeft = null;
 
         const off = $rootScope.$on("BJEscortHud", (_, data) => {
             data = data || {};
@@ -32,6 +35,9 @@ angular.module("beamjoy").component("bjEscortHud", {
             }
             this.role = data.role || null;
             this.state = data.state || null;
+            this.readyCount = data.readyCount || 0;
+            this.participantCount = data.participantCount || 0;
+            this.countdownSecondsLeft = data.countdownSecondsLeft ?? null;
             this.isCargo = !!data.isCargo;
             this.escortElapsedMs = data.escortElapsedMs || 0;
             this.cargoName = data.cargoName || null;

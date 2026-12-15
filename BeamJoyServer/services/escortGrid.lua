@@ -147,6 +147,7 @@
 ---@field arenaSnapshot BJEscortArena resolved once at session-build time
 ---@field cargoPlayerID integer? the ONE participant flagged as cargo, assigned at COUNTDOWN
 ---@field countdownTicking boolean false until every participant confirms a matching vehicle
+---@field countdownStartedAt number? server time when the visible countdown starts
 ---@field overtimeStartedAt integer? start of the current overtime window, mode-specific (see
 ---tickCargoSpeed / escortCargoFinishCrossed). "timed" : set while the closest reported interceptor
 ---is within overtimeDistanceM AND at most overtimeDurationSec remains on the round clock — a HUD
@@ -428,6 +429,10 @@ local function buildBasePayload(session)
     end)
     if session.state == "ESCORT" and session.startedAt then
         payload.escortElapsedMs = math.floor((GetCurrentTime() - session.startedAt) * 1000)
+    end
+    if session.state == "COUNTDOWN" and session.countdownStartedAt then
+        payload.countdownSecondsLeft = math.max(0,
+            math.ceil(session.settings.countdown - (GetCurrentTime() - session.countdownStartedAt)))
     end
     -- duplicated at the top level for convenience: the cloned settings already carry it, but the HUD
     -- reads a flat payload
@@ -762,6 +767,12 @@ local function beginCountdown(session)
     pushOpenSessionsList()
 end
 
+local function hasActiveInterception(session)
+    return session.participants:find(function(p)
+        return p.team == "interception" and not p.eliminated
+    end) ~= nil
+end
+
 ---@param sessionId string
 local function beginEscort(sessionId)
     local session = M.sessions[sessionId]
@@ -771,6 +782,9 @@ local function beginEscort(sessionId)
     -- against a debug/team edit that wiped it)
     if not session.cargoPlayerID or not session.participants[session.cargoPlayerID] then
         return removeSession(session)
+    end
+    if not session.debugSolo and not hasActiveInterception(session) then
+        return endEscort(session, "delivery", "interceptionWipedOut")
     end
     session.state = "ESCORT"
     session.startedAt = GetCurrentTime()
@@ -833,6 +847,7 @@ end
 startCountdownTimer = function(session)
     if session.countdownTicking then return end
     session.countdownTicking = true
+    session.countdownStartedAt = GetCurrentTime()
     utils_async.removeTask("BJEscortGrid-" .. session.id .. "-vehicleConfirm")
     utils_async.delayTask(function() beginEscort(session.id) end,
         session.settings.countdown, "BJEscortGrid-" .. session.id .. "-countdown")
@@ -898,6 +913,10 @@ local function escortStart(ctxt, opts)
     if findSessionByParticipant(ctxt.senderID) then
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
+    end
+    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Football session before entering Escort")
     end
     local arena = services_escort.getArena()
     if not arena or not arena.enabled then return end
@@ -974,6 +993,10 @@ local function escortJoin(ctxt, sessionId)
         return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
     end
+    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Football session before entering Escort")
+    end
     local maxParticipants = #session.arenaSnapshot.deliverySpawns +
         #session.arenaSnapshot.interceptionSpawns
     if session.participants:length() >= maxParticipants then
@@ -1026,11 +1049,11 @@ end
 
 ---@param session BJEscortSession
 local function checkTeamWipeout(session)
-    if session.state ~= "ESCORT" then return end
+    if session.state ~= "ESCORT" and session.state ~= "COUNTDOWN" then return end
     local delivery, interception = countActive(session)
     if delivery == 0 then
         endEscort(session, "interception", "deliveryWipedOut")
-    elseif interception == 0 then
+    elseif interception == 0 and (session.state == "ESCORT" or not session.debugSolo) then
         endEscort(session, "delivery", "interceptionWipedOut")
     end
 end
