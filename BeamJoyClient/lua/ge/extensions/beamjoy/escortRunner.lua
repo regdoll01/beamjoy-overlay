@@ -1120,10 +1120,7 @@ local function onBJRequestRestrictions(restrictions)
         }, true)
 
         if not canEscortReset(participant) then
-            restrictions:addAll({ "recover_vehicle" }, true)
-        end
-        if participant.eliminated then
-            restrictions:addAll({ "repairVehicleHere", "flipVehicleUpright" }, true)
+            restrictions:addAll({ "recover_vehicle", "repairVehicleHere", "flipVehicleUpright" }, true)
         end
     end
 end
