@@ -16,6 +16,6 @@
 ## Локальный контекст
 
 - [#65](https://github.com/regdoll01/beamjoy-overlay/issues/65) — Git, worktree, backup refs и восстановление.
-- [#47](https://github.com/regdoll01/beamjoy-overlay/issues/47) — игровая среда, деплой и тесты.
+- [#47](https://github.com/regdoll01/beamjoy-overlay/issues/47) — архив и действующее разрешение на тестовый деплой; результаты новых проверок — в целевых Issues.
 
 Статус — в Issues; локальные файлы проверяет исполнитель. Не публикуй резервные материалы, секреты и личные данные.
