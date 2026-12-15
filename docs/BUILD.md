@@ -17,7 +17,7 @@ Fixture: временные каталоги, без сети и рабочег�
 
 ## Локальная тестовая сборка
 
-По [разрешению владельца](https://github.com/regdoll01/beamjoy-overlay/issues/47): чистый отдельный worktree, `git fetch origin`, сверка `git status` и HEAD с `origin/development`; расхождение или неизвестная provenance — BLOCKED. Задай `$permissionDate` (YYYY-MM-DD) из разрешения.
+По [постоянному разрешению владельца](https://github.com/regdoll01/beamjoy-overlay/issues/47) (архив; действует до отзыва в указанных границах): чистый отдельный worktree, `git fetch origin`, сверка `git status` и HEAD с `origin/development`; расхождение или неизвестная provenance — BLOCKED. Задай `$permissionDate` (YYYY-MM-DD) из разрешения.
 ```powershell
 $sha = git rev-parse HEAD
 $tree = git rev-parse "$sha^{tree}"
