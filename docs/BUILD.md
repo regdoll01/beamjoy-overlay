@@ -2,52 +2,58 @@
 
 ## Закреплённая база
 
-Пакет собирается поверх официального исходного архива `BeamJoy-Revived v2.0.1`, закреплённого в [scripts/upstream-compatibility.json](../scripts/upstream-compatibility.json) (подробности и ограничения проверки — в [COMPATIBILITY.md](COMPATIBILITY.md)). Полное дерево upstream в репозиторий не добавляется; штатный updater, `BeamJoyData`, серверная конфигурация и сторонние моды сборщиком не затрагиваются.
+Используй [scripts/upstream-compatibility.json](../scripts/upstream-compatibility.json) и штатный [build_overlay.py](../scripts/build_overlay.py). База и границы совместимости — [COMPATIBILITY.md](COMPATIBILITY.md). Реальный пакет собирай только по разрешению владельца; установка и откат — [DEPLOY.md](DEPLOY.md).
 
 ## Проверка сборщика и установщика на fixture
 
-Из корня репозитория:
+Из корня репозитория, PowerShell 7:
 
 ```powershell
 python -B tests\test_build_overlay.py
 pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
 ```
 
-Обе команды работают только во временных каталогах, не обращаются к сети и не трогают рабочий сервер.
+Fixture работают во временных каталогах без сети и рабочего сервера; это не целевой пакет.
+
+## Локальная тестовая сборка
+
+Только в пределах [разрешения владельца на тестовую среду](https://github.com/regdoll01/beamjoy-overlay/issues/47). В чистом отдельном worktree сверь HEAD с актуальной origin/development после fetch; при расхождении, неизвестной provenance или выходе за разрешение остановись. Не меняй production manifest.
+```powershell
+$sha = git rev-parse HEAD
+$tree = git rev-parse "$sha^{tree}"
+$compat = Get-Content .\scripts\upstream-compatibility.json -Raw | ConvertFrom-Json
+$compat.compatible_overlay_commit = $sha
+$compat.evidence_url = 'https://github.com/regdoll01/beamjoy-overlay/issues/47'
+$compat.confirmed_by = 'regdoll01'
+$compat.confirmed_at = Get-Date -Format yyyy-MM-dd
+New-Item -ItemType Directory -Force .local | Out-Null
+$manifest = '.local/test-compatibility.json'
+$compat | ConvertTo-Json | Set-Content -Encoding utf8NoBOM $manifest
+$out = ".local/artifacts/$sha"
+```
+Сохраняются закреплённый upstream, его URL/SHA-256 и schema/status: `confirmed` требуется валидатором, но здесь означает только разрешение test-only, не production-совместимость. Не коммить локальный manifest. Выполни общую команду ниже; сверь `overlay_commit` с $sha и `overlay_tree` с $tree в выходном манифесте.
 
 ## Локальная production-сборка
 
-Значения `--archive-url`, `--archive-sha256` и `--overlay-commit` берутся из [scripts/upstream-compatibility.json](../scripts/upstream-compatibility.json):
-
+Только по отдельному разрешению владельца, с основным manifest и соответствующим ему игровым деревом:
 ```powershell
-$compat = Get-Content .\scripts\upstream-compatibility.json -Raw | ConvertFrom-Json
-python -B scripts\build_overlay.py `
-  --archive-url $compat.archive_url `
-  --archive-sha256 $compat.archive_sha256 `
-  --compatibility-manifest scripts\upstream-compatibility.json `
-  --overlay-commit $compat.compatible_overlay_commit `
-  --output-dir artifacts\v2.0.1
+$manifest = 'scripts/upstream-compatibility.json'
+$compat = Get-Content $manifest -Raw | ConvertFrom-Json
+$sha = $compat.compatible_overlay_commit
+$out = 'artifacts/v2.0.1'
 ```
-
-Сборщик скачивает только URL закреплённого коммита, проверяет SHA-256 архива, накладывает `BeamJoyClient/` и `BeamJoyServer/`, отказывает при изменении или пропаже upstream-файлов вне этих каталогов и создаёт `BeamJoy-Overlay.zip` вместе с `BeamJoy-Overlay.manifest.json`.
+Общая команда для выбранного выше manifest (не смешивай параметры):
+```powershell
+python -B scripts\build_overlay.py --archive-url $compat.archive_url --archive-sha256 $compat.archive_sha256 --compatibility-manifest $manifest --overlay-commit $sha --output-dir $out
+```
 
 ### Структура готового архива
 
-```text
-Client/BJ.zip                    # содержимое BeamJoyClient в корне ZIP
-Server/BeamJoyServer/            # наложенный BeamJoyServer
-Server/BeamJoyServerHooks/       # оригинальные hooks из upstream
-LICENSE / NOTICE / ...           # корневые файлы лицензии из upstream
-```
-
-Архив пакуется с фиксированными метками времени и отсортированными путями для воспроизводимости. Сборщик сверяет список файлов `BeamJoyClient/` и `BeamJoyServer/` с Git commit. Для каждого файла он сначала сравнивает байты рабочего дерева с Git blob. Если байты различаются, сборщик применяет к прочитанным байтам clean-фильтры Git для этого пути и сверяет полученный идентификатор blob с коммитом. Это учитывает преобразования `core.autocrlf` при checkout. В пакет идут байты из проверенного коммита, в том числе исходные CRLF и бинарные данные. Манифест хранит отдельно проверенный `overlay_commit` и его Git `overlay_tree`, upstream commit и SHA-256, метки `buildversion`, список добавленных/заменённых файлов и SHA-256 каждого файла и итогового ZIP.
-
-`overlay_content_sha256` строится по логическому составу готового пакета: клиентские файлы под `Client/BJ.zip/`, серверные файлы под `Server/BeamJoyServer/`, hooks под `Server/BeamJoyServerHooks/` и корневые файлы лицензий. Канонический компактный UTF-8 JSON содержит отсортированные POSIX-пути и SHA-256 байтов каждого файла; учитывается содержимое, а не ZIP-контейнер, timestamps или абсолютные пути. Исключаются только два генерируемых маркера `overlaybuild`, поэтому digest не зависит от ZIP, в который записан сам digest. Значения из исходного overlay не используются. Полный digest записывается в оба маркера и манифест. Байты каждого маркера строго равны 64 lowercase ASCII hex-символам и одному LF (`0A`), без BOM, пробелов и иных завершающих байтов. Клиент и сервер открывают маркеры в бинарном режиме и проверяют этот формат побайтно. Клиент и сервер выводят первые 12 символов digest при загрузке, а установщик сверяет маркеры с манифестом и друг с другом.
+- `BeamJoy-Overlay.zip`: `Client/BJ.zip` (содержимое BeamJoyClient в корне ZIP), `Server/BeamJoyServer/`, оригинальные `Server/BeamJoyServerHooks/` и корневые лицензии/уведомления. Накладываются только два игровых каталога; upstream-файлы не удаляются, остальные файлы базы не меняются. Updater, данные, конфиги и сторонние моды не затрагиваются.
+- `BeamJoy-Overlay.manifest.json`: отдельные commit/tree overlay, upstream commit/SHA-256, buildversion, добавления/замены, хеши файлов и ZIP. Сборщик сверяет рабочие файлы с Git (учитывая clean-фильтры), упаковывает проверенные blob-байты, включая CRLF и бинарные данные; пути и timestamps ZIP детерминированы.
+- `overlay_content_sha256`: SHA-256 компактного UTF-8 JSON отсортированных POSIX-путей и хешей байтов всех логических файлов пакета (клиент под `Client/BJ.zip/`, сервер, hooks, лицензии), кроме двух генерируемых `overlaybuild`. Не зависит от ZIP-контейнера, timestamps или абсолютных путей. Оба маркера: ровно 64 lowercase ASCII hex + LF, без BOM; клиент/сервер логируют первые 12 символов.
+- Перед использованием сверяй состав, commit/tree, upstream SHA, `package_sha256`, хеши файлов, пересчитанный digest и оба полных маркера с манифестом; несовпадение — BLOCKED. Не обходи проверки и не подменяй маркеры. Для игры дополнительно проверь установленные хеши и оба стартовых лога.
 
 ## Сборка через GitHub Actions
 
-Workflow [overlay-package.yml](../.github/workflows/overlay-package.yml):
-- на PR и push в `development` / `main` выполняет fixture-проверки сборки (Ubuntu) и установки/отката (Windows);
-- при ручном запуске `workflow_dispatch` в режиме `production` (разрешён только с ветки `main`) сверяет `BeamJoyClient/` и `BeamJoyServer/` с `compatible_overlay_commit`, проверяет официальный архив по SHA-256 и загружает `BeamJoy-Overlay.zip` и манифест как artifact на 14 дней.
-
-Workflow не публикует GitHub Release и не запускает установку на сервер. Порядок ручной установки и отката описан в [DEPLOY.md](DEPLOY.md).
+[overlay-package.yml](../.github/workflows/overlay-package.yml): PR/push в development/main — Ubuntu build fixture и Windows deploy fixture. Production — только ручной `workflow_dispatch` с main, `build_mode=production`, основной manifest и его точные URL/SHA; игровой код должен совпасть с подтверждённым commit. Artifact ZIP + manifest на 14 дней; без Release и деплоя.
