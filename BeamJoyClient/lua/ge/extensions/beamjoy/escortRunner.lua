@@ -996,6 +996,10 @@ local function onSessionUpdate(session)
     if session.state == "FINISHED" then
         unlockScenario()
         camera.unblockCameras()
+        M.respawnLockedUntilMs = nil
+        for vid in pairs(M.escortFrozenVehicleVids) do
+            releaseEscortFreeze(vid)
+        end
         for vid in pairs(M.eliminatedVehicleVids) do
             beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
             releaseEscortFreeze(vid)
