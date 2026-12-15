@@ -119,6 +119,7 @@ end
 
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
+local releaseAckTargets = { beamjoy_avalancheRunner = runner }
 local callbacks = {}
 beamjoy_communications = {
     addHandler = function(name, fn) callbacks[name] = fn end,
@@ -148,6 +149,7 @@ beamjoy_communications_ui = {
     addHandler = function(name, fn) uiHandlers[name] = fn end,
 }
 mode = dofile(clientDir .. "avalanche.lua")
+releaseAckTargets.beamjoy_avalanche = mode
 mode.onInit()
 restrictionsModule = dofile(testsDir .. "/fixtures/beamjoy_v2_0_1/restrictions.lua")
 restrictionsModule.onInit()
@@ -748,10 +750,10 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             end
             if propFault == "freeze_not_applied" then return end
             object.lastCommand = command
-            local releaseVID, releaseToken = command:match("onPropReleaseAck%((%d+), (%d+)%)")
+            local releaseTarget, releaseVID, releaseToken = command:match("([%w_]+)%.onPropReleaseAck%((%d+), (%d+)%)")
             if releaseVID then
                 pendingReleaseAcks[#pendingReleaseAcks + 1] = {
-                    object = object, vid = tonumber(releaseVID), token = tonumber(releaseToken),
+                    object = object, target = releaseTarget, vid = tonumber(releaseVID), token = tonumber(releaseToken),
                 }
             end
         end,
@@ -793,8 +795,10 @@ expect("ACTIVE queues VE release confirmations without applying an early impulse
 local function confirmReleaseAck(index)
     local pendingAck = pendingReleaseAcks[index]
     pendingAck.object.veThawed = true
-    return mode.onPropReleaseAck(pendingAck.vid, pendingAck.token)
+    local callbackTarget = releaseAckTargets[pendingAck.target]
+    return callbackTarget and callbackTarget.onPropReleaseAck(pendingAck.vid, pendingAck.token)
 end
+expect("queued VE ACK targets the active mode callback", pendingReleaseAcks[1].target == "beamjoy_avalanche")
 for i = 1, 3 do confirmReleaseAck(i) end
 local staleTokenAck = pendingReleaseAcks[1]
 expect("stale release token is ignored without rejecting the valid attempt",
