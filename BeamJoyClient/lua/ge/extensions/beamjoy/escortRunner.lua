@@ -984,9 +984,13 @@ local function onSessionUpdate(session)
         camera.unblockCameras()
         for vid in pairs(M.eliminatedVehicleVids) do
             beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
-            beamjoy_vehicles.setFreeze(vid, false)
+            if M.escortFrozenVehicleVids[vid] then
+                beamjoy_vehicles.setFreeze(vid, false)
+                M.escortFrozenVehicleVids[vid] = nil
+            end
         end
         M.eliminatedVehicleVids = {}
+        M.escortFrozenVehicleVids = {}
         local myVeh = beamjoy_vehicles.getCurrentOwn()
         if myVeh then
             beamjoy_vehicles.setGhostReason(myVeh.vid, "escort", false)
