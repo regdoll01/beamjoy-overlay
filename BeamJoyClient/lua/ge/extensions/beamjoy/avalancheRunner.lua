@@ -147,7 +147,7 @@ local function applyPropFreeze(entry, freeze, releaseToken)
         -- Queue a final release on the exact object after registration so the last VE command wins.
         local queued, err = pcall(function()
             object:queueLuaCommand(string.format(
-                "controller.setFreeze(0); obj:queueGameEngineLua('beamjoy_avalancheRunner.onPropReleaseAck(%d, %d)')",
+                "controller.setFreeze(0); obj:queueGameEngineLua('beamjoy_avalanche.onPropReleaseAck(%d, %d)')",
                 entry.vid, releaseToken))
         end)
         if not queued then cleanupError("prop release", err); return false, "prop_release_command_failed", boundedError(err) end

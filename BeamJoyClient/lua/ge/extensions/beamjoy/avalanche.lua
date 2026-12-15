@@ -1,5 +1,12 @@
 local M = { state = { active = false } }
 local runner = require("ge/extensions/beamjoy/avalancheRunner")
+
+-- VE commands return through this module so the ACK reaches the same require()-loaded
+-- Runner instance that owns apply/updateProps state, even when the extension loader
+-- has also created a separate beamjoy_avalancheRunner extension instance.
+function M.onPropReleaseAck(vehicleId, token)
+    return runner.onPropReleaseAck(vehicleId, token)
+end
 local resetDebounce = {}
 local lastSessionId
 local currentRound

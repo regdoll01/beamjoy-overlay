@@ -793,12 +793,12 @@ expect("ACTIVE queues VE release confirmations without applying an early impulse
 local function confirmReleaseAck(index)
     local pendingAck = pendingReleaseAcks[index]
     pendingAck.object.veThawed = true
-    return runner.onPropReleaseAck(pendingAck.vid, pendingAck.token)
+    return mode.onPropReleaseAck(pendingAck.vid, pendingAck.token)
 end
 for i = 1, 3 do confirmReleaseAck(i) end
 local staleTokenAck = pendingReleaseAcks[1]
 expect("stale release token is ignored without rejecting the valid attempt",
-    not runner.onPropReleaseAck(staleTokenAck.vid, staleTokenAck.token + 1))
+    not mode.onPropReleaseAck(staleTokenAck.vid, staleTokenAck.token + 1))
 expect("duplicate accepted VE ACK before pool release is idempotent", confirmReleaseAck(1))
 runner.updateProps(activeProps)
 expect("a partial set of VE thaw confirmations cannot release any prop impulse", #releaseImpulses == 0)
