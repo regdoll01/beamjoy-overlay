@@ -2,7 +2,7 @@
 
 ## Закреплённая база
 
-Используй [scripts/upstream-compatibility.json](../scripts/upstream-compatibility.json) и штатный [build_overlay.py](../scripts/build_overlay.py). База и границы совместимости — [COMPATIBILITY.md](COMPATIBILITY.md). Реальный пакет собирай только по разрешению владельца; установка и откат — [DEPLOY.md](DEPLOY.md).
+[Manifest базы](../scripts/upstream-compatibility.json) · [Сборщик](../scripts/build_overlay.py) · [Совместимость](COMPATIBILITY.md) · [Установка и откат](DEPLOY.md). Реальный пакет — только по разрешению владельца.
 
 ## Проверка сборщика и установщика на fixture
 
@@ -13,11 +13,11 @@ python -B tests\test_build_overlay.py
 pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
 ```
 
-Fixture работают во временных каталогах без сети и рабочего сервера; это не целевой пакет.
+Fixture: временные каталоги, без сети и рабочего сервера, не целевой пакет.
 
 ## Локальная тестовая сборка
 
-Только в пределах [разрешения владельца на тестовую среду](https://github.com/regdoll01/beamjoy-overlay/issues/47). В чистом отдельном worktree после `git fetch origin` сверь `git status`, HEAD и `origin/development`; при расхождении или неизвестной provenance — BLOCKED. Задай `$permissionDate` (YYYY-MM-DD) из действующего разрешения владельца. Не меняй production manifest.
+По [разрешению владельца](https://github.com/regdoll01/beamjoy-overlay/issues/47): чистый отдельный worktree, `git fetch origin`, сверка `git status` и HEAD с `origin/development`; расхождение или неизвестная provenance — BLOCKED. Задай `$permissionDate` (YYYY-MM-DD) из разрешения.
 ```powershell
 $sha = git rev-parse HEAD
 $tree = git rev-parse "$sha^{tree}"
@@ -31,28 +31,28 @@ $manifest = ".local/test-compatibility-$sha.json"
 $compat | ConvertTo-Json | Set-Content -Encoding utf8NoBOM $manifest
 $out = ".local/artifacts/$sha"
 ```
-Сохраняются закреплённый upstream, его URL/SHA-256 и schema/status: `confirmed` требуется валидатором, но здесь означает только разрешение test-only, не production-совместимость. Не коммить локальный manifest. Выполни общую команду ниже; сверь `overlay_commit` с $sha и `overlay_tree` с $tree в выходном манифесте.
+Upstream commit/URL/SHA и schema/status неизменны. `confirmed` нужен валидатору; здесь это разрешение test-only, не production-совместимость. Не меняй production manifest и не коммить локальный. Общая команда ниже; сверь выходные commit/tree с `$sha`/`$tree`.
 
 ## Локальная production-сборка
 
-Только по отдельному разрешению владельца, с основным manifest и соответствующим ему игровым деревом:
+По отдельному разрешению, основной manifest и соответствующее игровое дерево:
 ```powershell
 $manifest = 'scripts/upstream-compatibility.json'
 $compat = Get-Content $manifest -Raw | ConvertFrom-Json
 $sha = $compat.compatible_overlay_commit
 $out = 'artifacts/v2.0.1'
 ```
-Общая команда для выбранного выше manifest (не смешивай параметры):
+Общая команда (не смешивай параметры):
 ```powershell
 python -B scripts\build_overlay.py --archive-url $compat.archive_url --archive-sha256 $compat.archive_sha256 --compatibility-manifest $manifest --overlay-commit $sha --output-dir $out
 ```
 
 ### Структура готового архива
 
-- `BeamJoy-Overlay.zip`: `Client/BJ.zip` (содержимое BeamJoyClient в корне ZIP), `Server/BeamJoyServer/`, оригинальные `Server/BeamJoyServerHooks/` и корневые лицензии/уведомления. Накладываются только два игровых каталога; upstream-файлы не удаляются, остальные файлы базы не меняются. Updater, данные, конфиги и сторонние моды не затрагиваются.
-- `BeamJoy-Overlay.manifest.json`: отдельные commit/tree overlay, upstream commit/SHA-256, buildversion, добавления/замены, хеши файлов и ZIP. Сборщик сверяет рабочие файлы с Git (учитывая clean-фильтры), упаковывает проверенные blob-байты, включая CRLF и бинарные данные; пути и timestamps ZIP детерминированы.
-- `overlay_content_sha256`: SHA-256 канонического компактного UTF-8 JSON (`ensure_ascii=False`, `separators=(",", ":")`) массива пар `[POSIX-путь, SHA-256 байтов]`, отсортированных по пути, для всех логических файлов пакета (клиент под `Client/BJ.zip/`, сервер, hooks, лицензии), кроме двух генерируемых `overlaybuild`. Не зависит от ZIP-контейнера, timestamps или абсолютных путей. Оба маркера: ровно 64 lowercase ASCII hex + LF, без BOM; клиент/сервер логируют первые 12 символов.
-- Перед использованием сверяй состав, commit/tree, upstream SHA, `package_sha256`, хеши файлов, пересчитанный digest и оба полных маркера с манифестом; несовпадение — BLOCKED. Не обходи проверки и не подменяй маркеры. Для игры дополнительно проверь установленные хеши и оба стартовых лога.
+- `BeamJoy-Overlay.zip`: `Client/BJ.zip` (содержимое BeamJoyClient в корне ZIP), `Server/BeamJoyServer/`, оригинальные `Server/BeamJoyServerHooks/` и корневые лицензии/уведомления. Overlay только в двух игровых каталогах, без удаления upstream-файлов; остальная база, updater, данные, конфиги и сторонние моды неизменны.
+- `BeamJoy-Overlay.manifest.json`: commit/tree overlay отдельно, upstream commit/SHA, buildversion, изменения и хеши файлов/ZIP. Сверка состава и байтов с Git (clean-фильтры); в ZIP — проверенные blob-байты, включая CRLF/бинарные, детерминированные пути/timestamps.
+- `overlay_content_sha256`: SHA-256 канонического компактного UTF-8 JSON (`ensure_ascii=False`, `separators=(",", ":")`) массива пар `[POSIX-путь, SHA-256 байтов]`, отсортированных по пути, для всех логических файлов (клиент `Client/BJ.zip/`, сервер, hooks, лицензии), кроме двух генерируемых `overlaybuild`; независимо от ZIP/timestamps/абсолютных путей. Оба маркера: ровно 64 lowercase ASCII hex + LF без BOM; логи клиента/сервера — первые 12 символов.
+- Сверь состав, commit/tree, upstream SHA, `package_sha256`, хеши файлов, пересчитанный digest и оба маркера с manifest; расхождение — BLOCKED. Без обхода проверок/подмены маркеров. В игре — установленные хеши и оба стартовых лога.
 
 ## Сборка через GitHub Actions
 
