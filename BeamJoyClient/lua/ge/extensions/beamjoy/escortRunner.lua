@@ -97,6 +97,7 @@ local M = {
     ---@type integer? GetCurrentTimeMillis domain: freeze ends at this time after a respawn
     respawnLockedUntilMs = nil,
     eliminatedVehicleVids = {},
+    escortFrozenVehicleVids = {},
 
     ---@type boolean whether THIS client has forced BeamMP's native spawn-queue on for the countdown
     spawnQueueForced = false,
@@ -160,7 +161,10 @@ local function applyElimination(vid)
         M.eliminatedVehicleVids[myVeh.vid] = true
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escortEliminated", true)
     end
-    if myVeh.veh.froze ~= "1" then beamjoy_vehicles.setFreeze(myVeh.vid, true) end
+    if myVeh.veh.froze ~= "1" then
+        M.escortFrozenVehicleVids[myVeh.vid] = true
+        beamjoy_vehicles.setFreeze(myVeh.vid, true)
+    end
 end
 
 local function flushSpawnQueue()
@@ -286,7 +290,10 @@ local function unlockScenario()
     M.countdownStartMs = nil
     restorePreviousCamera()
     local myVeh = beamjoy_vehicles.getCurrentOwn()
-    if myVeh then beamjoy_vehicles.setFreeze(myVeh.vid, false) end
+    if myVeh and M.escortFrozenVehicleVids[myVeh.vid] then
+        M.escortFrozenVehicleVids[myVeh.vid] = nil
+        beamjoy_vehicles.setFreeze(myVeh.vid, false)
+    end
     extensions.hook("onBJScenarioChanged")
 end
 
@@ -302,6 +309,13 @@ local setCargoGpsPath, updateCargoGpsGuidance
 ---@return boolean
 local function clearEscortState()
     local had = M.session ~= nil
+    if not had then
+        -- A leave/unload can happen after Escort already ended (or before it ever started).
+        -- Only clear transient Escort bookkeeping; do not touch vehicle or scenario ownership.
+        M.eliminatedVehicleVids = {}
+        M.escortFrozenVehicleVids = {}
+        return false
+    end
     M.session = nil
     M.escortStartTimeMs = nil
     M.gridReadyTargetMs = nil
@@ -318,7 +332,7 @@ local function clearEscortState()
     M.respawnLockedUntilMs = nil
     for vid in pairs(M.eliminatedVehicleVids) do
         beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
-        beamjoy_vehicles.setFreeze(vid, false)
+        if M.escortFrozenVehicleVids[vid] then beamjoy_vehicles.setFreeze(vid, false) end
     end
     M.eliminatedVehicleVids = {}
     -- drop the interception navigation line : a finished round / a left session has no cargo to
@@ -332,8 +346,9 @@ local function clearEscortState()
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escort", false)
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false)
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escortEliminated", false)
-        beamjoy_vehicles.setFreeze(myVeh.vid, false)
+        if M.escortFrozenVehicleVids[myVeh.vid] then beamjoy_vehicles.setFreeze(myVeh.vid, false) end
     end
+    M.escortFrozenVehicleVids = {}
     releaseScenarioLock()
     camera.stopForcedCameras()
     camera.unblockCameras()
@@ -1266,6 +1281,8 @@ end
 
 ---@param vid integer
 local function onVehicleDestroyed(vid)
+    M.eliminatedVehicleVids[vid] = nil
+    M.escortFrozenVehicleVids[vid] = nil
     if vid ~= M.myVehicleVid then return end
     M.myVehicleVid = nil
     if not M.session or M.session.state ~= "ESCORT" then return end
