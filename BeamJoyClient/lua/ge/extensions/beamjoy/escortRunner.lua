@@ -153,6 +153,23 @@ local function isSelfEliminated()
     return M.session ~= nil and M.session.state == "ESCORT" and p ~= nil and p.eliminated == true
 end
 
+local function acquireEscortFreeze(vid)
+    local veh = beamjoy_vehicles.getVehicle(vid, true)
+    if not veh or not veh.isLocal then return false end
+    if M.escortFrozenVehicleVids[vid] then return true end
+    if veh.veh.froze == "1" then return false end
+    M.escortFrozenVehicleVids[vid] = true
+    beamjoy_vehicles.setFreeze(vid, true)
+    return true
+end
+
+local function releaseEscortFreeze(vid)
+    if not M.escortFrozenVehicleVids[vid] then return false end
+    M.escortFrozenVehicleVids[vid] = nil
+    beamjoy_vehicles.setFreeze(vid, false)
+    return true
+end
+
 local function applyElimination(vid)
     if not isSelfEliminated() then return end
     local myVeh = vid and beamjoy_vehicles.getVehicle(vid, true) or beamjoy_vehicles.getCurrentOwn()
@@ -161,10 +178,7 @@ local function applyElimination(vid)
         M.eliminatedVehicleVids[myVeh.vid] = true
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escortEliminated", true)
     end
-    if myVeh.veh.froze ~= "1" then
-        M.escortFrozenVehicleVids[myVeh.vid] = true
-        beamjoy_vehicles.setFreeze(myVeh.vid, true)
-    end
+    acquireEscortFreeze(myVeh.vid)
 end
 
 local function flushSpawnQueue()
@@ -290,10 +304,7 @@ local function unlockScenario()
     M.countdownStartMs = nil
     restorePreviousCamera()
     local myVeh = beamjoy_vehicles.getCurrentOwn()
-    if myVeh and M.escortFrozenVehicleVids[myVeh.vid] then
-        M.escortFrozenVehicleVids[myVeh.vid] = nil
-        beamjoy_vehicles.setFreeze(myVeh.vid, false)
-    end
+    if myVeh then releaseEscortFreeze(myVeh.vid) end
     extensions.hook("onBJScenarioChanged")
 end
 
@@ -332,7 +343,7 @@ local function clearEscortState()
     M.respawnLockedUntilMs = nil
     for vid in pairs(M.eliminatedVehicleVids) do
         beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
-        if M.escortFrozenVehicleVids[vid] then beamjoy_vehicles.setFreeze(vid, false) end
+        releaseEscortFreeze(vid)
     end
     M.eliminatedVehicleVids = {}
     -- drop the interception navigation line : a finished round / a left session has no cargo to
@@ -346,7 +357,7 @@ local function clearEscortState()
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escort", false)
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false)
         beamjoy_vehicles.setGhostReason(myVeh.vid, "escortEliminated", false)
-        if M.escortFrozenVehicleVids[myVeh.vid] then beamjoy_vehicles.setFreeze(myVeh.vid, false) end
+        releaseEscortFreeze(myVeh.vid)
     end
     M.escortFrozenVehicleVids = {}
     releaseScenarioLock()
@@ -918,7 +929,7 @@ local function onSessionUpdate(session)
         if myVeh then
             camera.setCamera(camera.CAMERAS.EXTERNAL)
             camera.blockCameras(table.unpack(escortBlockedCameras()))
-            beamjoy_vehicles.setFreeze(myVeh.vid, true)
+            acquireEscortFreeze(myVeh.vid)
         end
         extensions.hook("onBJScenarioChanged")
     end
@@ -937,12 +948,15 @@ local function onSessionUpdate(session)
             beamjoy_communications_ui.send("BJEscortCountdown", { active = false })
         end
         if myVeh then
-            beamjoy_vehicles.setFreeze(myVeh.vid, true)
+            acquireEscortFreeze(myVeh.vid)
         end
         async.delayTask(function()
             if not M.session or M.session.id ~= session.id or M.session.state ~= "ESCORT" then return end
             local currVeh = beamjoy_vehicles.getCurrentOwn()
-            if currVeh and not isSelfEliminated() then beamjoy_vehicles.setFreeze(currVeh.vid, false) end
+            if currVeh and not isSelfEliminated() and not M.respawnLockedUntilMs and
+                not (M.session and M.session.state == "COUNTDOWN") then
+                releaseEscortFreeze(currVeh.vid)
+            end
             if M.scenarioLocked then
                 unlockScenario()
                 beamjoy_communications_ui.send("BJEscortCountdown", { active = false })
@@ -984,10 +998,7 @@ local function onSessionUpdate(session)
         camera.unblockCameras()
         for vid in pairs(M.eliminatedVehicleVids) do
             beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
-            if M.escortFrozenVehicleVids[vid] then
-                beamjoy_vehicles.setFreeze(vid, false)
-                M.escortFrozenVehicleVids[vid] = nil
-            end
+            releaseEscortFreeze(vid)
         end
         M.eliminatedVehicleVids = {}
         M.escortFrozenVehicleVids = {}
@@ -1038,9 +1049,7 @@ local function updateCountdown()
     if not M.scenarioLocked or not M.countdownTotal then return end
     if not M.countdownDisplayOnly then
         local myVeh = beamjoy_vehicles.getCurrentOwn()
-        if myVeh and myVeh.veh.froze ~= "1" then
-            beamjoy_vehicles.setFreeze(myVeh.vid, true)
-        end
+        if myVeh then acquireEscortFreeze(myVeh.vid) end
     end
     if not M.countdownStartMs then
         local choosingOwn = not M.selfVehicleConfirmed
@@ -1194,7 +1203,7 @@ local function onVehicleResetted(vid)
     end
     if delaySec and delaySec > 0 then
         M.respawnLockedUntilMs = GetCurrentTimeMillis() + delaySec * 1000
-        beamjoy_vehicles.setFreeze(vid, true)
+        acquireEscortFreeze(vid)
         beamjoy_vehicles.setGhostReason(vid, "escortRespawn", true)
         beamjoy_communications_ui.send("BJEscortCountdown",
             { active = true, mode = "respawn", seconds = math.ceil(delaySec) })
@@ -1212,13 +1221,13 @@ local function updateRespawnLock()
         return
     end
     local myVeh = beamjoy_vehicles.getCurrentOwn()
-    if myVeh and myVeh.veh.froze ~= "1" then beamjoy_vehicles.setFreeze(myVeh.vid, true) end
+    if myVeh then acquireEscortFreeze(myVeh.vid) end
     local remaining = math.max(0, math.ceil((M.respawnLockedUntilMs - GetCurrentTimeMillis()) / 1000))
     beamjoy_communications_ui.send("BJEscortCountdown", { active = true, mode = "respawn", seconds = remaining })
     if GetCurrentTimeMillis() >= M.respawnLockedUntilMs then
         M.respawnLockedUntilMs = nil
         if myVeh then
-            beamjoy_vehicles.setFreeze(myVeh.vid, false)
+            releaseEscortFreeze(myVeh.vid)
             beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false, false, false)
             -- the generic "respawn" ghost can also be applied around a reset : clear it as well so
             -- the player is never left intangible after the penalty window ends
@@ -1274,7 +1283,7 @@ local function onBJVehicleInstantiated(vid)
             vec3(p.spawnDir.x, p.spawnDir.y, p.spawnDir.z),
             vec3(0, 0, 1), { cling = false })
     end
-    beamjoy_vehicles.setFreeze(vid, true)
+    acquireEscortFreeze(vid)
     beamjoy_vehicles.setGhostReason(vid, "escort", true)
     if M.scenarioLocked then
         camera.setCamera(camera.CAMERAS.EXTERNAL)
