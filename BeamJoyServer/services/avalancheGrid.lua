@@ -473,14 +473,31 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
     return true
 end
 
+local function isDuplicateAvalanchePoolVID(player, _, _, vehID)
+    local session = player and playerSessions[player.playerID]
+    local id = tonumber(vehID)
+    if not session or not id or type(session.poolPlan) ~= "table" then return false end
+    local matches = 0
+    for _, item in ipairs(session.poolPlan) do
+        if tonumber(item.ownerID) == tonumber(player.playerID) and tonumber(item.networkVID) == id then
+            matches = matches + 1
+            if matches > 1 then return true end
+        end
+    end
+    return false
+end
+
 local function poolPlanNativeReady(session, ownerID)
     local owner = services_players.players:find(function(player)
         return tonumber(player.playerID) == tonumber(ownerID)
     end)
     if not owner then return false end
+    local seenVIDs = {}
     for _, item in ipairs(session.poolPlan or {}) do
         if tonumber(item.ownerID) == tonumber(ownerID) then
             local id = tonumber(item.networkVID)
+            if id and seenVIDs[id] then return false end
+            if id then seenVIDs[id] = true end
             local native = id and owner.vehicles and owner.vehicles[id]
             if not id or not native or native.isAi or native.jbeam ~= item.model
                 or tonumber(item.epoch) ~= tonumber(session.epoch)
@@ -970,6 +987,7 @@ end
 function M.onInit()
     if services_vehicles and type(services_vehicles.addModeOwnedSpawnPredicate) == "function" then
         services_vehicles.addModeOwnedSpawnPredicate(isModeOwnedAvalancheProp)
+        services_vehicles.addModeOwnedSpawnDenyPredicate(isDuplicateAvalanchePoolVID)
     end
     communications_rx.addHandler("avalancheCreate", M.avalancheCreate)
     communications_rx.addHandler("avalancheJoin", M.avalancheJoin)

@@ -123,6 +123,7 @@ local function check(label, condition)
     print("PASS " .. label)
 end
 local testedVIDOwnershipContracts = false
+local duplicateVIDReadinessFixture
 local function playerStatus(snapshot, id)
     for _, participant in ipairs(snapshot.participants or {}) do
         if participant.playerID == id then return participant.status end
@@ -204,16 +205,34 @@ local function registerPlannedProps(snapshot)
                 players[otherOwnerSlot.ownerID].vehicles[vid] = nil
             end
             sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = vid, snapshot.epoch, "REGISTERING"
+            local firstRegistration = owner.vehicles[vid]
+            local previousCap = services_groups.data[1].vehicleCap
+            services_groups.data[1].vehicleCap = 10
+            local freeCap = owner.vehicles:length() < services_groups.data[1].vehicleCap
             local duplicateVID = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
                 vid = vid, pid = item.ownerID })
+            services_groups.data[1].vehicleCap = previousCap
             sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, nil
             check("exact assigned rock2 config alone receives the planned vehicleCap exception",
                 item.model == "rocks" and item.config == "rock2"
                     and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model)
             check("same-owner duplicate VID is rejected without losing first registration",
-                duplicateVID ~= nil and owner.vehicles[vid] ~= nil)
+                freeCap and duplicateVID ~= nil and owner.vehicles[vid] == firstRegistration)
+            duplicateVIDReadinessFixture = { ownerID = item.ownerID, slot = sameOwnerSlot,
+                vid = vid, epoch = snapshot.epoch }
         end
         assigned[item.ownerID] = true
+    end
+    if duplicateVIDReadinessFixture then
+        local fixture = duplicateVIDReadinessFixture
+        local originalVID, originalEpoch, originalStatus = fixture.slot.networkVID,
+            fixture.slot.epoch, fixture.slot.status
+        fixture.slot.networkVID, fixture.slot.epoch, fixture.slot.status = fixture.vid, fixture.epoch, "REGISTERING"
+        propsReady(fixture.ownerID, snapshot.sessionId, snapshot.round, true)
+        check("pool readiness rejects duplicate planned VIDs for one owner",
+            state(fixture.ownerID).propsReady ~= true)
+        fixture.slot.networkVID, fixture.slot.epoch, fixture.slot.status = originalVID, originalEpoch, originalStatus
+        duplicateVIDReadinessFixture = nil
     end
     for ownerID in pairs(assigned) do
         propsReady(ownerID, snapshot.sessionId, snapshot.round, true)
