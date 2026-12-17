@@ -636,15 +636,29 @@ local function updateProps(state)
             members[tonumber(participant.playerID)] = true
         end
         local declared = tonumber(state.poolSize or state.propPoolSize)
-        if not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE or #plan ~= declared then
-            planInvalid = true
+        local planReason
+        if not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE then
+            planInvalid, planReason = true, "declared_size_invalid"
+        elseif #plan ~= declared then
+            planInvalid, planReason = true, "declared_size_mismatch"
         end
         for _, item in ipairs(plan) do
             local index = type(item) == "table" and tonumber(item.index) or nil
-            if not index or index < 1 or index > MAX_PROP_POOL_SIZE or index % 1 ~= 0 or seen[index]
-                or not members[tonumber(item.ownerID)]
-                or not allowed[tostring(item.model) .. "/" .. tostring(item.config)] then
+            local reason
+            if type(item) ~= "table" then
+                reason = "entry_invalid"
+            elseif not index or index < 1 or index > MAX_PROP_POOL_SIZE or index % 1 ~= 0 then
+                reason = "index_invalid"
+            elseif seen[index] then
+                reason = "index_duplicate"
+            elseif not members[tonumber(item.ownerID)] then
+                reason = "owner_not_participant"
+            elseif not allowed[tostring(item.model) .. "/" .. tostring(item.config)] then
+                reason = "model_config_not_allowed"
+            end
+            if reason then
                 planInvalid = true
+                planReason = planReason or reason
             else
                 seen[index] = true
             end
@@ -653,13 +667,52 @@ local function updateProps(state)
                 assignedPlan[#assignedPlan + 1] = item
             end
         end
+        if planInvalid then
+            local function safeValue(value)
+                local kind = type(value)
+                if kind ~= "string" and kind ~= "number" and kind ~= "boolean" then return "<" .. kind .. ">" end
+                return tostring(value):gsub("[%c;|,]", "_"):sub(1, 48)
+            end
+            local entries = {}
+            for i = 1, MAX_PROP_POOL_SIZE do
+                local item = plan[i]
+                if item == nil then
+                    entries[#entries + 1] = tostring(i) .. "=<missing>"
+                elseif type(item) ~= "table" then
+                    entries[#entries + 1] = tostring(i) .. "=<" .. type(item) .. ">"
+                else
+                    entries[#entries + 1] = table.concat({ tostring(i), "idx=" .. safeValue(item.index),
+                        "owner=" .. safeValue(item.ownerID), "model=" .. safeValue(item.model),
+                        "config=" .. safeValue(item.config) }, ",")
+                end
+            end
+            local participants, catalog = {}, {}
+            for _, participant in ipairs(type(state.participants) == "table" and state.participants or {}) do
+                participants[#participants + 1] = safeValue(participant.playerID)
+            end
+            for _, entry in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
+                if type(entry) == "table" and entry.enabled == true then
+                    catalog[#catalog + 1] = safeValue(entry.model) .. "/" .. safeValue(entry.config)
+                end
+            end
+            old.poolPlanDiagnostic = {
+                reason = planReason or "plan_invalid",
+                declared = safeValue(declared), poolSize = safeValue(state.poolSize),
+                propPoolSize = safeValue(state.propPoolSize), planCount = safeValue(#plan),
+                poolPlanSummary = table.concat(entries, ";"),
+                participantIDs = table.concat(participants, ","),
+                enabledModelConfigs = table.concat(catalog, ","),
+            }
+        else
+            old.poolPlanDiagnostic = nil
+        end
     elseif ownerID ~= nil and localID ~= nil and ownerID == localID then
         local count = tonumber(state.poolSize) or 4
         for i = 1, count do assignedPlan[i] = { index = i, model = PROP_MODEL, config = PROP_CONFIG } end
     end
     local isOwner = localID ~= nil and #assignedPlan > 0
     if planInvalid then
-        propFailure(old, "prop_pool_plan_invalid", { expected = state.poolSize, actual = #plan })
+        propFailure(old, "prop_pool_plan_invalid", old.poolPlanDiagnostic)
         cleanupProps()
         return false, old.propFailure
     end

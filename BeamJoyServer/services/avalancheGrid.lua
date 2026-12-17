@@ -21,9 +21,9 @@ local RESULTS_DISPLAY_SECONDS = 5
 local RESULTS_RETURN_TIMEOUT_SECONDS = 20
 local drainingSlots = {}
 
-local function boundedDiagnosticValue(value)
+local function boundedDiagnosticValue(value, limit)
     local rendered = tostring(value):gsub("[%c]", " ")
-    return rendered:sub(1, 160)
+    return rendered:sub(1, limit or 160)
 end
 
 local function propDiagnosticText(diagnostic)
@@ -36,7 +36,8 @@ local function propDiagnosticText(diagnostic)
     for key, value in pairs(context) do
         if count < 12 and type(key) == "string" and key:match("^[%w_]+$")
             and (type(value) == "string" or type(value) == "number" or type(value) == "boolean") then
-            fields[#fields + 1] = key .. "=" .. boundedDiagnosticValue(value)
+            fields[#fields + 1] = key .. "=" .. boundedDiagnosticValue(value,
+                key == "poolPlanSummary" and 2400 or 160)
             count = count + 1
         end
     end
@@ -50,6 +51,21 @@ local function logPropFailure(code, session, playerID, detail)
         "Avalanche prop preparation failed code=%s session=%s round=%s track=%s owner=%s%s",
         tostring(code), tostring(session and session.id), tostring(session and session.round),
         tostring(session and session.trackId), tostring(playerID), detail and (" " .. detail) or ""))
+end
+
+local function poolPlanSummary(plan)
+    local entries = {}
+    for index, item in ipairs(type(plan) == "table" and plan or {}) do
+        if type(item) == "table" then
+            entries[#entries + 1] = table.concat({ tostring(index), "idx=" .. tostring(item.index),
+                "owner=" .. tostring(item.ownerID), "model=" .. tostring(item.model),
+                "config=" .. tostring(item.config), "profile=" .. tostring(item.profileId),
+                "vid=" .. tostring(item.networkVID), "epoch=" .. tostring(item.epoch) }, ",")
+        else
+            entries[#entries + 1] = tostring(index) .. "=<" .. type(item) .. ">"
+        end
+    end
+    return table.concat(entries, ";"):gsub("[%c]", " "):sub(1, 2400)
 end
 
 local function isSlotDraining(slot)
@@ -607,7 +623,10 @@ function M.avalancheJoin(ctxt, sessionId)
     broadcast(session)
 end
 
-local function resetRound(session)
+local function resetRound(session, reason, detail)
+    logPropFailure("round_reset", session, session and session.propOwnerID,
+        "reason=" .. tostring(reason or "unspecified") .. " phase=" .. tostring(session and session.phase)
+            .. (detail and (" " .. propDiagnosticText(detail)) or ""))
     beginPropDrain(session)
     -- A reset invalidates every client callback from the just-drained pool, even if the
     -- next round reuses the same membership and vehicle IDs.
@@ -703,6 +722,8 @@ function M.avalancheStart(ctxt, sessionId)
         return sendTo(ctxt.senderID, planError or "prop_catalog_unavailable")
     end
     session.poolPlan, session.propOwners, session.propReadyOwners, session.poolAssignments = plan, owners, {}, {}
+    logPropFailure("pool_plan_produced", session, session.propOwnerID,
+        "poolSize=" .. tostring(session.poolSize) .. " poolPlanSummary=" .. poolPlanSummary(plan))
     session.poolReleaseOwners = {}
     for _, ownerID in ipairs(owners) do
         session.propReadyOwners[ownerID] = false
@@ -774,9 +795,11 @@ function M.avalanchePropsReady(ctxt, sessionId, round, ready, diagnostic, epoch)
         return
     end
     if ready ~= true then
-        logPropFailure("client_rejected_pool", session, ctxt.senderID, propDiagnosticText(diagnostic))
+        logPropFailure("readiness_ack_received", session, ctxt.senderID,
+            "ready=false phase=" .. tostring(session.phase) .. " epoch=" .. tostring(session.epoch)
+                .. " serverPlan=" .. poolPlanSummary(session.poolPlan) .. " " .. propDiagnosticText(diagnostic))
         session.propPendingDiagnostic = nil
-        resetRound(session)
+        resetRound(session, "client_rejected_pool", diagnostic)
         broadcast(session, "props_not_ready")
         return
     end

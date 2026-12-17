@@ -1350,6 +1350,7 @@
     "beamjoy.window.main.tabs.avalanche.errors.prop_incline_unavailable": "Не найдена подходящая наклонная площадка для «Аваланша».",
     "beamjoy.window.main.tabs.avalanche.errors.prop_spawn_failed": "Не удалось создать пропы «Аваланша».",
     "beamjoy.window.main.tabs.avalanche.errors.prop_sync_pending": "Ожидание сетевой синхронизации пропов.",
+    "beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid": "План препятствий некорректен; раунд не может начаться.",
     "beamjoy.window.main.tabs.avalanche.errors.props_not_ready": "Подготовка пропов не завершена; возвращаемся в лобби.",
     "beamjoy.window.main.tabs.avalanche.errors.prop_pool_lost": "Пропы «Аваланша» потеряны. Раунд остановлен.",
     "beamjoy.window.main.tabs.avalanche.errors.cleanup_failed": "Не удалось полностью удалить предыдущую трассу «Аваланш».",
