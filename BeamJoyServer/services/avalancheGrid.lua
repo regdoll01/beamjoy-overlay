@@ -587,9 +587,11 @@ function M.avalancheCreate(ctxt, trackId)
         map = map,
         slot = slot,
         phase = "LOBBY",
-        difficulty = "medium",
-        poolSize = 8,
-        releaseInterval = 3,
+        -- Start with the owner-approved four-prop pool. Larger sizes remain an
+        -- explicit lobby choice and are still checked by the bounded catalog.
+        difficulty = "easy",
+        poolSize = 4,
+        releaseInterval = 5,
         createdAt = ctxt.time,
         participants = {},
         cleanupPending = {},
