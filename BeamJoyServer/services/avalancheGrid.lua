@@ -5,7 +5,7 @@ local propCatalog = services_avalancheCatalog
 -- Only the confirmed model/config is enabled. Every plan is bounded and preflighted against
 -- BeamMP MaxCars; the existing narrow activity vehicleCap exception remains unchanged.
 local MAX_PROP_POOL_SIZE = 12
-local PROP_MODEL, PROP_CONFIG = "rocks", "rock2"
+local PROP_MODEL = "rocks"
 local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
 -- A slot outlives its lobby while a connected client still owns its geometry.
@@ -241,14 +241,31 @@ end
 --- Ordinary rocks already registered at round start are baselined and never consume pool slots.
 --- The native callback has no reliable source marker, so the exception is restricted to an
 --- assigned owner, preparation phase, exact allowlisted model/config, and free planned slots.
---- If the native event omits the config key, only the allowlisted rocks/rock2 default is accepted.
+--- Callback v2.0.1 does not guarantee an exact config field; missing or conflicting names receive
+--- the ordinary vehicle-cap path instead of a guessed Avalanche identity.
 local function namedPropConfig(vehData)
-    if type(vehData) == "table" then
-        local vcf = type(vehData.vcf) == "table" and vehData.vcf or nil
-        local namedConfig = vehData.configName or vehData.configurationName or
-            (vcf and (vcf.configName or vcf.configurationName))
-        if type(namedConfig) == "string" then return namedConfig end
+    if type(vehData) ~= "table" then return nil, false end
+    local vcf = type(vehData.vcf) == "table" and vehData.vcf or nil
+    local config
+    for _, field in ipairs({ "configName", "configurationName" }) do
+        local namedConfig = vehData[field]
+        if namedConfig ~= nil then
+            if type(namedConfig) ~= "string" or namedConfig == "" then return nil, false end
+            if config ~= nil and config ~= namedConfig then return nil, false end
+            config = namedConfig
+        end
     end
+    if vcf then
+        for _, field in ipairs({ "configName", "configurationName" }) do
+            local namedConfig = vcf[field]
+            if namedConfig ~= nil then
+                if type(namedConfig) ~= "string" or namedConfig == "" then return nil, false end
+                if config ~= nil and config ~= namedConfig then return nil, false end
+                config = namedConfig
+            end
+        end
+    end
+    return config, config ~= nil
 end
 
 local function vehicleID(v, key)
@@ -410,31 +427,46 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
     if not player or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
         or session.propsReady == true or session.propBaselineReady ~= true
         or type(baseline) ~= "table" then return false end
-    local config = namedPropConfig(vehData)
-    if config == nil and jbeam == PROP_MODEL then config = PROP_CONFIG end
-    if not propCatalog or not propCatalog.isAllowed(jbeam, config) then return false end
+    local config, hasExactConfig = namedPropConfig(vehData)
+    if not hasExactConfig or not propCatalog or not propCatalog.isAllowed(jbeam, config) then return false end
+    local id = tonumber(vehID)
+    if not id then return false end
     local assigned = 0
+    local matchingVIDSlot, matchingVIDCount = nil, 0
     for _, item in ipairs(session.poolPlan or {}) do
         if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam and item.config == config then
             assigned = assigned + 1
         end
+        if tonumber(item.networkVID) == id then
+            matchingVIDCount = matchingVIDCount + 1
+            matchingVIDSlot = item
+        end
     end
     if assigned == 0 then return false end
-    local id = tonumber(vehID)
-    if not id then return false end
     if baseline[id] then return false end
-    for _, item in ipairs(session.poolPlan or {}) do
-        if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam
-            and item.config == config and tonumber(item.networkVID) == id then return true end
+    if matchingVIDCount > 1 then return false end
+    if matchingVIDCount == 1 then
+        local current = player.vehicles and player.vehicles[id]
+        return tonumber(matchingVIDSlot.ownerID) == tonumber(player.playerID)
+            and matchingVIDSlot.model == jbeam and matchingVIDSlot.config == config
+            and tonumber(matchingVIDSlot.epoch) == tonumber(session.epoch)
+            and (matchingVIDSlot.status == "REGISTERING" or matchingVIDSlot.status == "HELD")
+            and (not current or (not current.isAi and current.jbeam == jbeam))
     end
     local reserved
+    local reservedCount = 0
     for _, item in ipairs(session.poolPlan or {}) do
-        if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam
-            and item.config == config and item.networkVID == nil then reserved = item; break end
+        if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam and item.config == config then
+            if item.networkVID == nil then
+                reserved = reserved or item
+            else
+                reservedCount = reservedCount + 1
+            end
+        end
     end
-    if not reserved then return false end
+    if not reserved or reservedCount >= assigned then return false end
     local current = player.vehicles and player.vehicles[id]
-    if current and not current.isAi and current.jbeam == jbeam then return false end
+    if current then return false end
     local count = countNewPoolProps(player, baseline)
     if count >= assigned then return false end
     reserved.networkVID, reserved.epoch, reserved.status = id, session.epoch, "REGISTERING"

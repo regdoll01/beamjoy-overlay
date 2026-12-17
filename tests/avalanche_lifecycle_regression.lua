@@ -7,6 +7,7 @@ os.time = function() return mockTime end
 local function settleProps() mockTime = mockTime + 5 end
 local nextUUID = 0
 local nextTestVID = 10000
+local spawnDataToParse
 
 table.deepcopy = table.deepcopy or function(value, seen)
     if type(value) ~= "table" then return value end
@@ -26,11 +27,29 @@ services_players = {
             for _, player in ipairs(players) do if predicate(player) then return player end end
         end,
     },
+    publicView = function(player) return player end,
 }
-local modeOwnedPredicates = {}
-services_vehicles = { addModeOwnedSpawnPredicate = function(predicate)
-    modeOwnedPredicates[#modeOwnedPredicates + 1] = predicate
-end }
+local vehicleMapMethods = {}
+local vehicleMapMeta = { __index = vehicleMapMethods }
+function vehicleMapMethods:filter(predicate)
+    local result = setmetatable({}, vehicleMapMeta)
+    for key, vehicle in pairs(self) do
+        if predicate(vehicle, key) then result[key] = vehicle end
+    end
+    return result
+end
+function vehicleMapMethods:length()
+    local count = 0
+    for _ in pairs(self) do count = count + 1 end
+    return count
+end
+MP = { GetPlayerName = function(id) return "Player " .. tostring(id) end }
+utils_json = { parse = function() return spawnDataToParse end }
+services_config = { data = { AllowWalking = true } }
+services_groups = {
+    data = { { name = "default", vehicleCap = 1 } },
+    getGroupIndex = function() return 1 end,
+}
 communications_tx = {
     ALL_PLAYERS = "all",
     sendToPlayer = function(target, event, payload)
@@ -50,10 +69,14 @@ end }
 UUID = function() nextUUID = nextUUID + 1; return "avalanche-test-" .. nextUUID end
 
 for id = 1, 4 do
-    players[#players + 1] = {
+    local player = {
         playerID = id,
-        vehicles = { [100 + id] = { vehicleID = 100 + id, jbeam = "pickup" } },
+        playerName = "Player " .. id,
+        group = "default",
+        vehicles = setmetatable({ [100 + id] = { vehicleID = 100 + id, jbeam = "pickup" } }, vehicleMapMeta),
     }
+    players[#players + 1] = player
+    services_players.players[player.playerName] = player
 end
 
 local scriptPath = debug.getinfo(1, "S").source:sub(2)
@@ -61,6 +84,7 @@ local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
 local servicesDir = testsDir .. "/../BeamJoyServer/services/"
 utils_activityBounds = dofile(testsDir .. "/../BeamJoyServer/utils/activityBounds.lua")
 services_avalancheCatalog = dofile(servicesDir .. "avalancheCatalog.lua")
+services_vehicles = dofile(servicesDir .. "vehicles.lua")
 services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
 local service = dofile(servicesDir .. "avalanche.lua")
 local grid = services_avalancheGrid
@@ -118,14 +142,48 @@ local function membershipGeneration(target)
 end
 local function registerPlannedProps(snapshot)
     local assigned = {}
+    local testedSpawnCap = false
     for _, item in ipairs(snapshot.poolPlan or {}) do
         local owner = players[item.ownerID]
         nextTestVID = nextTestVID + 1
         local vid = nextTestVID
-        assert(modeOwnedPredicates[1](owner, item.model, { configName = item.config }, vid),
+        local function spawnWith(data)
+            spawnDataToParse = data
+            return services_vehicles.onVehicleSpawn(item.ownerID, vid, "{}")
+        end
+        local vcf = { model = item.model, mainPartName = item.model, parts = {}, paints = {} }
+        if not testedSpawnCap then
+            testedSpawnCap = true
+            local missingConfig = spawnWith({ jbm = item.model, vcf = vcf, vid = vid, pid = item.ownerID })
+            check("missing native config follows vehicleCap and leaves the planned slot free",
+                missingConfig ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
+            local rock7 = spawnWith({ jbm = item.model, configName = "rock7", vcf = vcf,
+                vid = vid, pid = item.ownerID })
+            check("unknown rock7 config cannot use the Avalanche vehicleCap exception",
+                rock7 ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
+            local conflict = spawnWith({ jbm = item.model, configName = item.config,
+                vcf = { model = item.model, configurationName = "rock7", parts = {}, paints = {} },
+                vid = vid, pid = item.ownerID })
+            check("conflicting config fields follow vehicleCap instead of guessing identity",
+                conflict ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
+        end
+        local accepted = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
+            vid = vid, pid = item.ownerID })
+        assert(accepted == nil and tonumber(item.networkVID) == vid,
             "server accepts only a planned prop spawn (owner=" .. tostring(item.ownerID)
                 .. ", index=" .. tostring(item.index) .. ", planStatus=" .. tostring(item.status) .. ")")
-        owner.vehicles[vid] = { vehicleID = vid, jbeam = item.model }
+        if testedSpawnCap and item.index == 1 then
+            local secondSlot = snapshot.poolPlan[2]
+            secondSlot.networkVID = vid
+            local duplicateVID = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
+                vid = vid, pid = item.ownerID })
+            secondSlot.networkVID = nil
+            check("exact assigned rock2 config alone receives the planned vehicleCap exception",
+                item.model == "rocks" and item.config == "rock2"
+                    and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model)
+            check("a VID shared by two planned slots cannot receive the exception",
+                duplicateVID ~= nil and owner.vehicles[vid] ~= nil)
+        end
         assigned[item.ownerID] = true
     end
     for ownerID in pairs(assigned) do

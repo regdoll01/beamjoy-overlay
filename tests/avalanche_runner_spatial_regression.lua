@@ -677,6 +677,7 @@ beamjoy_vehicles = {
         local command = frozen and "controller.setFreeze(1)" or "controller.setFreeze(0)"
         freezeCommands[#freezeCommands + 1] = { vid = vid, command = command }
         object.froze = frozen and "1" or "0"
+        if frozen then object.velocity = vector(0, 0, 0) end
         object:queueLuaCommand(command)
     end,
     onBJRequestCanSpawnVehicle = function(req) req.state = false end,
@@ -757,13 +758,13 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             if propFault == "position_unavailable" then return nil end
             if propFault == "position_invalid" then return vector(0 / 0, 0, 0) end
             if propFault == "outside_track_bounds" then return vector(100000, 100000, 100000) end
-            return options.pos
+            return object.position
         end,
         getVelocity = function()
             if propFault == "velocity_unavailable" then error("velocity unavailable") end
             if propFault == "velocity_nonzero" then return { x = 1, y = 0, z = 0 } end
             if propFault == "velocity_invalid" then return { x = 0 / 0, y = 0, z = 0 } end
-            return { x = 0, y = 0, z = 0 }
+            return object.velocity
         end,
         getRefNodeId = function() return 42 end,
         applyClusterVelocityScaleAdd = function(_, refNodeId, scale, vx, vy, vz)
@@ -771,6 +772,7 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             releaseImpulses[#releaseImpulses + 1] = {
                 object = object, refNodeId = refNodeId, scale = scale, vx = vx, vy = vy, vz = vz,
             }
+            object.velocity = vector(vx, vy, vz)
             if propFault == "impulse_false_after_effect" and #releaseImpulses == 2 then return false end
             if propFault == "impulse_exception_after_effect" and #releaseImpulses == 2 then
                 error("velocity addition rejected after side effect")
@@ -787,6 +789,10 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             end
             if propFault == "freeze_not_applied" then return end
             object.lastCommand = command
+            if command:find("recovery.loadHome()", 1, true) then
+                object.position = options.pos
+                object.velocity = vector(0, 0, 0)
+            end
             local releaseTarget, releaseVID, releaseToken, releaseRound, releaseEpoch, releaseCycle =
                 command:match("([%w_]+)%.onPropReleaseAck%((%d+), (%d+), (%d+), (%d+), (%d+)%)")
             if releaseVID then
@@ -811,6 +817,7 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             if not holdPropDeletion then propObjects[vid], propRegistry[vid] = nil, nil end
         end,
     }
+    object.position, object.velocity = options.pos, vector(0, 0, 0)
     propObjects[vid] = object
     propRegistry[vid] = { isLocal = true, type = "prop", veh = object, ownerID = 7,
         serverVID = "7-" .. tostring(vid), remoteVID = vid }
@@ -920,15 +927,55 @@ expect("registered props release onto the incline for standard physics",
         and releaseImpulses[1].vz == 0)
 runnerRegressions.cycleObject = releaseImpulses[1].object
 runnerRegressions.cycleVID = runnerRegressions.cycleObject:getID()
-expect("a reset trigger requests only its exact released slot", runner.requestPropCycleReset(activeProps, runnerRegressions.cycleVID))
-expect("a duplicate reset trigger is idempotent while the slot resets",
-    runner.requestPropCycleReset(activeProps, runnerRegressions.cycleVID))
+runnerRegressions.propFailuresBeforeHealth = 0
+for _, report in ipairs(propReadyReports) do
+    if report.ready == false then runnerRegressions.propFailuresBeforeHealth = runnerRegressions.propFailuresBeforeHealth + 1 end
+end
+runnerRegressions.resetAcksBeforeHealth = #runnerRegressions.pendingCycleResetAcks
+runnerRegressions.cycleObject.position = vector(100000, 100000, 100000)
+propFault = "registration_pending"
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("ambiguous registration does not reset an out-of-bounds prop",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth
+        and runnerRegressions.cycleObject.froze == "0" and mode.state.phase == "ACTIVE")
+propFault = "velocity_unavailable"
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("unknown physics state does not infer a stuck prop or reset it",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth
+        and runnerRegressions.cycleObject.froze == "0" and mode.state.phase == "ACTIVE")
+propFault = nil
+nowMs = nowMs + 501
+mode.onUpdate()
 runner.updateProps(activeProps)
 runnerRegressions.resetAck = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
-expect("slot reset runs through the scheduler with a frozen exact local prop",
-    runnerRegressions.resetAck ~= nil and runnerRegressions.resetAck.vid == runnerRegressions.cycleVID
+expect("one out-of-bounds slot resets through the scheduler while the other three remain live",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth + 1
+        and runnerRegressions.resetAck ~= nil and runnerRegressions.resetAck.vid == runnerRegressions.cycleVID
         and runnerRegressions.cycleObject.froze == "1"
-        and runnerRegressions.cycleObject.lastCommand:find("recovery.loadHome()", 1, true) ~= nil)
+        and runnerRegressions.cycleObject.lastCommand:find("recovery.loadHome()", 1, true) ~= nil
+        and next(propObjects) ~= nil and mode.state.phase == "ACTIVE")
+runnerRegressions.otherLiveProps = 0
+runnerRegressions.livePropCount = 0
+for vid, object in pairs(propObjects) do
+    runnerRegressions.livePropCount = runnerRegressions.livePropCount + 1
+    if vid ~= runnerRegressions.cycleVID and object.froze == "0" then
+        runnerRegressions.otherLiveProps = runnerRegressions.otherLiveProps + 1
+    end
+end
+runnerRegressions.propFailuresAfterBounds = 0
+for _, report in ipairs(propReadyReports) do
+    if report.ready == false then
+        runnerRegressions.propFailuresAfterBounds = runnerRegressions.propFailuresAfterBounds + 1
+    end
+end
+expect("bounds reset preserves all three unaffected props without cancelling ACTIVE",
+    runnerRegressions.otherLiveProps == 3
+        and runnerRegressions.propFailuresAfterBounds == runnerRegressions.propFailuresBeforeHealth
+        and runnerRegressions.livePropCount == 4)
+expect("repeated trigger for a resetting slot is idempotent",
+    runner.requestPropCycleReset(activeProps, runnerRegressions.cycleVID))
 expect("stale cycle ACK cannot authorize the reset", not mode.onPropCycleResetAck(runnerRegressions.resetAck.vid,
     runnerRegressions.resetAck.token, runnerRegressions.resetAck.round, runnerRegressions.resetAck.epoch,
     runnerRegressions.resetAck.cycle - 1))
@@ -953,6 +1000,49 @@ expect("duplicate accepted VE ACK at the deadline after release stays idempotent
         and #releaseImpulses == impulsesBeforeDuplicate and next(propObjects) ~= nil)
 runner.updateProps(activeProps)
 expect("repeated ACTIVE snapshots cannot add a second release impulse", #releaseImpulses == 5)
+expect("late release ACK from the earlier cycle cannot release or impulse again",
+    not mode.onPropReleaseAck(pendingReleaseAcks[1].vid, pendingReleaseAcks[1].token,
+        pendingReleaseAcks[1].round, pendingReleaseAcks[1].epoch, pendingReleaseAcks[1].cycle)
+        and #releaseImpulses == 5)
+
+runnerRegressions.cycleObject.velocity = vector(0.2, 0, 0)
+runner.updateProps(activeProps)
+nowMs = nowMs + 500
+runner.updateProps(activeProps)
+for _ = 1, 15 do
+    nowMs = nowMs + 500
+    runner.updateProps(activeProps)
+end
+expect("a four-slot pool does not reset the low-speed slot before the full 8 seconds",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth + 1
+        and runnerRegressions.cycleObject.froze == "0" and runnerRegressions.livePropCount == 4
+        and mode.state.phase == "ACTIVE")
+nowMs = nowMs + 500
+runner.updateProps(activeProps)
+runner.updateProps(activeProps)
+runnerRegressions.stuckResetAck = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
+runnerRegressions.otherLiveProps = 0
+runnerRegressions.livePropCount = 0
+for vid, object in pairs(propObjects) do
+    runnerRegressions.livePropCount = runnerRegressions.livePropCount + 1
+    if vid ~= runnerRegressions.cycleVID and object.froze == "0" then
+        runnerRegressions.otherLiveProps = runnerRegressions.otherLiveProps + 1
+    end
+end
+runnerRegressions.propFailuresAfterBounds = 0
+for _, report in ipairs(propReadyReports) do
+    if report.ready == false then
+        runnerRegressions.propFailuresAfterBounds = runnerRegressions.propFailuresAfterBounds + 1
+    end
+end
+expect("one slot below 0.3 m/s for 8 seconds resets only that VID and preserves ACTIVE",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth + 2
+        and runnerRegressions.stuckResetAck.vid == runnerRegressions.cycleVID
+        and runnerRegressions.stuckResetAck.cycle == runnerRegressions.resetAck.cycle + 1
+        and runnerRegressions.cycleObject.froze == "1" and runnerRegressions.otherLiveProps == 3
+        and runnerRegressions.livePropCount == 4
+        and runnerRegressions.propFailuresAfterBounds == runnerRegressions.propFailuresBeforeHealth
+        and mode.state.phase == "ACTIVE" and #releaseImpulses == 5)
 holdPropDeletion = true
 local propResults = lobby("props", 39, 0)
 propResults.phase, propResults.round, propResults.participants = "RESULTS", 1, countdown.participants
@@ -1412,7 +1502,6 @@ end
 activePropDiagnosticCase("position_query_failed", "prop_position_query_failed")
 activePropDiagnosticCase("position_unavailable", "prop_position_unavailable")
 activePropDiagnosticCase("position_invalid", "prop_position_invalid")
-activePropDiagnosticCase("outside_track_bounds", "prop_outside_track_bounds")
 
 -- Exercise the complete RESULTS -> single INACTIVE -> replacement LOBBY path.
 -- Cleanup retries are owned by one backoff even when network snapshots arrive.

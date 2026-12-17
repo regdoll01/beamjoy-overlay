@@ -9,6 +9,7 @@ local placement
 local PROP_MODEL, PROP_CONFIG, MAX_PROP_POOL_SIZE = "rocks", "rock2", 12
 local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
 local PROP_HEALTH_INTERVAL_MS = 500
+local PROP_STUCK_SPEED_MPS, PROP_STUCK_DURATION_MS = 0.3, 8000
 local PROP_COLLISION_WAIT_MS, PROP_COLLISION_POLL_MS = 1500, 75
 local RETURN_MOVE_INTERVAL_MS = 500
 local cleanupProps, pollRetiredProps
@@ -302,6 +303,8 @@ function M.requestPropCycleReset(state, vehicleId)
             entry.lastCycleResetAtMs = now
             entry.releaseToken, entry.releaseAttempt, entry.releaseAck = nil, nil, nil
             entry.releaseComplete, entry.releaseAckRejected = false, false
+            entry.releaseQueuedAtMs, entry.releaseAtMs = nil, nil
+            entry.stuckSample = nil
             record.propsReleased = false
             return true
         end
@@ -1041,11 +1044,18 @@ local function updateProps(state)
                 if entry.status == "RESETTING" or entry.status == "COOLDOWN" or entry.status == "RELEASING" then
                     goto continue_health
                 end
-                local object, _, identity = registeredProp(entry)
+                local object, registry, identity = registeredProp(entry)
                 if identity == "pending" then
                     return false, diagnostic("prop_sync_pending", {
                         reason = "network_registration_pending", vid = entry.vid, phase = state.phase,
                     })
+                end
+                if not object or not registry or registry.isLocal ~= true
+                    or registry.type ~= beamjoy_vehicles.TYPES.PROP or registry.veh ~= entry.object then
+                    propFailure(old, identityFailureCode(identity or "prop_registration_locality_invalid"),
+                        { vid = entry.vid, phase = state.phase })
+                    cleanupProps()
+                    return false, old.propFailure
                 end
                 local ok, pos = false, nil
                 if object then ok, pos = pcall(function()
@@ -1072,18 +1082,42 @@ local function updateProps(state)
                     cleanupProps()
                     return false, old.propFailure
                 end
+                local speed = frozenVelocity(object)
+                if speed == nil or not finiteNumber(speed) then
+                    -- Never infer a stuck prop or reset an out-of-bounds prop without a
+                    -- readable physics sample for this exact registered object.
+                    entry.stuckSample = nil
+                    goto continue_health
+                end
                 local dx, dy = pos.x - old.route.start.x, pos.y - old.route.start.y
                 local progress = dx * old.route.forward.x + dy * old.route.forward.y
                 local lateral = math.abs(dx * old.route.forward.y - dy * old.route.forward.x)
                 local lateralLimit = math.max(30, maxWidth / 2 + 20)
-                if progress < -20 or progress > old.route.length + 20 or lateral > lateralLimit or
-                    pos.z < minZ - 50 or pos.z > maxZ + 50 then
-                    propFailure(old, "prop_outside_track_bounds", {
-                        vid = entry.vid, phase = state.phase, progress = progress, lateral = lateral, z = pos.z,
-                        minZ = minZ, maxZ = maxZ, trackLength = old.route.length, lateralLimit = lateralLimit,
-                    })
-                    cleanupProps()
-                    return false, old.propFailure
+                local outside = progress < -20 or progress > old.route.length + 20 or lateral > lateralLimit or
+                    pos.z < minZ - 50 or pos.z > maxZ + 50
+                if outside then
+                    entry.stuckSample = nil
+                    -- Cycle reset rechecks the exact local VID and confirms freeze, reset
+                    -- position, ACK, cooldown, and release through the shared scheduler.
+                    -- If any of those checks are unavailable, its existing fail-closed path
+                    -- cancels/cleans the round rather than resetting or impulsing another prop.
+                    M.requestPropCycleReset(state, entry.vid)
+                    goto continue_health
+                end
+                if speed < PROP_STUCK_SPEED_MPS then
+                    local sample = entry.stuckSample
+                    if not sample or sample.cycle ~= (entry.cycle or 1)
+                        or now < sample.lastAtMs or now - sample.lastAtMs > PROP_HEALTH_INTERVAL_MS * 2 then
+                        sample = { cycle = entry.cycle or 1, sinceMs = now }
+                        entry.stuckSample = sample
+                    end
+                    sample.lastAtMs = now
+                    sample.position = { x = pos.x, y = pos.y, z = pos.z }
+                    if now - sample.sinceMs >= PROP_STUCK_DURATION_MS then
+                        M.requestPropCycleReset(state, entry.vid)
+                    end
+                else
+                    entry.stuckSample = nil
                 end
                 ::continue_health::
             end
