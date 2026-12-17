@@ -4,7 +4,7 @@ local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "b
 local propCatalog = services_avalancheCatalog
 -- Only the confirmed model/config is enabled. Every plan is bounded and preflighted against
 -- BeamMP MaxCars; the existing narrow activity vehicleCap exception remains unchanged.
-local MAX_PROP_POOL_SIZE = 16
+local MAX_PROP_POOL_SIZE = 12
 local PROP_MODEL, PROP_CONFIG = "rocks", "rock2"
 local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
@@ -329,6 +329,9 @@ function M.avalancheSetPool(ctxt, sessionId, options)
         or session.phase ~= "LOBBY" then return end
     local difficulty = type(options.difficulty) == "string" and options.difficulty or ""
     local preset = propCatalog and propCatalog.difficulties[difficulty]
+    if options.difficulty ~= nil and (difficulty == "" or not preset) then
+        return sendTo(ctxt.senderID, "invalid_pool_settings")
+    end
     local size = propCatalog and propCatalog.clampPoolSize(options.poolSize)
     local interval = propCatalog and propCatalog.clampInterval(options.releaseInterval)
     if options.poolSize ~= nil and not size or options.releaseInterval ~= nil and not interval then
@@ -342,7 +345,7 @@ function M.avalancheSetPool(ctxt, sessionId, options)
         end
     end
     if not size or not interval then return sendTo(ctxt.senderID, "invalid_pool_settings") end
-    session.difficulty = preset and difficulty or "custom"
+    if preset then session.difficulty = difficulty end
     session.poolSize, session.releaseInterval = size, interval
     broadcast(session)
 end
@@ -557,6 +560,9 @@ end
 
 local function resetRound(session)
     beginPropDrain(session)
+    -- A reset invalidates every client callback from the just-drained pool, even if the
+    -- next round reuses the same membership and vehicle IDs.
+    session.epoch = (session.epoch or 0) + 1
     session.phase = "LOBBY"
     session.countdownEndsAt, session.startedAt = nil, nil
     session.propOwnerID, session.propBaselineVIDs = nil, nil
@@ -846,6 +852,8 @@ function M.avalancheCleanupReady(ctxt, sessionId, round, ticket)
 end
 
 local function removeParticipant(session, playerID, disconnected)
+    local wasPoolOwner = session.poolAssignments
+        and session.poolAssignments[tonumber(playerID) or playerID] ~= nil
     if not disconnected and (session.phase ~= "LOBBY" or not session.round) then
         requireCleanup(session, playerID)
     end
@@ -870,6 +878,10 @@ local function removeParticipant(session, playerID, disconnected)
         end
     elseif session.phase == "PREPARING" or session.phase == "COUNTDOWN" then
         -- Membership changes invalidate the owner plan and all barrier acknowledgements.
+        resetRound(session)
+    elseif session.phase == "ACTIVE" and wasPoolOwner then
+        -- A live pool owner cannot leave a partial race behind. Cancel, drain every
+        -- remaining local pool, and advance epoch before accepting another round.
         resetRound(session)
     elseif session.phase == "ACTIVE" then
         for _, participant in pairs(session.participants) do

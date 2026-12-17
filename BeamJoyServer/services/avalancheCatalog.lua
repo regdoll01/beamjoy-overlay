@@ -39,10 +39,9 @@ M.difficulties = {
     easy = { poolSize = 4, intervalMin = 4, intervalMax = 6, intervalSeconds = 5 },
     medium = { poolSize = 8, intervalMin = 2, intervalMax = 4, intervalSeconds = 3 },
     hard = { poolSize = 12, intervalMin = 1, intervalMax = 2, intervalSeconds = 1.5 },
-    extreme = { poolSize = 16, intervalMin = 0.5, intervalMax = 1.5, intervalSeconds = 1 },
 }
-M.poolSizeMin, M.poolSizeMax = 1, 16
-M.intervalMin, M.intervalMax = 0.5, 30
+M.poolSizeMin, M.poolSizeMax = 1, 12
+M.intervalMin, M.intervalMax = 1, 30
 
 function M.find(model, config)
     for _, entry in ipairs(M.entries) do

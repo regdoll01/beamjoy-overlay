@@ -175,8 +175,8 @@ handlers.avalancheLeave = leaveHandler
 handlers.avalancheCreate(context(1), "Bumps")
 local initialState = state(1)
 assert(initialState.propCatalog and #initialState.propCatalog >= 6, "catalog is included in session state")
-assert(initialState.difficulties.medium.poolSize == 8 and initialState.difficulties.extreme.poolSize == 16,
-    "difficulty targets are published as data")
+assert(initialState.difficulties.medium.poolSize == 8 and initialState.difficulties.hard.poolSize == 12
+    and initialState.difficulties.extreme == nil, "only game-checkable difficulty targets are published")
 assert(services_avalancheCatalog.isAllowed("rocks", "rock2"), "current prop config remains allowed")
 assert(not services_avalancheCatalog.isAllowed("rocks", "rock7"), "experimental prop fails closed")
 local sessionId = state().sessionId
@@ -187,6 +187,10 @@ check("non-host cannot change lobby pool settings", state(1).poolSize == 8 and s
 handlers.avalancheSetPool(context(1), sessionId, { difficulty = "hard", poolSize = 12, releaseInterval = 1.5 })
 check("host can select a difficulty and its pool in the lobby",
     state(1).poolSize == 12 and state(1).releaseInterval == 1.5 and state(1).difficulty == "hard")
+handlers.avalancheSetPool(context(1), sessionId, { difficulty = "extreme", poolSize = 16, releaseInterval = 1 })
+check("unverified Extreme is rejected server-side and cannot change pool settings",
+    state(1).errorCode == "invalid_pool_settings" and state(1).poolSize == 12
+        and state(1).releaseInterval == 1.5 and state(1).difficulty == "hard")
 handlers.avalancheSetPool(context(1), sessionId, { difficulty = "medium", poolSize = 8, releaseInterval = 3 })
 check("medium pool preset restores its lobby defaults", state(1).poolSize == 8 and state(1).difficulty == "medium")
 
@@ -396,9 +400,24 @@ end
 settleProps()
 local lastTask, lastRound = beginRound(4, disconnectSession, { 2, 4 })
 finishCountdown(lastTask)
+local ownerDisconnectEpoch = state(2).epoch
 grid.onPlayerDisconnect(2)
-check("non-host disconnect leaves the active participant in the round", state().phase == "ACTIVE"
-    and state().hostID == 4 and playerStatus(state(), 4) == "RACING")
+local ownerDisconnectState = state(4)
+check("non-host pool-owner disconnect cancels the incomplete active round",
+    ownerDisconnectState.phase == "LOBBY" and ownerDisconnectState.hostID == 4
+        and playerStatus(ownerDisconnectState, 4) == "WAITING" and #ownerDisconnectState.poolPlan == 0)
+check("owner disconnect advances epoch and requires cleanup from the connected owner",
+    ownerDisconnectState.epoch > ownerDisconnectEpoch and ownerDisconnectState.awaitingCleanup)
+startReady(4, disconnectSession, lastRound)
+check("a stale startReady from the retired owner plan cannot advance the new epoch",
+    state(4).phase == "LOBBY" and playerStatus(state(4), 4) == "WAITING")
+confirmCleanup(4)
+settleProps()
+local replacementTask = beginRound(4, disconnectSession)
+finishCountdown(replacementTask)
+check("remaining participant can rebuild and start a complete pool after cleanup",
+    state(4).phase == "ACTIVE" and state(4).epoch > ownerDisconnectEpoch
+        and #state(4).poolPlan == state(4).poolSize)
 
 service.onMapChanged()
 check("map change clears session", state().active == false and state().phase == "INACTIVE")

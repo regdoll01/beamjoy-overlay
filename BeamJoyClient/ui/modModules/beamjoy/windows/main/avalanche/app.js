@@ -6,7 +6,7 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         // server updates. A map() call in the template creates a new array on every
         // digest, so Angular repeatedly updates/rebuilds the select while opening it.
         this.trackOptions = [];
-        this.difficultyOptions = ["easy", "medium", "hard", "extreme"].map((value) => ({
+        this.difficultyOptions = ["easy", "medium", "hard"].map((value) => ({
             value,
             label: $filter("translate")(`beamjoy.window.main.tabs.avalanche.difficulty.${value}`),
         }));
@@ -40,7 +40,7 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         };
         this.setDifficulty = (value) => {
             this.difficulty = value;
-            const presets = { easy: [4, 5], medium: [8, 3], hard: [12, 1.5], extreme: [16, 1] };
+            const presets = { easy: [4, 5], medium: [8, 3], hard: [12, 1.5] };
             if (presets[value]) [this.poolSize, this.releaseInterval] = presets[value];
         };
         this.savePool = () => beamjoyStore.send("BJAvalancheSetPool", [this.state.sessionId, {

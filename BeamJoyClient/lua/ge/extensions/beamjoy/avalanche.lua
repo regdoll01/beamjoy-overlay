@@ -4,8 +4,14 @@ local runner = require("ge/extensions/beamjoy/avalancheRunner")
 -- VE commands return through this module so the ACK reaches the same require()-loaded
 -- Runner instance that owns apply/updateProps state, even when the extension loader
 -- has also created a separate beamjoy_avalancheRunner extension instance.
-function M.onPropReleaseAck(vehicleId, token)
-    return runner.onPropReleaseAck(vehicleId, token)
+function M.onPropReleaseAck(vehicleId, token, round, epoch, cycle)
+    return runner.onPropReleaseAck(vehicleId, token, round, epoch, cycle)
+end
+function M.onPropCycleResetAck(vehicleId, token, round, epoch, cycle)
+    return runner.onPropCycleResetAck(vehicleId, token, round, epoch, cycle)
+end
+function M.onParticipantHoldAck(vehicleId, token, round, epoch, sessionId)
+    return runner.onParticipantHoldAck(vehicleId, token, round, epoch, sessionId)
 end
 local resetDebounce = {}
 local lastSessionId
@@ -151,7 +157,7 @@ local function updatePropsAndReport()
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, false,
                 { code = result.code, context = context }, state.epoch)
         end
-        if state.phase == "ACTIVE" and ok and releaseAckKey ~= key then
+        if state.phase == "ACTIVE" and ok and runner.isPoolReleased(state) and releaseAckKey ~= key then
             releaseAckKey = key
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true,
                 { stage = "release_command_applied", epoch = state.epoch }, state.epoch)
@@ -177,6 +183,7 @@ end
 local function advanceLifecycle()
     local state = M.state
     local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or 0
+    if state.phase == "ACTIVE" then runner.releaseParticipantHold(state) end
     local needsCleanup = runner.needsCleanup(state)
     local participant = getSelfParticipant(state)
     local excludedPlacement = state.phase == "ACTIVE" and participant ~= nil
@@ -436,8 +443,8 @@ function M.onAvalancheResetTrigger(data)
     end
     if not now then return end
     if resetDebounce[vehicleId] and now - resetDebounce[vehicleId] < 2 then return end
-    local queued, result = pcall(vehicle.queueLuaCommand, vehicle, "recovery.loadHome()")
-    if queued and result ~= false and now then resetDebounce[vehicleId] = now end
+    local queued, result = pcall(runner.requestPropCycleReset, M.state, vehicleId)
+    if queued and result == true and now then resetDebounce[vehicleId] = now end
 end
 _G.onAvalancheResetTrigger = M.onAvalancheResetTrigger
 function M.onWorldReadyState(state)
