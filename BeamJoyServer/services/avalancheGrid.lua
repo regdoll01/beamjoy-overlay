@@ -554,9 +554,14 @@ function M.onNativeVehicleDeleted(playerID, vehID, registered)
     local id = tonumber(vehID)
     local session = M.findSessionByParticipant(playerID)
     local ownerID = tonumber(playerID)
+    local owner = services_players.players:find(function(player)
+        return tonumber(player.playerID) == ownerID
+    end)
     if not id or not session or session.poolAssignments and not session.poolAssignments[ownerID]
         or type(registered) ~= "table" or registered.jbeam ~= PROP_MODEL
-        or tonumber(registered.vehicleID) ~= id then return end
+        or tonumber(registered.vehicleID) ~= id or tonumber(registered.pid) ~= ownerID
+        or registered.serverVehicleID ~= (tostring(ownerID) .. "-" .. tostring(id))
+        or not owner or type(owner.vehicles) ~= "table" or owner.vehicles[id] ~= nil then return end
     local baseline = session.propBaselines and session.propBaselines[ownerID]
     if type(baseline) == "table" then baseline[id] = nil end
     for _, item in ipairs(session.poolPlan or {}) do

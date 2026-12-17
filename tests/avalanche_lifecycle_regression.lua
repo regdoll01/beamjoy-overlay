@@ -88,7 +88,7 @@ services_vehicles = dofile(servicesDir .. "vehicles.lua")
 services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
 local service = dofile(servicesDir .. "avalanche.lua")
 local grid = services_avalancheGrid
-services_avalanche = grid
+services_avalanche = service
 
 local function context(id)
     return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
@@ -684,6 +684,13 @@ local replacementSlot = beforeDelete.poolPlan[1]
 local oldVID, ownerID = tonumber(replacementSlot.networkVID), tonumber(replacementSlot.ownerID)
 local oldPoolGeneration, oldSlotGeneration, oldCountdownTask = beforeDelete.poolGeneration,
     beforeDelete.poolPlan[1].generation, #scheduled
+local deleteObservedRegistryCleared = false
+local deleteDelegate = service.onNativeVehicleDeleted
+service.onNativeVehicleDeleted = function(playerID, vehID, registered)
+    deleteObservedRegistryCleared = players[playerID].vehicles[tonumber(vehID)] == nil
+        and registered ~= nil and tonumber(registered.vehicleID) == tonumber(vehID)
+    return deleteDelegate(playerID, vehID, registered)
+end
 services_vehicles.onVehicleDeleted(ownerID, oldVID)
 local vacant = state(1)
 local replacementTimeoutTask = #scheduled
@@ -691,6 +698,13 @@ check("native deletion vacates the same desired slot and advances generation",
     vacant.poolPlan[1].networkVID == nil and vacant.poolPlan[1].status == "PLANNED"
         and vacant.poolPlan[1].generation > oldSlotGeneration
         and vacant.poolGeneration > oldPoolGeneration and vacant.phase == "COUNTDOWN")
+check("vacancy is published only after exact server registry removal",
+    deleteObservedRegistryCleared and players[ownerID].vehicles[oldVID] == nil)
+local vacancyGeneration = vacant.poolGeneration
+deleteDelegate(ownerID, oldVID, { vehicleID = oldVID, pid = ownerID,
+    serverVehicleID = tostring(ownerID) .. "-" .. tostring(oldVID), jbeam = "rocks" })
+check("duplicate stale deletion cannot advance or rebind a vacant slot",
+    state(1).poolGeneration == vacancyGeneration and state(1).poolPlan[1].networkVID == nil)
 
 local replacementVID = nextTestVID + 100
 local replacementData = { jbm = replacementSlot.model, configName = replacementSlot.config,
@@ -770,7 +784,7 @@ spawnDataToParse = replacementData
 check("replacement registration attempt enters the reserved slot",
     services_vehicles.isModeOwnedSpawn(players[failedOwner], failedSlot.model, replacementData, failedVID)
         and tonumber(state(4).poolPlan[1].networkVID) == failedVID)
-grid.onNativeVehicleRegistrationFailed(failedOwner, failedVID)
+service.onNativeVehicleRegistrationFailed(failedOwner, failedVID)
 check("failed replacement registration resets and drains the pool",
     state(4).phase == "LOBBY" and #state(4).poolPlan == 0)
 confirmCleanup(4)

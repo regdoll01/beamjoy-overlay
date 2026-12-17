@@ -241,13 +241,13 @@ local function onVehicleDeleted(playerID, vehID)
     local vehicles = player.vehicles
     local registered = vehicles[nativeID]
     if registered then
-        -- Notify the mode while the actual native ID -> server vehicle entry is still present.
-        -- This lets a mode retire round baselines only for a genuine deletion callback.
+        -- Preserve the exact removed registration as evidence, but publish the
+        -- mode vacancy only after the native ID is absent from the server registry.
+        vehicles[nativeID] = nil
         local avalanche = services_avalanche
         if avalanche and type(avalanche.onNativeVehicleDeleted) == "function" then
             avalanche.onNativeVehicleDeleted(playerID, nativeID, registered)
         end
-        vehicles[nativeID] = nil
         communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "updatePlayer",
             playerName, services_players.publicView(player))
     end

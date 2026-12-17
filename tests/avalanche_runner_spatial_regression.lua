@@ -1842,13 +1842,32 @@ expect("collision becoming ready after 400 ms spawns the system pool",
     delayedOk == true and #propSpawnOptions == delayedSpawnCount + 4)
 local topUpBefore = #propSpawnOptions
 local topUpVID = 101 + topUpBefore - 4 -- first VID in this four-object spawn batch
-mode.state.poolPlan[1].generation = 2
-mode.state.poolPlan[1].networkVID, mode.state.poolPlan[1].status = nil, "PLANNED"
+local topUpSlot = mode.state.poolPlan[1]
+local topUpObject, topUpRegistry = propObjects[topUpVID], propRegistry[topUpVID]
+topUpSlot.networkVID, topUpSlot.status = topUpVID, "HELD"
+if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = nil, nil end
+local occupiedTopUpOk = runner.updateProps(mode.state)
+expect("occupied or HELD server slot never authorizes top-up",
+    occupiedTopUpOk == false and mode.state.runtimeErrorCode ~= "prop_pool_plan_invalid"
+        and #propSpawnOptions == topUpBefore)
+topUpSlot.networkVID, topUpSlot.status = nil, "PLANNED"
+local sameGenerationTopUpOk = runner.updateProps(mode.state)
+expect("same-generation local disappearance waits for server vacancy generation",
+    sameGenerationTopUpOk == false and #propSpawnOptions == topUpBefore)
+if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = topUpObject, topUpRegistry end
+topUpSlot.generation = 2
 mode.state.poolGeneration = 2
+local oldObjectTopUpOk = runner.updateProps(mode.state)
+expect("new vacancy generation still waits while exact retired object is present",
+    oldObjectTopUpOk == false and #propSpawnOptions == topUpBefore)
 if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = nil, nil end
 local topUpOk = runner.updateProps(mode.state)
 expect("COUNTDOWN reconciliation tops up one missing exact slot",
     propObjects[topUpBefore + 101] ~= nil and topUpOk == true and #propSpawnOptions == topUpBefore + 1)
+local topUpAfterDuplicate = #propSpawnOptions
+runner.updateProps(mode.state)
+expect("duplicate vacancy snapshot does not spawn a second replacement",
+    #propSpawnOptions == topUpAfterDuplicate)
 propFault = nil
 mode.onServerLeave()
 
