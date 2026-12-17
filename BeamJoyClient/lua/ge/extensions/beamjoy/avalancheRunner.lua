@@ -111,6 +111,13 @@ end
 local function registeredProp(entry)
     local object, registry, failure = propEntryAlive(entry)
     if not object then return nil, nil, failure end
+    -- A locally registered object is usable only for the session/round/epoch
+    -- that created its pool entry; GE IDs alone can be reused after teardown.
+    if not current or entry.sessionId ~= current.sessionId
+        or entry.round ~= current.propsRound or entry.epoch ~= current.propsEpoch
+        or entry.ownerID ~= current.localPropOwnerID then
+        return nil, nil, "prop_pool_generation_changed"
+    end
     if not registry then return object, nil, "pending" end
     if registry.isLocal ~= true then return nil, nil, "prop_registration_locality_invalid" end
     if registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil, nil, "prop_registration_type_invalid" end
@@ -121,6 +128,30 @@ local function registeredProp(entry)
         return object, registry, "pending"
     end
     return object, registry
+end
+
+-- Reconcile the authoritative local slice of the server plan with exact owned
+-- objects. This is the gate shared by preparation, release, reset and health
+-- processing; a GE VID or a matching count alone never satisfies a slot.
+local function reconcileOwnedPool(record, plan, ownerID)
+    local byIndex = {}
+    for _, entry in ipairs(record.props or {}) do
+        if not entry.poolIndex or byIndex[entry.poolIndex] then
+            return false, "prop_pool_entry_duplicate"
+        end
+        byIndex[entry.poolIndex] = entry
+    end
+    for _, slot in ipairs(plan or {}) do
+        local index = tonumber(slot.index)
+        local entry = index and byIndex[index]
+        if not entry or entry.sessionId ~= record.sessionId or entry.round ~= record.propsRound
+            or entry.epoch ~= record.propsEpoch or entry.ownerID ~= ownerID
+            or entry.model ~= slot.model or entry.config ~= slot.config then
+            return false, "prop_pool_entry_mismatch"
+        end
+    end
+    if #(record.props or {}) ~= #(plan or {}) then return false, "prop_pool_incomplete" end
+    return true
 end
 
 local function frozenVelocity(object)
@@ -726,6 +757,7 @@ local function updateProps(state)
         cleanupProps()
         old.propOwner = true
     end
+    old.localPropOwnerID = localID
     if old.collisionWaitSessionId ~= state.sessionId then
         old.collisionWaitSessionId = state.sessionId
         old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
@@ -881,6 +913,7 @@ local function updateProps(state)
                 break
             end
             local entry = { vid = vid, object = object, ownerID = localID, model = model, config = config,
+                sessionId = old.sessionId, round = old.propsRound, epoch = old.propsEpoch,
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry
@@ -915,6 +948,12 @@ local function updateProps(state)
             end
             return false, old.propFailure
         end
+    end
+    local reconciled, reconcileCode = reconcileOwnedPool(old, assignedPlan, localID)
+    if not reconciled then
+        propFailure(old, reconcileCode, { expected = expectedPoolSize, actual = #old.props })
+        cleanupProps()
+        return false, old.propFailure
     end
     if state.phase == "PREPARING" or state.phase == "COUNTDOWN" then
         old.propsReady = false

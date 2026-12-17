@@ -290,7 +290,8 @@ handlers.avalancheLeave = leaveHandler
 handlers.avalancheCreate(context(1), "Bumps")
 local initialState = state(1)
 assert(initialState.propCatalog and #initialState.propCatalog >= 6, "catalog is included in session state")
-assert(initialState.poolSize == 4 and initialState.difficulty == "easy",
+assert(initialState.poolSize == 4 and initialState.difficulty == "medium"
+    and initialState.releaseInterval == 3,
     "new lobby starts with the owner-approved four-prop pool")
 assert(initialState.difficulties.medium.poolSize == 8 and initialState.difficulties.hard.poolSize == 12
     and initialState.difficulties.extreme == nil, "only game-checkable difficulty targets are published")
@@ -300,7 +301,7 @@ local sessionId = state().sessionId
 handlers.avalancheJoin(context(2), sessionId)
 handlers.avalancheJoin(context(3), sessionId)
 handlers.avalancheSetPool(context(2), sessionId, { difficulty = "hard", poolSize = 12, releaseInterval = 1.5 })
-check("non-host cannot change lobby pool settings", state(1).poolSize == 4 and state(1).difficulty == "easy")
+check("non-host cannot change lobby pool settings", state(1).poolSize == 4 and state(1).difficulty == "medium")
 handlers.avalancheSetPool(context(1), sessionId, { difficulty = "hard", poolSize = 12, releaseInterval = 1.5 })
 check("host can select a difficulty and its pool in the lobby",
     state(1).poolSize == 12 and state(1).releaseInterval == 1.5 and state(1).difficulty == "hard")
