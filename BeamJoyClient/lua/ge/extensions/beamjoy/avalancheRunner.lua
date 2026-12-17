@@ -154,9 +154,24 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
         local entry = index and byIndex[index]
         if not entry then
             missing[#missing + 1] = slot
+        elseif entry.slotGeneration ~= tonumber(slot.generation)
+            and entry.sessionId == record.sessionId and entry.round == record.propsRound
+            and entry.epoch == record.propsEpoch and entry.ownerID == ownerID
+            and entry.trackId == record.trackId and entry.arenaOffsetX == record.offsetX
+            and entry.planSessionId == slot.sessionId and tonumber(entry.planRound) == tonumber(slot.round)
+            and tonumber(entry.planEpoch) == tonumber(slot.planEpoch)
+            and entry.model == slot.model and entry.config == slot.config
+            and allowTopUp and tonumber(slot.generation) > tonumber(entry.slotGeneration or 0) then
+            local lookupOk, liveObject = pcall(function() return be:getObjectByID(entry.vid) end)
+            if not lookupOk then return false, "prop_replacement_wait", entry end
+            if liveObject == entry.object then return false, "prop_replacement_wait", entry end
+            missing[#missing + 1] = slot
         elseif entry.sessionId ~= record.sessionId or entry.round ~= record.propsRound
             or entry.epoch ~= record.propsEpoch or entry.ownerID ~= ownerID
             or entry.trackId ~= record.trackId or entry.arenaOffsetX ~= record.offsetX
+            or entry.slotGeneration ~= tonumber(slot.generation)
+            or entry.planSessionId ~= slot.sessionId or tonumber(entry.planRound) ~= tonumber(slot.round)
+            or tonumber(entry.planEpoch) ~= tonumber(slot.planEpoch)
             or entry.model ~= slot.model or entry.config ~= slot.config then
             return false, "prop_pool_entry_mismatch"
         else
@@ -735,6 +750,11 @@ local function updateProps(state)
                 reason = "owner_not_participant"
             elseif not allowed[tostring(item.model) .. "/" .. tostring(item.config)] then
                 reason = "model_config_not_allowed"
+            elseif state.poolGeneration ~= nil and (not usableVehicleID(tonumber(item.generation))
+                or tonumber(item.generation) < 1 or item.sessionId ~= state.sessionId
+                or tonumber(item.round) ~= tonumber(state.round)
+                or tonumber(item.planEpoch) ~= tonumber(state.epoch)) then
+                reason = "slot_generation_invalid"
             end
             if reason then
                 planInvalid = true
@@ -836,6 +856,10 @@ local function updateProps(state)
     local canTopUp = state.phase == "PREPARING" or state.phase == "COUNTDOWN"
     local planReconciled, planError, missingSlots = reconcileOwnedPool(old, assignedPlan, localID, canTopUp)
     if not planReconciled then
+        if planError == "prop_replacement_wait" then
+            return false, diagnostic("prop_sync_pending", { reason = "replacement_object_removal_pending",
+                vid = type(missingSlots) == "table" and missingSlots.vid or nil })
+        end
         propFailure(old, planError, { expected = expectedPoolSize, actual = #old.props,
             phase = state.phase, vid = type(missingSlots) == "table" and missingSlots.vid or nil })
         cleanupProps()
@@ -974,6 +998,8 @@ local function updateProps(state)
             local entry = { vid = vid, object = object, ownerID = localID, model = model, config = config,
                 sessionId = old.sessionId, round = old.propsRound, epoch = old.propsEpoch,
                 trackId = old.trackId, arenaOffsetX = old.offsetX,
+                slotGeneration = tonumber(item.generation), planSessionId = item.sessionId,
+                planRound = tonumber(item.round), planEpoch = tonumber(item.planEpoch),
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry

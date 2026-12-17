@@ -1827,19 +1827,28 @@ local delayedSpawnCount = #propSpawnOptions
 delayedSurface.phase, delayedSurface.round, delayedSurface.hostID, delayedSurface.propOwnerID = "COUNTDOWN", 1, 7, 7
 delayedSurface.propPoolSize = 4
 delayedSurface.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+delayedSurface.poolGeneration, delayedSurface.poolSize = 1, 4
+delayedSurface.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
+delayedSurface.poolPlan = {}
+for index = 1, 4 do
+    delayedSurface.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
+        status = "PLANNED", generation = 1, sessionId = delayedSurface.sessionId, round = 1, planEpoch = delayedSurface.epoch }
+end
 callbacks.avalancheState(delayedSurface)
 expect("stale collision height waits without rejecting", mode.state.runtimeErrorCode ~= "prop_surface_height_mismatch")
 nowMs = nowMs + 400
 local delayedOk = runner.updateProps(mode.state)
 expect("collision becoming ready after 400 ms spawns the system pool",
     delayedOk == true and #propSpawnOptions == delayedSpawnCount + 4)
-local topUpVID
-for vid in pairs(propObjects) do if vid ~= 55 then topUpVID = vid; break end end
 local topUpBefore = #propSpawnOptions
+local topUpVID = 101 + topUpBefore - 4 -- first VID in this four-object spawn batch
+mode.state.poolPlan[1].generation = 2
+mode.state.poolPlan[1].networkVID, mode.state.poolPlan[1].status = nil, "PLANNED"
+mode.state.poolGeneration = 2
 if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = nil, nil end
 local topUpOk = runner.updateProps(mode.state)
 expect("COUNTDOWN reconciliation tops up one missing exact slot",
-    topUpVID ~= nil and topUpOk == true and #propSpawnOptions == topUpBefore + 1)
+    propObjects[topUpBefore + 101] ~= nil and topUpOk == true and #propSpawnOptions == topUpBefore + 1)
 propFault = nil
 mode.onServerLeave()
 

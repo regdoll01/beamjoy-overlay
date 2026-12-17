@@ -20,6 +20,8 @@ local PROP_PREPARATION_TIMEOUT_SECONDS = 60
 local RESULTS_DISPLAY_SECONDS = 5
 local RESULTS_RETURN_TIMEOUT_SECONDS = 20
 local drainingSlots = {}
+local resetRound
+local allPoolOwnersReady
 
 local function boundedDiagnosticValue(value, limit)
     local rendered = tostring(value):gsub("[%c]", " ")
@@ -161,6 +163,7 @@ local function snapshot(session, errorCode, playerID)
         propOwnerID = session and (session.propOwnerID or false) or false,
         propOwners = session and session.propOwners or {},
         poolPlan = session and session.poolPlan or {},
+        poolGeneration = session and session.poolGeneration or nil,
         propPoolSize = session and session.poolSize or nil,
         poolSize = session and session.poolSize or nil,
         difficulty = session and session.difficulty or nil,
@@ -321,6 +324,11 @@ local function countNewPoolProps(player, baseline)
     return total
 end
 
+local function bumpPoolGeneration(session)
+    session.poolGeneration = (tonumber(session.poolGeneration) or 0) + 1
+    return session.poolGeneration
+end
+
 function M.findSessionByParticipant(playerID)
     return playerSessions[playerID] or playerSessions[tonumber(playerID)]
 end
@@ -426,7 +434,8 @@ local function buildPoolPlan(session, participants)
         if not participant then return nil, nil, "native_vehicle_capacity" end
         local entry = enabled[((i - 1) % #enabled) + 1]
         plan[i] = { index = i, ownerID = participant.playerID, model = entry.model,
-            config = entry.config, profileId = entry.category, status = "PLANNED" }
+            config = entry.config, profileId = entry.category, status = "PLANNED", generation = 1,
+            sessionId = session.id, round = session.round, planEpoch = session.epoch }
         owners[participant.playerID] = true
         assigned[participant.playerID] = assigned[participant.playerID] + 1
         capacities[participant.playerID] = capacities[participant.playerID] - 1
@@ -452,6 +461,10 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
     for _, item in ipairs(session.poolPlan or {}) do
         if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam and item.config == config then
             assigned = assigned + 1
+            if item.sessionId ~= session.id or tonumber(item.round) ~= tonumber(session.round)
+                or tonumber(item.planEpoch) ~= tonumber(session.epoch)
+                or not tonumber(item.generation) or tonumber(item.generation) < 1
+                or tonumber(item.generation) % 1 ~= 0 then return false end
         end
         if tonumber(item.ownerID) == tonumber(player.playerID) and tonumber(item.networkVID) == id then
             matchingVIDCount = matchingVIDCount + 1
@@ -466,14 +479,16 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
         return tonumber(matchingVIDSlot.ownerID) == tonumber(player.playerID)
             and matchingVIDSlot.model == jbeam and matchingVIDSlot.config == config
             and tonumber(matchingVIDSlot.epoch) == tonumber(session.epoch)
-            and (matchingVIDSlot.status == "REGISTERING" or matchingVIDSlot.status == "HELD")
+            and (matchingVIDSlot.status == "REGISTERING" or matchingVIDSlot.status == "REGISTERED"
+                or matchingVIDSlot.status == "HELD")
             and (not current or (not current.isAi and current.jbeam == jbeam))
     end
     local reserved
     local reservedCount = 0
     for _, item in ipairs(session.poolPlan or {}) do
         if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam and item.config == config then
-            if item.networkVID == nil then
+        if item.networkVID == nil and item.status == "PLANNED"
+            and tonumber(item.epoch) == nil then
                 reserved = reserved or item
             else
                 reservedCount = reservedCount + 1
@@ -486,6 +501,10 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
     local count = countNewPoolProps(player, baseline)
     if count >= assigned then return false end
     reserved.networkVID, reserved.epoch, reserved.status = id, session.epoch, "REGISTERING"
+    reserved.ownerID = tonumber(player.playerID)
+    bumpPoolGeneration(session)
+    session.propReadyOwners[player.playerID] = false
+    session.propsReady = false
     return true
 end
 
@@ -517,6 +536,9 @@ local function poolPlanNativeReady(session, ownerID)
             local native = id and owner.vehicles and owner.vehicles[id]
             if not id or not native or native.isAi or native.jbeam ~= item.model
                 or tonumber(item.epoch) ~= tonumber(session.epoch)
+                or item.sessionId ~= session.id or tonumber(item.round) ~= tonumber(session.round)
+                or tonumber(item.planEpoch) ~= tonumber(session.epoch)
+                or (item.status ~= "REGISTERED" and item.status ~= "HELD")
                 or not propCatalog.isAllowed(item.model, item.config) then return false end
         end
     end
@@ -539,8 +561,85 @@ function M.onNativeVehicleDeleted(playerID, vehID, registered)
     if type(baseline) == "table" then baseline[id] = nil end
     for _, item in ipairs(session.poolPlan or {}) do
         if tonumber(item.ownerID) == ownerID and tonumber(item.networkVID) == id
-            and tonumber(item.epoch) == tonumber(session.epoch) then
-            item.status = "CLEANING"
+            and tonumber(item.epoch) == tonumber(session.epoch)
+            and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
+            and tonumber(item.planEpoch) == tonumber(session.epoch) then
+            if session.phase == "ACTIVE" then
+                resetRound(session, "active_pool_prop_deleted", { ownerID = ownerID, vid = id })
+                broadcast(session, "props_not_ready")
+                return
+            end
+            if session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN" then return end
+            item.networkVID, item.epoch, item.status = nil, nil, "PLANNED"
+            item.generation = (tonumber(item.generation) or 0) + 1
+            bumpPoolGeneration(session)
+            session.propReadyOwners[ownerID] = false
+            session.poolReleaseOwners[ownerID] = nil
+            session.propsReady = false
+            session.propPendingDiagnostic = { code = "network_registration_pending",
+                context = { reason = "replacement_slot_pending", ownerID = ownerID, index = item.index } }
+            if session.phase == "COUNTDOWN" then
+                session.countdownEndsAt = nil
+                session.countdownGeneration = (session.countdownGeneration or 0) + 1
+                session.replacementGeneration = (session.replacementGeneration or 0) + 1
+                local replacementGeneration = session.replacementGeneration
+                local sessionId, round, epoch = session.id, session.round, session.epoch
+                session.replacementDeadlineAt = os.time() + PROP_PREPARATION_TIMEOUT_SECONDS
+                utils_async.delayTask(function()
+                    if sessions[sessionId] ~= session or session.round ~= round or session.epoch ~= epoch
+                        or session.phase ~= "COUNTDOWN"
+                        or session.replacementGeneration ~= replacementGeneration
+                        or allPoolOwnersReady(session) then return end
+                    logPropFailure("replacement_registration_timeout", session, ownerID,
+                        "slot=" .. tostring(item.index) .. " generation=" .. tostring(item.generation))
+                    resetRound(session, "replacement_registration_timeout",
+                        { ownerID = ownerID, index = item.index })
+                    broadcast(session, "props_not_ready")
+                end, PROP_PREPARATION_TIMEOUT_SECONDS,
+                    "avalanche-replacement-" .. sessionId .. "-" .. round .. "-" .. replacementGeneration)
+            end
+            broadcast(session)
+        end
+    end
+end
+
+function M.onNativeVehicleRegistered(playerID, vehID, registered, config)
+    local id, ownerID = tonumber(vehID), tonumber(playerID)
+    local session = M.findSessionByParticipant(ownerID)
+    if not id or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
+        or not registered or tonumber(registered.vehicleID) ~= id
+        or tonumber(registered.pid) ~= ownerID or registered.jbeam ~= PROP_MODEL
+        or type(config) ~= "string" then return false end
+    for _, item in ipairs(session.poolPlan or {}) do
+        if tonumber(item.ownerID) == ownerID and tonumber(item.networkVID) == id
+            and tonumber(item.epoch) == tonumber(session.epoch) and item.status == "REGISTERING"
+            and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
+            and tonumber(item.planEpoch) == tonumber(session.epoch)
+            and item.model == registered.jbeam and item.config == config
+            and propCatalog.isAllowed(item.model, item.config) then
+            item.status = "REGISTERED"
+            broadcast(session)
+            return true
+        end
+    end
+    return false
+end
+
+function M.onNativeVehicleRegistrationFailed(playerID, vehID)
+    local id, ownerID = tonumber(vehID), tonumber(playerID)
+    local session = M.findSessionByParticipant(ownerID)
+    if not id or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN") then return end
+    for _, item in ipairs(session.poolPlan or {}) do
+        if tonumber(item.ownerID) == ownerID and tonumber(item.networkVID) == id
+            and tonumber(item.epoch) == tonumber(session.epoch) and item.status == "REGISTERING"
+            and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
+            and tonumber(item.planEpoch) == tonumber(session.epoch) then
+            item.networkVID, item.epoch, item.status = nil, nil, "PLANNED"
+            item.generation = (tonumber(item.generation) or 0) + 1
+            bumpPoolGeneration(session)
+            resetRound(session, "replacement_registration_failed", { ownerID = ownerID, index = item.index })
+            broadcast(session, "props_not_ready")
+            return
         end
     end
 end
@@ -625,7 +724,7 @@ function M.avalancheJoin(ctxt, sessionId)
     broadcast(session)
 end
 
-local function resetRound(session, reason, detail)
+resetRound = function(session, reason, detail)
     logPropFailure("round_reset", session, session and session.propOwnerID,
         "reason=" .. tostring(reason or "unspecified") .. " phase=" .. tostring(session and session.phase)
             .. (detail and (" " .. propDiagnosticText(detail)) or ""))
@@ -642,6 +741,8 @@ local function resetRound(session, reason, detail)
     session.startCount = nil
     session.poolPlan, session.propOwners, session.propReadyOwners, session.poolAssignments = nil, nil, nil, nil
     session.poolReleaseOwners, session.propBaselines = nil, nil
+    session.replacementDeadlineAt = nil
+    session.replacementGeneration = (session.replacementGeneration or 0) + 1
     session.startBarrier = nil
     -- The results ACK covers the car. Each client still owns its local
     -- arena until it acknowledges teardown in this lobby and round.
@@ -651,7 +752,7 @@ local function resetRound(session, reason, detail)
     end
 end
 
-local function allPoolOwnersReady(session)
+allPoolOwnersReady = function(session)
     for _, ownerID in ipairs(session.propOwners or {}) do
         if session.propReadyOwners[ownerID] ~= true or not poolPlanNativeReady(session, ownerID) then return false end
     end
@@ -663,18 +764,22 @@ local function allParticipantsReady(session)
         and session.startBarrier.ready == session.startBarrier.expected
 end
 
-local function beginCountdown(session)
-    if session.phase ~= "PREPARING" or not allPoolOwnersReady(session)
-        or not allParticipantsReady(session) then return false end
+local function scheduleCountdown(session)
+    if session.phase ~= "COUNTDOWN" or session.countdownEndsAt ~= nil
+        or not allPoolOwnersReady(session) or not allParticipantsReady(session) then return false end
     local sessionId, round, epoch = session.id, session.round, session.epoch
-    session.phase = "COUNTDOWN"
-    session.startBarrier.state = "COUNTDOWN"
+    session.countdownGeneration = (session.countdownGeneration or 0) + 1
+    local generation = session.countdownGeneration
     session.countdownEndsAt = os.time() + settings.countdownSeconds
     broadcast(session)
     utils_async.delayTask(function()
         if sessions[sessionId] ~= session or session.round ~= round or session.epoch ~= epoch
-            or session.phase ~= "COUNTDOWN" or not allPoolOwnersReady(session)
-            or not allParticipantsReady(session) then return end
+            or session.countdownGeneration ~= generation or session.phase ~= "COUNTDOWN" then return end
+        if not allPoolOwnersReady(session) or not allParticipantsReady(session) then
+            session.countdownEndsAt = nil
+            broadcast(session)
+            return
+        end
         session.phase, session.startedAt = "ACTIVE", os.time()
         for _, item in ipairs(session.poolPlan or {}) do
             item.releaseAt = session.startedAt + ((item.index - 1) * session.releaseInterval)
@@ -683,8 +788,17 @@ local function beginCountdown(session)
         session.startBarrier.state = "RELEASED"
         session.countdownEndsAt = nil
         broadcast(session)
-    end, settings.countdownSeconds, "avalanche-countdown-" .. sessionId .. "-" .. round .. "-" .. epoch)
+    end, settings.countdownSeconds, "avalanche-countdown-" .. sessionId .. "-" .. round .. "-" .. generation)
     return true
+end
+
+local function beginCountdown(session)
+    if session.phase == "PREPARING" then
+        if not allPoolOwnersReady(session) or not allParticipantsReady(session) then return false end
+        session.phase = "COUNTDOWN"
+        session.startBarrier.state = "COUNTDOWN"
+    end
+    return scheduleCountdown(session)
 end
 
 function M.avalancheStart(ctxt, sessionId)
@@ -707,6 +821,7 @@ function M.avalancheStart(ctxt, sessionId)
     session.phase = "PREPARING"
     session.round = (session.round or 0) + 1
     session.epoch = (session.epoch or 0) + 1
+    session.poolGeneration = 1
     session.propsReady = false
     session.propPendingDiagnostic = nil
     session.winner, session.winnerTimeMs = nil, nil
@@ -769,7 +884,7 @@ function M.avalancheStart(ctxt, sessionId)
     beginCountdown(session)
 end
 
-function M.avalanchePropsReady(ctxt, sessionId, round, ready, diagnostic, epoch)
+function M.avalanchePropsReady(ctxt, sessionId, round, ready, diagnostic, epoch, poolGeneration)
     local pending = ready == "pending" and type(diagnostic) == "table" and diagnostic.state == "pending"
     local released = ready == true and type(diagnostic) == "table"
         and diagnostic.stage == "release_command_applied"
@@ -781,6 +896,7 @@ function M.avalanchePropsReady(ctxt, sessionId, round, ready, diagnostic, epoch)
             and not (pending and session.phase == "ACTIVE"))
         or tonumber(round) ~= tonumber(session.round)
         or tonumber(epoch) ~= tonumber(session.epoch)
+        or tonumber(poolGeneration) ~= tonumber(session.poolGeneration)
         or session.poolAssignments[ctxt.senderID] == nil then return end
     if released then
         if tonumber(diagnostic.epoch) ~= tonumber(session.epoch) then return end
@@ -805,7 +921,8 @@ function M.avalanchePropsReady(ctxt, sessionId, round, ready, diagnostic, epoch)
         broadcast(session, "props_not_ready")
         return
     end
-    if session.phase == "PREPARING" and not poolPlanNativeReady(session, ctxt.senderID) then
+    if (session.phase == "PREPARING" or session.phase == "COUNTDOWN")
+        and not poolPlanNativeReady(session, ctxt.senderID) then
         session.propPendingDiagnostic = { code = "network_registration_pending",
             context = { reason = "network_registration_pending", ownerID = ctxt.senderID } }
         return
@@ -819,6 +936,10 @@ function M.avalanchePropsReady(ctxt, sessionId, round, ready, diagnostic, epoch)
         if session.propReadyOwners[ownerID] ~= true then session.propsReady = false; break end
     end
     session.propPendingDiagnostic = nil
+    if session.phase == "COUNTDOWN" and session.propsReady then
+        session.replacementDeadlineAt = nil
+        session.replacementGeneration = (session.replacementGeneration or 0) + 1
+    end
     broadcast(session)
     beginCountdown(session)
 end
