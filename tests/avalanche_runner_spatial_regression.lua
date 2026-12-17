@@ -155,7 +155,11 @@ restrictionsModule = dofile(testsDir .. "/fixtures/beamjoy_v2_0_1/restrictions.l
 restrictionsModule.onInit()
 local function lobby(id, sequence, offset)
     return { active = true, sessionId = id, sequence = sequence, map = "west_coast_usa",
-        phase = "LOBBY", trackId = "Bumps", offsetX = offset, round = 0, participants = {} }
+        phase = "LOBBY", trackId = "Bumps", offsetX = offset, round = 0, participants = {},
+        propProfiles = {
+            Bumps = { releaseSpeed = 12, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+            ["Straight Up"] = { releaseSpeed = 18, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+        } }
 end
 
 local previewLobby = lobby("a", 1, 0)
@@ -788,10 +792,11 @@ propFault = nil
 local activeProps = lobby("props", 38, 0)
 activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
 activeProps.propPoolSize = 4
+activeProps.releaseInterval = 0.5
 activeProps.participants = countdown.participants
 callbacks.avalancheState(activeProps)
-expect("ACTIVE queues VE release confirmations without applying an early impulse",
-    #releaseImpulses == 0 and #pendingReleaseAcks == 4)
+expect("ACTIVE starts the session release schedule without an early impulse",
+    #releaseImpulses == 0 and #pendingReleaseAcks == 1)
 local function confirmReleaseAck(index)
     local pendingAck = pendingReleaseAcks[index]
     pendingAck.object.veThawed = true
@@ -799,14 +804,19 @@ local function confirmReleaseAck(index)
     return callbackTarget and callbackTarget.onPropReleaseAck(pendingAck.vid, pendingAck.token)
 end
 expect("queued VE ACK targets the active mode callback", pendingReleaseAcks[1].target == "beamjoy_avalanche")
-for i = 1, 3 do confirmReleaseAck(i) end
+confirmReleaseAck(1)
 local staleTokenAck = pendingReleaseAcks[1]
 expect("stale release token is ignored without rejecting the valid attempt",
     not mode.onPropReleaseAck(staleTokenAck.vid, staleTokenAck.token + 1))
 expect("duplicate accepted VE ACK before pool release is idempotent", confirmReleaseAck(1))
 runner.updateProps(activeProps)
 expect("a partial set of VE thaw confirmations cannot release any prop impulse", #releaseImpulses == 0)
-confirmReleaseAck(4)
+for i = 2, 4 do
+    nowMs = nowMs + 500
+    runner.updateProps(activeProps)
+    expect("session schedule releases the next individual prop", #pendingReleaseAcks == i)
+    confirmReleaseAck(i)
+end
 runner.updateProps(activeProps)
 local allReleased, correctSlope = true, true
 for _, options in ipairs(propSpawnOptions) do
@@ -867,6 +877,10 @@ local function startReleaseTest(id, trackId)
     countdownState.trackId = trackId
     countdownState.phase, countdownState.round, countdownState.hostID, countdownState.propOwnerID = "COUNTDOWN", 1, 7, 7
     countdownState.propPoolSize = 4
+    countdownState.propProfiles = {
+        Bumps = { releaseSpeed = 12, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+        ["Straight Up"] = { releaseSpeed = 18, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+    }
     countdownState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
     callbacks.avalancheState(countdownState)
     diagnosticSequence = diagnosticSequence + 1
@@ -874,8 +888,14 @@ local function startReleaseTest(id, trackId)
     activeState.trackId = trackId
     activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
     activeState.propPoolSize, activeState.participants = 4, countdownState.participants
+    activeState.releaseInterval = 0.5
+    activeState.propProfiles = countdownState.propProfiles
     local firstAck = #pendingReleaseAcks + 1
     callbacks.avalancheState(activeState)
+    for _ = 2, 4 do
+        nowMs = nowMs + 500
+        runner.updateProps(activeState)
+    end
     return activeState, firstAck
 end
 
@@ -961,7 +981,7 @@ expect("VE ACK delivered after deadline cancels before the next release update",
 mode.onServerLeave()
 
 local deadline2999Active, deadline2999First = startReleaseTest("release-ack-deadline-2999", "Bumps")
-nowMs = nowMs + 2999
+nowMs = nowMs + 1499
 expect("first VE ACK at 2999 ms is accepted", confirmReleaseAck(deadline2999First))
 for i = deadline2999First + 1, deadline2999First + 3 do confirmReleaseAck(i) end
 local deadline2999Result = runner.updateProps(deadline2999Active)
@@ -969,7 +989,7 @@ expect("all VE ACKs at 2999 ms allow release", deadline2999Result and #releaseIm
 mode.onServerLeave()
 
 local deadline3000Active, deadline3000First = startReleaseTest("release-ack-deadline-3000", "Bumps")
-nowMs = nowMs + 3000
+nowMs = nowMs + 1500
 expect("first VE ACK at 3000 ms is rejected", not confirmReleaseAck(deadline3000First))
 local deadline3000Result, deadline3000Error = runner.updateProps(deadline3000Active)
 expect("deadline rejection reports timeout and releases no impulse",
@@ -1133,7 +1153,7 @@ local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize
     expect(fault .. " teardown leaves no spawned prop object behind", next(propObjects) == nil)
 end
 
-propDiagnosticCase("pool-size-invalid", "prop_pool_size_invalid", "expected", 3)
+propDiagnosticCase("pool-size-invalid", "prop_pool_size_invalid", "expected", 17)
 segmentRise = 0
 propDiagnosticCase("no-uphill-segment", "prop_incline_no_uphill_segment", "reason")
 segmentRise = 30
@@ -1248,9 +1268,14 @@ local function activePropDiagnosticCase(fault, expectedCode)
     diagnosticSequence = diagnosticSequence + 1
     activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
     activeState.propPoolSize, activeState.participants = 4, countdownState.participants
+    activeState.releaseInterval = 0.5
     local firstPendingAck = #pendingReleaseAcks + 1
     callbacks.avalancheState(activeState)
-    for i = firstPendingAck, #pendingReleaseAcks do confirmReleaseAck(i) end
+    local firstAckEnd = #pendingReleaseAcks
+    for i = firstPendingAck, firstAckEnd do confirmReleaseAck(i) end
+    nowMs = nowMs + 2000
+    runner.updateProps(activeState)
+    for i = firstAckEnd + 1, #pendingReleaseAcks do confirmReleaseAck(i) end
     runner.updateProps(activeState)
     nowMs = nowMs + 501
     mode.onUpdate()

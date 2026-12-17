@@ -6,13 +6,11 @@ local placement
 -- https://github.com/SaltySnail/BeamMP-Avalanche/tree/b9b61ec2f624ae19a9d7e4eac651bdd0b701c1ed
 -- (Client/lua/ge/extensions/Avalanche.lua: reset whitelist + recovery.loadHome trigger).
 -- Upstream contains no automatic prop spawn scheduler; this bounded pool is the approved adaptation.
-local PROP_MODEL, PROP_CONFIG, PROP_POOL_SIZE = "rocks", "rock2", 4
+local PROP_MODEL, PROP_CONFIG, MAX_PROP_POOL_SIZE = "rocks", "rock2", 16
 local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
 local PROP_HEALTH_INTERVAL_MS = 500
 local PROP_COLLISION_WAIT_MS, PROP_COLLISION_POLL_MS = 1500, 75
 local RETURN_MOVE_INTERVAL_MS = 500
--- Experimental release speeds pending in-game calibration (m/s).
-local PROP_RELEASE_SPEEDS = { Bumps = 12, ["Straight Up"] = 18 }
 local cleanupProps, pollRetiredProps
 local nextReleaseToken = 0
 local RELEASE_ACK_TIMEOUT_MS = 3000
@@ -161,17 +159,22 @@ local function applyPropFreeze(entry, freeze, releaseToken)
     return true
 end
 
-local function applyPropReleaseImpulse(record, entry)
-    local speed = PROP_RELEASE_SPEEDS[record.trackId]
-    if speed == nil then return true end -- Unrecognized tracks keep the normal gravity-only release.
+local function applyPropReleaseImpulse(record, entry, profileOverride)
+    local profile = profileOverride or record.propProfile
+    local speed = type(profile) == "table" and profile.releaseSpeed or nil
+    if not finiteNumber(speed) or speed <= 0 or speed > 100 then
+        return true -- Missing or unknown route profiles keep the normal gravity-only release.
+    end
     local release = entry.releaseAttempt
     if entry.releaseAck ~= true or not release or release.sessionId ~= record.sessionId
-        or release.round ~= record.propsRound or release.vid ~= entry.vid or release.object ~= entry.object then
+        or release.round ~= record.propsRound or release.epoch ~= record.propsEpoch
+        or release.vid ~= entry.vid or release.object ~= entry.object then
         return false, "prop_release_confirmation_invalid"
     end
     local attempt = entry.releaseImpulseAttempt
     if attempt then
         if attempt.sessionId == record.sessionId and attempt.round == record.propsRound
+            and attempt.epoch == record.propsEpoch
             and attempt.vid == entry.vid and attempt.object == entry.object then
             return false, "prop_impulse_already_attempted"
         end
@@ -179,7 +182,7 @@ local function applyPropReleaseImpulse(record, entry)
     end
     -- Mark before entering the engine API: an exception or ambiguous result must never be retried.
     entry.releaseImpulseAttempt = {
-        sessionId = record.sessionId, round = record.propsRound,
+        sessionId = record.sessionId, round = record.propsRound, epoch = record.propsEpoch,
         vid = entry.vid, object = entry.object,
     }
     local object, registry, identity = registeredProp(entry)
@@ -191,10 +194,16 @@ local function applyPropReleaseImpulse(record, entry)
         or registry.veh ~= entry.object then
         return false, "prop_registration_locality_invalid"
     end
+    local velocity = type(profile.releaseVelocity) == "table" and profile.releaseVelocity or nil
+    local vx, vy, vz
+    if velocity and finiteNumber(velocity.x) and finiteNumber(velocity.y) and finiteNumber(velocity.z) then
+        vx, vy, vz = velocity.x, velocity.y, velocity.z
+    else
+        vx, vy, vz = -record.route.forward.x * speed, -record.route.forward.y * speed, 0
+    end
     local ok, result = pcall(function()
         local refNodeId = entry.object:getRefNodeId()
-        return entry.object:applyClusterVelocityScaleAdd(refNodeId, 1,
-            -record.route.forward.x * speed, -record.route.forward.y * speed, 0)
+        return entry.object:applyClusterVelocityScaleAdd(refNodeId, 1, vx, vy, vz)
     end)
     if not ok then return false, "prop_impulse_failed", boundedError(result) end
     if result == false then return false, "prop_impulse_result_ambiguous" end
@@ -208,6 +217,7 @@ function M.onPropReleaseAck(vehicleId, token)
         if entry.vid == vehicleId and entry.releaseToken == token then
             local attempt = entry.releaseAttempt
             if not attempt or attempt.sessionId ~= record.sessionId or attempt.round ~= record.propsRound
+                or attempt.epoch ~= record.propsEpoch
                 or attempt.vid ~= entry.vid or attempt.object ~= entry.object then
                 entry.releaseAckRejected = true
                 return false
@@ -386,7 +396,7 @@ local function ownPlayerID(state)
     end
 end
 
-local function inclineSpawnPoints(route)
+local function inclineSpawnPoints(route, profile, poolSize)
     if type(route) ~= "table" or type(route.samples) ~= "table" or type(route.forward) ~= "table"
         or type(route.start) ~= "table" then return nil, "route_data_invalid" end
     local best, bestZ
@@ -402,11 +412,26 @@ local function inclineSpawnPoints(route)
     local width = math.min(best.a.width or route.width or 10, best.b.width or route.width or 10)
     if width < 5 then return nil, "incline_too_narrow" end
     local points = {}
-    for i = 1, PROP_POOL_SIZE do
-        local fraction = 0.78 - (i - 1) * 0.12
+    local progressSamples = type(profile) == "table" and type(profile.spawnProgress) == "table"
+        and profile.spawnProgress or nil
+    local pointCount = poolSize
+    if not finiteNumber(pointCount) or pointCount < 1 or pointCount > MAX_PROP_POOL_SIZE then
+        return nil, "route_profile_invalid"
+    end
+    for i = 1, pointCount do
+        local fraction
+        if progressSamples and #progressSamples >= poolSize then
+            fraction = tonumber(progressSamples[i])
+        elseif progressSamples and #progressSamples >= 2 then
+            fraction = tonumber(progressSamples[1]) + (tonumber(progressSamples[#progressSamples])
+                - tonumber(progressSamples[1])) * ((i - 1) / math.max(1, poolSize - 1))
+        else
+            fraction = 0.78 - (i - 1) * 0.12
+        end
+        if not finiteNumber(fraction) or fraction <= 0 or fraction >= 1 then return nil, "route_profile_invalid" end
         local progress = best.a.progress + (best.b.progress - best.a.progress) * fraction
         local height = best.a.z + (best.b.z - best.a.z) * fraction
-        local lane = (i - (PROP_POOL_SIZE + 1) / 2) * math.min(1.35, width / (PROP_POOL_SIZE + 1))
+        local lane = (i - (poolSize + 1) / 2) * math.min(1.35, width / (poolSize + 1))
         points[i] = {
             x = route.start.x + route.forward.x * progress + route.forward.y * lane,
             y = route.start.y + route.forward.y * progress - route.forward.x * lane,
@@ -414,6 +439,9 @@ local function inclineSpawnPoints(route)
             slope = best.slope,
         }
     end
+    local lift = type(profile) == "table" and tonumber(profile.height) or 1
+    if not finiteNumber(lift) or lift < 0 or lift > 10 then return nil, "route_profile_invalid" end
+    for _, point in ipairs(points) do point.height = lift end
     return points
 end
 
@@ -426,11 +454,55 @@ local function updateProps(state)
         if old.props and #old.props > 0 then cleanupProps() end
         return false, status("track_unavailable")
     end
+    if type(state.propProfiles) == "table" and type(state.propProfiles[state.trackId]) == "table" then
+        old.propProfile = state.propProfiles[state.trackId]
+    end
     local ownerValue = state.propOwnerID
     if ownerValue == nil then ownerValue = state.hostID end -- compatibility with pre-pool snapshots
     local ownerID, localID = tonumber(ownerValue), ownPlayerID(state)
-    local isOwner = ownerID ~= nil and localID ~= nil and ownerID == localID
-    if not state.active or not isOwner or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE") then
+    local plan = type(state.poolPlan) == "table" and state.poolPlan or nil
+    local assignedPlan = {}
+    local planInvalid = false
+    if plan then
+        local allowed, seen, members = {}, {}, {}
+        for _, entry in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
+            if type(entry) == "table" and entry.enabled == true then
+                allowed[tostring(entry.model) .. "/" .. tostring(entry.config)] = true
+            end
+        end
+        for _, participant in ipairs(type(state.participants) == "table" and state.participants or {}) do
+            members[tonumber(participant.playerID)] = true
+        end
+        local declared = tonumber(state.poolSize or state.propPoolSize)
+        if not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE or #plan ~= declared then
+            planInvalid = true
+        end
+        for _, item in ipairs(plan) do
+            local index = type(item) == "table" and tonumber(item.index) or nil
+            if not index or index < 1 or index > MAX_PROP_POOL_SIZE or index % 1 ~= 0 or seen[index]
+                or not members[tonumber(item.ownerID)]
+                or not allowed[tostring(item.model) .. "/" .. tostring(item.config)] then
+                planInvalid = true
+            else
+                seen[index] = true
+            end
+            if type(item) == "table" and tonumber(item.ownerID) == localID
+                and type(item.model) == "string" and type(item.config) == "string" then
+                assignedPlan[#assignedPlan + 1] = item
+            end
+        end
+    elseif ownerID ~= nil and localID ~= nil and ownerID == localID then
+        local count = tonumber(state.poolSize) or 4
+        for i = 1, count do assignedPlan[i] = { index = i, model = PROP_MODEL, config = PROP_CONFIG } end
+    end
+    local isOwner = localID ~= nil and #assignedPlan > 0
+    if planInvalid then
+        propFailure(old, "prop_pool_plan_invalid", { expected = state.poolSize, actual = #plan })
+        cleanupProps()
+        return false, old.propFailure
+    end
+    if not state.active or not isOwner or (state.phase ~= "PREPARING" and state.phase ~= "COUNTDOWN"
+        and state.phase ~= "ACTIVE") then
         if old.props and #old.props > 0 then cleanupProps() end
         old.propOwner = isOwner
         return true
@@ -447,24 +519,39 @@ local function updateProps(state)
     if old.propsRound ~= state.round then
         if old.props and #old.props > 0 then cleanupProps() end
         old.propsRound, old.propsFailed, old.propFailure = state.round, false, nil
+        old.activeStartedAtMs = nil
         old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
     end
+    old.propsEpoch = tonumber(state.epoch) or tonumber(state.round) or 0
+    old.assignedPlan = assignedPlan
+    local expectedPoolSize = #assignedPlan
     if old.propsFailed then return false, old.propFailure or status("prop_pool_failed") end
     if not pollRetiredProps(old) then
         return false, diagnostic("prop_sync_pending", { reason = "retired_prop_cleanup_pending" })
     end
     local declaredPoolSize = tonumber(state.propPoolSize)
-    if declaredPoolSize ~= PROP_POOL_SIZE then
-        propFailure(old, "prop_pool_size_invalid", { expected = PROP_POOL_SIZE, actual = declaredPoolSize })
+    if not finiteNumber(declaredPoolSize) or declaredPoolSize < 1 or declaredPoolSize > MAX_PROP_POOL_SIZE
+        or expectedPoolSize < 1 then
+        propFailure(old, "prop_pool_size_invalid", { expected = MAX_PROP_POOL_SIZE, actual = declaredPoolSize })
         cleanupProps()
         return false, old.propFailure
     end
-    local points, inclineError = inclineSpawnPoints(old.route)
+    local allPoints, inclineError = inclineSpawnPoints(old.route, old.propProfile, declaredPoolSize)
+    local points
+    if allPoints then
+        points = {}
+        for i, item in ipairs(assignedPlan) do
+            local point = allPoints[tonumber(item.index) or i]
+            if not point then points = nil; inclineError = "route_profile_invalid"; break end
+            points[i] = point
+        end
+    end
     if not points then
         local inclineCodes = {
             route_data_invalid = "prop_incline_route_invalid",
             no_uphill_segment = "prop_incline_no_uphill_segment",
             incline_too_narrow = "prop_incline_too_narrow",
+            route_profile_invalid = "prop_route_profile_invalid",
         }
         propFailure(old, inclineCodes[inclineError] or "prop_incline_unavailable", {
             reason = inclineError, sampleCount = old.route and old.route.samples and #old.route.samples or 0,
@@ -541,22 +628,28 @@ local function updateProps(state)
         for i, point in ipairs(points) do
             local pointContext = { index = i, x = point.x, y = point.y, z = point.z }
             local surface = surfaces[i]
+            local item = assignedPlan[i]
+            local model, config = item.model, item.config
             local transformOk, opt = pcall(function()
-                local downhill = vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
-                local pos = vec3(point.x, point.y, surface + 2.5)
-                local slopeUp = vec3(-old.route.forward.x * point.slope,
-                    -old.route.forward.y * point.slope, 1)
+                local heading = old.propProfile and old.propProfile.heading
+                local downhill = type(heading) == "table"
+                    and vec3(heading.x, heading.y, -point.slope)
+                    or vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
+                local pos = vec3(point.x, point.y, surface + (point.height or 1))
+                local slopeUp = type(heading) == "table"
+                    and vec3(-heading.x * point.slope, -heading.y * point.slope, 1)
+                    or vec3(-old.route.forward.x * point.slope, -old.route.forward.y * point.slope, 1)
                 return { pos = pos, rot = quatFromDir(downhill:normalized(), slopeUp:normalized()),
-                    config = PROP_CONFIG, autoEnterVehicle = false }
+                    config = config, autoEnterVehicle = false }
             end)
             if not transformOk then
                 pointContext.error = boundedError(opt)
                 propFailure(old, "prop_transform_failed", pointContext)
                 break
             end
-            local object, spawnCode, spawnError = spawnProp(PROP_MODEL, opt)
+            local object, spawnCode, spawnError = spawnProp(model, opt)
             if not object then
-                pointContext.model, pointContext.config, pointContext.error = PROP_MODEL, PROP_CONFIG, spawnError
+                pointContext.model, pointContext.config, pointContext.error = model, config, spawnError
                 propFailure(old, spawnCode, pointContext)
                 break
             end
@@ -564,14 +657,15 @@ local function updateProps(state)
             -- remove it, including when the initial VE freeze command fails.
             local idOk, vid = pcall(function() return object:getID() end)
             if not idOk or not usableVehicleID(vid) then
-                old.props[#old.props + 1] = { vid = vid, object = object, model = PROP_MODEL }
+                old.props[#old.props + 1] = { vid = vid, object = object, model = model, config = config }
                 propFailure(old, idOk and "prop_vid_invalid" or "prop_vid_unavailable", {
                     index = i, valueType = type(vid), error = not idOk and boundedError(vid) or nil,
                 })
                 cleanupError("track spawned prop", idOk and "invalid object id" or vid)
                 break
             end
-            local entry = { vid = vid, object = object, model = PROP_MODEL }
+            local entry = { vid = vid, object = object, model = model, config = config,
+                poolIndex = tonumber(item.index) or i }
             old.props[#old.props + 1] = entry
             -- Hold the prop while BeamMP registers it; ACTIVE sends a final release against this
             -- exact object after the registry-backed freeze API confirms the pool.
@@ -597,18 +691,18 @@ local function updateProps(state)
             cleanupProps()
             return false, old.propFailure
         end
-        if old.propsFailed or #old.props ~= PROP_POOL_SIZE then
+        if old.propsFailed or #old.props ~= expectedPoolSize then
             cleanupProps()
             if not old.propFailure then
-                propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props })
+                propFailure(old, "prop_pool_incomplete", { expected = expectedPoolSize, actual = #old.props })
             end
             return false, old.propFailure
         end
     end
-    if state.phase == "COUNTDOWN" then
+    if state.phase == "PREPARING" or state.phase == "COUNTDOWN" then
         old.propsReady = false
-        if #old.props ~= PROP_POOL_SIZE then
-            propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props, phase = state.phase })
+        if #old.props ~= expectedPoolSize then
+            propFailure(old, "prop_pool_incomplete", { expected = expectedPoolSize, actual = #old.props, phase = state.phase })
             cleanupProps()
             return false, old.propFailure
         end
@@ -650,8 +744,8 @@ local function updateProps(state)
         end
         old.propsReady = true
     elseif state.phase == "ACTIVE" and not old.propsReleased then
-        if #old.props ~= PROP_POOL_SIZE then
-            propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props, phase = state.phase })
+        if #old.props ~= expectedPoolSize then
+            propFailure(old, "prop_pool_incomplete", { expected = expectedPoolSize, actual = #old.props, phase = state.phase })
             cleanupProps()
             return false, old.propFailure
         end
@@ -701,6 +795,13 @@ local function updateProps(state)
         old.propsReady = true
         local releasePending, pendingVID = false, nil
         local now = GetCurrentTimeMillis()
+        old.activeStartedAtMs = old.activeStartedAtMs or now
+        local releaseInterval = tonumber(state.releaseInterval) or 1
+        if not finiteNumber(releaseInterval) or releaseInterval < 0.5 or releaseInterval > 30 then
+            propFailure(old, "prop_release_interval_invalid", { actual = state.releaseInterval })
+            cleanupProps()
+            return false, old.propFailure
+        end
         for _, entry in ipairs(old.props) do
             if entry.releaseAckRejected then
                 propFailure(old, "prop_release_ack_identity_invalid", { vid = entry.vid, phase = state.phase })
@@ -708,10 +809,22 @@ local function updateProps(state)
                 return false, old.propFailure
             end
             if not entry.releaseToken then
+                local planItem
+                for _, item in ipairs(assignedPlan) do
+                    if tonumber(item.index) == tonumber(entry.poolIndex) then planItem = item; break end
+                end
+                local releaseAt = planItem and tonumber(planItem.releaseAt) and tonumber(state.serverTime)
+                    and now + math.max(0, (tonumber(planItem.releaseAt) - tonumber(state.serverTime)) * 1000)
+                    or old.activeStartedAtMs + (math.max(0, (entry.poolIndex or 1) - 1) * releaseInterval * 1000)
+                if now < releaseAt then
+                    releasePending, pendingVID = true, pendingVID or entry.vid
+                    goto continue_release
+                end
                 nextReleaseToken = nextReleaseToken + 1
                 entry.releaseToken = nextReleaseToken
                 entry.releaseAttempt = {
-                    sessionId = old.sessionId, round = old.propsRound, vid = entry.vid, object = entry.object,
+                    sessionId = old.sessionId, round = old.propsRound, epoch = old.propsEpoch,
+                    vid = entry.vid, object = entry.object,
                 }
                 local released, releaseCode, detail = applyPropFreeze(entry, false, entry.releaseToken)
                 if not released then
@@ -729,6 +842,7 @@ local function updateProps(state)
                 end
                 releasePending, pendingVID = true, pendingVID or entry.vid
             end
+            ::continue_release::
         end
         if releasePending then
             return false, diagnostic("prop_sync_pending", {
@@ -749,7 +863,8 @@ local function updateProps(state)
             end
         end
         for _, entry in ipairs(old.props) do
-            local impulseApplied, impulseCode, impulseDetail = applyPropReleaseImpulse(old, entry)
+            local profile = type(state.propProfiles) == "table" and state.propProfiles[state.trackId] or nil
+            local impulseApplied, impulseCode, impulseDetail = applyPropReleaseImpulse(old, entry, profile)
             if not impulseApplied then
                 propFailure(old, impulseCode, { vid = entry.vid, phase = state.phase, detail = impulseDetail })
                 cleanupProps()
@@ -762,8 +877,8 @@ local function updateProps(state)
         local now = GetCurrentTimeMillis()
         if not old.propsHealthCheckAtMs or now >= old.propsHealthCheckAtMs then
             old.propsHealthCheckAtMs = now + PROP_HEALTH_INTERVAL_MS
-            if #old.props ~= PROP_POOL_SIZE then
-                propFailure(old, "prop_pool_incomplete", { expected = PROP_POOL_SIZE, actual = #old.props, phase = state.phase })
+            if #old.props ~= expectedPoolSize then
+                propFailure(old, "prop_pool_incomplete", { expected = expectedPoolSize, actual = #old.props, phase = state.phase })
                 cleanupProps()
                 return false, old.propFailure
             end
@@ -1141,6 +1256,29 @@ end
 function M.updateProps(state)
     return updateProps(type(state) == "table" and state or {})
 end
+function M.poolReplicasReady(state)
+    if type(state) ~= "table" then return false end
+    if state.poolPlan == nil then return true end -- legacy snapshots predate the server pool plan
+    if type(state.poolPlan) ~= "table" or #state.poolPlan == 0 then return false end
+    local vehicles = beamjoy_vehicles and beamjoy_vehicles.vehicles
+    if type(vehicles) ~= "table" then return false end
+    for _, item in ipairs(state.poolPlan) do
+        local expected = tostring(item.ownerID) .. "-" .. tostring(item.networkVID or "")
+        if item.status ~= "HELD" or not usableVehicleID(tonumber(item.networkVID)) then return false end
+        local found = false
+        for _, registry in pairs(vehicles) do
+            local stableIDMatches = registry and (tostring(registry.serverVID) == expected
+                or tonumber(registry.remoteVID) == tonumber(item.networkVID))
+            if registry and stableIDMatches and registry.type == beamjoy_vehicles.TYPES.PROP
+                and tonumber(registry.ownerID) == tonumber(item.ownerID) and registry.veh then
+                found = true
+                break
+            end
+        end
+        if not found then return false end
+    end
+    return true
+end
 function M.getActiveOwnedProp(state, vehicleId)
     if not current or not current.ready or current.sessionId ~= state.sessionId
         or current.propsRound ~= state.round or state.phase ~= "ACTIVE" or not current.propOwner then return nil end
@@ -1175,6 +1313,9 @@ function M.apply(state)
     if current then
         if not M.isTrackReady(state) then return false, status("cleanup_failed") end
         current.round = state.round
+        if type(state.propProfiles) == "table" and type(state.propProfiles[state.trackId]) == "table" then
+            current.propProfile = state.propProfiles[state.trackId]
+        end
         return true
     end
     local offsetX = state.offsetX
@@ -1212,7 +1353,10 @@ function M.apply(state)
     if not builder or type(builder.load) ~= "function" or type(builder.removeTrack) ~= "function" then
         return false, status("builder_unavailable")
     end
-    local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder, offsetX = offsetX, round = state.round }
+    local profile = type(state.propProfiles) == "table" and state.propProfiles[id] or nil
+    local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder,
+        offsetX = offsetX, round = state.round, epoch = state.epoch,
+        propsEpoch = tonumber(state.epoch) or tonumber(state.round) or 0, propProfile = profile }
     current = record
     local loaded, result = pcall(builder.load, trackData, true, nil, nil, true, false)
     if not loaded or result == false then return false, status("track_load_failed") end

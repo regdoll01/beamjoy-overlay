@@ -14,6 +14,7 @@ local roundStartedAtMs
 local finishReported
 local finishElapsedMs, finishRetryAtMs
 local propAckKey, propAckValue
+local releaseAckKey
 local propPendingAckSignature
 local startReadyReported
 local startReadyRetryAtMs
@@ -38,7 +39,7 @@ local function requestStateIfStale(now)
     local leavePending = type(state) == "table" and pendingLeaveSessionId ~= nil
         and state.sessionId == pendingLeaveSessionId and state.phase == "LOBBY"
     if type(state) ~= "table" or state.active ~= true
-        or (state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE" and state.phase ~= "RESULTS"
+        or (state.phase ~= "PREPARING" and state.phase ~= "COUNTDOWN" and state.phase ~= "ACTIVE" and state.phase ~= "RESULTS"
             and not (leavePending and state.phase == "LOBBY"))
         or type(state.sessionId) ~= "string" or state.sessionId == "" then
         lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
@@ -65,7 +66,8 @@ local function isPendingLeave(state)
 end
 
 local function isRacingParticipant()
-    if not M.state or (M.state.phase ~= "COUNTDOWN" and M.state.phase ~= "ACTIVE") then return false end
+    if not M.state or (M.state.phase ~= "PREPARING" and M.state.phase ~= "COUNTDOWN"
+        and M.state.phase ~= "ACTIVE") then return false end
     local participant = getSelfParticipant(M.state)
     return participant ~= nil and participant.status == "RACING"
 end
@@ -94,14 +96,21 @@ local function updatePropsAndReport()
     if not runner.isTrackReady(state) then return end
     local ok, result = runner.updateProps(state)
     local self = getSelfParticipant(state)
-    local owner = self and tonumber(state.propOwnerID) ~= nil and
-        tonumber(state.propOwnerID) == tonumber(self.playerID)
-    if owner and (state.phase == "COUNTDOWN" or state.phase == "ACTIVE") then
+    local owner = false
+    for _, item in ipairs(type(state.poolPlan) == "table" and state.poolPlan or {}) do
+        if tonumber(item.ownerID) == tonumber(self and self.playerID) then owner = true; break end
+    end
+    if not state.poolPlan or #state.poolPlan == 0 then
+        owner = self and tonumber(state.propOwnerID) ~= nil
+            and tonumber(state.propOwnerID) == tonumber(self.playerID) or false
+    end
+    if owner and (state.phase == "PREPARING" or state.phase == "COUNTDOWN" or state.phase == "ACTIVE") then
         local key = tostring(state.sessionId) .. ":" .. tostring(state.round)
-        if state.phase == "COUNTDOWN" and ok and (propAckKey ~= key or propAckValue ~= true) then
+        if (state.phase == "PREPARING" or state.phase == "COUNTDOWN")
+            and ok and (propAckKey ~= key or propAckValue ~= true) then
             propAckKey, propAckValue = key, true
             propPendingAckSignature = nil
-            beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true)
+            beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true, nil, state.epoch)
         elseif not ok and result and result.code == "prop_sync_pending" then
             local context = type(result.context) == "table" and result.context or {}
             local signature = key .. ":" .. tostring(context.reason or "unknown") .. ":" .. tostring(context.vid or "")
@@ -114,7 +123,7 @@ local function updatePropsAndReport()
                         tostring(state.trackId), tostring(context.reason or "unknown"), tostring(context.vid or "unknown")))
                 end
                 beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, "pending",
-                    { state = "pending", code = result.code, context = context })
+                    { state = "pending", code = result.code, context = context }, state.epoch)
             end
         elseif not ok and result and result.code ~= "prop_sync_pending" and
             (propAckKey ~= key or propAckValue ~= false) then
@@ -140,7 +149,12 @@ local function updatePropsAndReport()
                     tostring(state.trackId), detail))
             end
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, false,
-                { code = result.code, context = context })
+                { code = result.code, context = context }, state.epoch)
+        end
+        if state.phase == "ACTIVE" and ok and releaseAckKey ~= key then
+            releaseAckKey = key
+            beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true,
+                { stage = "release_command_applied", epoch = state.epoch }, state.epoch)
         end
     else
         propAckKey, propAckValue, propPendingAckSignature = nil, nil, nil
@@ -252,6 +266,7 @@ local function onState(state)
     if sessionChanged or state.round ~= currentRound then
         currentRound = state.round
         propAckKey, propAckValue, propPendingAckSignature = nil, nil, nil
+        releaseAckKey = nil
         roundStartedAtMs, finishReported, startReadyReported = nil, false, false
         finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil
         returnReadyReportedAtMs, cleanupReadyReportedAtMs = nil, nil
@@ -285,23 +300,25 @@ function M.onUpdate()
         requestStateIfStale(now)
     end
     if advanceLifecycle() then push() end
-    if M.state.phase == "COUNTDOWN" then
+    if M.state.phase == "PREPARING" or M.state.phase == "COUNTDOWN" then
         if startReadyReported and startReadyRetryAtMs and now and now >= startReadyRetryAtMs
             and isRacingParticipant() then
-            beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round)
+            beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round, M.state.epoch)
             startReadyRetryAtMs = now + EVENT_RETRY_INTERVAL_MS
         elseif not startReadyReported and isRacingParticipant() then
-            local ok, result = runner.placeForRound(M.state)
+            local replicasReady = runner.poolReplicasReady(M.state)
+            local ok, result = false, { code = "prop_sync_pending" }
+            if replicasReady then ok, result = runner.placeForRound(M.state) end
             if ok then
                 startReadyReported = true
-                beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round)
+                beamjoy_communications.send("avalancheStartReady", M.state.sessionId, M.state.round, M.state.epoch)
                 startReadyRetryAtMs = now and now + EVENT_RETRY_INTERVAL_MS or nil
                 if roundError == "spawn_failed" then
                     roundError = nil
                     M.state.runtimeErrorCode = nil
                     push()
                 end
-            elseif result and result.code ~= "vehicle_unavailable" and result.code ~= "track_unavailable"
+            elseif replicasReady and result and result.code ~= "vehicle_unavailable" and result.code ~= "track_unavailable"
                 and roundError ~= result.code then
                 roundError = result.code
                 M.state.runtimeErrorCode = roundError
@@ -377,6 +394,11 @@ local function onInit()
     beamjoy_communications_ui.addHandler("BJAvalancheSetTrack", function(sessionId, id)
         if sessionId == M.state.sessionId then beamjoy_communications.send("avalancheSetTrack", sessionId, id) end
     end)
+    beamjoy_communications_ui.addHandler("BJAvalancheSetPool", function(sessionId, options)
+        if sessionId == M.state.sessionId and M.state.phase == "LOBBY" then
+            beamjoy_communications.send("avalancheSetPool", sessionId, options)
+        end
+    end)
     beamjoy_communications_ui.addHandler("BJAvalancheConfigRequest", function()
         beamjoy_communications.send("avalancheConfigRequest")
     end)
@@ -426,6 +448,7 @@ function M.onClientEndMission()
     lobbyList, resetDebounce = {}, {}
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
     propAckKey, propAckValue, propPendingAckSignature, startReadyReported = nil, nil, nil, nil
+    releaseAckKey = nil
     returnReadyReportedAtMs, cleanupReadyReportedAtMs, returnDeadlineAtMs = nil, nil, nil
     finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil
     loadRequested, returnError, trackError, roundError = false, nil, nil, nil

@@ -36,6 +36,11 @@
 
     <div class="chips">
         <span class="bjr-chip">{{'beamjoy.window.main.tabs.avalanche.round' | translate}} {{$ctrl.state.round || 1}}</span>
+        <span class="bjr-chip" ng-if="$ctrl.state.phase === 'PREPARING'">
+            {{'beamjoy.window.main.tabs.avalanche.preparing' | translate}}
+            {{$ctrl.preparedProps()}}/{{$ctrl.state.poolSize || 0}} ·
+            {{$ctrl.preparation().ready || 0}}/{{$ctrl.preparation().expected || 0}}
+        </span>
         <span class="bjr-chip" ng-if="$ctrl.state.winner">
             {{'beamjoy.window.main.tabs.avalanche.winner' | translate}}: {{$ctrl.state.winner.playerName}}
             <span class="bjr-muted">({{$ctrl.state.winnerTimeMs / 1000 | number:1}}s)</span>
@@ -47,6 +52,22 @@
             <span class="name">{{'beamjoy.window.main.tabs.avalanche.trackId' | translate}}</span>
             <bj-select ng-model="$ctrl.selectedTrack" options="$ctrl.trackOptions"
                 ng-change="$ctrl.selectTrack(value)"></bj-select>
+        </div>
+        <div class="bjr-field">
+            <span class="name">{{'beamjoy.window.main.tabs.avalanche.difficulty' | translate}}</span>
+            <bj-select ng-model="$ctrl.difficulty" options="$ctrl.difficultyOptions"
+                ng-change="$ctrl.setDifficulty(value)"></bj-select>
+        </div>
+        <div class="bjr-field">
+            <label class="name">{{'beamjoy.window.main.tabs.avalanche.poolSize' | translate}}
+                <input type="number" min="1" max="16" step="1" ng-model="$ctrl.poolSize">
+            </label>
+            <label class="name">{{'beamjoy.window.main.tabs.avalanche.releaseInterval' | translate}}
+                <input type="number" min="0.5" max="30" step="0.5" ng-model="$ctrl.releaseInterval">
+            </label>
+            <button type="button" class="bjr-btn" ng-click="$ctrl.savePool()">
+                {{'beamjoy.window.main.tabs.avalanche.applyPool' | translate}}
+            </button>
         </div>
     </div>
 
