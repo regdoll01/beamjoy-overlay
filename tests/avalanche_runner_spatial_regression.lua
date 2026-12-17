@@ -878,14 +878,6 @@ mode.onUpdate()
 expect("participant reports startReady only after freeze confirmation and placement",
     #startReadyReports == runnerRegressions.readyReportsBeforeHold + 1 and baseVehicle.froze == "1")
 local activeProps = lobby("props", 38, 0)
-activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
-activeProps.propPoolSize = 4
-activeProps.releaseInterval = 1
-activeProps.participants = countdown.participants
-callbacks.avalancheState(activeProps)
-expect("participant hold is released only after the authoritative ACTIVE snapshot", baseVehicle.froze == "0")
-expect("ACTIVE starts the session release schedule without an early impulse",
-    #releaseImpulses == 0 and #pendingReleaseAcks == 1)
 local function confirmReleaseAck(index)
     local pendingAck = pendingReleaseAcks[index]
     pendingAck.object.veThawed = true
@@ -893,6 +885,29 @@ local function confirmReleaseAck(index)
     return callbackTarget and callbackTarget.onPropReleaseAck(pendingAck.vid, pendingAck.token,
         pendingAck.round, pendingAck.epoch, pendingAck.cycle)
 end
+activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
+activeProps.propPoolSize = 4
+activeProps.releaseInterval = 1
+activeProps.participants = countdown.participants
+do
+local deadlineStartNow = nowMs
+activeProps.serverTime = 1000
+activeProps.poolPlan = {}
+activeProps.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
+local activePropVIDs = {}
+for vid, registry in pairs(propRegistry) do
+    if registry.type == "prop" and registry.ownerID == 7 then activePropVIDs[#activePropVIDs + 1] = vid end
+end
+table.sort(activePropVIDs)
+for index, vid in ipairs(activePropVIDs) do
+    activeProps.poolPlan[index] = { index = index, ownerID = 7, networkVID = vid, status = "HELD",
+        model = "rocks", config = "rock2", releaseAt = 1008 + index }
+end
+activeProps.poolPlan[1].releaseAt = 1000
+callbacks.avalancheState(activeProps)
+expect("participant hold is released only after the authoritative ACTIVE snapshot", baseVehicle.froze == "0")
+expect("ACTIVE starts the session release schedule without an early impulse",
+    #releaseImpulses == 0 and #pendingReleaseAcks == 1)
 expect("queued VE ACK targets the active mode callback", pendingReleaseAcks[1].target == "beamjoy_avalanche")
 confirmReleaseAck(1)
 expect("the first prop receives its own impulse immediately after its release ACK", #releaseImpulses == 1)
@@ -902,11 +917,38 @@ expect("stale release token is ignored without rejecting the valid attempt",
 expect("duplicate accepted VE ACK before pool release is idempotent", confirmReleaseAck(1))
 runner.updateProps(activeProps)
 expect("one prop release does not wait for ACKs from the rest of the pool", #releaseImpulses == 1)
-for i = 2, 4 do
-    nowMs = nowMs + 1000
-    runner.updateProps(activeProps)
-    expect("session schedule releases the next individual prop", #pendingReleaseAcks == i)
-    confirmReleaseAck(i)
+nowMs = deadlineStartNow + 9999
+runner.updateProps(activeProps)
+expect("stale unchanged serverTime keeps the next slot held until its deadline",
+    #pendingReleaseAcks == 1 and #releaseImpulses == 1)
+local beforeDeadlineSnapshot = {}
+for key, value in pairs(activeProps) do beforeDeadlineSnapshot[key] = value end
+beforeDeadlineSnapshot.sequence = beforeDeadlineSnapshot.sequence + 1
+beforeDeadlineSnapshot.serverTime = 1005
+callbacks.avalancheState(beforeDeadlineSnapshot)
+expect("new pre-boundary server snapshot does not release early or queue twice",
+    #pendingReleaseAcks == 1 and #releaseImpulses == 1)
+nowMs = deadlineStartNow + 10000
+runner.updateProps(activeProps)
+expect("stale server snapshot releases the next prop at its local deadline",
+    #pendingReleaseAcks == 2)
+confirmReleaseAck(2)
+local boundarySnapshot = {}
+for key, value in pairs(activeProps) do boundarySnapshot[key] = value end
+boundarySnapshot.sequence = boundarySnapshot.sequence + 1
+boundarySnapshot.serverTime = activeProps.poolPlan[3].releaseAt
+runner.updateProps(boundarySnapshot)
+expect("snapshot at the next release boundary releases immediately",
+    #pendingReleaseAcks == 3)
+confirmReleaseAck(3)
+runner.updateProps(boundarySnapshot)
+expect("duplicate boundary update and ACK leave one release per slot",
+    #pendingReleaseAcks == 3 and #releaseImpulses == 3)
+nowMs = deadlineStartNow + 11000
+runner.updateProps(activeProps)
+expect("later slot honors deadline reconciled from the boundary snapshot", #pendingReleaseAcks == 4)
+confirmReleaseAck(4)
+nowMs = deadlineStartNow
 end
 runner.updateProps(activeProps)
 local allReleased, correctSlope = true, true
@@ -1044,10 +1086,10 @@ expect("one slot below 0.3 m/s for 8 seconds resets only that VID and preserves 
         and runnerRegressions.propFailuresAfterBounds == runnerRegressions.propFailuresBeforeHealth
         and mode.state.phase == "ACTIVE" and #releaseImpulses == 5)
 holdPropDeletion = true
-local propResults = lobby("props", 39, 0)
+local propResults = lobby("props", 40, 0)
 propResults.phase, propResults.round, propResults.participants = "RESULTS", 1, countdown.participants
 callbacks.avalancheState(propResults)
-local propLobby = lobby("props", 40, 0)
+local propLobby = lobby("props", 41, 0)
 propLobby.round = 1
 propLobby.cleanupSessionId, propLobby.cleanupRound, propLobby.cleanupTicket = "props", 1, 2
 local acksBeforePropDeletion = #cleanupAcks

@@ -682,6 +682,7 @@ local function updateProps(state)
         if old.props and #old.props > 0 then cleanupProps() end
         old.propsRound, old.propsFailed, old.propFailure = state.round, false, nil
         old.activeStartedAtMs = nil
+        old.releaseDeadlines = nil
         old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
     end
     old.propsEpoch = tonumber(state.epoch) or tonumber(state.round) or 0
@@ -985,9 +986,24 @@ local function updateProps(state)
                 for _, item in ipairs(assignedPlan) do
                     if tonumber(item.index) == tonumber(entry.poolIndex) then planItem = item; break end
                 end
+                if planItem and tonumber(planItem.releaseAt) and tonumber(state.serverTime) then
+                    old.releaseDeadlines = old.releaseDeadlines or {}
+                    local releaseAtServer = tonumber(planItem.releaseAt)
+                    local serverTime = tonumber(state.serverTime)
+                    local deadline = old.releaseDeadlines[entry.poolIndex]
+                    if not deadline or deadline.releaseAtServer ~= releaseAtServer then
+                        deadline = { releaseAtServer = releaseAtServer, serverTime = serverTime,
+                            localAt = now + math.max(0, (releaseAtServer - serverTime) * 1000) }
+                        old.releaseDeadlines[entry.poolIndex] = deadline
+                    elseif deadline.serverTime ~= serverTime then
+                        local snapshotDeadline = now + math.max(0, (releaseAtServer - serverTime) * 1000)
+                        deadline.localAt = math.min(deadline.localAt, snapshotDeadline)
+                        deadline.serverTime = serverTime
+                    end
+                end
                 local releaseAt = entry.status == "COOLDOWN" and (entry.releaseAtMs or math.huge)
-                    or (planItem and tonumber(planItem.releaseAt) and tonumber(state.serverTime)
-                    and now + math.max(0, (tonumber(planItem.releaseAt) - tonumber(state.serverTime)) * 1000)
+                    or (planItem and old.releaseDeadlines and old.releaseDeadlines[entry.poolIndex]
+                    and old.releaseDeadlines[entry.poolIndex].localAt
                     or old.activeStartedAtMs + (math.max(0, (entry.poolIndex or 1) - 1) * releaseInterval * 1000))
                 if now < releaseAt then
                     releasePending, pendingVID = true, pendingVID or entry.vid

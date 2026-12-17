@@ -122,6 +122,7 @@ local function check(label, condition)
     assert(condition, "FAIL " .. label)
     print("PASS " .. label)
 end
+local testedVIDOwnershipContracts = false
 local function playerStatus(snapshot, id)
     for _, participant in ipairs(snapshot.participants or {}) do
         if participant.playerID == id then return participant.status end
@@ -172,16 +173,44 @@ local function registerPlannedProps(snapshot)
         assert(accepted == nil and tonumber(item.networkVID) == vid,
             "server accepts only a planned prop spawn (owner=" .. tostring(item.ownerID)
                 .. ", index=" .. tostring(item.index) .. ", planStatus=" .. tostring(item.status) .. ")")
-        if testedSpawnCap and item.index == 1 then
-            local secondSlot = snapshot.poolPlan[2]
-            secondSlot.networkVID = vid
+        if testedSpawnCap and item.index == 1 and not testedVIDOwnershipContracts then
+            local otherOwnerSlot, sameOwnerSlot
+            for _, candidate in ipairs(snapshot.poolPlan) do
+                if candidate ~= item and tonumber(candidate.ownerID) ~= tonumber(item.ownerID) then
+                    otherOwnerSlot = otherOwnerSlot or candidate
+                end
+                if candidate ~= item and tonumber(candidate.ownerID) == tonumber(item.ownerID) then
+                    sameOwnerSlot = sameOwnerSlot or candidate
+                end
+            end
+            assert(otherOwnerSlot and sameOwnerSlot
+                and tonumber(otherOwnerSlot.ownerID) ~= tonumber(item.ownerID)
+                and tonumber(sameOwnerSlot.ownerID) == tonumber(item.ownerID),
+                "regression plan must include different-owner and same-owner slots")
+            testedVIDOwnershipContracts = true
+            if otherOwnerSlot then
+                otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = vid, snapshot.epoch, "REGISTERING"
+                local crossPayload = { jbm = otherOwnerSlot.model, configName = otherOwnerSlot.config,
+                    configurationName = otherOwnerSlot.config,
+                    vcf = { model = otherOwnerSlot.model, mainPartName = otherOwnerSlot.model,
+                        configName = otherOwnerSlot.config, configurationName = otherOwnerSlot.config,
+                        parts = {}, paints = {} }, vid = vid, pid = otherOwnerSlot.ownerID }
+                spawnDataToParse = crossPayload
+                assert(utils_json.parse("{}") == crossPayload, "cross-owner spawn fixture returns its exact payload")
+                local crossOwner = services_vehicles.onVehicleSpawn(otherOwnerSlot.ownerID, vid, "{}")
+                otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = nil, nil, nil
+                check("equal numeric VIDs register for different owners", crossOwner == nil
+                    and tonumber(item.networkVID) == vid and players[otherOwnerSlot.ownerID].vehicles[vid] ~= nil)
+                players[otherOwnerSlot.ownerID].vehicles[vid] = nil
+            end
+            sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = vid, snapshot.epoch, "REGISTERING"
             local duplicateVID = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
                 vid = vid, pid = item.ownerID })
-            secondSlot.networkVID = nil
+            sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, nil
             check("exact assigned rock2 config alone receives the planned vehicleCap exception",
                 item.model == "rocks" and item.config == "rock2"
                     and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model)
-            check("a VID shared by two planned slots cannot receive the exception",
+            check("same-owner duplicate VID is rejected without losing first registration",
                 duplicateVID ~= nil and owner.vehicles[vid] ~= nil)
         end
         assigned[item.ownerID] = true

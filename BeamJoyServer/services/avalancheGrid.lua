@@ -437,7 +437,7 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
         if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam and item.config == config then
             assigned = assigned + 1
         end
-        if tonumber(item.networkVID) == id then
+        if tonumber(item.ownerID) == tonumber(player.playerID) and tonumber(item.networkVID) == id then
             matchingVIDCount = matchingVIDCount + 1
             matchingVIDSlot = item
         end
