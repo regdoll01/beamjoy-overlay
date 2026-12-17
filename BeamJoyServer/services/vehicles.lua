@@ -27,9 +27,9 @@ local function addModeOwnedSpawnDenyPredicate(predicate)
     end
 end
 
-local function isModeOwnedSpawnDenied(player, jbeam, vehData)
+local function isModeOwnedSpawnDenied(player, jbeam, vehData, vehID)
     for _, predicate in ipairs(M.modeOwnedSpawnDenyPredicates) do
-        local ok, denied = pcall(predicate, player, jbeam, vehData)
+        local ok, denied = pcall(predicate, player, jbeam, vehData, vehID)
         if ok and denied == true then return true end
     end
     return false
@@ -122,7 +122,7 @@ local function onVehicleSpawn(playerID, vehID, vehDataStr)
 
     local jbeam = tostring(vehData.jbm or vehData.vcf.model or vehData.vcf.mainPartName)
     if jbeam ~= M.WALKING then
-        if isModeOwnedSpawnDenied(player, jbeam, vehData) then return 1 end
+        if isModeOwnedSpawnDenied(player, jbeam, vehData, vehID) then return 1 end
         local modeOwned = isModeOwnedSpawn(player, jbeam, vehData, vehID)
         if not addVehicle(player, group, vehID, vehData, jbeam, modeOwned) then return 1 end
     else

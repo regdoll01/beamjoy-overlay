@@ -155,7 +155,11 @@ restrictionsModule = dofile(testsDir .. "/fixtures/beamjoy_v2_0_1/restrictions.l
 restrictionsModule.onInit()
 local function lobby(id, sequence, offset)
     return { active = true, sessionId = id, sequence = sequence, map = "west_coast_usa",
-        phase = "LOBBY", trackId = "Bumps", offsetX = offset, round = 0, participants = {} }
+        phase = "LOBBY", trackId = "Bumps", offsetX = offset, round = 0, epoch = 1, participants = {},
+        propProfiles = {
+            Bumps = { releaseSpeed = 12, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+            ["Straight Up"] = { releaseSpeed = 18, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+        } }
 end
 
 local previewLobby = lobby("a", 1, 0)
@@ -294,12 +298,20 @@ vec3 = function(x, y, z)
     if type(x) == "table" then return vector(x.x, x.y, x.z) end
     return vector(x, y, z)
 end
-local playerVehicle = { jbeam = "pickup", getID = function() return 55 end }
+local playerVehicle = { jbeam = "pickup", froze = "0", getID = function() return 55 end,
+    getPosition = function() return currentPosition end, getVelocity = function() return vector(0, 0, 0) end,
+    queueLuaCommand = function(self, command)
+        local target, vid, token, round, epoch = command:match(
+            "([%w_]+)%.onParticipantHoldAck%((%d+), (%d+), (%d+), (%d+),")
+        if target then mode.onParticipantHoldAck(tonumber(vid), tonumber(token), tonumber(round),
+            tonumber(epoch), mode.state.sessionId) end
+    end }
 local otherVehicle = { jbeam = "pickup", getID = function() return 56 end }
 local originalObject = playerVehicle
 local selectedVehicle = playerVehicle
 local savedPosition, savedDirection, savedUp = vector(12, 34, 56), vector(0, 1, 0), vector(0, 0, 1)
 local currentPosition, currentDirection, currentUp = savedPosition, savedDirection, savedUp
+playerVehicle.getPosition = function() return currentPosition end
 beamjoy_vehicles = {
     WALKING = "unicycle",
     TYPES = { PROP = "prop" },
@@ -313,6 +325,10 @@ beamjoy_vehicles = {
         if vid == 56 then return { isLocal = true, veh = otherVehicle } end
     end,
     getVehiclePositionRotation = function() return currentPosition, currentDirection, currentUp end,
+    setFreeze = function(vid, frozen)
+        local vehicle = vid == 55 and originalObject or nil
+        if vehicle then vehicle.froze = frozen and "1" or "0" end
+    end,
     setVehiclePositionRotation = function(veh, position, direction, up, options)
         vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position,
             direction = direction, up = up, options = options }
@@ -587,11 +603,27 @@ expect("new countdown retries prior cleanup and then loads its own route",
 
 segmentRise = 30
 local propObjects, propRegistry, propSpawnOptions, freezeCommands, releaseImpulses, pendingReleaseAcks = {}, {}, {}, {}, {}, {}
-local baseVehicle = { jbeam = "pickup", getID = function() return 55 end,
-    getPosition = function() return vector(12, 34, 56) end }
+local runnerRegressions = { pendingParticipantHoldAcks = {}, pendingCycleResetAcks = {}, deferParticipantHoldAck = false }
+local baseVehicle = { jbeam = "pickup", froze = "0", getID = function() return 55 end,
+    getPosition = function() return currentPosition or vector(12, 34, 56) end,
+    getVelocity = function() return vector(0, 0, 0) end,
+    queueLuaCommand = function(self, command)
+        local target, vid, token, round, epoch = command:match(
+            "([%w_]+)%.onParticipantHoldAck%((%d+), (%d+), (%d+), (%d+),")
+        if target then runnerRegressions.pendingParticipantHoldAcks[#runnerRegressions.pendingParticipantHoldAcks + 1] = {
+            target = target, vid = tonumber(vid), token = tonumber(token), round = tonumber(round),
+            epoch = tonumber(epoch), sessionId = mode.state.sessionId, object = self,
+        } end
+        if target and not runnerRegressions.deferParticipantHoldAck then
+            local pendingAck = runnerRegressions.pendingParticipantHoldAcks[#runnerRegressions.pendingParticipantHoldAcks]
+            pendingAck.result = releaseAckTargets[pendingAck.target].onParticipantHoldAck(
+                pendingAck.vid, pendingAck.token, pendingAck.round, pendingAck.epoch, pendingAck.sessionId)
+        end
+    end }
 beamjoy_vehicles = {
     WALKING = "unicycle",
     TYPES = { PROP = "prop" },
+    vehicles = propRegistry,
     getCurrentOwn = function() return { vid = 55, veh = baseVehicle, type = "car" } end,
     getVehiclePositionRotation = function() return currentPosition, currentDirection, currentUp end,
     setVehiclePositionRotation = function(veh, position, direction, up)
@@ -636,10 +668,16 @@ beamjoy_vehicles = {
     setFreeze = function(vid, frozen)
         if propFault == "freeze_request_failed" then error("freeze request rejected") end
         if propFault == "freeze_not_applied" then return end
+        if vid == 55 then
+            baseVehicle.froze = frozen and "1" or "0"
+            baseVehicle:queueLuaCommand(string.format("controller.setFreeze(%d)", frozen and 1 or 0))
+            return
+        end
         local object = propObjects[vid]
         local command = frozen and "controller.setFreeze(1)" or "controller.setFreeze(0)"
         freezeCommands[#freezeCommands + 1] = { vid = vid, command = command }
         object.froze = frozen and "1" or "0"
+        if frozen then object.velocity = vector(0, 0, 0) end
         object:queueLuaCommand(command)
     end,
     onBJRequestCanSpawnVehicle = function(req) req.state = false end,
@@ -720,13 +758,13 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             if propFault == "position_unavailable" then return nil end
             if propFault == "position_invalid" then return vector(0 / 0, 0, 0) end
             if propFault == "outside_track_bounds" then return vector(100000, 100000, 100000) end
-            return options.pos
+            return object.position
         end,
         getVelocity = function()
             if propFault == "velocity_unavailable" then error("velocity unavailable") end
             if propFault == "velocity_nonzero" then return { x = 1, y = 0, z = 0 } end
             if propFault == "velocity_invalid" then return { x = 0 / 0, y = 0, z = 0 } end
-            return { x = 0, y = 0, z = 0 }
+            return object.velocity
         end,
         getRefNodeId = function() return 42 end,
         applyClusterVelocityScaleAdd = function(_, refNodeId, scale, vx, vy, vz)
@@ -734,6 +772,7 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             releaseImpulses[#releaseImpulses + 1] = {
                 object = object, refNodeId = refNodeId, scale = scale, vx = vx, vy = vy, vz = vz,
             }
+            object.velocity = vector(vx, vy, vz)
             if propFault == "impulse_false_after_effect" and #releaseImpulses == 2 then return false end
             if propFault == "impulse_exception_after_effect" and #releaseImpulses == 2 then
                 error("velocity addition rejected after side effect")
@@ -750,12 +789,25 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             end
             if propFault == "freeze_not_applied" then return end
             object.lastCommand = command
-            local releaseTarget, releaseVID, releaseToken = command:match("([%w_]+)%.onPropReleaseAck%((%d+), (%d+)%)")
+            if command:find("recovery.loadHome()", 1, true) then
+                object.position = options.pos
+                object.velocity = vector(0, 0, 0)
+            end
+            local releaseTarget, releaseVID, releaseToken, releaseRound, releaseEpoch, releaseCycle =
+                command:match("([%w_]+)%.onPropReleaseAck%((%d+), (%d+), (%d+), (%d+), (%d+)%)")
             if releaseVID then
                 pendingReleaseAcks[#pendingReleaseAcks + 1] = {
                     object = object, target = releaseTarget, vid = tonumber(releaseVID), token = tonumber(releaseToken),
+                    round = tonumber(releaseRound), epoch = tonumber(releaseEpoch), cycle = tonumber(releaseCycle),
+                    queuedAt = nowMs,
                 }
             end
+            local resetTarget, resetVID, resetToken, resetRound, resetEpoch, resetCycle =
+                command:match("([%w_]+)%.onPropCycleResetAck%((%d+), (%d+), (%d+), (%d+), (%d+)%)")
+            if resetVID then runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks + 1] = {
+                object = object, target = resetTarget, vid = tonumber(resetVID), token = tonumber(resetToken),
+                round = tonumber(resetRound), epoch = tonumber(resetEpoch), cycle = tonumber(resetCycle),
+            } end
         end,
         delete = function()
             if propDeleteFailures > 0 then
@@ -765,14 +817,17 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             if not holdPropDeletion then propObjects[vid], propRegistry[vid] = nil, nil end
         end,
     }
+    object.position, object.velocity = options.pos, vector(0, 0, 0)
     propObjects[vid] = object
-    propRegistry[vid] = { isLocal = true, type = "prop", veh = object, serverVID = vid, remoteVID = vid }
+    propRegistry[vid] = { isLocal = true, type = "prop", veh = object, ownerID = 7,
+        serverVID = "7-" .. tostring(vid), remoteVID = vid }
     propSpawnOptions[#propSpawnOptions + 1] = options
     return object
 end }
 local countdown = lobby("props", 37, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize = 4
+countdown.startCount = 1
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 propFault = "selector_fallback_after_hook"
 callbacks.avalancheState(countdown)
@@ -785,28 +840,116 @@ expect("system prop authorization does not cover a user config or model", (funct
     return wrongConfig.state == false and wrongModel.state == false
 end)())
 propFault = nil
+runnerRegressions.replicaState = { poolPlan = {}, phase = "PREPARING", sessionId = countdown.sessionId,
+    round = countdown.round, epoch = 1 }
+for vid, registry in pairs(propRegistry) do
+    if registry.type == "prop" then
+        runnerRegressions.replicaState.poolPlan[#runnerRegressions.replicaState.poolPlan + 1] = {
+            ownerID = 7, networkVID = registry.remoteVID, status = "HELD",
+        }
+    end
+end
+expect("real ownerID-vehicleID serverVID strings satisfy exact replica registration",
+    #runnerRegressions.replicaState.poolPlan == 4 and runner.poolReplicasReady(runnerRegressions.replicaState))
+runnerRegressions.firstReplica = propRegistry[runnerRegressions.replicaState.poolPlan[1].networkVID]
+runnerRegressions.realServerVID = runnerRegressions.firstReplica.serverVID
+runnerRegressions.firstReplica.serverVID = runnerRegressions.firstReplica.remoteVID
+expect("numeric serverVID cannot bypass the real string identity format",
+    not runner.poolReplicasReady(runnerRegressions.replicaState))
+runnerRegressions.firstReplica.serverVID = runnerRegressions.realServerVID
+runnerRegressions.deferParticipantHoldAck = true
+runnerRegressions.readyReportsBeforeHold = #startReadyReports
+runnerRegressions.vehicleMovesBeforeHold = #vehicleMoves
+mode.onUpdate()
+expect("participant cannot report startReady before its freeze ACK",
+    #startReadyReports == runnerRegressions.readyReportsBeforeHold
+        and #runnerRegressions.pendingParticipantHoldAcks > 0
+        and baseVehicle.froze == "1" and #vehicleMoves == runnerRegressions.vehicleMovesBeforeHold)
+runnerRegressions.pendingHold = runnerRegressions.pendingParticipantHoldAcks[#runnerRegressions.pendingParticipantHoldAcks]
+runnerRegressions.deferParticipantHoldAck = false
+expect("participant freeze ACK is tied to local VID and round",
+    not mode.onParticipantHoldAck(runnerRegressions.pendingHold.vid, runnerRegressions.pendingHold.token,
+        runnerRegressions.pendingHold.round, runnerRegressions.pendingHold.epoch, "stale-session"))
+expect("participant freeze ACK is tied to the exact session/round/epoch/VID",
+    mode.onParticipantHoldAck(runnerRegressions.pendingHold.vid, runnerRegressions.pendingHold.token,
+        runnerRegressions.pendingHold.round, runnerRegressions.pendingHold.epoch,
+        runnerRegressions.pendingHold.sessionId))
+mode.onUpdate()
+expect("participant reports startReady only after freeze confirmation and placement",
+    #startReadyReports == runnerRegressions.readyReportsBeforeHold + 1 and baseVehicle.froze == "1")
 local activeProps = lobby("props", 38, 0)
-activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
-activeProps.propPoolSize = 4
-activeProps.participants = countdown.participants
-callbacks.avalancheState(activeProps)
-expect("ACTIVE queues VE release confirmations without applying an early impulse",
-    #releaseImpulses == 0 and #pendingReleaseAcks == 4)
 local function confirmReleaseAck(index)
     local pendingAck = pendingReleaseAcks[index]
     pendingAck.object.veThawed = true
     local callbackTarget = releaseAckTargets[pendingAck.target]
-    return callbackTarget and callbackTarget.onPropReleaseAck(pendingAck.vid, pendingAck.token)
+    return callbackTarget and callbackTarget.onPropReleaseAck(pendingAck.vid, pendingAck.token,
+        pendingAck.round, pendingAck.epoch, pendingAck.cycle)
 end
+activeProps.phase, activeProps.round, activeProps.hostID, activeProps.propOwnerID = "ACTIVE", 1, 7, 7
+activeProps.propPoolSize = 4
+activeProps.releaseInterval = 1
+activeProps.participants = countdown.participants
+do
+local deadlineStartNow = nowMs
+activeProps.serverTime = 1000
+activeProps.poolPlan = {}
+activeProps.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
+local activePropVIDs = {}
+for vid, registry in pairs(propRegistry) do
+    if registry.type == "prop" and registry.ownerID == 7 then activePropVIDs[#activePropVIDs + 1] = vid end
+end
+table.sort(activePropVIDs)
+for index, vid in ipairs(activePropVIDs) do
+    activeProps.poolPlan[index] = { index = index, ownerID = 7, networkVID = vid, status = "HELD",
+        model = "rocks", config = "rock2", releaseAt = 1008 + index }
+end
+activeProps.poolPlan[1].releaseAt = 1000
+callbacks.avalancheState(activeProps)
+expect("participant hold is released only after the authoritative ACTIVE snapshot", baseVehicle.froze == "0")
+expect("ACTIVE starts the session release schedule without an early impulse",
+    #releaseImpulses == 0 and #pendingReleaseAcks == 1)
 expect("queued VE ACK targets the active mode callback", pendingReleaseAcks[1].target == "beamjoy_avalanche")
-for i = 1, 3 do confirmReleaseAck(i) end
+confirmReleaseAck(1)
+expect("the first prop receives its own impulse immediately after its release ACK", #releaseImpulses == 1)
 local staleTokenAck = pendingReleaseAcks[1]
 expect("stale release token is ignored without rejecting the valid attempt",
     not mode.onPropReleaseAck(staleTokenAck.vid, staleTokenAck.token + 1))
 expect("duplicate accepted VE ACK before pool release is idempotent", confirmReleaseAck(1))
 runner.updateProps(activeProps)
-expect("a partial set of VE thaw confirmations cannot release any prop impulse", #releaseImpulses == 0)
+expect("one prop release does not wait for ACKs from the rest of the pool", #releaseImpulses == 1)
+nowMs = deadlineStartNow + 9999
+runner.updateProps(activeProps)
+expect("stale unchanged serverTime keeps the next slot held until its deadline",
+    #pendingReleaseAcks == 1 and #releaseImpulses == 1)
+local beforeDeadlineSnapshot = {}
+for key, value in pairs(activeProps) do beforeDeadlineSnapshot[key] = value end
+beforeDeadlineSnapshot.sequence = beforeDeadlineSnapshot.sequence + 1
+beforeDeadlineSnapshot.serverTime = 1005
+callbacks.avalancheState(beforeDeadlineSnapshot)
+expect("new pre-boundary server snapshot does not release early or queue twice",
+    #pendingReleaseAcks == 1 and #releaseImpulses == 1)
+nowMs = deadlineStartNow + 10000
+runner.updateProps(activeProps)
+expect("stale server snapshot releases the next prop at its local deadline",
+    #pendingReleaseAcks == 2)
+confirmReleaseAck(2)
+local boundarySnapshot = {}
+for key, value in pairs(activeProps) do boundarySnapshot[key] = value end
+boundarySnapshot.sequence = boundarySnapshot.sequence + 1
+boundarySnapshot.serverTime = activeProps.poolPlan[3].releaseAt
+runner.updateProps(boundarySnapshot)
+expect("snapshot at the next release boundary releases immediately",
+    #pendingReleaseAcks == 3)
+confirmReleaseAck(3)
+runner.updateProps(boundarySnapshot)
+expect("duplicate boundary update and ACK leave one release per slot",
+    #pendingReleaseAcks == 3 and #releaseImpulses == 3)
+nowMs = deadlineStartNow + 11000
+runner.updateProps(activeProps)
+expect("later slot honors deadline reconciled from the boundary snapshot", #pendingReleaseAcks == 4)
 confirmReleaseAck(4)
+nowMs = deadlineStartNow
+end
 runner.updateProps(activeProps)
 local allReleased, correctSlope = true, true
 for _, options in ipairs(propSpawnOptions) do
@@ -824,19 +967,129 @@ expect("registered props release onto the incline for standard physics",
         and releaseImpulses[1].scale == 1 and releaseImpulses[1].refNodeId == 42
         and releaseImpulses[1].vx == 0 and releaseImpulses[1].vy == -12
         and releaseImpulses[1].vz == 0)
+runnerRegressions.cycleObject = releaseImpulses[1].object
+runnerRegressions.cycleVID = runnerRegressions.cycleObject:getID()
+runnerRegressions.propFailuresBeforeHealth = 0
+for _, report in ipairs(propReadyReports) do
+    if report.ready == false then runnerRegressions.propFailuresBeforeHealth = runnerRegressions.propFailuresBeforeHealth + 1 end
+end
+runnerRegressions.resetAcksBeforeHealth = #runnerRegressions.pendingCycleResetAcks
+runnerRegressions.cycleObject.position = vector(100000, 100000, 100000)
+propFault = "registration_pending"
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("ambiguous registration does not reset an out-of-bounds prop",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth
+        and runnerRegressions.cycleObject.froze == "0" and mode.state.phase == "ACTIVE")
+propFault = "velocity_unavailable"
+nowMs = nowMs + 501
+mode.onUpdate()
+expect("unknown physics state does not infer a stuck prop or reset it",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth
+        and runnerRegressions.cycleObject.froze == "0" and mode.state.phase == "ACTIVE")
+propFault = nil
+nowMs = nowMs + 501
+mode.onUpdate()
+runner.updateProps(activeProps)
+runnerRegressions.resetAck = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
+expect("one out-of-bounds slot resets through the scheduler while the other three remain live",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth + 1
+        and runnerRegressions.resetAck ~= nil and runnerRegressions.resetAck.vid == runnerRegressions.cycleVID
+        and runnerRegressions.cycleObject.froze == "1"
+        and runnerRegressions.cycleObject.lastCommand:find("recovery.loadHome()", 1, true) ~= nil
+        and next(propObjects) ~= nil and mode.state.phase == "ACTIVE")
+runnerRegressions.otherLiveProps = 0
+runnerRegressions.livePropCount = 0
+for vid, object in pairs(propObjects) do
+    runnerRegressions.livePropCount = runnerRegressions.livePropCount + 1
+    if vid ~= runnerRegressions.cycleVID and object.froze == "0" then
+        runnerRegressions.otherLiveProps = runnerRegressions.otherLiveProps + 1
+    end
+end
+runnerRegressions.propFailuresAfterBounds = 0
+for _, report in ipairs(propReadyReports) do
+    if report.ready == false then
+        runnerRegressions.propFailuresAfterBounds = runnerRegressions.propFailuresAfterBounds + 1
+    end
+end
+expect("bounds reset preserves all three unaffected props without cancelling ACTIVE",
+    runnerRegressions.otherLiveProps == 3
+        and runnerRegressions.propFailuresAfterBounds == runnerRegressions.propFailuresBeforeHealth
+        and runnerRegressions.livePropCount == 4)
+expect("repeated trigger for a resetting slot is idempotent",
+    runner.requestPropCycleReset(activeProps, runnerRegressions.cycleVID))
+expect("stale cycle ACK cannot authorize the reset", not mode.onPropCycleResetAck(runnerRegressions.resetAck.vid,
+    runnerRegressions.resetAck.token, runnerRegressions.resetAck.round, runnerRegressions.resetAck.epoch,
+    runnerRegressions.resetAck.cycle - 1))
+expect("exact cycle ACK is accepted", mode.onPropCycleResetAck(runnerRegressions.resetAck.vid,
+    runnerRegressions.resetAck.token, runnerRegressions.resetAck.round, runnerRegressions.resetAck.epoch,
+    runnerRegressions.resetAck.cycle))
+runner.updateProps(activeProps)
+expect("confirmed reset enters cooldown before another release", runnerRegressions.cycleObject.froze == "1")
+nowMs = nowMs + 1500
+runnerRegressions.nextReleaseAckIndex = #pendingReleaseAcks + 1
+runner.updateProps(activeProps)
+expect("the next release uses the shared schedule after cooldown",
+    #pendingReleaseAcks == runnerRegressions.nextReleaseAckIndex)
+confirmReleaseAck(runnerRegressions.nextReleaseAckIndex)
+expect("cycle two applies exactly one fresh impulse to that same prop",
+    #releaseImpulses == 5 and releaseImpulses[5].object == runnerRegressions.cycleObject)
 local reportsBeforeDuplicate = #propReadyReports
 local impulsesBeforeDuplicate = #releaseImpulses
 nowMs = nowMs + 3000
 expect("duplicate accepted VE ACK at the deadline after release stays idempotent",
-    confirmReleaseAck(1) and #propReadyReports == reportsBeforeDuplicate
+    confirmReleaseAck(#pendingReleaseAcks) and #propReadyReports == reportsBeforeDuplicate
         and #releaseImpulses == impulsesBeforeDuplicate and next(propObjects) ~= nil)
 runner.updateProps(activeProps)
-expect("repeated ACTIVE snapshots cannot add a second release impulse", #releaseImpulses == 4)
+expect("repeated ACTIVE snapshots cannot add a second release impulse", #releaseImpulses == 5)
+expect("late release ACK from the earlier cycle cannot release or impulse again",
+    not mode.onPropReleaseAck(pendingReleaseAcks[1].vid, pendingReleaseAcks[1].token,
+        pendingReleaseAcks[1].round, pendingReleaseAcks[1].epoch, pendingReleaseAcks[1].cycle)
+        and #releaseImpulses == 5)
+
+runnerRegressions.cycleObject.velocity = vector(0.2, 0, 0)
+runner.updateProps(activeProps)
+nowMs = nowMs + 500
+runner.updateProps(activeProps)
+for _ = 1, 15 do
+    nowMs = nowMs + 500
+    runner.updateProps(activeProps)
+end
+expect("a four-slot pool does not reset the low-speed slot before the full 8 seconds",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth + 1
+        and runnerRegressions.cycleObject.froze == "0" and runnerRegressions.livePropCount == 4
+        and mode.state.phase == "ACTIVE")
+nowMs = nowMs + 500
+runner.updateProps(activeProps)
+runner.updateProps(activeProps)
+runnerRegressions.stuckResetAck = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
+runnerRegressions.otherLiveProps = 0
+runnerRegressions.livePropCount = 0
+for vid, object in pairs(propObjects) do
+    runnerRegressions.livePropCount = runnerRegressions.livePropCount + 1
+    if vid ~= runnerRegressions.cycleVID and object.froze == "0" then
+        runnerRegressions.otherLiveProps = runnerRegressions.otherLiveProps + 1
+    end
+end
+runnerRegressions.propFailuresAfterBounds = 0
+for _, report in ipairs(propReadyReports) do
+    if report.ready == false then
+        runnerRegressions.propFailuresAfterBounds = runnerRegressions.propFailuresAfterBounds + 1
+    end
+end
+expect("one slot below 0.3 m/s for 8 seconds resets only that VID and preserves ACTIVE",
+    #runnerRegressions.pendingCycleResetAcks == runnerRegressions.resetAcksBeforeHealth + 2
+        and runnerRegressions.stuckResetAck.vid == runnerRegressions.cycleVID
+        and runnerRegressions.stuckResetAck.cycle == runnerRegressions.resetAck.cycle + 1
+        and runnerRegressions.cycleObject.froze == "1" and runnerRegressions.otherLiveProps == 3
+        and runnerRegressions.livePropCount == 4
+        and runnerRegressions.propFailuresAfterBounds == runnerRegressions.propFailuresBeforeHealth
+        and mode.state.phase == "ACTIVE" and #releaseImpulses == 5)
 holdPropDeletion = true
-local propResults = lobby("props", 39, 0)
+local propResults = lobby("props", 40, 0)
 propResults.phase, propResults.round, propResults.participants = "RESULTS", 1, countdown.participants
 callbacks.avalancheState(propResults)
-local propLobby = lobby("props", 40, 0)
+local propLobby = lobby("props", 41, 0)
 propLobby.round = 1
 propLobby.cleanupSessionId, propLobby.cleanupRound, propLobby.cleanupTicket = "props", 1, 2
 local acksBeforePropDeletion = #cleanupAcks
@@ -867,6 +1120,10 @@ local function startReleaseTest(id, trackId)
     countdownState.trackId = trackId
     countdownState.phase, countdownState.round, countdownState.hostID, countdownState.propOwnerID = "COUNTDOWN", 1, 7, 7
     countdownState.propPoolSize = 4
+    countdownState.propProfiles = {
+        Bumps = { releaseSpeed = 12, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+        ["Straight Up"] = { releaseSpeed = 18, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+    }
     countdownState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
     callbacks.avalancheState(countdownState)
     diagnosticSequence = diagnosticSequence + 1
@@ -874,15 +1131,26 @@ local function startReleaseTest(id, trackId)
     activeState.trackId = trackId
     activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
     activeState.propPoolSize, activeState.participants = 4, countdownState.participants
+    activeState.releaseInterval = 1
+    activeState.propProfiles = countdownState.propProfiles
     local firstAck = #pendingReleaseAcks + 1
     callbacks.avalancheState(activeState)
     return activeState, firstAck
 end
+local function releasePoolWithIndividualAcks(activeState, firstAck)
+    for i = firstAck, firstAck + 3 do
+        while #pendingReleaseAcks < i do
+            nowMs = nowMs + 1000
+            runner.updateProps(activeState)
+        end
+        confirmReleaseAck(i)
+    end
+    runner.updateProps(activeState)
+end
 
 local straightActive, straightFirstAck = startReleaseTest("straight-release-profile", "Straight Up")
 expect("Straight Up release remains pending until VE confirms thaw", #releaseImpulses == 0)
-for i = straightFirstAck, straightFirstAck + 3 do confirmReleaseAck(i) end
-runner.updateProps(straightActive)
+releasePoolWithIndividualAcks(straightActive, straightFirstAck)
 expect("Straight Up profile points down its diagonal route at 18 m/s",
     #releaseImpulses == 4 and releaseImpulses[1].vx > 0 and releaseImpulses[1].vy > 0
         and math.abs(math.sqrt(releaseImpulses[1].vx ^ 2 + releaseImpulses[1].vy ^ 2
@@ -890,8 +1158,7 @@ expect("Straight Up profile points down its diagonal route at 18 m/s",
 mode.onServerLeave()
 
 local unknownActive, unknownFirstAck = startReleaseTest("unknown-release-profile", "Unknown Track")
-for i = unknownFirstAck, unknownFirstAck + 3 do confirmReleaseAck(i) end
-runner.updateProps(unknownActive)
+releasePoolWithIndividualAcks(unknownActive, unknownFirstAck)
 expect("unknown tracks thaw normally without a release impulse", #releaseImpulses == 0)
 mode.onServerLeave()
 
@@ -924,8 +1191,14 @@ mode.onServerLeave()
 
 for _, ambiguousResult in ipairs({ "impulse_false_after_effect", "impulse_exception_after_effect" }) do
     local ambiguousActive, ambiguousFirstAck = startReleaseTest("partial-" .. ambiguousResult, "Bumps")
-    for i = ambiguousFirstAck, ambiguousFirstAck + 3 do confirmReleaseAck(i) end
-    propFault = ambiguousResult
+    for i = ambiguousFirstAck, ambiguousFirstAck + 1 do
+        while #pendingReleaseAcks < i do
+            nowMs = nowMs + 1000
+            runner.updateProps(ambiguousActive)
+        end
+        if i == ambiguousFirstAck + 1 then propFault = ambiguousResult end
+        confirmReleaseAck(i)
+    end
     local applied, failure = runner.updateProps(ambiguousActive)
     local attemptsAfterFailure = #releaseImpulses
     expect(ambiguousResult .. " after a second-prop side effect cancels the pool",
@@ -961,15 +1234,15 @@ expect("VE ACK delivered after deadline cancels before the next release update",
 mode.onServerLeave()
 
 local deadline2999Active, deadline2999First = startReleaseTest("release-ack-deadline-2999", "Bumps")
-nowMs = nowMs + 2999
+nowMs = pendingReleaseAcks[deadline2999First].queuedAt + 2999
 expect("first VE ACK at 2999 ms is accepted", confirmReleaseAck(deadline2999First))
-for i = deadline2999First + 1, deadline2999First + 3 do confirmReleaseAck(i) end
+releasePoolWithIndividualAcks(deadline2999Active, deadline2999First)
 local deadline2999Result = runner.updateProps(deadline2999Active)
 expect("all VE ACKs at 2999 ms allow release", deadline2999Result and #releaseImpulses == 4)
 mode.onServerLeave()
 
 local deadline3000Active, deadline3000First = startReleaseTest("release-ack-deadline-3000", "Bumps")
-nowMs = nowMs + 3000
+nowMs = pendingReleaseAcks[deadline3000First].queuedAt + 3000
 expect("first VE ACK at 3000 ms is rejected", not confirmReleaseAck(deadline3000First))
 local deadline3000Result, deadline3000Error = runner.updateProps(deadline3000Active)
 expect("deadline rejection reports timeout and releases no impulse",
@@ -1133,7 +1406,7 @@ local function propDiagnosticCase(fault, expectedCode, expectedContext, poolSize
     expect(fault .. " teardown leaves no spawned prop object behind", next(propObjects) == nil)
 end
 
-propDiagnosticCase("pool-size-invalid", "prop_pool_size_invalid", "expected", 3)
+propDiagnosticCase("pool-size-invalid", "prop_pool_size_invalid", "expected", 17)
 segmentRise = 0
 propDiagnosticCase("no-uphill-segment", "prop_incline_no_uphill_segment", "reason")
 segmentRise = 30
@@ -1248,9 +1521,16 @@ local function activePropDiagnosticCase(fault, expectedCode)
     diagnosticSequence = diagnosticSequence + 1
     activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
     activeState.propPoolSize, activeState.participants = 4, countdownState.participants
+    activeState.releaseInterval = 1
     local firstPendingAck = #pendingReleaseAcks + 1
     callbacks.avalancheState(activeState)
-    for i = firstPendingAck, #pendingReleaseAcks do confirmReleaseAck(i) end
+    for i = firstPendingAck, firstPendingAck + 3 do
+        while #pendingReleaseAcks < i do
+            nowMs = nowMs + 1000
+            runner.updateProps(activeState)
+        end
+        confirmReleaseAck(i)
+    end
     runner.updateProps(activeState)
     nowMs = nowMs + 501
     mode.onUpdate()
@@ -1264,7 +1544,6 @@ end
 activePropDiagnosticCase("position_query_failed", "prop_position_query_failed")
 activePropDiagnosticCase("position_unavailable", "prop_position_unavailable")
 activePropDiagnosticCase("position_invalid", "prop_position_invalid")
-activePropDiagnosticCase("outside_track_bounds", "prop_outside_track_bounds")
 
 -- Exercise the complete RESULTS -> single INACTIVE -> replacement LOBBY path.
 -- Cleanup retries are owned by one backoff even when network snapshots arrive.
@@ -1279,7 +1558,8 @@ resultsRound.participants = { { playerID = 7, playerName = "local player", statu
 currentPosition, currentDirection, currentUp = vector(-100, -100, 50), vector(1, 0, 0), vector(0, 0, 1)
 local resultsSavedPosition, resultsSavedDirection, resultsSavedUp = currentPosition, currentDirection, currentUp
 callbacks.avalancheState(resultsRound)
-expect("results cleanup scenario captures this round's vehicle pose", runner.placeForRound(resultsRound))
+runnerRegressions.resultsPlacementOK = runner.placeForRound(resultsRound)
+expect("results cleanup scenario captures this round's vehicle pose", runnerRegressions.resultsPlacementOK)
 local results = lobby("results-cleanup", 3, 0)
 results.phase, results.round, results.participants = "RESULTS", 1, resultsRound.participants
 local acksBeforeUnconfirmedReturn = #returnAcks

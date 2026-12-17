@@ -52,7 +52,7 @@ local M = {
         "services_hunter", "services_hunterGrid",
         "services_infected", "services_infectedGrid",
         "services_derby", "services_derbyGrid", "services_escort", "services_escortGrid",
-        "services_football", "services_avalanche",
+        "services_football", "services_avalancheCatalog", "services_avalanche",
         "services_footballGoals",
         "services_escortLeaderboard",
         "services_footballGrid",

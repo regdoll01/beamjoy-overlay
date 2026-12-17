@@ -6,6 +6,8 @@ local mockTime = 100
 os.time = function() return mockTime end
 local function settleProps() mockTime = mockTime + 5 end
 local nextUUID = 0
+local nextTestVID = 10000
+local spawnDataToParse
 
 table.deepcopy = table.deepcopy or function(value, seen)
     if type(value) ~= "table" then return value end
@@ -17,7 +19,7 @@ table.deepcopy = table.deepcopy or function(value, seen)
     return setmetatable(out, getmetatable(value))
 end
 
-services_core = { getCurrentMap = function() return "west_coast_usa" end }
+services_core = { data = { MaxCars = 20 }, getCurrentMap = function() return "west_coast_usa" end }
 dao_activity = { get = function() return nil end }
 services_players = {
     players = {
@@ -25,6 +27,28 @@ services_players = {
             for _, player in ipairs(players) do if predicate(player) then return player end end
         end,
     },
+    publicView = function(player) return player end,
+}
+local vehicleMapMethods = {}
+local vehicleMapMeta = { __index = vehicleMapMethods }
+function vehicleMapMethods:filter(predicate)
+    local result = setmetatable({}, vehicleMapMeta)
+    for key, vehicle in pairs(self) do
+        if predicate(vehicle, key) then result[key] = vehicle end
+    end
+    return result
+end
+function vehicleMapMethods:length()
+    local count = 0
+    for _ in pairs(self) do count = count + 1 end
+    return count
+end
+MP = { GetPlayerName = function(id) return "Player " .. tostring(id) end }
+utils_json = { parse = function() return spawnDataToParse end }
+services_config = { data = { AllowWalking = true } }
+services_groups = {
+    data = { { name = "default", vehicleCap = 1 } },
+    getGroupIndex = function() return 1 end,
 }
 communications_tx = {
     ALL_PLAYERS = "all",
@@ -45,16 +69,22 @@ end }
 UUID = function() nextUUID = nextUUID + 1; return "avalanche-test-" .. nextUUID end
 
 for id = 1, 4 do
-    players[#players + 1] = {
+    local player = {
         playerID = id,
-        vehicles = { [100 + id] = { vehicleID = 100 + id, jbeam = "pickup" } },
+        playerName = "Player " .. id,
+        group = "default",
+        vehicles = setmetatable({ [100 + id] = { vehicleID = 100 + id, jbeam = "pickup" } }, vehicleMapMeta),
     }
+    players[#players + 1] = player
+    services_players.players[player.playerName] = player
 end
 
 local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
 local servicesDir = testsDir .. "/../BeamJoyServer/services/"
 utils_activityBounds = dofile(testsDir .. "/../BeamJoyServer/utils/activityBounds.lua")
+services_avalancheCatalog = dofile(servicesDir .. "avalancheCatalog.lua")
+services_vehicles = dofile(servicesDir .. "vehicles.lua")
 services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
 local service = dofile(servicesDir .. "avalanche.lua")
 local grid = services_avalancheGrid
@@ -82,6 +112,9 @@ end
 local function confirmCleanup(id)
     local snapshot = state(id)
     assert(snapshot.awaitingCleanup and snapshot.cleanupTicket)
+    for vid, vehicle in pairs(players[id].vehicles) do
+        if vehicle.jbeam == "rocks" then players[id].vehicles[vid] = nil end
+    end
     handlers.avalancheCleanupReady(context(id), snapshot.cleanupSessionId, snapshot.cleanupRound, snapshot.cleanupTicket)
     return snapshot.cleanupTicket
 end
@@ -89,24 +122,139 @@ local function check(label, condition)
     assert(condition, "FAIL " .. label)
     print("PASS " .. label)
 end
+local testedVIDOwnershipContracts = false
+local duplicateVIDReadinessFixture
 local function playerStatus(snapshot, id)
     for _, participant in ipairs(snapshot.participants or {}) do
         if participant.playerID == id then return participant.status end
     end
+end
+local function propsReady(id, sessionId, round, ready, diagnostic)
+    local snapshot = state(id)
+    handlers.avalanchePropsReady(context(id), sessionId, round, ready, diagnostic, snapshot and snapshot.epoch)
+end
+local function startReady(id, sessionId, round)
+    local snapshot = state(id)
+    handlers.avalancheStartReady(context(id), sessionId, round, snapshot and snapshot.epoch)
 end
 local function membershipGeneration(target)
     for _, participant in ipairs((state(target) or {}).participants or {}) do
         if participant.playerID == target then return participant.membershipGeneration end
     end
 end
+local function registerPlannedProps(snapshot)
+    local assigned = {}
+    local testedSpawnCap = false
+    for _, item in ipairs(snapshot.poolPlan or {}) do
+        local owner = players[item.ownerID]
+        nextTestVID = nextTestVID + 1
+        local vid = nextTestVID
+        local function spawnWith(data)
+            spawnDataToParse = data
+            return services_vehicles.onVehicleSpawn(item.ownerID, vid, "{}")
+        end
+        local vcf = { model = item.model, mainPartName = item.model, parts = {}, paints = {} }
+        if not testedSpawnCap then
+            testedSpawnCap = true
+            local missingConfig = spawnWith({ jbm = item.model, vcf = vcf, vid = vid, pid = item.ownerID })
+            check("missing native config follows vehicleCap and leaves the planned slot free",
+                missingConfig ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
+            local rock7 = spawnWith({ jbm = item.model, configName = "rock7", vcf = vcf,
+                vid = vid, pid = item.ownerID })
+            check("unknown rock7 config cannot use the Avalanche vehicleCap exception",
+                rock7 ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
+            local conflict = spawnWith({ jbm = item.model, configName = item.config,
+                vcf = { model = item.model, configurationName = "rock7", parts = {}, paints = {} },
+                vid = vid, pid = item.ownerID })
+            check("conflicting config fields follow vehicleCap instead of guessing identity",
+                conflict ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
+        end
+        local accepted = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
+            vid = vid, pid = item.ownerID })
+        assert(accepted == nil and tonumber(item.networkVID) == vid,
+            "server accepts only a planned prop spawn (owner=" .. tostring(item.ownerID)
+                .. ", index=" .. tostring(item.index) .. ", planStatus=" .. tostring(item.status) .. ")")
+        if testedSpawnCap and item.index == 1 and not testedVIDOwnershipContracts then
+            local otherOwnerSlot, sameOwnerSlot
+            for _, candidate in ipairs(snapshot.poolPlan) do
+                if candidate ~= item and tonumber(candidate.ownerID) ~= tonumber(item.ownerID) then
+                    otherOwnerSlot = otherOwnerSlot or candidate
+                end
+                if candidate ~= item and tonumber(candidate.ownerID) == tonumber(item.ownerID) then
+                    sameOwnerSlot = sameOwnerSlot or candidate
+                end
+            end
+            assert(otherOwnerSlot and sameOwnerSlot
+                and tonumber(otherOwnerSlot.ownerID) ~= tonumber(item.ownerID)
+                and tonumber(sameOwnerSlot.ownerID) == tonumber(item.ownerID),
+                "regression plan must include different-owner and same-owner slots")
+            testedVIDOwnershipContracts = true
+            if otherOwnerSlot then
+                otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = vid, snapshot.epoch, "REGISTERING"
+                local crossPayload = { jbm = otherOwnerSlot.model, configName = otherOwnerSlot.config,
+                    configurationName = otherOwnerSlot.config,
+                    vcf = { model = otherOwnerSlot.model, mainPartName = otherOwnerSlot.model,
+                        configName = otherOwnerSlot.config, configurationName = otherOwnerSlot.config,
+                        parts = {}, paints = {} }, vid = vid, pid = otherOwnerSlot.ownerID }
+                spawnDataToParse = crossPayload
+                assert(utils_json.parse("{}") == crossPayload, "cross-owner spawn fixture returns its exact payload")
+                local crossOwner = services_vehicles.onVehicleSpawn(otherOwnerSlot.ownerID, vid, "{}")
+                otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = nil, nil, nil
+                check("equal numeric VIDs register for different owners", crossOwner == nil
+                    and tonumber(item.networkVID) == vid and players[otherOwnerSlot.ownerID].vehicles[vid] ~= nil)
+                players[otherOwnerSlot.ownerID].vehicles[vid] = nil
+            end
+            sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = vid, snapshot.epoch, "REGISTERING"
+            local firstRegistration = owner.vehicles[vid]
+            local previousCap = services_groups.data[1].vehicleCap
+            services_groups.data[1].vehicleCap = 10
+            local freeCap = owner.vehicles:length() < services_groups.data[1].vehicleCap
+            local duplicateVID = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
+                vid = vid, pid = item.ownerID })
+            services_groups.data[1].vehicleCap = previousCap
+            sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, nil
+            check("exact assigned rock2 config alone receives the planned vehicleCap exception",
+                item.model == "rocks" and item.config == "rock2"
+                    and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model)
+            check("same-owner duplicate VID is rejected without losing first registration",
+                freeCap and duplicateVID ~= nil and owner.vehicles[vid] == firstRegistration)
+            duplicateVIDReadinessFixture = { ownerID = item.ownerID, slot = sameOwnerSlot,
+                vid = vid, epoch = snapshot.epoch }
+        end
+        assigned[item.ownerID] = true
+    end
+    if duplicateVIDReadinessFixture then
+        local fixture = duplicateVIDReadinessFixture
+        local originalVID, originalEpoch, originalStatus = fixture.slot.networkVID,
+            fixture.slot.epoch, fixture.slot.status
+        fixture.slot.networkVID, fixture.slot.epoch, fixture.slot.status = fixture.vid, fixture.epoch, "REGISTERING"
+        propsReady(fixture.ownerID, snapshot.sessionId, snapshot.round, true)
+        check("pool readiness rejects duplicate planned VIDs for one owner",
+            state(fixture.ownerID).propsReady ~= true)
+        fixture.slot.networkVID, fixture.slot.epoch, fixture.slot.status = originalVID, originalEpoch, originalStatus
+        duplicateVIDReadinessFixture = nil
+    end
+    for ownerID in pairs(assigned) do
+        propsReady(ownerID, snapshot.sessionId, snapshot.round, true)
+    end
+end
 local function beginRound(id, sessionId, readyIDs)
     handlers.avalancheStart(context(id), sessionId)
     local snapshot = state(id)
-    check("host starts countdown", snapshot.phase == "COUNTDOWN")
-    handlers.avalanchePropsReady(context(id), sessionId, snapshot.round, true)
-    for _, readyID in ipairs(readyIDs or { id }) do
-        handlers.avalancheStartReady(context(readyID), sessionId, snapshot.round)
+    check("host starts preparation", snapshot.phase == "PREPARING")
+    check("server plan carries each pool slot and multiple owners",
+        #snapshot.poolPlan == snapshot.poolSize and #snapshot.propOwners > 0)
+    registerPlannedProps(snapshot)
+    snapshot = state(id)
+    local allReady = readyIDs
+    if not allReady then
+        allReady = {}
+        for _, participant in ipairs(snapshot.participants) do allReady[#allReady + 1] = participant.playerID end
     end
+    for _, readyID in ipairs(allReady) do
+        startReady(readyID, sessionId, snapshot.round)
+    end
+    check("pool and participant barrier starts countdown", state(id).phase == "COUNTDOWN")
     return #scheduled, snapshot.round
 end
 local function finishCountdown(taskIndex)
@@ -131,9 +279,32 @@ service.onInit()
 handlers._avalancheLeave = handlers.avalancheLeave
 handlers.avalancheLeave = leaveHandler
 handlers.avalancheCreate(context(1), "Bumps")
+local initialState = state(1)
+assert(initialState.propCatalog and #initialState.propCatalog >= 6, "catalog is included in session state")
+assert(initialState.difficulties.medium.poolSize == 8 and initialState.difficulties.hard.poolSize == 12
+    and initialState.difficulties.extreme == nil, "only game-checkable difficulty targets are published")
+assert(services_avalancheCatalog.isAllowed("rocks", "rock2"), "current prop config remains allowed")
+assert(not services_avalancheCatalog.isAllowed("rocks", "rock7"), "experimental prop fails closed")
 local sessionId = state().sessionId
 handlers.avalancheJoin(context(2), sessionId)
 handlers.avalancheJoin(context(3), sessionId)
+handlers.avalancheSetPool(context(2), sessionId, { difficulty = "hard", poolSize = 12, releaseInterval = 1.5 })
+check("non-host cannot change lobby pool settings", state(1).poolSize == 8 and state(1).difficulty == "medium")
+handlers.avalancheSetPool(context(1), sessionId, { difficulty = "hard", poolSize = 12, releaseInterval = 1.5 })
+check("host can select a difficulty and its pool in the lobby",
+    state(1).poolSize == 12 and state(1).releaseInterval == 1.5 and state(1).difficulty == "hard")
+handlers.avalancheSetPool(context(1), sessionId, { difficulty = "extreme", poolSize = 16, releaseInterval = 1 })
+check("unverified Extreme is rejected server-side and cannot change pool settings",
+    state(1).errorCode == "invalid_pool_settings" and state(1).poolSize == 12
+        and state(1).releaseInterval == 1.5 and state(1).difficulty == "hard")
+handlers.avalancheSetPool(context(1), sessionId, { difficulty = "medium", poolSize = 8, releaseInterval = 3 })
+check("medium pool preset restores its lobby defaults", state(1).poolSize == 8 and state(1).difficulty == "medium")
+
+services_core.data.MaxCars = 1
+handlers.avalancheStart(context(1), sessionId)
+check("native MaxCars capacity rejects an oversized pool before preparation",
+    state(1).phase == "LOBBY" and state(1).errorCode == "native_vehicle_capacity")
+services_core.data.MaxCars = 20
 
 -- Regression: a stale countdown callback from the old host must not activate the replacement round.
 local oldTask, oldRound = beginRound(1, sessionId)
@@ -311,40 +482,48 @@ handlers.avalancheStart(context(4), disconnectSession)
 local placementRound = state().round
 check("slot follows the initial sorted start grid", state().participants[2].startSlot == 2)
 handlers.avalancheLeave(context(1), disconnectSession)
-check("non-host departure preserves remaining start slots",
-    state().startCount == 3 and state().participants[1].playerID == 2 and state().participants[1].startSlot == 2)
-handlers.avalanchePropsReady(context(4), disconnectSession, placementRound, true)
-handlers.avalancheStartReady(context(2), disconnectSession, placementRound - 1)
-handlers.avalancheStartReady(context(4), disconnectSession, placementRound)
-finishCountdown(#scheduled)
-check("unplaced racer is excluded from active round", state().phase == "ACTIVE"
-    and playerStatus(state(), 2) == "WAITING" and playerStatus(state(), 4) == "RACING")
-handlers.avalancheFinish(context(2), disconnectSession, placementRound, 200)
-check("unplaced participant cannot finish", state().phase == "ACTIVE")
+check("participant change invalidates pool and the preparation barrier",
+    state().phase == "LOBBY" and state().startCount == nil
+        and playerStatus(state(), 2) == "WAITING" and playerStatus(state(), 4) == "WAITING")
+for _, id in ipairs({ 1, 2, 4 }) do confirmCleanup(id) end
+settleProps()
+local placementTask, activeRound = beginRound(4, disconnectSession, { 2, 4 })
+finishCountdown(placementTask)
+check("replanned owners start only after all remaining participants are ready",
+    state().phase == "ACTIVE" and playerStatus(state(), 2) == "RACING"
+        and playerStatus(state(), 4) == "RACING")
+handlers.avalancheFinish(context(2), disconnectSession, activeRound, 200)
+check("first finisher moves session to results", state().phase == "RESULTS")
 
-local nextRound = placementRound + 1
-handlers.avalancheFinish(context(4), disconnectSession, placementRound, 250)
-handlers.avalancheReturnReady(context(2), disconnectSession, placementRound)
-handlers.avalancheReturnReady(context(4), disconnectSession, placementRound)
+handlers.avalancheFinish(context(4), disconnectSession, activeRound, 250)
+handlers.avalancheReturnReady(context(2), disconnectSession, activeRound)
+handlers.avalancheReturnReady(context(4), disconnectSession, activeRound)
 mockTime = mockTime + 5
-runTask("avalanche-results-" .. disconnectSession .. "-" .. placementRound)
+runTask("avalanche-results-" .. disconnectSession .. "-" .. activeRound)
 for _, id in ipairs({ 2, 4 }) do
     confirmCleanup(id)
 end
 settleProps()
-handlers.avalancheStart(context(4), disconnectSession)
-check("non-host can leave during countdown without ending it, but must clean before reuse",
-    state(4).errorCode == "prop_cleanup_pending" and state(1).cleanupRound == placementRound)
-confirmCleanup(1)
-handlers.avalancheStart(context(4), disconnectSession)
-handlers.avalanchePropsReady(context(4), disconnectSession, nextRound, true)
-handlers.avalancheStartReady(context(2), disconnectSession, nextRound)
-finishCountdown(#scheduled)
-check("unplaced host can own props while a guest races", state().phase == "ACTIVE"
-    and playerStatus(state(), 2) == "RACING" and playerStatus(state(), 4) == "WAITING")
+local lastTask, lastRound = beginRound(4, disconnectSession, { 2, 4 })
+finishCountdown(lastTask)
+local ownerDisconnectEpoch = state(2).epoch
 grid.onPlayerDisconnect(2)
-check("last racing participant departure resets the round", state().phase == "LOBBY"
-    and state().hostID == 4 and not state().propsReady and state().propOwnerID == false)
+local ownerDisconnectState = state(4)
+check("non-host pool-owner disconnect cancels the incomplete active round",
+    ownerDisconnectState.phase == "LOBBY" and ownerDisconnectState.hostID == 4
+        and playerStatus(ownerDisconnectState, 4) == "WAITING" and #ownerDisconnectState.poolPlan == 0)
+check("owner disconnect advances epoch and requires cleanup from the connected owner",
+    ownerDisconnectState.epoch > ownerDisconnectEpoch and ownerDisconnectState.awaitingCleanup)
+startReady(4, disconnectSession, lastRound)
+check("a stale startReady from the retired owner plan cannot advance the new epoch",
+    state(4).phase == "LOBBY" and playerStatus(state(4), 4) == "WAITING")
+confirmCleanup(4)
+settleProps()
+local replacementTask = beginRound(4, disconnectSession)
+finishCountdown(replacementTask)
+check("remaining participant can rebuild and start a complete pool after cleanup",
+    state(4).phase == "ACTIVE" and state(4).epoch > ownerDisconnectEpoch
+        and #state(4).poolPlan == state(4).poolSize)
 
 service.onMapChanged()
 check("map change clears session", state().active == false and state().phase == "INACTIVE")
@@ -374,7 +553,7 @@ finishCountdown(aTask)
 check("first timer activates only its own session", state(1).phase == "ACTIVE" and state(3).phase == "COUNTDOWN")
 finishCountdown(bTask)
 local secondActive = state(3)
-handlers.avalanchePropsReady(context(1), secondSession, bRound, false)
+propsReady(1, secondSession, bRound, false)
 handlers.avalancheFinish(context(1), secondSession, bRound, 300)
 handlers.avalancheLeave(context(1), secondSession)
 check("cross-session mutations are rejected", state(3) == secondActive
@@ -425,7 +604,7 @@ handlers.avalancheCreate(context(1), "Bumps")
 local diagnosticSession = state(1).sessionId
 handlers.avalancheStart(context(1), diagnosticSession)
 local diagnosticRound = state(1).round
-handlers.avalanchePropsReady(context(1), diagnosticSession, diagnosticRound, false, {
+propsReady(1, diagnosticSession, diagnosticRound, false, {
     code = "prop_surface_height_mismatch", context = { index = 3, expected = 248, actual = 244, delta = -4 },
 })
 check("diagnostic false ACK returns its session to LOBBY and requires cleanup",
@@ -438,18 +617,18 @@ confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
 local legacyRound = state(1).round
-handlers.avalanchePropsReady(context(1), diagnosticSession, legacyRound, false)
+propsReady(1, diagnosticSession, legacyRound, false)
 check("legacy false ACK without optional diagnostics remains compatible",
     state(1).phase == "LOBBY" and errorLogs[#errorLogs]:find("legacy_unspecified", 1, true))
 confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
 local pendingRound = state(1).round
-handlers.avalanchePropsReady(context(1), diagnosticSession, pendingRound, "pending", {
+propsReady(1, diagnosticSession, pendingRound, "pending", {
     state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending", vid = 104 },
 })
 check("intermediate registration ACK does not activate or reset the countdown",
-    state(1).phase == "COUNTDOWN" and not state(1).propsReady)
+    state(1).phase == "PREPARING" and not state(1).propsReady)
 local timeoutTask = #scheduled
 finishCountdown(timeoutTask)
 check("pending registration times out distinctly with its last known cause",
@@ -466,10 +645,11 @@ confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
 local resumedRound = state(1).round
-handlers.avalanchePropsReady(context(1), diagnosticSession, resumedRound, "pending", {
+propsReady(1, diagnosticSession, resumedRound, "pending", {
     state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending" },
 })
-handlers.avalanchePropsReady(context(1), diagnosticSession, resumedRound, true)
+registerPlannedProps(state(1))
+startReady(1, diagnosticSession, resumedRound)
 check("successful ready ACK supersedes the intermediate pending state",
     state(1).phase == "COUNTDOWN" and state(1).propsReady)
 print("All Avalanche lifecycle regression checks passed.")
