@@ -1137,6 +1137,16 @@ local function startReleaseTest(id, trackId)
     callbacks.avalancheState(activeState)
     return activeState, firstAck
 end
+local activeMissingState = startReleaseTest("active-missing-prop-no-topup", "Bumps")
+local activeMissingVID
+for vid in pairs(propObjects) do if vid ~= 55 then activeMissingVID = vid; break end end
+local activeSpawnCount = #propSpawnOptions
+if activeMissingVID then propObjects[activeMissingVID], propRegistry[activeMissingVID] = nil, nil end
+local activeMissingOk = runner.updateProps(activeMissingState)
+expect("ACTIVE loss fails closed without spawning a late replacement",
+    activeMissingVID ~= nil and activeMissingOk == false and #propSpawnOptions == activeSpawnCount)
+mode.onServerLeave()
+
 local function releasePoolWithIndividualAcks(activeState, firstAck)
     for i = firstAck, firstAck + 3 do
         while #pendingReleaseAcks < i do
@@ -1434,7 +1444,6 @@ propDiagnosticCase("registration_object_mismatch", "prop_registration_object_mis
 propDiagnosticCase("object_lookup_failed", "prop_object_lookup_failed", "vid")
 propDiagnosticCase("object_replaced", "prop_object_replaced", "vid")
 propDiagnosticCase("model_changed", "prop_model_changed", "vid")
-propDiagnosticCase("object_missing", "prop_object_missing", "vid")
 propDiagnosticCase("freeze_request_failed", "prop_freeze_request_failed", "vid")
 
 propFault, playerVehicleReads, vec3Calls, spawnCallsThisBatch = "spawn_rejected_after_one", 0, 0, 0
@@ -1824,6 +1833,13 @@ nowMs = nowMs + 400
 local delayedOk = runner.updateProps(mode.state)
 expect("collision becoming ready after 400 ms spawns the system pool",
     delayedOk == true and #propSpawnOptions == delayedSpawnCount + 4)
+local topUpVID
+for vid in pairs(propObjects) do if vid ~= 55 then topUpVID = vid; break end end
+local topUpBefore = #propSpawnOptions
+if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = nil, nil end
+local topUpOk = runner.updateProps(mode.state)
+expect("COUNTDOWN reconciliation tops up one missing exact slot",
+    topUpVID ~= nil and topUpOk == true and #propSpawnOptions == topUpBefore + 1)
 propFault = nil
 mode.onServerLeave()
 
