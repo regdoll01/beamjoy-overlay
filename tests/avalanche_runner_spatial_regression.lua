@@ -1844,6 +1844,68 @@ expect("collision timeout preserves exact terminal height mismatch", staleOk == 
 propFault = nil
 mode.onServerLeave()
 
+-- Exercise the exact client pool-plan validator without spawning props. LOBBY snapshots
+-- validate the plan but cannot enter preparation, keeping these failure cases side-effect free.
+diagnosticSequence = diagnosticSequence + 1
+local planLobby = lobby("pool-plan-diagnostics", diagnosticSequence, 0)
+planLobby.participants = { { playerID = 7, playerName = "local player", status = "WAITING" } }
+callbacks.avalancheState(planLobby)
+local function poolPlanSnapshot(size)
+    local state = {}
+    for key, value in pairs(planLobby) do state[key] = value end
+    state.poolSize, state.propPoolSize = size, size
+    state.propOwnerID, state.hostID = 7, 7
+    state.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
+    state.poolPlan = {}
+    for index = 1, size do
+        state.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2" }
+    end
+    return state
+end
+for _, size in ipairs({ 4, 8 }) do
+    local validPlan = poolPlanSnapshot(size)
+    local valid, result = runner.updateProps(validPlan)
+    expect("a valid poolPlan of size " .. tostring(size) .. " passes validation", valid == true and result == nil)
+end
+local planCases = {
+    { "declared_size_invalid", function(s) s.poolSize = 0 end },
+    { "declared_size_mismatch", function(s) s.poolSize = 5 end },
+    { "entry_invalid", function(s) s.poolPlan[1] = false end },
+    { "index_invalid", function(s) s.poolPlan[1].index = 0 end },
+    { "index_duplicate", function(s) s.poolPlan[2].index = 1 end },
+    { "owner_not_participant", function(s) s.poolPlan[1].ownerID = 999 end },
+    { "model_config_not_allowed", function(s) s.poolPlan[1].config = "unknown" end },
+}
+for _, case in ipairs(planCases) do
+    local invalidPlan = poolPlanSnapshot(4)
+    invalidPlan.phase = "PREPARING"
+    case[2](invalidPlan)
+    local valid, result = runner.updateProps(invalidPlan)
+    expect("poolPlan validator diagnoses " .. case[1], valid == false and result
+        and result.code == "prop_pool_plan_invalid" and result.context.reason == case[1]
+        and result.context.poolPlanSummary ~= nil and result.context.participantIDs == "7"
+        and result.context.enabledModelConfigs == "rocks/rock2")
+end
+local negativeAckState = poolPlanSnapshot(4)
+negativeAckState.phase, negativeAckState.round = "PREPARING", 1
+negativeAckState.sequence = planLobby.sequence + 1
+negativeAckState.participants[1].status = "RACING"
+negativeAckState.poolPlan[1].ownerID = 999
+local reportsBeforeNegativeAck = #propReadyReports
+callbacks.avalancheState(negativeAckState)
+expect("invalid pool plan sends a negative readiness ACK with its stable reason",
+    #propReadyReports == reportsBeforeNegativeAck + 1 and propReadyReports[#propReadyReports].ready == false
+        and propReadyReports[#propReadyReports].diagnostic.context.reason == "owner_not_participant"
+        and clientLogs[#clientLogs].message:find("stage=send_negative_readiness_ack", 1, true) ~= nil)
+local enLocale = io.open(testsDir .. "/../BeamJoyClient/beamjoy_locales/en-US.json", "rb")
+local ruLocale = io.open(testsDir .. "/../BeamJoyClient/beamjoy_locales/ru_RU.json", "rb")
+local enLocaleText, ruLocaleText = enLocale:read("*a"), ruLocale:read("*a")
+enLocale:close(); ruLocale:close()
+expect("pool plan rejection has en-US and ru_RU translations",
+    enLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid"', 1, true) ~= nil
+        and ruLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid"', 1, true) ~= nil)
+mode.onServerLeave()
+
 end)()
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")

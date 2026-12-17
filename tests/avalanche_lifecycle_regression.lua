@@ -244,6 +244,15 @@ local function beginRound(id, sessionId, readyIDs)
     check("host starts preparation", snapshot.phase == "PREPARING")
     check("server plan carries each pool slot and multiple owners",
         #snapshot.poolPlan == snapshot.poolSize and #snapshot.propOwners > 0)
+    local producerPlanLog = errorLogs[#errorLogs]
+    local planLogged = producerPlanLog and producerPlanLog:find("code=pool_plan_produced", 1, true)
+        and producerPlanLog:find("poolSize=" .. tostring(snapshot.poolSize), 1, true)
+    for index, item in ipairs(snapshot.poolPlan) do
+        planLogged = planLogged and producerPlanLog:find(table.concat({ tostring(index), "idx=" .. tostring(item.index),
+            "owner=" .. tostring(item.ownerID), "model=" .. tostring(item.model),
+            "config=" .. tostring(item.config) }, ","), 1, true) ~= nil
+    end
+    check("server logs producer plan fields needed to compare client validation", planLogged == true)
     registerPlannedProps(snapshot)
     snapshot = state(id)
     local allReady = readyIDs
@@ -613,13 +622,19 @@ local diagnosticLog = errorLogs[#errorLogs]
 check("server log includes client reason and surface context",
     diagnosticLog and diagnosticLog:find("prop_surface_height_mismatch", 1, true)
         and diagnosticLog:find("index=3", 1, true) and diagnosticLog:find("actual=244", 1, true))
+check("server traces the negative readiness ACK and the resulting reset",
+    errorLogs[#errorLogs - 1] and errorLogs[#errorLogs - 1]:find("code=readiness_ack_received", 1, true)
+        and errorLogs[#errorLogs - 1]:find("ready=false", 1, true)
+        and errorLogs[#errorLogs]:find("code=round_reset", 1, true)
+        and errorLogs[#errorLogs]:find("reason=client_rejected_pool", 1, true))
 confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
 local legacyRound = state(1).round
 propsReady(1, diagnosticSession, legacyRound, false)
 check("legacy false ACK without optional diagnostics remains compatible",
-    state(1).phase == "LOBBY" and errorLogs[#errorLogs]:find("legacy_unspecified", 1, true))
+    state(1).phase == "LOBBY" and errorLogs[#errorLogs - 1]
+        and errorLogs[#errorLogs - 1]:find("legacy_unspecified", 1, true))
 confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
@@ -632,15 +647,19 @@ check("intermediate registration ACK does not activate or reset the countdown",
 local timeoutTask = #scheduled
 finishCountdown(timeoutTask)
 check("pending registration times out distinctly with its last known cause",
-    state(1).phase == "LOBBY" and errorLogs[#errorLogs]:find("prop_registration_timeout", 1, true)
-        and errorLogs[#errorLogs]:find("network_registration_pending", 1, true)
-        and errorLogs[#errorLogs]:find("vid=104", 1, true))
+    state(1).phase == "LOBBY" and errorLogs[#errorLogs - 1]
+        and errorLogs[#errorLogs - 1]:find("prop_registration_timeout", 1, true)
+        and errorLogs[#errorLogs - 1]:find("network_registration_pending", 1, true)
+        and errorLogs[#errorLogs - 1]:find("vid=104", 1, true)
+        and errorLogs[#errorLogs]:find("code=round_reset", 1, true))
 confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
 finishCountdown(#scheduled)
 check("missing readiness ACK uses the separate generic timeout diagnostic",
-    state(1).phase == "LOBBY" and errorLogs[#errorLogs]:find("prop_readiness_timeout", 1, true))
+    state(1).phase == "LOBBY" and errorLogs[#errorLogs - 1]
+        and errorLogs[#errorLogs - 1]:find("prop_readiness_timeout", 1, true)
+        and errorLogs[#errorLogs]:find("code=round_reset", 1, true))
 confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)

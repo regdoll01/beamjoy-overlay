@@ -138,21 +138,24 @@ local function updatePropsAndReport()
             local context = type(result.context) == "table" and result.context or {}
             local fields = {}
             for _, name in ipairs({ "reason", "index", "vid", "model", "config", "expected", "actual",
+                "declared", "poolSize", "propPoolSize", "planCount", "poolPlanSummary", "participantIDs",
+                "enabledModelConfigs",
                 "delta", "phase", "progress", "lateral", "z", "x", "y", "minZ", "maxZ",
                 "trackLength", "lateralLimit", "sampleCount", "valueType", "value", "beforeVID", "currentVID",
                 "error", "detail" }) do
                 local value = context[name]
                 if value ~= nil then
-                    local rendered = tostring(value):gsub("[%c]", " "):sub(1, 160)
+                    local limit = name == "poolPlanSummary" and 2400 or 160
+                    local rendered = tostring(value):gsub("[%c]", " "):sub(1, limit)
                     fields[#fields + 1] = name .. "=" .. rendered
                 end
             end
             local detail = #fields > 0 and (" " .. table.concat(fields, " ")) or ""
             if type(log) == "function" then
                 pcall(log, "E", "BeamJoy Avalanche", string.format(
-                    "prop preparation failed code=%s session=%s round=%s track=%s%s",
+                    "prop preparation failed stage=send_negative_readiness_ack code=%s session=%s round=%s epoch=%s track=%s%s",
                     tostring(result.code), tostring(state.sessionId), tostring(state.round),
-                    tostring(state.trackId), detail))
+                    tostring(state.epoch), tostring(state.trackId), detail))
             end
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, false,
                 { code = result.code, context = context }, state.epoch)
