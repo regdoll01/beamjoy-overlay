@@ -16,7 +16,7 @@
 ## Локальный контекст
 
 - [#65](https://github.com/regdoll01/beamjoy-overlay/issues/65) — Git, worktree, backup refs и восстановление.
-- [#47](https://github.com/regdoll01/beamjoy-overlay/issues/47) — архив и действующее разрешение на тестовый деплой; результаты новых проверок — в целевых Issues.
+- [DEPLOY.md](DEPLOY.md#постоянное-разрешение-на-тестовый-сервер) — действующее разрешение на тестовый деплой.
 
 - [#43](https://github.com/regdoll01/beamjoy-overlay/issues/43#issuecomment-7801279483) — архив исследований Avalanche: таблица пропов, параметры выпуска, API начальной скорости; обращаться при блокерах. Закрытие не означает игровую приёмку.
 
