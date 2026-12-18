@@ -11,6 +11,12 @@ local spawnCallsThisBatch = 0
 local propQueueReleaseCalls = 0
 local propDeleteFailures = 0
 local propDeleteCalls = 0
+local padMock = {
+    materials = {}, activeMeshes = {}, collidableMeshes = {}, missionGroup = {},
+    createCalls = 0, meshCreateCalls = 0, deleteCalls = 0, reloadCalls = 0,
+    fault = nil, customTriggers = nil, realisticTerrain = false,
+    denseCount = nil, denseStep = 1.32, startX = 200, startY = 0, startZ = 250,
+}
 local surfaceReadyAtMs = 400
 local clientLogs = {}
 local diagnosticSequence = 60
@@ -43,19 +49,37 @@ end
 
 getCurrentLevelIdentifier = function() return "west_coast_usa" end
 jsonReadFile = function()
-    local startX, startY = 200, 0
+    local startX, startY, startZ = padMock.startX, padMock.startY, padMock.startZ
+    local trackLen = padMock.denseCount and (padMock.denseCount - 1) * padMock.denseStep or 100
     return {
-        length = 100,
+        length = trackLen,
         beamjoyLayout = {
-            spawns = { { x = startX + routeForwardX * 3, y = startY + routeForwardY * 3, z = 250 } },
-            finish = { x = startX + routeForwardX * 100, y = startY + routeForwardY * 100,
-                z = 250 + segmentRise, width = 20, height = 6 },
+            spawns = { { x = startX + routeForwardX * 3, y = startY + routeForwardY * 3, z = startZ } },
+            finish = { x = startX + routeForwardX * trackLen, y = startY + routeForwardY * trackLen,
+                z = startZ + segmentRise, width = 20, height = 6 },
         },
-        subTrackPositions = { { x = startX / 4, y = startY, z = 250, hdg = 0 } },
-        subPieces = { { { piece = "init" }, { piece = "freeForward", length = 100 } } },
+        subTrackPositions = { { x = startX / 4, y = startY, z = startZ, hdg = 0 } },
+        subPieces = { { { piece = "init" }, { piece = "freeForward", length = trackLen } } },
     }
 end
 local function makeSegment()
+    if padMock.denseCount then
+        local pts = {}
+        local count = padMock.denseCount
+        local trackLen = (count - 1) * padMock.denseStep
+        for i = 1, count do
+            local prog = (i - 1) * padMock.denseStep
+            pts[i] = {
+                position = {
+                    x = builderOrigin + routeForwardX * prog,
+                    y = padMock.startY + routeForwardY * prog,
+                    z = padMock.startZ + (prog / trackLen) * segmentRise,
+                },
+                width = segmentWidth,
+            }
+        end
+        return { index = 2, points = pts }
+    end
     return { index = 2, points = {
         { position = { x = builderOrigin, y = 0, z = 250 }, width = segmentWidth },
         { position = { x = builderOrigin + routeForwardX * 100, y = routeForwardY * 100,
@@ -103,8 +127,97 @@ removePrefab = function(name)
     removed[#removed + 1] = name
     return true
 end
+vec3 = function(x, y, z)
+    vec3Calls = vec3Calls + 1
+    if type(x) == "table" then return { x = x.x, y = x.y, z = x.z } end
+    return { x = x, y = y, z = z }
+end
+padMock.rebuildCollidable = function()
+    padMock.collidableMeshes = {}
+    for _, mesh in ipairs(padMock.activeMeshes) do
+        if mesh.registered and not mesh.deleted and mesh.lods and mesh.pos then
+            padMock.collidableMeshes[#padMock.collidableMeshes + 1] = mesh
+        end
+    end
+end
+padMock.surfaceAt = function(point)
+    for _, mesh in ipairs(padMock.collidableMeshes) do
+        local sub = mesh.lods and mesh.lods[1] and mesh.lods[1][1]
+        if sub and sub.verts and #sub.verts >= 4 and mesh.pos and point.z >= mesh.pos.z - 0.05 then
+            local p0, p1, p3 = sub.verts[1], sub.verts[2], sub.verts[4]
+            local axX, axY = p0.x - p1.x, p0.y - p1.y
+            local axLen = math.sqrt(axX * axX + axY * axY)
+            local ayX, ayY = p3.x - p0.x, p3.y - p0.y
+            local ayLen = math.sqrt(ayX * ayX + ayY * ayY)
+            if axLen > 0 and ayLen > 0 then
+                local dx, dy = point.x - mesh.pos.x, point.y - mesh.pos.y
+                local u = math.abs(dx * (axX / axLen) + dy * (axY / axLen))
+                local v = math.abs(dx * (ayX / ayLen) + dy * (ayY / ayLen))
+                if u <= axLen * 0.5 + 1e-4 and v <= ayLen * 0.5 + 1e-4 then
+                    return mesh.pos.z
+                end
+            end
+        end
+    end
+end
+simObjectExists = function(obj) return type(obj) == "table" and not obj.deleted end
+createObject = function(className)
+    if className == "Material" then
+        if padMock.fault == "create_material_nil" then return nil end
+        local mat = { fields = {}, className = "Material" }
+        function mat:setField(key, idx, value) self.fields[key .. ":" .. tostring(idx)] = value end
+        function mat:registerObject(name)
+            if padMock.fault == "register_material_failed" then return false end
+            self.name = name
+            padMock.materials[name] = self
+            return true
+        end
+        function mat:delete() self.deleted = true end
+        return mat
+    elseif className == "ProceduralMesh" then
+        padMock.createCalls = padMock.createCalls + 1
+        if padMock.fault == "create_object_nil" then return nil end
+        local mesh = { className = "ProceduralMesh", deleted = false }
+        function mesh:registerObject()
+            if padMock.fault == "register_mesh_failed" then return false end
+            self.registered = true
+            padMock.activeMeshes[#padMock.activeMeshes + 1] = self
+            return true
+        end
+        function mesh:createMesh(lods)
+            padMock.meshCreateCalls = padMock.meshCreateCalls + 1
+            if padMock.fault == "create_mesh_failed" then return false end
+            if padMock.fault == "create_mesh_error" then error("createMesh failed") end
+            self.lods = lods
+            return true
+        end
+        function mesh:setPosition(pos) self.pos = { x = pos.x, y = pos.y, z = pos.z } end
+        function mesh:getClassName() return "ProceduralMesh" end
+        function mesh:delete()
+            if padMock.fault == "delete_mesh_failed" then return false end
+            padMock.deleteCalls = padMock.deleteCalls + 1
+            self.deleted = true
+            return true
+        end
+        return mesh
+    end
+end
+be = {
+    reloadCollision = function()
+        if padMock.fault == "reload_collision_failed" then return false end
+        padMock.reloadCalls = padMock.reloadCalls + 1
+        padMock.rebuildCollidable()
+        return true
+    end,
+}
 scenetree = { findObject = function(name)
+    if name == "MissionGroup" then
+        return { addObject = function(_, obj) padMock.missionGroup[obj] = true end }
+    end
+    if padMock.materials[name] and not padMock.materials[name].deleted then return padMock.materials[name] end
+    if name ~= "avalancheResetTrigger" and name ~= "avalancheResetTrigger1" then return nil end
     assert(activePrefab)
+    if padMock.customTriggers and padMock.customTriggers[name] then return padMock.customTriggers[name] end
     local second = name == "avalancheResetTrigger1"
     return { getPosition = function()
         return {
@@ -165,6 +278,70 @@ assert(type(pendingDiagnostic) == "function", "runner diagnostic helper must rem
     expect("uneven footprint rejects pad", absent == nil and reason == "pad_candidate_unavailable")
     be = originalBe
     vec3 = originalVec3
+end)()
+;(function()
+    local reservePadPoints = findUpvalue(runner.updateProps, "reservePadPoints")
+    local originalBe, originalVec3, originalCreateObject = be, vec3, createObject
+    local originalActivePrefab = activePrefab
+    vec3 = function(x, y, z) return { x = x, y = y, z = z } end
+    local function makeDenseSamples(count, step, startZ, risePerSample)
+        local samples = {}
+        for i = 1, count do
+            samples[i] = {
+                progress = (i - 1) * step,
+                z = startZ + (i - 1) * risePerSample,
+                width = 20,
+            }
+        end
+        return samples
+    end
+    local createPadMesh = findUpvalue(runner.apply, "createPadMesh")
+    local choosePadSpec = findUpvalue(runner.apply, "choosePadSpec")
+    assert(type(createPadMesh) == "function" and type(choosePadSpec) == "function")
+    for _, arenaOffsetX in ipairs({ 0, 2600 }) do
+        local startZ = arenaOffsetX == 0 and 250 or 640.57
+        local denseSamples = makeDenseSamples(arenaOffsetX == 0 and 586 or 427, 1.32, startZ, 0.34)
+        local denseRoute = {
+            start = { x = 200 + arenaOffsetX, y = 0, z = startZ },
+            forward = { x = 0, y = 1 },
+            width = 20,
+            length = denseSamples[#denseSamples].progress,
+            samples = denseSamples,
+        }
+        padMock.activeMeshes, padMock.collidableMeshes = {}, {}
+        be = {
+            reloadCollision = function()
+                padMock.reloadCalls = padMock.reloadCalls + 1
+                padMock.rebuildCollidable()
+                return true
+            end,
+            getSurfaceHeightBelow = function(_, point)
+                local padZ = padMock.surfaceAt(point)
+                if padZ then return padZ end
+                local onTrack = math.abs(point.x - (200 + arenaOffsetX)) <= 10
+                    and point.y >= 0 and point.y <= denseRoute.length
+                if onTrack then return startZ + (point.y / denseRoute.length) * 200 end
+                if arenaOffsetX == 0 then return 132.5 end
+                return nil
+            end,
+        }
+        local missingPads, missingErr = reservePadPoints(denseRoute, arenaOffsetX, 4)
+        expect("missing reserve pad surface fails closed at offsetX=" .. arenaOffsetX,
+            missingPads == nil and missingErr == "pad_candidate_unavailable")
+        local padSpec = choosePadSpec(denseRoute, arenaOffsetX)
+        local padMesh = padSpec and createPadMesh(padSpec)
+        assert(padMesh, "padMesh must be created for dense spline test")
+        for _, poolSize in ipairs({ 1, 4, 12 }) do
+            local pads, err = reservePadPoints(denseRoute, arenaOffsetX, poolSize, padSpec)
+            expect("dense spline samples support poolSize=" .. poolSize .. " at offsetX=" .. arenaOffsetX
+                .. " via ProceduralMesh pad", pads ~= nil and #pads == poolSize and err == nil)
+        end
+        padMesh:delete()
+        be:reloadCollision()
+    end
+    padMock.activeMeshes, padMock.collidableMeshes = {}, {}
+    activePrefab = originalActivePrefab
+    be, vec3, createObject = originalBe, originalVec3, originalCreateObject
 end)()
 local originalWaitTestTime = nowMs
 local resetWaitState = { active = false, sessionId = "wait-regression", round = 4, epoch = 8, poolGeneration = 3 }
@@ -418,7 +595,13 @@ beamjoy_vehicles = {
     end,
 }
 be = {
-    getSurfaceHeightBelow = function(_, point) return point.z - 5 end,
+    reloadCollision = function()
+        if padMock.fault == "reload_collision_failed" then return false end
+        padMock.reloadCalls = padMock.reloadCalls + 1
+        padMock.rebuildCollidable()
+        return true
+    end,
+    getSurfaceHeightBelow = function(_, point) return padMock.surfaceAt(point) or (point.z - 5) end,
     getPlayerVehicle = function() return playerVehicle end,
     getObjectByID = function(_, vid)
         if vid == 55 and currentVehicleAvailable then return originalObject end
@@ -765,20 +948,47 @@ beamjoy_vehicles = {
     onBJRequestCanSpawnVehicle = function(req) req.state = false end,
 }
 be = {
+    reloadCollision = function()
+        if padMock.fault == "reload_collision_failed" then return false end
+        padMock.reloadCalls = padMock.reloadCalls + 1
+        padMock.rebuildCollidable()
+        return true
+    end,
     getSurfaceHeightBelow = function(_, point)
         surfaceQueryCalls = surfaceQueryCalls + 1
         if propFault == "surface_query_failed" then error("surface query rejected") end
-        if propFault == "incline_surface_query_failed" and surfaceQueryCalls > 20 then
+        if propFault == "incline_surface_query_failed"
+            and math.abs(point.x - (200 + (prefabOffset or 0))) <= 15 then
             error("surface query rejected")
         end
         if propFault == "surface_height_invalid" then return "unknown" end
-        if propFault == "incline_surface_height_invalid" and surfaceQueryCalls > 20 then
+        if propFault == "incline_surface_height_invalid"
+            and math.abs(point.x - (200 + (prefabOffset or 0))) <= 15 then
             return "unknown"
         end
-        if propFault == "surface_height_mismatch" then return point.z - 2 end
+        if propFault == "surface_height_mismatch" then
+            return padMock.surfaceAt(point) or (point.z - 2)
+        end
         if propFault == "surface_delayed_success" then
             if nowMs < surfaceReadyAtMs then return point.z - 350 end
-            return point.z - 5
+            return padMock.surfaceAt(point) or (point.z - 5)
+        end
+        local padZ = padMock.surfaceAt(point)
+        if padZ then return padZ end
+        if padMock.realisticTerrain then
+            local offset = prefabOffset or 0
+            local startX = padMock.startX + offset
+            local startY, startZ = padMock.startY, padMock.startZ
+            local dx, dy = point.x - startX, point.y - startY
+            local proj = dx * routeForwardX + dy * routeForwardY
+            local lat = math.abs(dx * routeForwardY - dy * routeForwardX)
+            local trackLen = padMock.denseCount and ((padMock.denseCount - 1) * padMock.denseStep) or 100
+            if proj >= -1 and proj <= trackLen + 1 and lat <= segmentWidth * 0.5 + 0.5 then
+                return startZ + (math.max(0, math.min(trackLen, proj)) / trackLen) * segmentRise
+            end
+            if padMock.localTerrainZ then return padMock.localTerrainZ end
+            if offset == 0 then return 132.5 end
+            return nil
         end
         return point.z - 5
     end,
@@ -1095,15 +1305,19 @@ propFault = nil
     confirmReleaseAck(4)
     nowMs = deadlineStartNow
     runner.updateProps(activeProps)
-    local allReleased, correctSlope = true, true
+    local allReleased, horizontalPadOrientation = true, true
     for _, options in ipairs(propSpawnOptions) do
-        if options.rot.up.y >= 0 then correctSlope = false end
+        if not options.rot or not options.rot.up or options.rot.up.x ~= 0
+            or options.rot.up.y ~= 0 or options.rot.up.z ~= 1
+            or not options.rot.direction or options.rot.direction.y >= 0 then
+            horizontalPadOrientation = false
+        end
     end
     for _, object in pairs(propObjects) do
         if not object.veThawed then allReleased = false end
     end
-    expect("Bumps profile releases onto the incline with 12 m/s downhill impulse",
-        allReleased and correctSlope and #releaseImpulses == 4
+    expect("Bumps profile spawns horizontally on reserve pad and releases with 12 m/s downhill impulse",
+        allReleased and horizontalPadOrientation and #releaseImpulses == 4
             and releaseImpulses[1].object.jbeam == "rocks" and releaseImpulses[1].object ~= baseVehicle
             and releaseImpulses[1].scale == 1 and releaseImpulses[1].refNodeId == 42
             and releaseImpulses[1].vx == 0 and releaseImpulses[1].vy == -12
@@ -2242,5 +2456,343 @@ end
 mode.onServerLeave()
 
 end)()
+
+;(function()
+    local function resetPadHarness()
+        mode.onServerLeave()
+        runner.stop()
+        propObjects, propRegistry, propSpawnOptions = {}, {}, {}
+        pendingReleaseAcks, releaseImpulses = {}, {}
+        runnerRegressions.pendingCycleResetAcks = {}
+        beamjoy_vehicles.vehicles = propRegistry
+        propFault, denyPropSpawn, holdPropDeletion = nil, false, false
+        padMock.fault, padMock.customTriggers, padMock.realisticTerrain = nil, nil, false
+        padMock.denseCount, padMock.denseStep = nil, 1.32
+        padMock.startX, padMock.startY, padMock.startZ = 200, 0, 250
+        padMock.activeMeshes, padMock.collidableMeshes, padMock.missionGroup = {}, {}, {}
+        padMock.createCalls, padMock.meshCreateCalls, padMock.deleteCalls, padMock.reloadCalls = 0, 0, 0, 0
+        routeForwardX, routeForwardY, segmentWidth, segmentRise = 0, 1, 20, 0
+    end
+
+    local function verifyMeshWinding(mesh)
+        local sub = mesh and mesh.lods and mesh.lods[1] and mesh.lods[1][1]
+        if not sub or #sub.verts ~= 24 or #sub.faces ~= 36 then return false end
+        local seenTop, seenBottom = false, false
+        for _, v in ipairs(sub.verts) do
+            if math.abs(v.z) < 1e-6 then seenTop = true end
+            if math.abs(v.z + 1) < 1e-6 then seenBottom = true end
+        end
+        if not seenTop or not seenBottom then return false end
+        for i = 1, #sub.faces, 3 do
+            local a = sub.verts[sub.faces[i].v + 1]
+            local b = sub.verts[sub.faces[i + 1].v + 1]
+            local c = sub.verts[sub.faces[i + 2].v + 1]
+            local n = sub.normals[sub.faces[i].n + 1]
+            local abx, aby, abz = b.x - a.x, b.y - a.y, b.z - a.z
+            local acx, acy, acz = c.x - a.x, c.y - a.y, c.z - a.z
+            local cx = aby * acz - abz * acy
+            local cy = abz * acx - abx * acz
+            local cz = abx * acy - aby * acx
+            if cx * n.x + cy * n.y + cz * n.z >= 0 then return false end
+        end
+        return true
+    end
+
+    local function buildPlanState(sessionId, trackId, offsetX, phase, round, poolSize, seq)
+        local s = lobby(sessionId, seq, offsetX)
+        s.trackId, s.phase, s.round, s.hostID, s.propOwnerID = trackId, phase, round, 7, 7
+        s.poolSize, s.propPoolSize, s.poolGeneration = poolSize, poolSize, round
+        s.startCount, s.releaseInterval = 1, 1
+        s.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+        s.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
+        s.poolPlan = {}
+        for idx = 1, poolSize do
+            s.poolPlan[idx] = {
+                index = idx, ownerID = 7, model = "rocks", config = "rock2",
+                status = "PLANNED", generation = 1, sessionId = sessionId, round = round, planEpoch = s.epoch,
+            }
+        end
+        return s
+    end
+
+    -- 1. Dense ~1.32 m spline tracks on both arenas (offsetX = 0 and 2600), no natural ground
+    for _, arena in ipairs({
+        { offsetX = 0, trackId = "Bumps", samples = 586, startZ = 250, rise = 200 },
+        { offsetX = 2600, trackId = "Straight Up", samples = 427, startZ = 640.57, rise = 198 },
+    }) do
+        resetPadHarness()
+        padMock.realisticTerrain = true
+        padMock.denseCount, padMock.denseStep = arena.samples, 1.32
+        padMock.startX, padMock.startY, padMock.startZ = 200, 0, arena.startZ
+        if arena.trackId == "Straight Up" then
+            padMock.customTriggers = {
+                avalancheResetTrigger = {
+                    getPosition = function() return { x = 185.459076 + arena.offsetX, y = 404.60672, z = 643.588684 } end,
+                    getScale = function() return { x = 25.7749157, y = 3.55912304, z = 6.633008 } end,
+                    rotationMatrix = { 0.973101139, -0.230378345, 0, 0.230378345, 0.973101139, 0, 0, 0, 1 },
+                },
+                avalancheResetTrigger1 = {
+                    getPosition = function() return { x = 158.345215 + arena.offsetX, y = 308.204529, z = 636.93396 } end,
+                    getScale = function() return { x = 433.176758, y = 1000, z = 6.633008 } end,
+                    rotationMatrix = { 0.973101139, -0.230378345, 0, 0.230378345, 0.973101139, 0, 0, 0, 1 },
+                },
+            }
+        end
+        segmentRise = arena.rise
+        local seq = 1
+        local prevMatCount = 0
+        for _ in pairs(padMock.materials) do prevMatCount = prevMatCount + 1 end
+        -- Verify changing poolSize in LOBBY -> PREPARING (1 -> 4 -> 12) reuses one padMesh
+        local lobbySwitch = buildPlanState("dense-switch-" .. arena.offsetX, arena.trackId, arena.offsetX,
+            "LOBBY", 0, 1, seq)
+        seq = seq + 1
+        callbacks.avalancheState(lobbySwitch)
+        callbacks.avalancheState(buildPlanState("dense-switch-" .. arena.offsetX, arena.trackId, arena.offsetX,
+            "LOBBY", 0, 4, seq))
+        seq = seq + 1
+        callbacks.avalancheState(buildPlanState("dense-switch-" .. arena.offsetX, arena.trackId, arena.offsetX,
+            "PREPARING", 1, 12, seq))
+        seq = seq + 1
+        nowMs = nowMs + 500
+        local switchReady = runner.updateProps(mode.state)
+        expect("changing poolSize (1 -> 4 -> 12) before round start reuses single 12x10x1 padMesh at offsetX="
+            .. arena.offsetX,
+            switchReady == true and #propSpawnOptions == 12
+                and padMock.createCalls == 1 and padMock.meshCreateCalls == 1 and padMock.reloadCalls == 1)
+        callbacks.avalancheState({ active = false, sequence = seq })
+        seq = seq + 1
+        expect("arena teardown after poolSize-switch test cleans padMesh once",
+            padMock.deleteCalls == 1 and padMock.reloadCalls == 2 and #padMock.collidableMeshes == 0)
+
+        for roundIdx, poolSize in ipairs({ 1, 4, 12 }) do
+            propObjects, propRegistry, propSpawnOptions = {}, {}, {}
+            pendingReleaseAcks, releaseImpulses = {}, {}
+            beamjoy_vehicles.vehicles = propRegistry
+            local expectedBuilds = 1 + roundIdx
+            local prep = buildPlanState("dense-" .. arena.offsetX, arena.trackId, arena.offsetX,
+                "PREPARING", roundIdx, poolSize, seq)
+            seq = seq + 1
+            callbacks.avalancheState(prep)
+            nowMs = nowMs + 500
+            local readyOk = runner.updateProps(mode.state)
+            local padMesh = padMock.activeMeshes[#padMock.activeMeshes]
+            expect("dense track offsetX=" .. arena.offsetX .. " poolSize=" .. poolSize
+                .. " prepares on ProceduralMesh pad",
+                readyOk == true and #propSpawnOptions == poolSize and padMesh ~= nil
+                    and padMock.missionGroup[padMesh] == true and padMesh.canSave == false
+                    and verifyMeshWinding(padMesh))
+            expect("round " .. roundIdx .. " reuses single padMesh without intra-round rebuild",
+                padMock.createCalls == expectedBuilds and padMock.meshCreateCalls == expectedBuilds
+                    and padMock.reloadCalls == expectedBuilds + roundIdx)
+            local minLateral = math.huge
+            for _, opt in ipairs(propSpawnOptions) do
+                local lat = math.abs(opt.pos.x - (200 + arena.offsetX))
+                if lat < minLateral then minLateral = lat end
+            end
+            expect("pad slots keep >= 20 m clearance beyond track width at offsetX=" .. arena.offsetX
+                .. " poolSize=" .. poolSize, minLateral >= segmentWidth * 0.5 + 20)
+            local activeSt = buildPlanState("dense-" .. arena.offsetX, arena.trackId, arena.offsetX,
+                "ACTIVE", roundIdx, poolSize, seq)
+            seq = seq + 1
+            for idx = 1, poolSize do
+                local vid = 100 + idx
+                activeSt.poolPlan[idx].networkVID = vid
+                activeSt.poolPlan[idx].status = "HELD"
+            end
+            local firstAckIdx = #pendingReleaseAcks + 1
+            callbacks.avalancheState(activeSt)
+            for idx = firstAckIdx, firstAckIdx + poolSize - 1 do
+                while #pendingReleaseAcks < idx do
+                    nowMs = nowMs + 1000
+                    runner.updateProps(activeSt)
+                end
+                confirmReleaseAck(idx)
+            end
+            runner.updateProps(activeSt)
+            expect("dense track offsetX=" .. arena.offsetX .. " poolSize=" .. poolSize
+                .. " releases all props with one impulse each",
+                runner.isPoolReleased(activeSt) and #releaseImpulses == poolSize)
+            local resSt = buildPlanState("dense-" .. arena.offsetX, arena.trackId, arena.offsetX,
+                "RESULTS", roundIdx, poolSize, seq)
+            seq = seq + 1
+            callbacks.avalancheState(resSt)
+        end
+        local matCount = 0
+        for _ in pairs(padMock.materials) do matCount = matCount + 1 end
+        expect("pad material is reused across rounds/sessions", matCount == math.max(1, prevMatCount))
+        callbacks.avalancheState({ active = false, sequence = seq })
+        expect("arena teardown deletes padMesh and reloads collision once",
+            padMock.deleteCalls == 4 and padMock.reloadCalls == 8 and #padMock.collidableMeshes == 0)
+    end
+
+    -- 2. Trigger rotation/scale clearance & bounds checks
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    local cos45 = math.sqrt(0.5)
+    padMock.customTriggers = {
+        avalancheResetTrigger = {
+            getPosition = function() return { x = 235, y = 20, z = 265 } end,
+            getScale = function() return { x = 30, y = 30, z = 20 } end,
+            rotationMatrix = { cos45, -cos45, 0, cos45, cos45, 0, 0, 0, 1 },
+        },
+        avalancheResetTrigger1 = {
+            getPosition = function() return { x = 200, y = 200, z = 245 } end,
+            getScale = function() return { x = 10, y = 10, z = 4 } end,
+        },
+    }
+    local sideFallback = buildPlanState("trigger-side-fallback", "Bumps", 0, "PREPARING", 1, 4, 1)
+    callbacks.avalancheState(sideFallback)
+    nowMs = nowMs + 500
+    expect("rotated/scaled trigger on +right moves pad to -right",
+        runner.updateProps(mode.state) == true and padMock.activeMeshes[1].pos.x < 200)
+
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    padMock.customTriggers = {
+        avalancheResetTrigger = {
+            getPosition = function() return { x = 235, y = 20, z = 265 } end,
+            getScale = function() return { x = 30, y = 30, z = 20 } end,
+            rotationMatrix = { cos45, -cos45, 0, cos45, cos45, 0, 0, 0, 1 },
+        },
+        avalancheResetTrigger1 = {
+            getPosition = function() return { x = 165, y = 20, z = 265 } end,
+            getScale = function() return { x = 30, y = 30, z = 20 } end,
+            rotationMatrix = { cos45, -cos45, 0, cos45, cos45, 0, 0, 0, 1 },
+        },
+    }
+    local bothBlocked = buildPlanState("trigger-both-blocked", "Bumps", 0, "PREPARING", 1, 4, 1)
+    callbacks.avalancheState(bothBlocked)
+    expect("blocking both sides with rotated triggers fails closed",
+        mode.state.runtimeErrorCode == "pad_candidate_unavailable"
+            and not activePrefab and not builderOrigin and #padMock.activeMeshes == 0)
+
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    padMock.startX = 1380
+    local edgeSide = buildPlanState("bounds-edge-fallback", "Bumps", 0, "PREPARING", 1, 4, 1)
+    callbacks.avalancheState(edgeSide)
+    nowMs = nowMs + 500
+    expect("pad outside arena bounds on +right flips to -right inside bounds",
+        runner.updateProps(mode.state) == true and padMock.activeMeshes[1].pos.x <= 1400 - 5)
+
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    segmentWidth = 5000
+    local outOfBounds = buildPlanState("bounds-both-outside", "Bumps", 0, "PREPARING", 1, 4, 1)
+    callbacks.avalancheState(outOfBounds)
+    expect("pad exceeding arena bounds on both sides fails closed",
+        mode.state.runtimeErrorCode == "pad_candidate_unavailable"
+            and not activePrefab and not builderOrigin and #padMock.activeMeshes == 0)
+
+    -- 3. Fail-closed createObject / createMesh / reloadCollision / surface failures
+    for _, faultCase in ipairs({ "create_object_nil", "create_mesh_failed", "reload_collision_failed" }) do
+        resetPadHarness()
+        padMock.realisticTerrain = true
+        padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+        padMock.fault = faultCase
+        local failState = buildPlanState("pad-fault-" .. faultCase, "Bumps", 0, "PREPARING", 1, 4, 1)
+        callbacks.avalancheState(failState)
+        expect(faultCase .. " fails closed and leaves no active track or padMesh",
+            mode.state.runtimeErrorCode == "pad_candidate_unavailable"
+                and not activePrefab and not builderOrigin and #padMock.collidableMeshes == 0)
+    end
+
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    propFault = "surface_query_failed"
+    local surfFail = buildPlanState("dense-surface-query-fail", "Bumps", 0, "COUNTDOWN", 1, 4, 1)
+    callbacks.avalancheState(surfFail)
+    nowMs = nowMs + 1500
+    mode.onUpdate()
+    expect("dense route surface query failure reports pad_surface_query_failed",
+        mode.state.runtimeErrorCode == "pad_surface_query_failed")
+
+    -- 4. Unknown-track fallback (short linear track with dense samples, gravity-only release) & terrain lift
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 120, 1.0, 25
+    local unknownPrep = buildPlanState("unknown-dense", "Unknown Linear", 0, "PREPARING", 1, 4, 1)
+    unknownPrep.propProfiles = nil
+    callbacks.avalancheState(unknownPrep)
+    nowMs = nowMs + 500
+    expect("unknown short linear track with dense samples prepares on pad",
+        runner.updateProps(mode.state) == true and #propSpawnOptions == 4)
+    local unknownAct = buildPlanState("unknown-dense", "Unknown Linear", 0, "ACTIVE", 1, 4, 2)
+    unknownAct.propProfiles = nil
+    for idx = 1, 4 do
+        unknownAct.poolPlan[idx].networkVID = 100 + idx
+        unknownAct.poolPlan[idx].status = "HELD"
+    end
+    local unkAckStart = #pendingReleaseAcks + 1
+    callbacks.avalancheState(unknownAct)
+    for idx = unkAckStart, unkAckStart + 3 do
+        while #pendingReleaseAcks < idx do
+            nowMs = nowMs + 1000
+            runner.updateProps(unknownAct)
+        end
+        confirmReleaseAck(idx)
+    end
+    runner.updateProps(unknownAct)
+    expect("unknown dense linear track releases gravity-only with zero impulses",
+        runner.isPoolReleased(unknownAct) and #releaseImpulses == 0)
+
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.localTerrainZ = 272
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    local hillState = buildPlanState("local-terrain-lift", "Unknown Linear", 0, "PREPARING", 1, 4, 1)
+    hillState.propProfiles = nil
+    callbacks.avalancheState(hillState)
+    nowMs = nowMs + 500
+    expect("arbitrary track lifts padTopZ above local terrain (272 -> >=274)",
+        runner.updateProps(mode.state) == true and padMock.activeMeshes[1].pos.z >= 274)
+    padMock.localTerrainZ = nil
+
+    -- 5. Early rollback (#old.props == 0) and repeated pollRetiredProps retry cleanup
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    local earlyLobby = lobby("early-pad-rollback", 1, 0)
+    callbacks.avalancheState(earlyLobby)
+    expect("lobby apply creates padMesh and reloads collision once with zero props",
+        padMock.createCalls == 1 and padMock.reloadCalls == 1 and #padMock.collidableMeshes == 1)
+    callbacks.avalancheState({ active = false, sequence = 2 })
+    expect("early rollback with #old.props == 0 deletes padMesh and reloads collision once",
+        padMock.deleteCalls == 1 and padMock.reloadCalls == 2 and #padMock.collidableMeshes == 0
+            and not activePrefab and not builderOrigin)
+
+    resetPadHarness()
+    padMock.realisticTerrain = true
+    padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
+    local retryPrep = buildPlanState("retry-pad-cleanup", "Bumps", 0, "PREPARING", 1, 4, 1)
+    callbacks.avalancheState(retryPrep)
+    nowMs = nowMs + 500
+    assert(runner.updateProps(mode.state) == true)
+    holdPropDeletion = true
+    local retryLobby = lobby("retry-pad-cleanup", 2, 0)
+    retryLobby.round = 1
+    retryLobby.cleanupSessionId, retryLobby.cleanupRound, retryLobby.cleanupTicket = "retry-pad-cleanup", 1, 77
+    callbacks.avalancheState(retryLobby)
+    local reloadsAfterFirstCleanup = padMock.reloadCalls
+    for _ = 1, 4 do
+        nowMs = nowMs + 251
+        mode.onUpdate()
+    end
+    expect("repeated pollRetiredProps retries do not repeat padMesh delete or reloadCollision",
+        padMock.deleteCalls == 1 and padMock.reloadCalls == 2 and reloadsAfterFirstCleanup == 2
+            and next(propObjects) ~= nil)
+    holdPropDeletion = false
+    nowMs = nowMs + 5001
+    mode.onUpdate()
+    expect("deferred prop cleanup finishes without repeating padMesh cleanup",
+        padMock.deleteCalls == 1 and padMock.reloadCalls == 2 and next(propObjects) == nil)
+    resetPadHarness()
+end)()
+
 mode.onServerLeave()
 print("All Avalanche client spatial regression checks passed.")

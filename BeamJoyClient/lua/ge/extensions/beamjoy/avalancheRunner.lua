@@ -29,6 +29,11 @@ local PROP_CYCLE_COOLDOWN_MS = 1500
 local ROCK_HALF_WIDTH, ROCK_HALF_LENGTH, ROCK_HALF_HEIGHT = 0.62, 0.61, 0.58
 local PAD_GAP, PAD_SURFACE_TOLERANCE = 0.5, 0.25
 local PAD_STABLE_MS, PAD_POSITION_TOLERANCE, PAD_SPEED_TOLERANCE = 500, 0.35, 0.05
+local PAD_LENGTH, PAD_WIDTH, PAD_THICKNESS = 12, 10, 1
+local PAD_HALF_LENGTH, PAD_HALF_WIDTH = PAD_LENGTH * 0.5, PAD_WIDTH * 0.5
+local PAD_GRID_COLS, PAD_GRID_ROWS = 4, 3
+local PAD_MATERIAL_NAME = "bj_avalanche_reserve_pad"
+local PAD_TRIGGER_MARGIN = 1.0
 
 local function diagnosticKey(...)
     local encoded = {}
@@ -180,6 +185,34 @@ local function cleanup()
             else failed = true; cleanupError("builder.removeTrack", ok and "returned false" or result) end
         else
             failed = true; cleanupError("builder.removeTrack", "API unavailable")
+        end
+    end
+    if old.padMesh and not old.padMeshDeleted then
+        local delOk, delRes = pcall(function()
+            if type(simObjectExists) ~= "function" or simObjectExists(old.padMesh) then
+                return old.padMesh:delete()
+            end
+            return true
+        end)
+        if delOk and delRes ~= false then
+            old.padMeshDeleted = true
+            old.padMesh = nil
+            old.padSpec = nil
+        else
+            failed = true
+            cleanupError("deletePadMesh", delOk and "returned false" or delRes)
+        end
+    end
+    if old.padMeshDeleted and not old.padMeshRemoved then
+        local reloadOk, reloadRes = true, true
+        if be and type(be.reloadCollision) == "function" then
+            reloadOk, reloadRes = pcall(function() return be:reloadCollision() end)
+        end
+        if reloadOk and reloadRes ~= false then
+            old.padMeshRemoved = true
+        else
+            failed = true
+            cleanupError("reloadPadCollision", reloadOk and "returned false" or reloadRes)
         end
     end
     local propsRemoved = pollRetiredProps(old)
@@ -834,71 +867,406 @@ local function inclineSpawnPoints(route, profile, poolSize)
     return points
 end
 
-local function reservePadPoints(route, offsetX, poolSize)
-    if type(route) ~= "table" or type(route.samples) ~= "table" or #route.samples < 2
-        or type(route.start) ~= "table" or type(route.forward) ~= "table"
-        or (offsetX ~= 0 and offsetX ~= 2600) or not finiteNumber(poolSize)
-        or poolSize < 1 or poolSize > MAX_PROP_POOL_SIZE then return nil, "pad_route_invalid" end
-    local bounds = { minX = offsetX - 1000, maxX = offsetX + 1400,
-        minY = -1300, maxY = 1400, minZ = 200, maxZ = 900 }
-    local spacing = ROCK_HALF_LENGTH * 2 + PAD_GAP
-    local span = (poolSize - 1) * spacing + ROCK_HALF_LENGTH * 2
-    local probes = { { 0, 0 }, { ROCK_HALF_LENGTH, ROCK_HALF_WIDTH },
-        { ROCK_HALF_LENGTH, -ROCK_HALF_WIDTH }, { -ROCK_HALF_LENGTH, ROCK_HALF_WIDTH },
-        { -ROCK_HALF_LENGTH, -ROCK_HALF_WIDTH } }
-    local queryFailed = false
-    for i = 2, #route.samples do
-        local a, b = route.samples[i - 1], route.samples[i]
-        local length = b.progress - a.progress
-        if finiteNumber(length) and length >= span + PAD_GAP
-            and finiteNumber(a.z) and finiteNumber(b.z) then
-            local width = math.max(a.width or route.width or 0, b.width or route.width or 0)
-            if finiteNumber(width) and width > 0 then
-                for _, side in ipairs({ 1, -1 }) do
-                    -- Search beside the route, beginning beyond its full width. Each row
-                    -- is on the same measured segment and wholly inside this slot.
-                    for step = 0, 8 do
-                        local lateral = side * (width / 2 + ROCK_HALF_WIDTH + PAD_GAP + step * spacing)
-                        local row = {}
-                        local valid = true
-                        for index = 1, poolSize do
-                            local progress = a.progress + PAD_GAP + ROCK_HALF_LENGTH
-                                + (index - 1) * spacing
-                            local fraction = (progress - a.progress) / length
-                            local expectedZ = a.z + (b.z - a.z) * fraction
-                            local x = route.start.x + route.forward.x * progress + route.forward.y * lateral
-                            local y = route.start.y + route.forward.y * progress - route.forward.x * lateral
-                            local heights = {}
-                            for _, probe in ipairs(probes) do
-                                local px = x + route.forward.x * probe[1] + route.forward.y * probe[2]
-                                local py = y + route.forward.y * probe[1] - route.forward.x * probe[2]
-                                if px - ROCK_HALF_LENGTH < bounds.minX or px + ROCK_HALF_LENGTH > bounds.maxX
-                                    or py - ROCK_HALF_LENGTH < bounds.minY or py + ROCK_HALF_LENGTH > bounds.maxY then
-                                    valid = false; break
-                                end
-                                local ok, height = pcall(function()
-                                    return be:getSurfaceHeightBelow(vec3(px, py, expectedZ + 10))
-                                end)
-                                if not ok then queryFailed = true; valid = false; break end
-                                if not finiteNumber(height) or height < bounds.minZ
-                                    or height + ROCK_HALF_HEIGHT > bounds.maxZ then valid = false; break end
-                                heights[#heights + 1] = height
-                            end
-                            if not valid then break end
-                            local low, high = math.huge, -math.huge
-                            for _, height in ipairs(heights) do
-                                low, high = math.min(low, height), math.max(high, height)
-                            end
-                            if high - low > PAD_SURFACE_TOLERANCE then valid = false; break end
-                            row[index] = { x = x, y = y, z = heights[1] + ROCK_HALF_HEIGHT + 0.1 }
-                        end
-                        if valid then return row end
-                    end
-                end
+local function arenaBounds(offsetX)
+    return {
+        minX = offsetX - 1000,
+        maxX = offsetX + 1400,
+        minY = -1300,
+        maxY = 1400,
+        minZ = 200,
+        maxZ = 900,
+    }
+end
+
+-- Compare live reset-trigger centers to the two vetted prefab assets after translation.
+-- Fail before creating any network props if the engine did not move the child objects.
+local resetTriggers = {
+    Bumps = {
+        { 199.783981, -194.433517, 255.235764, scale = { 12.8787107, 12.1229496, 18.0022717 } },
+        { 199.783981, 194.65657, 245.712494, scale = { 176.423401, 1000, 5.18234634 } },
+    },
+    ["Straight Up"] = {
+        { 185.459076, 404.60672, 643.588684, scale = { 25.7749157, 3.55912304, 6.633008 },
+            rotationMatrix = { 0.973101139, -0.230378345, 0, 0.230378345, 0.973101139, 0, 0, 0, 1 } },
+        { 158.345215, 308.204529, 636.93396, scale = { 433.176758, 1000, 6.633008 },
+            rotationMatrix = { 0.973101139, -0.230378345, 0, 0.230378345, 0.973101139, 0, 0, 0, 1 } },
+    },
+}
+
+local function normalize2D(x, y, fallbackX, fallbackY)
+    local len = finiteNumber(x) and finiteNumber(y) and math.sqrt(x * x + y * y) or 0
+    if len > 1e-6 then return { x = x / len, y = y / len } end
+    return { x = fallbackX, y = fallbackY }
+end
+
+local function parseTriggerRotation(child, preset)
+    if child and type(child.getTransform) == "function" then
+        local ok, transform = pcall(function() return child:getTransform() end)
+        if ok and transform and type(transform.getColumn) == "function" then
+            local c0Ok, c0 = pcall(function() return transform:getColumn(0) end)
+            local c1Ok, c1 = pcall(function() return transform:getColumn(1) end)
+            if c0Ok and c0 and c1Ok and c1 and finiteNumber(c0.x) and finiteNumber(c0.y)
+                and finiteNumber(c1.x) and finiteNumber(c1.y) then
+                local ax = normalize2D(c0.x, c0.y, 1, 0)
+                local ay = normalize2D(c1.x, c1.y, -ax.y, ax.x)
+                return ax, ay, math.abs(tonumber(c0.z) or 0), math.abs(tonumber(c1.z) or 0), 1
             end
         end
     end
-    return nil, queryFailed and "pad_surface_query_failed" or "pad_candidate_unavailable"
+    local matrix = child and type(child.getRotationMatrix) == "function"
+        and select(2, pcall(function() return child:getRotationMatrix() end))
+        or (child and type(child.rotationMatrix) == "table" and child.rotationMatrix)
+        or (preset and preset.rotationMatrix)
+    if type(matrix) == "table" and #matrix >= 9 then
+        local ax = normalize2D(tonumber(matrix[1]), tonumber(matrix[4]), 1, 0)
+        local ay = normalize2D(tonumber(matrix[2]), tonumber(matrix[5]), -ax.y, ax.x)
+        return ax, ay, math.abs(tonumber(matrix[7]) or 0), math.abs(tonumber(matrix[8]) or 0),
+            math.abs(tonumber(matrix[9]) or 1)
+    end
+    return { x = 1, y = 0 }, { x = 0, y = 1 }, 0, 0, 1
+end
+
+local function collectResetTriggers(trackId, offsetX)
+    local boxes = {}
+    local presets = trackId and resetTriggers[trackId] or nil
+    for i, name in ipairs({ "avalancheResetTrigger", "avalancheResetTrigger1" }) do
+        local preset = presets and presets[i] or nil
+        local child
+        if scenetree and type(scenetree.findObject) == "function" then
+            local ok, found = pcall(scenetree.findObject, name)
+            if ok then child = found end
+        end
+        local box
+        if child then
+            local posOk, pos = pcall(function() return child:getPosition() end)
+            local scale
+            if type(child.getScale) == "function" then
+                local sOk, s = pcall(function() return child:getScale() end)
+                if sOk and type(s) == "table" and finiteNumber(s.x) and finiteNumber(s.y)
+                    and finiteNumber(s.z) then
+                    scale = { math.abs(s.x), math.abs(s.y), math.abs(s.z) }
+                end
+            end
+            if not scale and type(child.getWorldBox) == "function" then
+                local wbOk, wb = pcall(function() return child:getWorldBox() end)
+                local minV = wbOk and wb and (wb.minExtents or wb.min) or nil
+                local maxV = wbOk and wb and (wb.maxExtents or wb.max) or nil
+                if minV and maxV and finiteNumber(minV.x) and finiteNumber(maxV.x)
+                    and finiteNumber(minV.y) and finiteNumber(maxV.y)
+                    and finiteNumber(minV.z) and finiteNumber(maxV.z) then
+                    box = {
+                        cx = (minV.x + maxV.x) * 0.5,
+                        cy = (minV.y + maxV.y) * 0.5,
+                        minZ = minV.z,
+                        maxZ = maxV.z,
+                        hx = (maxV.x - minV.x) * 0.5,
+                        hy = (maxV.y - minV.y) * 0.5,
+                        ax = { x = 1, y = 0 },
+                        ay = { x = 0, y = 1 },
+                    }
+                end
+            end
+            if not box and posOk and pos and finiteNumber(pos.x) and finiteNumber(pos.y)
+                and finiteNumber(pos.z) then
+                scale = scale or (preset and preset.scale) or { 1, 1, 1 }
+                local ax, ay, axz, ayz, azz = parseTriggerRotation(child, preset)
+                local hx, hy, hz = scale[1] * 0.5, scale[2] * 0.5, scale[3] * 0.5
+                local extentZ = axz * hx + ayz * hy + azz * hz
+                box = {
+                    cx = pos.x, cy = pos.y,
+                    minZ = pos.z - extentZ, maxZ = pos.z + extentZ,
+                    hx = hx, hy = hy, ax = ax, ay = ay,
+                }
+            end
+        elseif preset then
+            local ax, ay, axz, ayz, azz = parseTriggerRotation(nil, preset)
+            local scale = preset.scale or { 1, 1, 1 }
+            local hx, hy, hz = scale[1] * 0.5, scale[2] * 0.5, scale[3] * 0.5
+            local extentZ = axz * hx + ayz * hy + azz * hz
+            box = {
+                cx = preset[1] + (offsetX or 0), cy = preset[2],
+                minZ = preset[3] - extentZ, maxZ = preset[3] + extentZ,
+                hx = hx, hy = hy, ax = ax, ay = ay,
+            }
+        end
+        if box then boxes[#boxes + 1] = box end
+    end
+    return boxes
+end
+
+local function padOverlapsTrigger(padSpec, trigger)
+    local padMinZ = padSpec.topZ - PAD_THICKNESS - PAD_TRIGGER_MARGIN
+    local padMaxZ = padSpec.topZ + ROCK_HALF_HEIGHT * 2 + PAD_TRIGGER_MARGIN
+    if padMaxZ < trigger.minZ or padMinZ > trigger.maxZ then return false end
+    local dx, dy = trigger.cx - padSpec.cx, trigger.cy - padSpec.cy
+    local padHalfL = PAD_HALF_LENGTH + PAD_TRIGGER_MARGIN
+    local padHalfW = PAD_HALF_WIDTH + PAD_TRIGGER_MARGIN
+    for _, axis in ipairs({ padSpec.forward, padSpec.right, trigger.ax, trigger.ay }) do
+        local dist = math.abs(dx * axis.x + dy * axis.y)
+        local padProj = padHalfL * math.abs(padSpec.forward.x * axis.x + padSpec.forward.y * axis.y)
+            + padHalfW * math.abs(padSpec.right.x * axis.x + padSpec.right.y * axis.y)
+        local trigProj = trigger.hx * math.abs(trigger.ax.x * axis.x + trigger.ax.y * axis.y)
+            + trigger.hy * math.abs(trigger.ay.x * axis.x + trigger.ay.y * axis.y)
+        if dist > padProj + trigProj then return false end
+    end
+    return true
+end
+
+local function choosePadSpec(route, offsetX, trackId)
+    if type(route) ~= "table" or type(route.samples) ~= "table" or #route.samples < 2
+        or type(route.start) ~= "table" or type(route.forward) ~= "table"
+        or not finiteNumber(route.start.x) or not finiteNumber(route.start.y)
+        or not finiteNumber(route.forward.x) or not finiteNumber(route.forward.y)
+        or (offsetX ~= 0 and offsetX ~= 2600) then
+        return nil, "pad_route_invalid"
+    end
+    local forwardLen = math.sqrt(route.forward.x * route.forward.x + route.forward.y * route.forward.y)
+    if not finiteNumber(forwardLen) or forwardLen < 1e-6 then
+        return nil, "pad_route_invalid"
+    end
+    local forward = { x = route.forward.x / forwardLen, y = route.forward.y / forwardLen }
+    local right = { x = forward.y, y = -forward.x }
+    local routeLength = finiteNumber(route.length) and route.length
+        or (finiteNumber(route.samples[#route.samples].progress) and finiteNumber(route.samples[1].progress)
+            and (route.samples[#route.samples].progress - route.samples[1].progress) or nil)
+    if not finiteNumber(routeLength) or routeLength < 10 then
+        return nil, "pad_candidate_unavailable"
+    end
+    local maxWidth = finiteNumber(route.width) and route.width or 0
+    for _, sample in ipairs(route.samples) do
+        if finiteNumber(sample.width) then maxWidth = math.max(maxWidth, sample.width) end
+    end
+    if not finiteNumber(maxWidth) or maxWidth <= 0 then
+        return nil, "pad_route_invalid"
+    end
+    local bounds = arenaBounds(offsetX)
+    local progress = math.min(20, routeLength * 0.5)
+    local startZ = finiteNumber(route.start.z) and route.start.z or bounds.minZ
+    local baseTopZ = math.max(bounds.minZ + 5, math.min(bounds.maxZ - 20, startZ + 15))
+    local triggers = collectResetTriggers(trackId, offsetX)
+    for _, side in ipairs({ 1, -1 }) do
+        local lateral = side * (maxWidth * 0.5 + 20 + PAD_HALF_WIDTH)
+        local cx = route.start.x + forward.x * progress + right.x * lateral
+        local cy = route.start.y + forward.y * progress + right.y * lateral
+        local corners = {}
+        local inBounds = true
+        for _, du in ipairs({ -PAD_HALF_LENGTH, PAD_HALF_LENGTH }) do
+            for _, dv in ipairs({ -PAD_HALF_WIDTH, PAD_HALF_WIDTH }) do
+                local px = cx + forward.x * du + right.x * dv
+                local py = cy + forward.y * du + right.y * dv
+                if px < bounds.minX or px > bounds.maxX or py < bounds.minY or py > bounds.maxY then
+                    inBounds = false
+                    break
+                end
+                corners[#corners + 1] = { x = px, y = py }
+            end
+            if not inBounds then break end
+        end
+        if inBounds then
+            local topZ = baseTopZ
+            local terrainFits = true
+            if be and type(be.getSurfaceHeightBelow) == "function" then
+                local probeZ = math.min(bounds.maxZ, baseTopZ + 50)
+                local probes = { { x = cx, y = cy } }
+                for _, corner in ipairs(corners) do probes[#probes + 1] = corner end
+                for _, pt in ipairs(probes) do
+                    local ok, height = pcall(function()
+                        return be:getSurfaceHeightBelow(vec3(pt.x, pt.y, probeZ))
+                    end)
+                    if ok and finiteNumber(height) then
+                        if height + 2 > bounds.maxZ - 20 then
+                            terrainFits = false
+                            break
+                        end
+                        topZ = math.max(topZ, height + 2)
+                    end
+                end
+            end
+            if terrainFits and topZ - PAD_THICKNESS >= bounds.minZ
+                and topZ + ROCK_HALF_HEIGHT * 2 <= bounds.maxZ then
+                local candidate = {
+                    cx = cx, cy = cy, topZ = topZ, side = side, progress = progress, lateral = lateral,
+                    forward = forward, right = right, bounds = bounds,
+                }
+                local overlaps = false
+                for _, trigger in ipairs(triggers) do
+                    if padOverlapsTrigger(candidate, trigger) then
+                        overlaps = true
+                        break
+                    end
+                end
+                if not overlaps then return candidate end
+            end
+        end
+    end
+    return nil, "pad_candidate_unavailable"
+end
+
+local function ensurePadMaterial()
+    if scenetree and type(scenetree.findObject) == "function" then
+        local ok, existing = pcall(scenetree.findObject, PAD_MATERIAL_NAME)
+        if ok and existing then return PAD_MATERIAL_NAME end
+    end
+    if type(createObject) ~= "function" then return nil end
+    local ok, mat = pcall(createObject, "Material")
+    if not ok or not mat then return nil end
+    mat.mapTo = PAD_MATERIAL_NAME
+    mat.canSave = false
+    if type(mat.setField) == "function" then
+        mat:setField("diffuseColor", 0, "0.65 0.65 0.62 1")
+        mat:setField("colorMap", 0, "core/art/trackBuilder/track_editor_base_d.dds")
+        mat:setField("specularPower", 0, "8")
+        mat:setField("specular", 0, "0.1 0.1 0.1 1")
+        mat:setField("doubleSided", 0, "1")
+        mat:setField("translucentBlendOp", 0, "None")
+        mat:setField("materialTag0", 0, "beamng")
+        mat:setField("groundType", 0, "CONCRETE")
+    end
+    local regOk, regRes = pcall(function() return mat:registerObject(PAD_MATERIAL_NAME) end)
+    local exists = regOk and regRes ~= false and (type(simObjectExists) ~= "function" or simObjectExists(mat))
+    if not exists then
+        pcall(function() mat:delete() end)
+        return nil
+    end
+    return PAD_MATERIAL_NAME
+end
+
+local function buildPadSubmesh(padSpec, materialName)
+    local f, r = padSpec.forward, padSpec.right
+    local hl, hw, dz = PAD_HALF_LENGTH, PAD_HALF_WIDTH, -PAD_THICKNESS
+    local function pt(u, v, z)
+        return { x = f.x * u + r.x * v, y = f.y * u + r.y * v, z = z }
+    end
+    local tfl, tfr = pt(hl, -hw, 0), pt(hl, hw, 0)
+    local tbr, tbl = pt(-hl, hw, 0), pt(-hl, -hw, 0)
+    local bfl, bfr = pt(hl, -hw, dz), pt(hl, hw, dz)
+    local bbr, bbl = pt(-hl, hw, dz), pt(-hl, -hw, dz)
+    local sub = { verts = {}, normals = {}, uvs = {}, faces = {}, material = materialName }
+    local function addVert(pos, normal, u, v)
+        local index = #sub.verts
+        sub.verts[index + 1] = { x = pos.x, y = pos.y, z = pos.z }
+        sub.normals[index + 1] = { x = normal.x, y = normal.y, z = normal.z }
+        sub.uvs[index + 1] = { u = u, v = v }
+        return index
+    end
+    local function addTri(a, b, c)
+        local fList = sub.faces
+        fList[#fList + 1] = { v = a, n = a, u = a }
+        fList[#fList + 1] = { v = b, n = b, u = b }
+        fList[#fList + 1] = { v = c, n = c, u = c }
+    end
+    -- Wound clockwise seen from the outside (same convention as BeamJoy props.lua).
+    local function addQuad(aPos, bPos, cPos, dPos, normal, uSpan, vSpan)
+        local a = addVert(aPos, normal, 0, 0)
+        local b = addVert(bPos, normal, uSpan, 0)
+        local c = addVert(cPos, normal, uSpan, vSpan)
+        local d = addVert(dPos, normal, 0, vSpan)
+        addTri(a, b, c)
+        addTri(a, c, d)
+    end
+    addQuad(tfr, tbr, tbl, tfl, { x = 0, y = 0, z = 1 }, PAD_LENGTH, PAD_WIDTH)
+    addQuad(bfl, bbl, bbr, bfr, { x = 0, y = 0, z = -1 }, PAD_LENGTH, PAD_WIDTH)
+    addQuad(tfr, tfl, bfl, bfr, { x = f.x, y = f.y, z = 0 }, PAD_WIDTH, PAD_THICKNESS)
+    addQuad(tbl, tbr, bbr, bbl, { x = -f.x, y = -f.y, z = 0 }, PAD_WIDTH, PAD_THICKNESS)
+    addQuad(tbr, tfr, bfr, bbr, { x = r.x, y = r.y, z = 0 }, PAD_LENGTH, PAD_THICKNESS)
+    addQuad(tfl, tbl, bbl, bfl, { x = -r.x, y = -r.y, z = 0 }, PAD_LENGTH, PAD_THICKNESS)
+    return sub
+end
+
+local function createPadMesh(padSpec)
+    if type(createObject) ~= "function" then return nil, "pad_candidate_unavailable" end
+    local materialName = ensurePadMaterial()
+    if not materialName then return nil, "pad_candidate_unavailable" end
+    local ok, obj = pcall(createObject, "ProceduralMesh")
+    if not ok or not obj then return nil, "pad_candidate_unavailable" end
+    obj.canSave = false
+    local regOk, regRes = pcall(function() return obj:registerObject("") end)
+    local exists = regOk and regRes ~= false and (type(simObjectExists) ~= "function" or simObjectExists(obj))
+    if not exists then
+        pcall(function() obj:delete() end)
+        return nil, "pad_candidate_unavailable"
+    end
+    local submesh = buildPadSubmesh(padSpec, materialName)
+    local built, buildRes = pcall(function()
+        local meshRes = obj:createMesh({ { submesh } })
+        if meshRes == false then return false end
+        obj:setPosition(vec3(padSpec.cx, padSpec.cy, padSpec.topZ))
+        return true
+    end)
+    if not built or buildRes == false then
+        pcall(function() obj:delete() end)
+        return nil, "pad_candidate_unavailable"
+    end
+    if scenetree and type(scenetree.findObject) == "function" then
+        local groupOk, missionGroup = pcall(scenetree.findObject, "MissionGroup")
+        if groupOk and missionGroup and type(missionGroup.addObject) == "function" then
+            pcall(function() missionGroup:addObject(obj) end)
+        end
+    end
+    if be and type(be.reloadCollision) == "function" then
+        local reloadOk, reloadRes = pcall(function() return be:reloadCollision() end)
+        if not reloadOk or reloadRes == false then
+            pcall(function() obj:delete() end)
+            pcall(function() be:reloadCollision() end)
+            return nil, "pad_candidate_unavailable"
+        end
+    end
+    return obj
+end
+
+local function reservePadPoints(route, offsetX, poolSize, padSpec)
+    if type(route) ~= "table" or type(route.samples) ~= "table" or #route.samples < 2
+        or type(route.start) ~= "table" or type(route.forward) ~= "table"
+        or (offsetX ~= 0 and offsetX ~= 2600) or not finiteNumber(poolSize)
+        or poolSize < 1 or poolSize > MAX_PROP_POOL_SIZE or poolSize % 1 ~= 0 then
+        return nil, "pad_route_invalid"
+    end
+    local spec, specErr = padSpec, nil
+    if not spec then
+        spec, specErr = choosePadSpec(route, offsetX)
+        if not spec then return nil, specErr or "pad_candidate_unavailable" end
+    end
+    local bounds = spec.bounds or arenaBounds(offsetX)
+    local stepAlong = ROCK_HALF_LENGTH * 2 + PAD_GAP
+    local stepAcross = ROCK_HALF_WIDTH * 2 + PAD_GAP
+    local probes = { { 0, 0 }, { ROCK_HALF_LENGTH, ROCK_HALF_WIDTH },
+        { ROCK_HALF_LENGTH, -ROCK_HALF_WIDTH }, { -ROCK_HALF_LENGTH, ROCK_HALF_WIDTH },
+        { -ROCK_HALF_LENGTH, -ROCK_HALF_WIDTH } }
+    local row = {}
+    for index = 1, poolSize do
+        local col = (index - 1) % PAD_GRID_COLS
+        local gridRow = math.floor((index - 1) / PAD_GRID_COLS)
+        if gridRow >= PAD_GRID_ROWS then return nil, "pad_candidate_unavailable" end
+        local alongOffset = (col - (PAD_GRID_COLS - 1) * 0.5) * stepAlong
+        local acrossOffset = (gridRow - (PAD_GRID_ROWS - 1) * 0.5) * stepAcross
+        local x = spec.cx + spec.forward.x * alongOffset + spec.right.x * acrossOffset
+        local y = spec.cy + spec.forward.y * alongOffset + spec.right.y * acrossOffset
+        local heights = {}
+        for _, probe in ipairs(probes) do
+            local px = x + spec.forward.x * probe[1] + spec.right.x * probe[2]
+            local py = y + spec.forward.y * probe[1] + spec.right.y * probe[2]
+            if px < bounds.minX or px > bounds.maxX or py < bounds.minY or py > bounds.maxY then
+                return nil, "pad_candidate_unavailable"
+            end
+            local ok, height = pcall(function()
+                return be:getSurfaceHeightBelow(vec3(px, py, spec.topZ + 5))
+            end)
+            if not ok then return nil, "pad_surface_query_failed" end
+            if not finiteNumber(height) or height < bounds.minZ
+                or height + ROCK_HALF_HEIGHT * 2 > bounds.maxZ
+                or math.abs(height - spec.topZ) > PAD_SURFACE_TOLERANCE then
+                return nil, "pad_candidate_unavailable"
+            end
+            heights[#heights + 1] = height
+        end
+        local low, high = math.huge, -math.huge
+        for _, height in ipairs(heights) do
+            low, high = math.min(low, height), math.max(high, height)
+        end
+        if high - low > PAD_SURFACE_TOLERANCE then return nil, "pad_candidate_unavailable" end
+        row[index] = { x = x, y = y, z = heights[1] + ROCK_HALF_HEIGHT + 0.1 }
+    end
+    return row
 end
 
 local function updatePropsImpl(state)
@@ -1100,7 +1468,7 @@ local function updatePropsImpl(state)
     if #missingSlots > 0 and not old.propsFailed then
         local allPads, padError = old.reservedPads, nil
         if type(allPads) ~= "table" or #allPads ~= declaredPoolSize then
-            allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize)
+            allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize, old.padSpec)
         end
         if not allPads then
             local now = GetCurrentTimeMillis()
@@ -1198,15 +1566,12 @@ local function updatePropsImpl(state)
             local model, config = item.model, item.config
             local transformOk, opt = pcall(function()
                 local heading = old.propProfile and old.propProfile.heading
-                local downhill = type(heading) == "table"
-                    and vec3(heading.x, heading.y, -point.slope)
-                    or vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
+                local direction = type(heading) == "table"
+                    and vec3(heading.x, heading.y, 0)
+                    or vec3(-old.route.forward.x, -old.route.forward.y, 0)
                 local pad = pads[i]
                 local pos = vec3(pad.x, pad.y, pad.z)
-                local slopeUp = type(heading) == "table"
-                    and vec3(-heading.x * point.slope, -heading.y * point.slope, 1)
-                    or vec3(-old.route.forward.x * point.slope, -old.route.forward.y * point.slope, 1)
-                return { pos = pos, rot = quatFromDir(downhill:normalized(), slopeUp:normalized()),
+                return { pos = pos, rot = quatFromDir(direction:normalized(), vec3(0, 0, 1)),
                     config = config, autoEnterVehicle = false }
             end)
             if not transformOk then
@@ -2039,13 +2404,6 @@ function M.getActiveOwnedProp(state, vehicleId)
     end
 end
 
--- Compare live reset-trigger centers to the two vetted prefab assets after translation.
--- Fail before creating any network props if the engine did not move the child objects.
-local resetTriggers = {
-    Bumps = { { 199.783981, -194.433517, 255.235764 }, { 199.783981, 194.65657, 245.712494 } },
-    ["Straight Up"] = { { 185.459076, 404.60672, 643.588684 }, { 158.345215, 308.204529, 636.93396 } },
-}
-
 local function prefabTriggersMatch(id, offsetX)
     local expected = resetTriggers[id]
     if not expected then return false end
@@ -2126,6 +2484,12 @@ function M.apply(state)
         local checked, correct = pcall(prefabTriggersMatch, id, offsetX)
         if not checked or not correct then return false, status("prefab_spawn_failed") end
     end
+    local padSpec, padErr = choosePadSpec(record.route, offsetX, id)
+    if not padSpec then return false, status(padErr or "pad_candidate_unavailable") end
+    local padMesh, meshErr = createPadMesh(padSpec)
+    if not padMesh then return false, status(meshErr or "pad_candidate_unavailable") end
+    record.padSpec = padSpec
+    record.padMesh = padMesh
     record.ready = true
     return true
 end
