@@ -17,32 +17,101 @@ local nextReleaseToken = 0
 local nextParticipantHoldToken = 0
 local pendingSinceMs = {}
 local pendingSinceCount = 0
+local pendingSinceSequence = 0
+local activeDiagnosticScope
+local activeDiagnosticScopeKey
 local RELEASE_ACK_TIMEOUT_MS = 3000
 local PARTICIPANT_HOLD_TIMEOUT_MS = 3000
 local PROP_CYCLE_RESET_TIMEOUT_MS = 5000
 local PROP_CYCLE_COOLDOWN_MS = 1500
 
+local function diagnosticKey(...)
+    local encoded = {}
+    for index = 1, select("#", ...) do
+        local value = select(index, ...)
+        local rendered = value == nil and "-" or tostring(value)
+        encoded[index] = tostring(#rendered) .. ":" .. rendered
+    end
+    return table.concat(encoded, "|")
+end
+local function clearPendingSince(scopeKey)
+    for key, entry in pairs(pendingSinceMs) do
+        if scopeKey == nil or entry.scopeKey == scopeKey then
+            pendingSinceMs[key] = nil
+            pendingSinceCount = math.max(0, pendingSinceCount - 1)
+        end
+    end
+end
+local function pendingDiagnosticIdentity(context)
+    local scope = activeDiagnosticScope or {}
+    local identity = {
+        reason = context.reason,
+        sessionId = context.sessionId or scope.sessionId,
+        round = context.round or scope.round,
+        epoch = context.epoch or scope.epoch,
+        poolGeneration = context.poolGeneration or scope.poolGeneration,
+        generation = context.generation,
+        vid = context.vid,
+        slot = context.index or context.slot,
+    }
+    identity.scopeKey = diagnosticKey(identity.sessionId, identity.round, identity.epoch,
+        identity.poolGeneration)
+    identity.baseKey = diagnosticKey(identity.reason, identity.sessionId, identity.round,
+        identity.epoch, identity.poolGeneration, identity.vid, identity.slot)
+    identity.key = diagnosticKey(identity.reason, identity.sessionId, identity.round,
+        identity.epoch, identity.poolGeneration, identity.generation, identity.vid, identity.slot)
+    return identity
+end
+local function evictOldestPendingSince()
+    local oldestKey, oldestSequence
+    for key, entry in pairs(pendingSinceMs) do
+        if oldestSequence == nil or entry.sequence < oldestSequence then
+            oldestKey, oldestSequence = key, entry.sequence
+        end
+    end
+    if oldestKey then
+        pendingSinceMs[oldestKey] = nil
+        pendingSinceCount = math.max(0, pendingSinceCount - 1)
+    end
+end
 local function status(code)
     return { code = code }
 end
 local function diagnostic(code, context)
     if type(context) == "table" and type(context.reason) == "string" then
+        local identity = pendingDiagnosticIdentity(context)
+        for key, entry in pairs(pendingSinceMs) do
+            if entry.baseKey == identity.baseKey and key ~= identity.key then
+                pendingSinceMs[key] = nil
+                pendingSinceCount = math.max(0, pendingSinceCount - 1)
+            end
+        end
+        for field, value in pairs({ sessionId = identity.sessionId, round = identity.round,
+            epoch = identity.epoch, poolGeneration = identity.poolGeneration }) do
+            if context[field] == nil and value ~= nil then context[field] = value end
+        end
         local now
         if type(GetCurrentTimeMillis) == "function" then
             local ok, value = pcall(GetCurrentTimeMillis)
             if ok then now = value end
         end
         if type(now) == "number" and now == now and now ~= math.huge and now ~= -math.huge then
-            local key = table.concat({ tostring(context.reason), tostring(context.vid or "-"),
-                tostring(context.index or context.slot or "-") }, ":")
-            local started = pendingSinceMs[key]
-            if not started then
-                if pendingSinceCount >= 64 then pendingSinceMs, pendingSinceCount = {}, 0 end
-                started = now
-                pendingSinceMs[key] = started
-                pendingSinceCount = pendingSinceCount + 1
+            local entry = pendingSinceMs[identity.key]
+            if code == "prop_sync_pending" then
+                if not entry then
+                    if pendingSinceCount >= 64 then evictOldestPendingSince() end
+                    pendingSinceSequence = pendingSinceSequence + 1
+                    entry = { started = now, sequence = pendingSinceSequence,
+                        baseKey = identity.baseKey, scopeKey = identity.scopeKey }
+                    pendingSinceMs[identity.key] = entry
+                    pendingSinceCount = pendingSinceCount + 1
+                end
+                context.waitMs = math.max(0, now - entry.started)
+            elseif entry then
+                context.waitMs = math.max(0, now - entry.started)
+                pendingSinceMs[identity.key] = nil
+                pendingSinceCount = math.max(0, pendingSinceCount - 1)
             end
-            context.waitMs = math.max(0, now - started)
             context.stage = context.stage or context.reason
         end
     end
@@ -83,6 +152,7 @@ local function cleanupError(operation, err)
     if type(log) == "function" then pcall(log, "E", "BeamJoy Avalanche", operation .. " failed: " .. tostring(err)) end
 end
 local function cleanup()
+    clearPendingSince()
     local old = current
     if not old then return true end
     old.ready = false
@@ -745,7 +815,7 @@ local function inclineSpawnPoints(route, profile, poolSize)
     return points
 end
 
-local function updateProps(state)
+local function updatePropsImpl(state)
     local old = current
     if not old then return false, status("track_unavailable") end
     pollRetiredProps(old)
@@ -1753,6 +1823,8 @@ function M.crossedFinish()
         and math.abs(pos.z - route.finish.z) <= (route.finishHeight or 25)
 end
 function M.stop()
+    activeDiagnosticScopeKey = nil
+    clearPendingSince()
     return cleanup()
 end
 local function copyPoint(point)
@@ -1789,6 +1861,24 @@ end
 
 function M.needsCleanup(state)
     return current ~= nil and (state.cleanupTrack or not M.isTrackReady(state))
+end
+local function updateProps(state)
+    local input = type(state) == "table" and state or {}
+    local scope = {
+        sessionId = input.sessionId,
+        round = input.round,
+        epoch = input.epoch,
+        poolGeneration = input.poolGeneration or input.generation,
+    }
+    local scopeKey = diagnosticKey(scope.sessionId, scope.round, scope.epoch, scope.poolGeneration)
+    if activeDiagnosticScopeKey ~= scopeKey then clearPendingSince() end
+    activeDiagnosticScopeKey, activeDiagnosticScope = scopeKey, scope
+    local ok, result = updatePropsImpl(input)
+    if ok ~= false or type(result) ~= "table" or result.code ~= "prop_sync_pending" then
+        clearPendingSince(scopeKey)
+    end
+    activeDiagnosticScope = nil
+    return ok, result
 end
 function M.updateProps(state)
     return updateProps(type(state) == "table" and state or {})

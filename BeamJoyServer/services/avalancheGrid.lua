@@ -5,6 +5,7 @@ local propCatalog = services_avalancheCatalog
 -- Only the confirmed model/config is enabled. Every plan is bounded and preflighted against
 -- BeamMP MaxCars; the existing narrow activity vehicleCap exception remains unchanged.
 local MAX_PROP_POOL_SIZE = 12
+local MAX_NATIVE_SPAWN_DIAGNOSTICS = 24
 local PROP_MODEL = "rocks"
 local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
@@ -300,6 +301,66 @@ local function namedPropConfig(vehData)
         end
     end
     return config, config ~= nil
+end
+
+local function nativeSpawnDiagnosticFields(vehData)
+    local data = type(vehData) == "table" and vehData or {}
+    local vcf = type(data.vcf) == "table" and data.vcf or {}
+    return {
+        jbm = boundedDiagnosticValue(data.jbm, 80),
+        configName = boundedDiagnosticValue(data.configName, 80),
+        configurationName = boundedDiagnosticValue(data.configurationName, 80),
+        vcfModel = boundedDiagnosticValue(vcf.model, 80),
+        vcfMainPartName = boundedDiagnosticValue(vcf.mainPartName, 80),
+        vcfConfigName = boundedDiagnosticValue(vcf.configName, 80),
+        vcfConfigurationName = boundedDiagnosticValue(vcf.configurationName, 80),
+    }
+end
+
+local function exactRejectedSpawnSlot(session, ownerID, vid, jbeam, vehData)
+    local config, hasExactConfig = namedPropConfig(vehData)
+    if not hasExactConfig then return nil end
+    local match, matchCount = nil, 0
+    for _, item in ipairs(session.poolPlan or {}) do
+        if tonumber(item.ownerID) == ownerID and tonumber(item.networkVID) == vid
+            and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
+            and tonumber(item.planEpoch) == tonumber(session.epoch)
+            and tonumber(item.epoch) == tonumber(session.epoch)
+            and item.model == jbeam and item.config == config
+            and (item.status == "REGISTERING" or item.status == "REGISTERED" or item.status == "HELD") then
+            match, matchCount = item, matchCount + 1
+        end
+    end
+    return matchCount == 1 and match or nil
+end
+
+local function logNativeSpawnRejected(session, ownerID, vid, jbeam, vehData, group, currentCount)
+    if type(LogInfo) ~= "function" then return end
+    local fields = nativeSpawnDiagnosticFields(vehData)
+    local signature = table.concat({ tostring(ownerID), tostring(vid), boundedDiagnosticValue(jbeam, 80),
+        fields.jbm, fields.configName, fields.configurationName, fields.vcfModel, fields.vcfMainPartName,
+        fields.vcfConfigName, fields.vcfConfigurationName }, "\31")
+    local state = session.nativeSpawnDiagnosticState
+    if type(state) ~= "table" or state.round ~= session.round or state.epoch ~= session.epoch then
+        state = { round = session.round, epoch = session.epoch, seen = {}, count = 0 }
+        session.nativeSpawnDiagnosticState = state
+    end
+    if state.seen[signature] or state.count >= MAX_NATIVE_SPAWN_DIAGNOSTICS then return end
+    state.seen[signature] = true
+    state.count = state.count + 1
+    local item = exactRejectedSpawnSlot(session, ownerID, vid, jbeam, vehData)
+    local slot = item and tostring(item.index) or "unknown"
+    local generation = item and tostring(item.generation) or "unknown"
+    pcall(LogInfo, string.format(
+        "Avalanche prop event=native_spawn session=%s round=%s epoch=%s owner=%s vid=%s slot=%s generation=%s " ..
+            "jbm=%s configName=%s configurationName=%s vcfModel=%s vcfMainPartName=%s " ..
+            "vcfConfigName=%s vcfConfigurationName=%s vehicleCap=%s currentCount=%s effectiveMaxCars=%s " ..
+            "outcome=group_or_native_registration_rejected",
+        boundedDiagnosticValue(session.id, 80), tostring(session.round), tostring(session.epoch), tostring(ownerID),
+        tostring(vid), slot, generation, fields.jbm, fields.configName, fields.configurationName,
+        fields.vcfModel, fields.vcfMainPartName, fields.vcfConfigName, fields.vcfConfigurationName,
+        boundedDiagnosticValue(group and group.vehicleCap, 40), boundedDiagnosticValue(currentCount, 40),
+        boundedDiagnosticValue(services_core.data and services_core.data.MaxCars, 40)))
 end
 
 local function vehicleID(v, key)
@@ -670,32 +731,12 @@ function M.onNativeVehicleRegistrationFailed(playerID, vehID)
     end
 end
 
-function M.onNativeVehicleSpawnRejected(playerID, vehID, vehData, group, currentCount)
+function M.onNativeVehicleSpawnRejected(playerID, vehID, jbeam, vehData, group, currentCount)
     local ownerID, id = tonumber(playerID), tonumber(vehID)
     local session = M.findSessionByParticipant(ownerID)
     if not id or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
-        or tonumber(session.propOwnerID) ~= ownerID then return end
-    for _, item in ipairs(session.poolPlan or {}) do
-        if tonumber(item.ownerID) == ownerID and item.status == "PLANNED"
-            and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
-            and tonumber(item.planEpoch) == tonumber(session.epoch) then
-            local vcf = type(vehData) == "table" and type(vehData.vcf) == "table" and vehData.vcf or {}
-            logPropSlotEvent("native_spawn", session, ownerID, item, id, table.concat({
-                "vid=" .. tostring(id), "slot=" .. tostring(item.index),
-                "generation=" .. tostring(item.generation), "epoch=" .. tostring(session.epoch),
-                "jbm=" .. boundedDiagnosticValue(type(vehData) == "table" and vehData.jbm, 80),
-                "configName=" .. boundedDiagnosticValue(type(vehData) == "table" and vehData.configName, 80),
-                "configurationName=" .. boundedDiagnosticValue(type(vehData) == "table" and vehData.configurationName, 80),
-                "vcfConfigName=" .. boundedDiagnosticValue(vcf.configName, 80),
-                "vcfConfigurationName=" .. boundedDiagnosticValue(vcf.configurationName, 80),
-                "vehicleCap=" .. tostring(group and group.vehicleCap),
-                "currentCount=" .. tostring(currentCount),
-                "effectiveMaxCars=" .. tostring(services_core.data and services_core.data.MaxCars),
-                "outcome=group_or_native_registration_rejected",
-            }, " "))
-            return
-        end
-    end
+        or tonumber(session.propOwnerID) ~= ownerID or jbeam ~= PROP_MODEL then return end
+    logNativeSpawnRejected(session, ownerID, id, jbeam, vehData, group, currentCount)
 end
 
 function M.canApplyTracks(candidate, fallback)

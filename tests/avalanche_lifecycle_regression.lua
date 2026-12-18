@@ -658,17 +658,59 @@ propsReady(1, diagnosticSession, pendingRound, "pending", {
 })
 check("intermediate registration ACK does not activate or reset the countdown",
     state(1).phase == "PREPARING" and not state(1).propsReady)
-grid.onNativeVehicleSpawnRejected(1, 104, {
-    jbm = "rocks", configName = nil, configurationName = nil,
-    vcf = { configName = nil, configurationName = nil },
-}, { vehicleCap = 1 }, 1)
-local capDiagnostic = infoLogs[#infoLogs]
-check("group-cap diagnostic is bounded to the VID and slot and records native fields and limits",
-    capDiagnostic and capDiagnostic:find("event=native_spawn", 1, true)
-        and capDiagnostic:find("vid=104", 1, true) and capDiagnostic:find("slot=1", 1, true)
-        and capDiagnostic:find("generation=1", 1, true) and capDiagnostic:find("vehicleCap=1", 1, true)
-        and capDiagnostic:find("currentCount=1", 1, true) and capDiagnostic:find("effectiveMaxCars=20", 1, true)
-        and capDiagnostic:find("outcome=group_or_native_registration_rejected", 1, true))
+local plannedForOwner = 0
+for _, item in ipairs(state(1).poolPlan or {}) do
+    if tonumber(item.ownerID) == 1 and item.status == "PLANNED" then plannedForOwner = plannedForOwner + 1 end
+end
+check("native rejection regression begins with two planned slots", plannedForOwner >= 2)
+local nativeSpawnLogStart = #infoLogs
+local firstRejectedPayload = {
+    jbm = "rocks", configName = "rock7",
+    vcf = { model = "rocks", mainPartName = "rocks", configName = "rock7", parts = {}, paints = {} },
+    vid = 104, pid = 1,
+}
+spawnDataToParse = firstRejectedPayload
+local firstRejected = services_vehicles.onVehicleSpawn(1, 104, "{}")
+local secondRejectedPayload = {
+    jbm = "rocks", configName = "rock8", configurationName = "rock9",
+    vcf = { model = "rocks", mainPartName = "rocks", configName = "rock8",
+        configurationName = "rock9", parts = {}, paints = {} },
+    vid = 105, pid = 1,
+}
+spawnDataToParse = secondRejectedPayload
+local secondRejected = services_vehicles.onVehicleSpawn(1, 105, "{}")
+local nativeSpawnLogs = {}
+for index = nativeSpawnLogStart + 1, #infoLogs do
+    if infoLogs[index]:find("event=native_spawn", 1, true) then
+        nativeSpawnLogs[#nativeSpawnLogs + 1] = infoLogs[index]
+    end
+end
+local firstNativeLog, secondNativeLog = nativeSpawnLogs[1], nativeSpawnLogs[2]
+check("two distinct cap-rejected native VIDs keep their own bounded payload diagnostics",
+    firstRejected ~= nil and secondRejected ~= nil and #nativeSpawnLogs == 2
+        and firstNativeLog and firstNativeLog:find("vid=104", 1, true)
+        and firstNativeLog:find("configName=rock7", 1, true)
+        and firstNativeLog:find("vcfModel=rocks", 1, true)
+        and firstNativeLog:find("slot=unknown", 1, true)
+        and firstNativeLog:find("generation=unknown", 1, true)
+        and firstNativeLog:find("vehicleCap=1", 1, true)
+        and firstNativeLog:find("currentCount=1", 1, true)
+        and firstNativeLog:find("effectiveMaxCars=20", 1, true)
+        and firstNativeLog:find("outcome=group_or_native_registration_rejected", 1, true)
+        and secondNativeLog and secondNativeLog:find("vid=105", 1, true)
+        and secondNativeLog:find("configName=rock8", 1, true)
+        and secondNativeLog:find("configurationName=rock9", 1, true)
+        and secondNativeLog:find("vcfConfigurationName=rock9", 1, true)
+        and secondNativeLog:find("slot=unknown", 1, true)
+        and secondNativeLog:find("generation=unknown", 1, true)
+        and #firstNativeLog <= 1200 and #secondNativeLog <= 1200)
+check("native rejection diagnostics do not leak other configs or planned slot identities",
+    firstNativeLog and not firstNativeLog:find("rock2", 1, true)
+        and not firstNativeLog:find("rock8", 1, true) and not firstNativeLog:find("rock9", 1, true)
+        and not firstNativeLog:find("slot=1", 1, true) and not firstNativeLog:find("slot=2", 1, true)
+        and secondNativeLog and not secondNativeLog:find("rock2", 1, true)
+        and not secondNativeLog:find("rock7", 1, true)
+        and not secondNativeLog:find("slot=1", 1, true) and not secondNativeLog:find("slot=2", 1, true))
 local timeoutTask = #scheduled
 finishCountdown(timeoutTask)
 check("pending registration times out distinctly with its last known cause",

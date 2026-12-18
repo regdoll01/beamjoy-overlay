@@ -120,6 +120,53 @@ end
 
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
+local function findUpvalue(fn, target, seen)
+    if type(fn) ~= "function" then return nil end
+    seen = seen or {}
+    if seen[fn] then return nil end
+    seen[fn] = true
+    for index = 1, 128 do
+        local name, value = debug.getupvalue(fn, index)
+        if name == nil then break end
+        if name == target then return value end
+        local nested = type(value) == "function" and findUpvalue(value, target, seen) or nil
+        if nested ~= nil then return nested end
+    end
+end
+local pendingDiagnostic = findUpvalue(runner.updateProps, "diagnostic")
+assert(type(pendingDiagnostic) == "function", "runner diagnostic helper must remain reachable for its regression")
+local originalWaitTestTime = nowMs
+local resetWaitState = { active = false, sessionId = "wait-regression", round = 4, epoch = 8, poolGeneration = 3 }
+runner.updateProps(resetWaitState)
+local function pendingSample(round, epoch, poolGeneration, generation)
+    return pendingDiagnostic("prop_sync_pending", {
+        reason = "network_registration_pending", sessionId = "wait-regression", round = round,
+        epoch = epoch, poolGeneration = poolGeneration, generation = generation, vid = 77, index = 2,
+    })
+end
+nowMs = 1000
+local firstWait = pendingSample(4, 8, 3, 1)
+nowMs = 1100
+local firstWaitElapsed = pendingSample(4, 8, 3, 1)
+expect("pending diagnostic measures the current exact wait", firstWait.context.waitMs == 0
+    and firstWaitElapsed.context.waitMs == 100)
+runner.updateProps(resetWaitState)
+nowMs = 9000
+local secondWait = pendingSample(4, 8, 3, 1)
+expect("cancelled wait clears before an independent same-slot wait", secondWait.context.waitMs == 0)
+nowMs = 9100
+pendingSample(4, 8, 3, 1)
+nowMs = 9200
+local nextSlotGeneration = pendingSample(4, 8, 3, 2)
+expect("new slot generation starts a fresh pending duration", nextSlotGeneration.context.waitMs == 0)
+runner.updateProps({ active = false, sessionId = "wait-regression", round = 4, epoch = 8, poolGeneration = 4 })
+nowMs = 9300
+local nextPoolGeneration = pendingSample(4, 8, 4, 2)
+expect("reset and pool generation change clear old pending duration",
+    nextPoolGeneration.context.waitMs == 0 and nextPoolGeneration.context.sessionId == "wait-regression"
+        and nextPoolGeneration.context.round == 4 and nextPoolGeneration.context.epoch == 8
+        and nextPoolGeneration.context.poolGeneration == 4)
+nowMs = originalWaitTestTime
 local releaseAckTargets = { beamjoy_avalancheRunner = runner }
 local callbacks = {}
 beamjoy_communications = {

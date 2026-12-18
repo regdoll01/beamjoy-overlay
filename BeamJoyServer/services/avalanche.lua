@@ -107,8 +107,8 @@ function M.onNativeVehicleRegistrationFailed(playerID, vehID)
     return services_avalancheGrid.onNativeVehicleRegistrationFailed(playerID, vehID)
 end
 
-function M.onNativeVehicleSpawnRejected(playerID, vehID, vehData, group, currentCount)
-    return services_avalancheGrid.onNativeVehicleSpawnRejected(playerID, vehID, vehData, group, currentCount)
+function M.onNativeVehicleSpawnRejected(playerID, vehID, jbeam, vehData, group, currentCount)
+    return services_avalancheGrid.onNativeVehicleSpawnRejected(playerID, vehID, jbeam, vehData, group, currentCount)
 end
 
 function M.onMapChanged()
