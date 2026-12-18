@@ -859,4 +859,30 @@ service.onNativeVehicleRegistrationFailed(failedOwner, failedVID)
 check("failed replacement registration resets and drains the pool",
     state(4).phase == "LOBBY" and #state(4).poolPlan == 0)
 confirmCleanup(4)
+settleProps()
+handlers.avalancheJoin(context(3), failedSession)
+confirmCleanup(3)
+handlers.avalancheSetPool(context(4), failedSession, { difficulty = "hard", poolSize = 6, releaseInterval = 1 })
+handlers.avalancheStart(context(4), failedSession)
+local multiOwnerState = state(4)
+local nonHostOwner
+for _, item in ipairs(multiOwnerState.poolPlan or {}) do
+    if tonumber(item.ownerID) ~= 4 then nonHostOwner = tonumber(item.ownerID); break end
+end
+check("multi-owner pool assigns slots to a non-host owner", nonHostOwner == 3)
+local nonHostLogStart = #infoLogs
+spawnDataToParse = {
+    jbm = "rocks", configName = "rock7",
+    vcf = { model = "rocks", mainPartName = "rocks", configName = "rock7", parts = {}, paints = {} },
+    vid = replacementVID + 4, pid = 3,
+}
+local nonHostRejected = services_vehicles.onVehicleSpawn(3, replacementVID + 4, "{}")
+local nonHostSpawnLog
+for index = nonHostLogStart + 1, #infoLogs do
+    if infoLogs[index]:find("event=native_spawn", 1, true) then nonHostSpawnLog = infoLogs[index] end
+end
+check("non-host pool owner spawn rejection is logged via poolAssignments",
+    nonHostRejected ~= nil and nonHostSpawnLog ~= nil
+        and nonHostSpawnLog:find("owner=3", 1, true) ~= nil
+        and nonHostSpawnLog:find("vid=" .. tostring(replacementVID + 4), 1, true) ~= nil)
 print("All Avalanche lifecycle regression checks passed.")

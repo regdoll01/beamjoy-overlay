@@ -734,8 +734,10 @@ end
 function M.onNativeVehicleSpawnRejected(playerID, vehID, jbeam, vehData, group, currentCount)
     local ownerID, id = tonumber(playerID), tonumber(vehID)
     local session = M.findSessionByParticipant(ownerID)
+    local isPoolOwner = session and ((session.poolAssignments and session.poolAssignments[ownerID])
+        or tonumber(session.propOwnerID) == ownerID)
     if not id or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
-        or tonumber(session.propOwnerID) ~= ownerID or jbeam ~= PROP_MODEL then return end
+        or not isPoolOwner or jbeam ~= PROP_MODEL then return end
     logNativeSpawnRejected(session, ownerID, id, jbeam, vehData, group, currentCount)
 end
 

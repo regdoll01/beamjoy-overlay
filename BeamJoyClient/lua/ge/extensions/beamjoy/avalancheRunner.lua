@@ -690,6 +690,8 @@ cleanupProps = function()
     old.props = {}
     old.propsReady = false
     old.propsReleased = false
+    old.reservedPads = nil
+    old.padWaitStartedAt = nil
 end
 
 local function spawnProp(model, opt)
@@ -1034,6 +1036,7 @@ local function updatePropsImpl(state)
         old.propsRound, old.propsFailed, old.propFailure = state.round, false, nil
         old.activeStartedAtMs = nil
         old.releaseDeadlines = nil
+        old.reservedPads, old.padWaitStartedAt = nil, nil
         old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
     end
     old.propsEpoch = tonumber(state.epoch) or tonumber(state.round) or 0
@@ -1094,30 +1097,34 @@ local function updatePropsImpl(state)
         cleanupProps()
         return false, old.propFailure
     end
-    local allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize)
-    if not allPads then
-        local now = GetCurrentTimeMillis()
-        old.padWaitStartedAt = old.padWaitStartedAt or now
-        if #old.props == 0 and now - old.padWaitStartedAt < PROP_COLLISION_WAIT_MS then
-            return false, diagnostic("prop_sync_pending", { phase = state.phase,
-                reason = "pad_geometry_not_ready", stage = padError, poolSize = declaredPoolSize })
+    if #missingSlots > 0 and not old.propsFailed then
+        local allPads, padError = old.reservedPads, nil
+        if type(allPads) ~= "table" or #allPads ~= declaredPoolSize then
+            allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize)
         end
-        propFailure(old, padError, { phase = state.phase, reason = padError,
-            sampleCount = #old.route.samples, poolSize = declaredPoolSize, offsetX = old.offsetX })
-        cleanupProps()
-        return false, old.propFailure
-    end
-    old.padWaitStartedAt = nil
-    local pads = {}
-    for i, item in ipairs(assignedPlan) do
-        pads[i] = allPads[tonumber(item.index) or i]
-        if not pads[i] then
-            propFailure(old, "prop_pad_index_invalid", { index = item.index })
+        if not allPads then
+            local now = GetCurrentTimeMillis()
+            old.padWaitStartedAt = old.padWaitStartedAt or now
+            if #old.props == 0 and now - old.padWaitStartedAt < PROP_COLLISION_WAIT_MS then
+                return false, diagnostic("prop_sync_pending", { phase = state.phase,
+                    reason = "pad_geometry_not_ready", stage = padError, poolSize = declaredPoolSize })
+            end
+            propFailure(old, padError, { phase = state.phase, reason = padError,
+                sampleCount = #old.route.samples, poolSize = declaredPoolSize, offsetX = old.offsetX })
             cleanupProps()
             return false, old.propFailure
         end
-    end
-    if #missingSlots > 0 and not old.propsFailed then
+        old.padWaitStartedAt = nil
+        old.reservedPads = allPads
+        local pads = {}
+        for i, item in ipairs(assignedPlan) do
+            pads[i] = allPads[tonumber(item.index) or i]
+            if not pads[i] then
+                propFailure(old, "prop_pad_index_invalid", { index = item.index })
+                cleanupProps()
+                return false, old.propFailure
+            end
+        end
         old.spawningProps = true
         local playerVehicleOk, playerVehicle = pcall(function() return be:getPlayerVehicle(0) end)
         local playerVehicleIsProp = playerVehicle and playerVehicle.jbeam == PROP_MODEL
