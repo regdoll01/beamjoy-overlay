@@ -112,11 +112,13 @@ local function updatePropsAndReport()
     end
     if owner and (state.phase == "PREPARING" or state.phase == "COUNTDOWN" or state.phase == "ACTIVE") then
         local key = tostring(state.sessionId) .. ":" .. tostring(state.round)
+            .. ":" .. tostring(state.poolGeneration or 0)
         if (state.phase == "PREPARING" or state.phase == "COUNTDOWN")
             and ok and (propAckKey ~= key or propAckValue ~= true) then
             propAckKey, propAckValue = key, true
             propPendingAckSignature = nil
-            beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true, nil, state.epoch)
+            beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true, nil,
+                state.epoch, state.poolGeneration)
         elseif not ok and result and result.code == "prop_sync_pending" then
             local context = type(result.context) == "table" and result.context or {}
             local signature = key .. ":" .. tostring(context.reason or "unknown") .. ":" .. tostring(context.vid or "")
@@ -129,7 +131,8 @@ local function updatePropsAndReport()
                         tostring(state.trackId), tostring(context.reason or "unknown"), tostring(context.vid or "unknown")))
                 end
                 beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, "pending",
-                    { state = "pending", code = result.code, context = context }, state.epoch)
+                    { state = "pending", code = result.code, context = context }, state.epoch,
+                    state.poolGeneration)
             end
         elseif not ok and result and result.code ~= "prop_sync_pending" and
             (propAckKey ~= key or propAckValue ~= false) then
@@ -158,12 +161,13 @@ local function updatePropsAndReport()
                     tostring(state.epoch), tostring(state.trackId), detail))
             end
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, false,
-                { code = result.code, context = context }, state.epoch)
+                { code = result.code, context = context }, state.epoch, state.poolGeneration)
         end
         if state.phase == "ACTIVE" and ok and runner.isPoolReleased(state) and releaseAckKey ~= key then
             releaseAckKey = key
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true,
-                { stage = "release_command_applied", epoch = state.epoch }, state.epoch)
+                { stage = "release_command_applied", epoch = state.epoch }, state.epoch,
+                state.poolGeneration)
         end
     else
         propAckKey, propAckValue, propPendingAckSignature = nil, nil, nil

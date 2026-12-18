@@ -124,7 +124,22 @@ local function onVehicleSpawn(playerID, vehID, vehDataStr)
     if jbeam ~= M.WALKING then
         if isModeOwnedSpawnDenied(player, jbeam, vehData, vehID) then return 1 end
         local modeOwned = isModeOwnedSpawn(player, jbeam, vehData, vehID)
-        if not addVehicle(player, group, vehID, vehData, jbeam, modeOwned) then return 1 end
+        if not addVehicle(player, group, vehID, vehData, jbeam, modeOwned) then
+            local avalanche = services_avalanche
+            if modeOwned and avalanche and type(avalanche.onNativeVehicleRegistrationFailed) == "function" then
+                avalanche.onNativeVehicleRegistrationFailed(playerID, vehID)
+            end
+            return 1
+        end
+        if modeOwned then
+            local avalanche = services_avalanche
+            local vcf = type(vehData.vcf) == "table" and vehData.vcf or {}
+            local config = vehData.configName or vehData.configurationName
+                or vcf.configName or vcf.configurationName
+            if avalanche and type(avalanche.onNativeVehicleRegistered) == "function" then
+                avalanche.onNativeVehicleRegistered(playerID, vehID, player.vehicles[vehID], config)
+            end
+        end
     else
         if not services_config.data.AllowWalking then
             return 1
@@ -226,13 +241,13 @@ local function onVehicleDeleted(playerID, vehID)
     local vehicles = player.vehicles
     local registered = vehicles[nativeID]
     if registered then
-        -- Notify the mode while the actual native ID -> server vehicle entry is still present.
-        -- This lets a mode retire round baselines only for a genuine deletion callback.
+        -- Preserve the exact removed registration as evidence, but publish the
+        -- mode vacancy only after the native ID is absent from the server registry.
+        vehicles[nativeID] = nil
         local avalanche = services_avalanche
         if avalanche and type(avalanche.onNativeVehicleDeleted) == "function" then
             avalanche.onNativeVehicleDeleted(playerID, nativeID, registered)
         end
-        vehicles[nativeID] = nil
         communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "updatePlayer",
             playerName, services_players.publicView(player))
     end

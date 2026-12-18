@@ -99,6 +99,14 @@ function M.onNativeVehicleDeleted(playerID, vehID, registered)
     services_avalancheGrid.onNativeVehicleDeleted(playerID, vehID, registered)
 end
 
+function M.onNativeVehicleRegistered(playerID, vehID, registered, config)
+    return services_avalancheGrid.onNativeVehicleRegistered(playerID, vehID, registered, config)
+end
+
+function M.onNativeVehicleRegistrationFailed(playerID, vehID)
+    return services_avalancheGrid.onNativeVehicleRegistrationFailed(playerID, vehID)
+end
+
 function M.onMapChanged()
     loadSettings()
     services_avalancheGrid.configure(settings, availableTracks, enabledTracks())

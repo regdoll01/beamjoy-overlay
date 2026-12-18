@@ -111,6 +111,14 @@ end
 local function registeredProp(entry)
     local object, registry, failure = propEntryAlive(entry)
     if not object then return nil, nil, failure end
+    -- A locally registered object is usable only for the session/round/epoch
+    -- that created its pool entry; GE IDs alone can be reused after teardown.
+    if not current or entry.sessionId ~= current.sessionId
+        or entry.round ~= current.propsRound or entry.epoch ~= current.propsEpoch
+        or entry.trackId ~= current.trackId or entry.arenaOffsetX ~= current.offsetX
+        or entry.ownerID ~= current.localPropOwnerID then
+        return nil, nil, "prop_pool_generation_changed"
+    end
     if not registry then return object, nil, "pending" end
     if registry.isLocal ~= true then return nil, nil, "prop_registration_locality_invalid" end
     if registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil, nil, "prop_registration_type_invalid" end
@@ -120,7 +128,100 @@ local function registeredProp(entry)
         or not usableVehicleID(tonumber(registry.remoteVID)) then
         return object, registry, "pending"
     end
+    entry.registered = true
     return object, registry
+end
+
+-- Reconcile the authoritative local slice of the server plan with exact owned
+-- objects. This is the gate shared by preparation, release, reset and health
+-- processing; a GE VID or a matching count alone never satisfies a slot.
+local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
+    local function serverVacancy(slot)
+        -- Legacy snapshots predate per-slot registration state. Keep their initial
+        -- pool behavior, but a modern plan must explicitly publish vacancy.
+        if slot.sessionId == nil and slot.generation == nil and slot.status == nil
+            and slot.networkVID == nil then return true end
+        return slot.networkVID == nil and slot.status == "PLANNED"
+            and tonumber(slot.generation) ~= nil
+    end
+    local function waitForVacancy(slot, entry)
+        return false, "prop_replacement_wait", {
+            vid = entry and entry.vid or slot.networkVID,
+            index = slot.index,
+            reason = "server_vacancy_not_confirmed",
+        }
+    end
+    local byIndex = {}
+    for _, entry in ipairs(record.props or {}) do
+        if not entry.poolIndex or byIndex[entry.poolIndex] then
+            return false, "prop_pool_entry_duplicate"
+        end
+        byIndex[entry.poolIndex] = entry
+    end
+    local desired = {}
+    for _, slot in ipairs(plan or {}) do desired[tonumber(slot.index)] = true end
+    for index in pairs(byIndex) do
+        if not desired[index] then return false, "prop_pool_entry_unplanned" end
+    end
+    local missing, retained = {}, {}
+    for _, slot in ipairs(plan or {}) do
+        local index = tonumber(slot.index)
+        local entry = index and byIndex[index]
+        if not entry then
+            if not serverVacancy(slot) then return waitForVacancy(slot) end
+            missing[#missing + 1] = slot
+        elseif entry.slotGeneration ~= tonumber(slot.generation)
+            and entry.sessionId == record.sessionId and entry.round == record.propsRound
+            and entry.epoch == record.propsEpoch and entry.ownerID == ownerID
+            and entry.trackId == record.trackId and entry.arenaOffsetX == record.offsetX
+            and entry.planSessionId == slot.sessionId and tonumber(entry.planRound) == tonumber(slot.round)
+            and tonumber(entry.planEpoch) == tonumber(slot.planEpoch)
+            and entry.model == slot.model and entry.config == slot.config
+            and allowTopUp and tonumber(slot.generation) > tonumber(entry.slotGeneration or 0) then
+            if not serverVacancy(slot) then return waitForVacancy(slot, entry) end
+            local lookupOk, liveObject = pcall(function() return be:getObjectByID(entry.vid) end)
+            if not lookupOk then return false, "prop_replacement_wait", entry end
+            if liveObject ~= nil then return waitForVacancy(slot, entry) end
+            local registryOk, registry = pcall(function()
+                return beamjoy_vehicles and beamjoy_vehicles.getVehicle(entry.vid, true)
+            end)
+            if not registryOk or registry or entry.registered ~= true then
+                return waitForVacancy(slot, entry)
+            end
+            missing[#missing + 1] = slot
+        elseif entry.sessionId ~= record.sessionId or entry.round ~= record.propsRound
+            or entry.epoch ~= record.propsEpoch or entry.ownerID ~= ownerID
+            or entry.trackId ~= record.trackId or entry.arenaOffsetX ~= record.offsetX
+            or entry.slotGeneration ~= tonumber(slot.generation)
+            or entry.planSessionId ~= slot.sessionId or tonumber(entry.planRound) ~= tonumber(slot.round)
+            or tonumber(entry.planEpoch) ~= tonumber(slot.planEpoch)
+            or entry.model ~= slot.model or entry.config ~= slot.config then
+            return false, "prop_pool_entry_mismatch"
+        else
+            local ok, liveObject = pcall(function() return be:getObjectByID(entry.vid) end)
+            if not ok then
+                -- Leave engine lookup failures to the phase validator so its
+                -- diagnostic retains the exact VID and phase context.
+                retained[#retained + 1] = entry
+            elseif liveObject and liveObject ~= entry.object then
+                -- Let the phase validator report substitution with its original
+                -- identity diagnostic; never treat a reused VID as a vacant slot.
+                retained[#retained + 1] = entry
+            elseif not liveObject then
+                if not allowTopUp then
+                    return false, "prop_object_missing", entry
+                end
+                -- Local disappearance is not server confirmation. Keep the exact
+                -- record until a newer PLANNED/nil-VID slot generation arrives.
+                return waitForVacancy(slot, entry)
+            else
+                retained[#retained + 1] = entry
+            end
+        end
+    end
+    if #missing > 0 and not allowTopUp then return false, "prop_pool_incomplete" end
+    record.props = retained
+    return true, nil, missing
 end
 
 local function frozenVelocity(object)
@@ -408,6 +509,23 @@ end
 
 -- Keep retired entries until the engine removes the exact objects. A late
 -- spawn echo must not outlive teardown or allow a new round to reuse the pool.
+local function deleteExactProp(entry)
+    if not entry or not entry.object then return false end
+    if usableVehicleID(entry.vid) then
+        local lookupOk, live = pcall(function() return be:getObjectByID(entry.vid) end)
+        if not lookupOk then return false end
+        if live ~= entry.object then return true end -- old object is already gone; never delete a VID replacement
+    end
+    local deleteOk, result = pcall(function() return entry.object:delete() end)
+    if not deleteOk or result == false then
+        cleanupError("delete exact prop", deleteOk and "returned false" or result)
+        return false
+    end
+    if not usableVehicleID(entry.vid) then return true end
+    local verifyOk, remaining = pcall(function() return be:getObjectByID(entry.vid) end)
+    return verifyOk and remaining ~= entry.object
+end
+
 pollRetiredProps = function(record)
     if not record.retiredProps then return true end
     local now = GetCurrentTimeMillis()
@@ -422,15 +540,10 @@ pollRetiredProps = function(record)
                     if checked and live ~= entry.object then
                         record.retiredProps[entry] = nil
                     elseif checked then
-                        pcall(function() entry.object:delete() end)
-                        local verified, remaining = pcall(function() return be:getObjectByID(recoveredVID) end)
-                        if verified and remaining ~= entry.object then record.retiredProps[entry] = nil end
+                        if deleteExactProp(entry) then record.retiredProps[entry] = nil end
                     end
                 else
-                    local deleted, result = pcall(function() return entry.object:delete() end)
-                    if not deleted or result == false then
-                        cleanupError("delete prop without usable VID", deleted and "returned false" or result)
-                    end
+                    if deleteExactProp(entry) then record.retiredProps[entry] = nil end
                 end
             end
         else
@@ -444,9 +557,7 @@ pollRetiredProps = function(record)
                 if not ownedObject and object == entry.object then ownedObject = entry.object end
                 if ownedObject and (registry and registry.serverVID or now >= deadline) then
                     entry.nextDeleteAt = now + PROP_DELETE_POLL_MS
-                    pcall(function() ownedObject:delete() end)
-                    local verified, remaining = pcall(function() return be:getObjectByID(entry.vid) end)
-                    if verified and remaining ~= entry.object then record.retiredProps[entry] = nil end
+                    if ownedObject == entry.object and deleteExactProp(entry) then record.retiredProps[entry] = nil end
                 end
             end
         end
@@ -655,6 +766,11 @@ local function updateProps(state)
                 reason = "owner_not_participant"
             elseif not allowed[tostring(item.model) .. "/" .. tostring(item.config)] then
                 reason = "model_config_not_allowed"
+            elseif state.poolGeneration ~= nil and (not usableVehicleID(tonumber(item.generation))
+                or tonumber(item.generation) < 1 or item.sessionId ~= state.sessionId
+                or tonumber(item.round) ~= tonumber(state.round)
+                or tonumber(item.planEpoch) ~= tonumber(state.epoch)) then
+                reason = "slot_generation_invalid"
             end
             if reason then
                 planInvalid = true
@@ -726,6 +842,7 @@ local function updateProps(state)
         cleanupProps()
         old.propOwner = true
     end
+    old.localPropOwnerID = localID
     if old.collisionWaitSessionId ~= state.sessionId then
         old.collisionWaitSessionId = state.sessionId
         old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
@@ -749,6 +866,18 @@ local function updateProps(state)
     if not finiteNumber(declaredPoolSize) or declaredPoolSize < 1 or declaredPoolSize > MAX_PROP_POOL_SIZE
         or expectedPoolSize < 1 then
         propFailure(old, "prop_pool_size_invalid", { expected = MAX_PROP_POOL_SIZE, actual = declaredPoolSize })
+        cleanupProps()
+        return false, old.propFailure
+    end
+    local canTopUp = state.phase == "PREPARING" or state.phase == "COUNTDOWN"
+    local planReconciled, planError, missingSlots = reconcileOwnedPool(old, assignedPlan, localID, canTopUp)
+    if not planReconciled then
+        if planError == "prop_replacement_wait" then
+            return false, diagnostic("prop_sync_pending", { reason = "replacement_object_removal_pending",
+                vid = type(missingSlots) == "table" and missingSlots.vid or nil })
+        end
+        propFailure(old, planError, { expected = expectedPoolSize, actual = #old.props,
+            phase = state.phase, vid = type(missingSlots) == "table" and missingSlots.vid or nil })
         cleanupProps()
         return false, old.propFailure
     end
@@ -776,8 +905,7 @@ local function updateProps(state)
         cleanupProps()
         return false, old.propFailure
     end
-    if #old.props == 0 and not old.propsFailed then
-        old.props = {}
+    if #missingSlots > 0 and not old.propsFailed then
         old.spawningProps = true
         local playerVehicleOk, playerVehicle = pcall(function() return be:getPlayerVehicle(0) end)
         local playerVehicleIsProp = playerVehicle and playerVehicle.jbeam == PROP_MODEL
@@ -841,10 +969,13 @@ local function updateProps(state)
             return false, old.propFailure
         end
         old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
-        for i, point in ipairs(points) do
+        local existingSlots = {}
+        for _, entry in ipairs(old.props) do existingSlots[entry.poolIndex] = true end
+        for i, item in ipairs(assignedPlan) do
+            if not existingSlots[tonumber(item.index)] then
+            local point = points[i]
             local pointContext = { index = i, x = point.x, y = point.y, z = point.z }
             local surface = surfaces[i]
-            local item = assignedPlan[i]
             local model, config = item.model, item.config
             local transformOk, opt = pcall(function()
                 local heading = old.propProfile and old.propProfile.heading
@@ -881,6 +1012,10 @@ local function updateProps(state)
                 break
             end
             local entry = { vid = vid, object = object, ownerID = localID, model = model, config = config,
+                sessionId = old.sessionId, round = old.propsRound, epoch = old.propsEpoch,
+                trackId = old.trackId, arenaOffsetX = old.offsetX,
+                slotGeneration = tonumber(item.generation), planSessionId = item.sessionId,
+                planRound = tonumber(item.round), planEpoch = tonumber(item.planEpoch),
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry
@@ -893,6 +1028,7 @@ local function updateProps(state)
                 propFailure(old, "prop_initial_freeze_command_failed", { index = i, vid = vid, error = boundedError(freezeErr) })
                 cleanupError("initial prop freeze", freezeErr)
                 break
+            end
             end
         end
         old.spawningProps = false
@@ -915,6 +1051,12 @@ local function updateProps(state)
             end
             return false, old.propFailure
         end
+    end
+    local reconciled, reconcileCode = reconcileOwnedPool(old, assignedPlan, localID, false)
+    if not reconciled then
+        propFailure(old, reconcileCode, { expected = expectedPoolSize, actual = #old.props })
+        cleanupProps()
+        return false, old.propFailure
     end
     if state.phase == "PREPARING" or state.phase == "COUNTDOWN" then
         old.propsReady = false

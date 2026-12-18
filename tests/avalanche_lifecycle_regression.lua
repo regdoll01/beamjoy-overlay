@@ -88,6 +88,7 @@ services_vehicles = dofile(servicesDir .. "vehicles.lua")
 services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
 local service = dofile(servicesDir .. "avalanche.lua")
 local grid = services_avalancheGrid
+services_avalanche = service
 
 local function context(id)
     return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
@@ -131,7 +132,8 @@ local function playerStatus(snapshot, id)
 end
 local function propsReady(id, sessionId, round, ready, diagnostic)
     local snapshot = state(id)
-    handlers.avalanchePropsReady(context(id), sessionId, round, ready, diagnostic, snapshot and snapshot.epoch)
+    handlers.avalanchePropsReady(context(id), sessionId, round, ready, diagnostic,
+        snapshot and snapshot.epoch, snapshot and snapshot.poolGeneration)
 end
 local function startReady(id, sessionId, round)
     local snapshot = state(id)
@@ -199,7 +201,7 @@ local function registerPlannedProps(snapshot)
                 spawnDataToParse = crossPayload
                 assert(utils_json.parse("{}") == crossPayload, "cross-owner spawn fixture returns its exact payload")
                 local crossOwner = services_vehicles.onVehicleSpawn(otherOwnerSlot.ownerID, vid, "{}")
-                otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = nil, nil, nil
+                otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = nil, nil, "PLANNED"
                 check("equal numeric VIDs register for different owners", crossOwner == nil
                     and tonumber(item.networkVID) == vid and players[otherOwnerSlot.ownerID].vehicles[vid] ~= nil)
                 players[otherOwnerSlot.ownerID].vehicles[vid] = nil
@@ -212,7 +214,7 @@ local function registerPlannedProps(snapshot)
             local duplicateVID = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
                 vid = vid, pid = item.ownerID })
             services_groups.data[1].vehicleCap = previousCap
-            sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, nil
+            sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, "PLANNED"
             check("exact assigned rock2 config alone receives the planned vehicleCap exception",
                 item.model == "rocks" and item.config == "rock2"
                     and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model)
@@ -290,6 +292,9 @@ handlers.avalancheLeave = leaveHandler
 handlers.avalancheCreate(context(1), "Bumps")
 local initialState = state(1)
 assert(initialState.propCatalog and #initialState.propCatalog >= 6, "catalog is included in session state")
+assert(initialState.poolSize == 4 and initialState.difficulty == "medium"
+    and initialState.releaseInterval == 3,
+    "new lobby starts with the owner-approved four-prop pool")
 assert(initialState.difficulties.medium.poolSize == 8 and initialState.difficulties.hard.poolSize == 12
     and initialState.difficulties.extreme == nil, "only game-checkable difficulty targets are published")
 assert(services_avalancheCatalog.isAllowed("rocks", "rock2"), "current prop config remains allowed")
@@ -298,7 +303,7 @@ local sessionId = state().sessionId
 handlers.avalancheJoin(context(2), sessionId)
 handlers.avalancheJoin(context(3), sessionId)
 handlers.avalancheSetPool(context(2), sessionId, { difficulty = "hard", poolSize = 12, releaseInterval = 1.5 })
-check("non-host cannot change lobby pool settings", state(1).poolSize == 8 and state(1).difficulty == "medium")
+check("non-host cannot change lobby pool settings", state(1).poolSize == 4 and state(1).difficulty == "medium")
 handlers.avalancheSetPool(context(1), sessionId, { difficulty = "hard", poolSize = 12, releaseInterval = 1.5 })
 check("host can select a difficulty and its pool in the lobby",
     state(1).poolSize == 12 and state(1).releaseInterval == 1.5 and state(1).difficulty == "hard")
@@ -671,4 +676,116 @@ registerPlannedProps(state(1))
 startReady(1, diagnosticSession, resumedRound)
 check("successful ready ACK supersedes the intermediate pending state",
     state(1).phase == "COUNTDOWN" and state(1).propsReady)
+
+-- A deleted pool object vacates its fixed server slot. The replacement must be
+-- registered under a new pool generation before a fresh owner ACK can resume COUNTDOWN.
+local beforeDelete = state(1)
+local replacementSlot = beforeDelete.poolPlan[1]
+local oldVID, ownerID = tonumber(replacementSlot.networkVID), tonumber(replacementSlot.ownerID)
+local oldPoolGeneration, oldSlotGeneration, oldCountdownTask = beforeDelete.poolGeneration,
+    beforeDelete.poolPlan[1].generation, #scheduled
+local deleteObservedRegistryCleared = false
+local deleteDelegate = service.onNativeVehicleDeleted
+service.onNativeVehicleDeleted = function(playerID, vehID, registered)
+    deleteObservedRegistryCleared = players[playerID].vehicles[tonumber(vehID)] == nil
+        and registered ~= nil and tonumber(registered.vehicleID) == tonumber(vehID)
+    return deleteDelegate(playerID, vehID, registered)
+end
+services_vehicles.onVehicleDeleted(ownerID, oldVID)
+local vacant = state(1)
+local replacementTimeoutTask = #scheduled
+check("native deletion vacates the same desired slot and advances generation",
+    vacant.poolPlan[1].networkVID == nil and vacant.poolPlan[1].status == "PLANNED"
+        and vacant.poolPlan[1].generation > oldSlotGeneration
+        and vacant.poolGeneration > oldPoolGeneration and vacant.phase == "COUNTDOWN")
+check("vacancy is published only after exact server registry removal",
+    deleteObservedRegistryCleared and players[ownerID].vehicles[oldVID] == nil)
+local vacancyGeneration = vacant.poolGeneration
+deleteDelegate(ownerID, oldVID, { vehicleID = oldVID, pid = ownerID,
+    serverVehicleID = tostring(ownerID) .. "-" .. tostring(oldVID), jbeam = "rocks" })
+check("duplicate stale deletion cannot advance or rebind a vacant slot",
+    state(1).poolGeneration == vacancyGeneration and state(1).poolPlan[1].networkVID == nil)
+
+local replacementVID = nextTestVID + 100
+local replacementData = { jbm = replacementSlot.model, configName = replacementSlot.config,
+    vcf = { model = replacementSlot.model, mainPartName = replacementSlot.model,
+        configName = replacementSlot.config, parts = {}, paints = {} },
+    vid = replacementVID, pid = ownerID }
+spawnDataToParse = replacementData
+local wrongOwnerVID = replacementVID + 1
+replacementData.vid, replacementData.pid = wrongOwnerVID, 2
+local wrongOwnerRejected = services_vehicles.onVehicleSpawn(2, wrongOwnerVID, "{}")
+replacementData.vid, replacementData.pid = replacementVID, ownerID
+check("wrong owner cannot claim the vacant desired slot",
+    wrongOwnerRejected ~= nil and vacant.poolPlan[1].networkVID == nil
+        and players[2].vehicles[wrongOwnerVID] == nil)
+
+local wrongModelVID = replacementVID + 2
+replacementData.jbm, replacementData.vcf.model, replacementData.vcf.mainPartName = "wrong_model", "wrong_model", "wrong_model"
+replacementData.vid = wrongModelVID
+spawnDataToParse = replacementData
+local wrongModelRejected = services_vehicles.onVehicleSpawn(ownerID, wrongModelVID, "{}")
+replacementData.jbm, replacementData.vcf.model, replacementData.vcf.mainPartName =
+    replacementSlot.model, replacementSlot.model, replacementSlot.model
+replacementData.vid = replacementVID
+check("wrong model cannot claim the vacant desired slot",
+    wrongModelRejected ~= nil and state(1).poolPlan[1].networkVID == nil
+        and players[ownerID].vehicles[wrongModelVID] == nil)
+
+spawnDataToParse = replacementData
+local replacementRejected = services_vehicles.onVehicleSpawn(ownerID, replacementVID, "{}")
+local rebound = state(1)
+check("valid replacement VID rebinds the same owner and slot",
+    replacementRejected == nil and tonumber(rebound.poolPlan[1].networkVID) == replacementVID
+        and rebound.poolPlan[1].status == "REGISTERED"
+        and tonumber(rebound.poolPlan[1].ownerID) == ownerID
+        and rebound.poolGeneration > vacant.poolGeneration)
+local oldVIDStillPlanned = false
+for _, item in ipairs(rebound.poolPlan) do
+    if tonumber(item.networkVID) == oldVID then oldVIDStillPlanned = true end
+end
+check("old VID is absent from every rebound desired slot", not oldVIDStillPlanned)
+handlers.avalanchePropsReady(context(ownerID), diagnosticSession, resumedRound, true, nil,
+    rebound.epoch, oldPoolGeneration)
+check("stale old-generation readiness ACK cannot ready the replacement",
+    state(1).propReadyOwners[ownerID] ~= true)
+propsReady(ownerID, diagnosticSession, resumedRound, true)
+local resumedCountdown = state(1)
+check("fresh replacement ACK schedules a new COUNTDOWN deadline",
+    resumedCountdown.phase == "COUNTDOWN" and resumedCountdown.countdownEndsAt ~= nil
+        and #scheduled > oldCountdownTask)
+finishCountdown(replacementTimeoutTask)
+check("stale bounded replacement timeout cannot drain a ready pool", state(1).phase == "COUNTDOWN")
+finishCountdown(oldCountdownTask)
+check("stale countdown task cannot activate the rebound pool", state(1).phase == "COUNTDOWN")
+finishCountdown(#scheduled)
+check("rebound pool activates only after the replacement countdown", state(1).phase == "ACTIVE")
+
+local secondSlot = state(1).poolPlan[2]
+local secondOldVID = tonumber(secondSlot.networkVID)
+services_vehicles.onVehicleDeleted(ownerID, secondOldVID)
+check("ACTIVE native deletion remains fail-closed", state(1).phase == "LOBBY"
+    and #state(1).poolPlan == 0 and errorLogs[#errorLogs]
+        and errorLogs[#errorLogs]:find("active_pool_prop_deleted", 1, true))
+handlers.avalancheCreate(context(4), "Bumps")
+local failedSession = state(4).sessionId
+handlers.avalancheStart(context(4), failedSession)
+local failedRound = state(4)
+registerPlannedProps(failedRound)
+failedRound = state(4)
+local failedSlot = failedRound.poolPlan[1]
+local failedOwner = tonumber(failedSlot.ownerID)
+local failedOldVID = tonumber(failedSlot.networkVID)
+services_vehicles.onVehicleDeleted(failedOwner, failedOldVID)
+failedRound = state(4)
+local failedVID = replacementVID + 3
+replacementData.vid, replacementData.pid = failedVID, failedOwner
+spawnDataToParse = replacementData
+check("replacement registration attempt enters the reserved slot",
+    services_vehicles.isModeOwnedSpawn(players[failedOwner], failedSlot.model, replacementData, failedVID)
+        and tonumber(state(4).poolPlan[1].networkVID) == failedVID)
+service.onNativeVehicleRegistrationFailed(failedOwner, failedVID)
+check("failed replacement registration resets and drains the pool",
+    state(4).phase == "LOBBY" and #state(4).poolPlan == 0)
+confirmCleanup(4)
 print("All Avalanche lifecycle regression checks passed.")

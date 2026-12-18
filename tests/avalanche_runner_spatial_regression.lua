@@ -1137,6 +1137,16 @@ local function startReleaseTest(id, trackId)
     callbacks.avalancheState(activeState)
     return activeState, firstAck
 end
+local activeMissingState = startReleaseTest("active-missing-prop-no-topup", "Bumps")
+local activeMissingVID
+for vid in pairs(propObjects) do if vid ~= 55 then activeMissingVID = vid; break end end
+local activeSpawnCount = #propSpawnOptions
+if activeMissingVID then propObjects[activeMissingVID], propRegistry[activeMissingVID] = nil, nil end
+local activeMissingOk = runner.updateProps(activeMissingState)
+expect("ACTIVE loss fails closed without spawning a late replacement",
+    activeMissingVID ~= nil and activeMissingOk == false and #propSpawnOptions == activeSpawnCount)
+mode.onServerLeave()
+
 local function releasePoolWithIndividualAcks(activeState, firstAck)
     for i = firstAck, firstAck + 3 do
         while #pendingReleaseAcks < i do
@@ -1434,7 +1444,6 @@ propDiagnosticCase("registration_object_mismatch", "prop_registration_object_mis
 propDiagnosticCase("object_lookup_failed", "prop_object_lookup_failed", "vid")
 propDiagnosticCase("object_replaced", "prop_object_replaced", "vid")
 propDiagnosticCase("model_changed", "prop_model_changed", "vid")
-propDiagnosticCase("object_missing", "prop_object_missing", "vid")
 propDiagnosticCase("freeze_request_failed", "prop_freeze_request_failed", "vid")
 
 propFault, playerVehicleReads, vec3Calls, spawnCallsThisBatch = "spawn_rejected_after_one", 0, 0, 0
@@ -1818,12 +1827,47 @@ local delayedSpawnCount = #propSpawnOptions
 delayedSurface.phase, delayedSurface.round, delayedSurface.hostID, delayedSurface.propOwnerID = "COUNTDOWN", 1, 7, 7
 delayedSurface.propPoolSize = 4
 delayedSurface.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+delayedSurface.poolGeneration, delayedSurface.poolSize = 1, 4
+delayedSurface.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
+delayedSurface.poolPlan = {}
+for index = 1, 4 do
+    delayedSurface.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
+        status = "PLANNED", generation = 1, sessionId = delayedSurface.sessionId, round = 1, planEpoch = delayedSurface.epoch }
+end
 callbacks.avalancheState(delayedSurface)
 expect("stale collision height waits without rejecting", mode.state.runtimeErrorCode ~= "prop_surface_height_mismatch")
 nowMs = nowMs + 400
 local delayedOk = runner.updateProps(mode.state)
 expect("collision becoming ready after 400 ms spawns the system pool",
     delayedOk == true and #propSpawnOptions == delayedSpawnCount + 4)
+local topUpBefore = #propSpawnOptions
+local topUpVID = 101 + topUpBefore - 4 -- first VID in this four-object spawn batch
+local topUpSlot = mode.state.poolPlan[1]
+local topUpObject, topUpRegistry = propObjects[topUpVID], propRegistry[topUpVID]
+topUpSlot.networkVID, topUpSlot.status = topUpVID, "HELD"
+if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = nil, nil end
+local occupiedTopUpOk = runner.updateProps(mode.state)
+expect("occupied or HELD server slot never authorizes top-up",
+    occupiedTopUpOk == false and mode.state.runtimeErrorCode ~= "prop_pool_plan_invalid"
+        and #propSpawnOptions == topUpBefore)
+topUpSlot.networkVID, topUpSlot.status = nil, "PLANNED"
+local sameGenerationTopUpOk = runner.updateProps(mode.state)
+expect("same-generation local disappearance waits for server vacancy generation",
+    sameGenerationTopUpOk == false and #propSpawnOptions == topUpBefore)
+if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = topUpObject, topUpRegistry end
+topUpSlot.generation = 2
+mode.state.poolGeneration = 2
+local oldObjectTopUpOk = runner.updateProps(mode.state)
+expect("new vacancy generation still waits while exact retired object is present",
+    oldObjectTopUpOk == false and #propSpawnOptions == topUpBefore)
+if topUpVID ~= nil then propObjects[topUpVID], propRegistry[topUpVID] = nil, nil end
+local topUpOk = runner.updateProps(mode.state)
+expect("COUNTDOWN reconciliation tops up one missing exact slot",
+    propObjects[topUpBefore + 101] ~= nil and topUpOk == true and #propSpawnOptions == topUpBefore + 1)
+local topUpAfterDuplicate = #propSpawnOptions
+runner.updateProps(mode.state)
+expect("duplicate vacancy snapshot does not spawn a second replacement",
+    #propSpawnOptions == topUpAfterDuplicate)
 propFault = nil
 mode.onServerLeave()
 
