@@ -17,13 +17,13 @@ Fixture: временные каталоги, без сети и рабочег�
 
 ## Локальная тестовая сборка
 
-По [постоянному разрешению владельца](DEPLOY.md#постоянное-разрешение-на-тестовый-сервер): чистый отдельный worktree, `git fetch origin`, сверка `git status` и HEAD с `origin/development`; расхождение или неизвестная provenance — BLOCKED. Историческое подтверждение сохраняется в метаданных test-only manifest.
+По [постоянному разрешению владельца](DEPLOY.md#постоянное-разрешение-на-тестовый-сервер): чистый отдельный worktree, `git fetch origin`, сверка `git status` и HEAD с `origin/development`; расхождение или неизвестная provenance — BLOCKED. Метаданные test-only manifest ссылаются на разрешение в целевом commit.
 ```powershell
 $sha = git rev-parse HEAD
 $tree = git rev-parse "$sha^{tree}"
 $compat = Get-Content .\scripts\upstream-compatibility.json -Raw | ConvertFrom-Json
 $compat.compatible_overlay_commit = $sha
-$compat.evidence_url = 'https://github.com/regdoll01/beamjoy-overlay/issues/47'
+$compat.evidence_url = "https://github.com/regdoll01/beamjoy-overlay/blob/$sha/docs/DEPLOY.md#постоянное-разрешение-на-тестовый-сервер"
 $compat.confirmed_by = 'regdoll01'
 $compat.confirmed_at = '2026-12-14'
 New-Item -ItemType Directory -Force .local | Out-Null
