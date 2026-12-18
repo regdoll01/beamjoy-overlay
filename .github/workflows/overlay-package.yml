@@ -58,6 +58,9 @@ jobs:
       - name: Test dry run, install, rollback, path validation, and deployment lock
         shell: pwsh
         run: ./tests/deploy_overlay_regression.ps1
+      - name: Test session control verification, log parsing, and BeamMCP protocol
+        shell: pwsh
+        run: ./tests/session_control_regression.ps1
 
   production-package:
     if: github.event_name == 'workflow_dispatch' && inputs.build_mode == 'production'
