@@ -106,13 +106,15 @@ function New-InstalledFixture([string] $TargetServerRoot, [string] $TargetManife
 
 function Invoke-SessionScript([string] $ScriptFile, [string[]] $Arguments) {
     $output = & $pwsh -NoProfile -File $ScriptFile @Arguments 2>&1
+    $exitCode = $LASTEXITCODE
+    $global:LASTEXITCODE = 0
     $text = ($output | Out-String).Trim()
     $parsed = $null
     if ($Arguments -contains '-Json' -and -not [string]::IsNullOrWhiteSpace($text)) {
         $parsed = $text | ConvertFrom-Json
     }
     return [pscustomobject]@{
-        ExitCode = $LASTEXITCODE
+        ExitCode = $exitCode
         Output   = $text
         Json     = $parsed
     }
@@ -867,3 +869,4 @@ try {
         }
     }
 }
+$global:LASTEXITCODE = 0
