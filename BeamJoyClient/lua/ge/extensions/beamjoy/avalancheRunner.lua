@@ -263,10 +263,6 @@ local function applyPropFreeze(entry, freeze, releaseToken)
     local object, registry, identity = registeredProp(entry)
     if not object then return false, identityFailureCode(identity) end
     if not registry then return false, "prop_sync_pending" end
-    -- BeamJoy v2.0.1 exposes setFreeze as a queued VE command plus a mirrored field;
-    -- neither proves the exact object remains physically held. Fail closed until the
-    -- pinned runtime provides a verifiable hold contract.
-    if freeze then return false, "prop_hold_unverifiable", "no authoritative sustained-hold API" end
     local expected = freeze and "1" or "0"
     if registry.veh.froze ~= expected then
         local ok, err = pcall(beamjoy_vehicles.setFreeze, entry.vid, freeze)
@@ -887,19 +883,6 @@ local function updateProps(state)
     old.assignedPlan = assignedPlan
     local expectedPoolSize = #assignedPlan
     if old.propsFailed then return false, old.propFailure or status("prop_pool_failed") end
-    if state.phase == "PREPARING" or state.phase == "COUNTDOWN" then
-        local firstPlanSlot, firstProp = assignedPlan[1], old.props[1]
-        propFailure(old, "prop_hold_unverifiable", {
-            phase = state.phase, stage = "sustained_hold_verification",
-            vid = firstProp and firstProp.vid or firstPlanSlot and firstPlanSlot.networkVID,
-            index = firstProp and firstProp.poolIndex or firstPlanSlot and firstPlanSlot.index,
-            slot = firstProp and firstProp.poolIndex or firstPlanSlot and firstPlanSlot.index,
-            generation = firstProp and firstProp.slotGeneration or firstPlanSlot and firstPlanSlot.generation,
-            detail = "BeamJoy v2.0.1 has no authoritative sustained-hold API",
-        })
-        if #old.props > 0 then cleanupProps() end
-        return false, old.propFailure
-    end
     if not pollRetiredProps(old) then
         return false, diagnostic("prop_sync_pending", { reason = "retired_prop_cleanup_pending" })
     end
