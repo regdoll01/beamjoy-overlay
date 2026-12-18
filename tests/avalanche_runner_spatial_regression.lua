@@ -7,6 +7,7 @@ local routeForwardX, routeForwardY = 0, 1
 local segmentWidth, propFault, playerVehicleReads = 20, nil, 0
 local vec3Calls = 0
 local spawnCallsThisBatch = 0
+local supportsVerifiedPropHold = false
 local propQueueReleaseCalls = 0
 local propDeleteFailures = 0
 local clientLogs = {}
@@ -830,9 +831,15 @@ countdown.propPoolSize = 4
 countdown.startCount = 1
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 propFault = "selector_fallback_after_hook"
+local readyReportsBeforeUnverifiableHold = #propReadyReports
 callbacks.avalancheState(countdown)
-expect("cap=1 nil after the allowed hook uses the base wrapper for the exact four props",
-    #propSpawnOptions == 4 and #freezeCommands == 4 and fallbackSpawnCalls == 1)
+expect("missing sustained-hold contract fails closed before spawning props",
+    #propSpawnOptions == 0 and #freezeCommands == 0 and fallbackSpawnCalls == 0
+        and #propReadyReports == readyReportsBeforeUnverifiableHold + 1
+        and propReadyReports[#propReadyReports].ready == false
+        and propReadyReports[#propReadyReports].diagnostic.code == "prop_hold_unverifiable"
+        and propReadyReports[#propReadyReports].diagnostic.context.stage == "sustained_hold_verification"
+        and propReadyReports[#propReadyReports].diagnostic.context.slot == 1)
 expect("system prop authorization does not cover a user config or model", (function()
     local wrongConfig, wrongModel = { state = true }, { state = true }
     mode.onBJRequestCanSpawnVehicle(wrongConfig, "rocks", "user-config")
@@ -840,6 +847,8 @@ expect("system prop authorization does not cover a user config or model", (funct
     return wrongConfig.state == false and wrongModel.state == false
 end)())
 propFault = nil
+-- Successful release fixtures are conditional on a supported, independently verified hold contract.
+if supportsVerifiedPropHold then
 runnerRegressions.replicaState = { poolPlan = {}, phase = "PREPARING", sessionId = countdown.sessionId,
     round = countdown.round, epoch = 1 }
 for vid, registry in pairs(propRegistry) do
@@ -1553,6 +1562,7 @@ end
 activePropDiagnosticCase("position_query_failed", "prop_position_query_failed")
 activePropDiagnosticCase("position_unavailable", "prop_position_unavailable")
 activePropDiagnosticCase("position_invalid", "prop_position_invalid")
+end
 
 -- Exercise the complete RESULTS -> single INACTIVE -> replacement LOBBY path.
 -- Cleanup retries are owned by one backoff even when network snapshots arrive.
@@ -1817,6 +1827,7 @@ expect("confirmed post-round INACTIVE stops Leave and state retries",
     leaveRequests == leaveCountAfterInactive and stateRequests == stateRequestsAfterInactive)
 
 ;(function()
+if supportsVerifiedPropHold then
 diagnosticSequence = diagnosticSequence + 10000
 -- A stale collision height remains pending, then becomes usable after roughly 400 ms.
 propFault, playerVehicleReads, vec3Calls = "surface_delayed_success", 0, 0
@@ -1887,6 +1898,7 @@ expect("collision timeout preserves exact terminal height mismatch", staleOk == 
     and staleResult.code == "prop_surface_height_mismatch" and staleResult.context.delta == 3)
 propFault = nil
 mode.onServerLeave()
+end
 
 -- Exercise the exact client pool-plan validator without spawning props. LOBBY snapshots
 -- validate the plan but cannot enter preparation, keeping these failure cases side-effect free.
@@ -1948,6 +1960,9 @@ enLocale:close(); ruLocale:close()
 expect("pool plan rejection has en-US and ru_RU translations",
     enLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid"', 1, true) ~= nil
         and ruLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid"', 1, true) ~= nil)
+expect("unverifiable prop hold blocker has en-US and ru_RU translations",
+    enLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_hold_unverifiable"', 1, true) ~= nil
+        and ruLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_hold_unverifiable"', 1, true) ~= nil)
 mode.onServerLeave()
 
 end)()

@@ -1349,6 +1349,7 @@
     "beamjoy.window.main.tabs.avalanche.errors.prefab_spawn_failed": "The Avalanche track objects could not be created.",
     "beamjoy.window.main.tabs.avalanche.errors.prop_incline_unavailable": "No suitable sloped surface for Avalanche was found.",
     "beamjoy.window.main.tabs.avalanche.errors.prop_spawn_failed": "Could not create the Avalanche props.",
+    "beamjoy.window.main.tabs.avalanche.errors.prop_hold_unverifiable": "Avalanche cannot verify that its props stay safely held; the round was canceled.",
     "beamjoy.window.main.tabs.avalanche.errors.prop_sync_pending": "Waiting for the props to synchronize across the network.",
     "beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid": "The obstacle pool plan is invalid; the round cannot start.",
     "beamjoy.window.main.tabs.avalanche.errors.props_not_ready": "Prop setup did not finish; returning to the lobby.",
