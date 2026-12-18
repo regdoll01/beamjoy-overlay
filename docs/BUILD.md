@@ -17,7 +17,7 @@ Fixture: временные каталоги, без сети и рабочег�
 
 ## Локальная тестовая сборка
 
-По [постоянному разрешению владельца](https://github.com/regdoll01/beamjoy-overlay/issues/47) (архив; действует до отзыва в указанных границах): чистый отдельный worktree, `git fetch origin`, сверка `git status` и HEAD с `origin/development`; расхождение или неизвестная provenance — BLOCKED. Задай `$permissionDate` (YYYY-MM-DD) из разрешения.
+По [постоянному разрешению владельца](DEPLOY.md#постоянное-разрешение-на-тестовый-сервер): чистый отдельный worktree, `git fetch origin`, сверка `git status` и HEAD с `origin/development`; расхождение или неизвестная provenance — BLOCKED. Историческое подтверждение сохраняется в метаданных test-only manifest.
 ```powershell
 $sha = git rev-parse HEAD
 $tree = git rev-parse "$sha^{tree}"
@@ -25,7 +25,7 @@ $compat = Get-Content .\scripts\upstream-compatibility.json -Raw | ConvertFrom-J
 $compat.compatible_overlay_commit = $sha
 $compat.evidence_url = 'https://github.com/regdoll01/beamjoy-overlay/issues/47'
 $compat.confirmed_by = 'regdoll01'
-$compat.confirmed_at = $permissionDate
+$compat.confirmed_at = '2026-12-14'
 New-Item -ItemType Directory -Force .local | Out-Null
 $manifest = ".local/test-compatibility-$sha.json"
 $compat | ConvertTo-Json | Set-Content -Encoding utf8NoBOM $manifest
