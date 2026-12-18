@@ -135,6 +135,35 @@ local function findUpvalue(fn, target, seen)
 end
 local pendingDiagnostic = findUpvalue(runner.updateProps, "diagnostic")
 assert(type(pendingDiagnostic) == "function", "runner diagnostic helper must remain reachable for its regression")
+;(function()
+    local reservePadPoints = findUpvalue(runner.updateProps, "reservePadPoints")
+    assert(type(reservePadPoints) == "function")
+    local originalBe = be
+    local originalVec3 = vec3
+    be = { getSurfaceHeightBelow = function(_, point) return point.z - 5 end }
+    vec3 = function(x, y, z) return { x = x, y = y, z = z } end
+    local route = { start = { x = 200, y = 0, z = 250 }, forward = { x = 0, y = 1 },
+        width = 20, samples = { { progress = 0, z = 250, width = 20 },
+            { progress = 100, z = 280, width = 20 } } }
+    local pads = reservePadPoints(route, 0, 12)
+    expect("twelve pads fit a measured route segment", pads and #pads == 12
+        and math.abs(pads[1].x - 200) > 10)
+    route.start.x = 2800
+    pads = reservePadPoints(route, 2600, 4)
+    expect("pads follow the second arena offset", pads and pads[1].x > 2600)
+    route.samples[2].progress = 5
+    local absent, reason = reservePadPoints(route, 2600, 12)
+    expect("short segment rejects pad geometry", absent == nil and reason == "pad_candidate_unavailable")
+    route.samples[2].progress = 100
+    be.getSurfaceHeightBelow = function() error("surface unavailable") end
+    absent, reason = reservePadPoints(route, 2600, 4)
+    expect("surface probe failure rejects pad", absent == nil and reason == "pad_surface_query_failed")
+    be.getSurfaceHeightBelow = function(_, point) return point.z - 5 + (point.x % 1) * 2 end
+    absent, reason = reservePadPoints(route, 2600, 4)
+    expect("uneven footprint rejects pad", absent == nil and reason == "pad_candidate_unavailable")
+    be = originalBe
+    vec3 = originalVec3
+end)()
 local originalWaitTestTime = nowMs
 local resetWaitState = { active = false, sessionId = "wait-regression", round = 4, epoch = 8, poolGeneration = 3 }
 runner.updateProps(resetWaitState)
@@ -680,7 +709,8 @@ beamjoy_vehicles = {
             ignoreNextVehicleMove = false
             return
         end
-        currentPosition, currentDirection, currentUp = position, direction, up
+        if veh.jbeam == "rocks" then veh.position = position
+        else currentPosition, currentDirection, currentUp = position, direction, up end
     end,
     getVehicle = function(vid)
         if vid == 55 then return { isLocal = true, veh = baseVehicle } end
@@ -816,6 +846,7 @@ core_vehicles = { spawnNewVehicle = function(model, options)
         end,
         getRefNodeId = function() return 42 end,
         applyClusterVelocityScaleAdd = function(_, refNodeId, scale, vx, vy, vz)
+            if scale == 0 then object.velocity = vector(0, 0, 0); return true end
             if not object.veThawed then error("impulse applied before VE thaw confirmation") end
             releaseImpulses[#releaseImpulses + 1] = {
                 object = object, refNodeId = refNodeId, scale = scale, vx = vx, vy = vy, vz = vz,
@@ -877,22 +908,96 @@ countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COU
 countdown.propPoolSize = 4
 countdown.startCount = 1
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
-propFault = "selector_fallback_after_hook"
+propFault = nil
 local readyReportsBeforeUnverifiableHold = #propReadyReports
 callbacks.avalancheState(countdown)
-expect("missing sustained-hold contract fails closed before spawning props",
-    #propSpawnOptions == 0 and #freezeCommands == 0 and fallbackSpawnCalls == 0
-        and #propReadyReports == readyReportsBeforeUnverifiableHold + 1
-        and propReadyReports[#propReadyReports].ready == false
-        and propReadyReports[#propReadyReports].diagnostic.code == "prop_hold_unverifiable"
-        and propReadyReports[#propReadyReports].diagnostic.context.stage == "sustained_hold_verification"
-        and propReadyReports[#propReadyReports].diagnostic.context.slot == 1)
+expect("physical pool is created before countdown readiness", #propSpawnOptions == 4
+    and #freezeCommands == 0 and #propReadyReports == readyReportsBeforeUnverifiableHold + 1
+    and propReadyReports[#propReadyReports].ready == "pending")
 expect("system prop authorization does not cover a user config or model", (function()
     local wrongConfig, wrongModel = { state = true }, { state = true }
     mode.onBJRequestCanSpawnVehicle(wrongConfig, "rocks", "user-config")
     mode.onBJRequestCanSpawnVehicle(wrongModel, "unknown_model", "rock2")
     return wrongConfig.state == false and wrongModel.state == false
 end)())
+;(function()
+    local initialVIDs = {}
+    for vid, object in pairs(propObjects) do
+        initialVIDs[#initialVIDs + 1] = vid
+        expect("reserved prop is beside the route", math.abs(object.position.x - 200) > segmentWidth / 2)
+    end
+    table.sort(initialVIDs)
+    local pending, pendingStatus = runner.updateProps(countdown)
+    expect("pad control interval blocks early ACK", pending == false and pendingStatus.code == "prop_sync_pending")
+    nowMs = nowMs + 500
+    expect("stable registered pool is ready", runner.updateProps(countdown) == true)
+    local activePad = lobby("props", 38, 0)
+    activePad.phase, activePad.round, activePad.hostID, activePad.propOwnerID = "ACTIVE", 1, 7, 7
+    activePad.propPoolSize, activePad.releaseInterval, activePad.participants = 4, 1, countdown.participants
+    runner.updateProps(activePad)
+    local first = pendingReleaseAcks[1]
+    expect("release moves exact registered object before impulse", first and first.vid == initialVIDs[1]
+        and #releaseImpulses == 0 and #propSpawnOptions == 4)
+    first.object.veThawed = true
+    expect("stale release ACK is refused", not runner.onPropReleaseAck(first.vid, first.token,
+        first.round, first.epoch, first.cycle + 1))
+    -- A rejected callback cancels the ambiguous attempt; reset this fixture's round.
+    mode.onServerLeave()
+end)()
+propObjects, propRegistry, propSpawnOptions, pendingReleaseAcks = {}, {}, {}, {}
+beamjoy_vehicles.vehicles = propRegistry
+;(function()
+    diagnosticSequence = diagnosticSequence + 1
+    local preparing = lobby("pad-cycle", diagnosticSequence, 0)
+    preparing.phase, preparing.round, preparing.hostID, preparing.propOwnerID = "PREPARING", 1, 7, 7
+    preparing.propPoolSize, preparing.participants = 4, countdown.participants
+    callbacks.avalancheState(preparing)
+    nowMs = nowMs + 500
+    expect("new pool confirms after its own control interval", runner.updateProps(mode.state) == true)
+    preparing.phase, preparing.releaseInterval = "ACTIVE", 1
+    runner.updateProps(preparing)
+    local first = pendingReleaseAcks[1]
+    first.object.veThawed = true
+    expect("exact release applies one impulse", runner.onPropReleaseAck(first.vid, first.token,
+        first.round, first.epoch, first.cycle) and #releaseImpulses == 1)
+    first.object.position = vector(1000, 1000, 500)
+    expect("duplicate release cannot repeat impulse", runner.onPropReleaseAck(first.vid, first.token,
+        first.round, first.epoch, first.cycle) and #releaseImpulses == 1)
+    expect("released object retains owner and VID", propObjects[first.vid] == first.object
+        and propRegistry[first.vid].ownerID == 7 and #propSpawnOptions == 4)
+    expect("one prop enters reset", runner.requestPropCycleReset(preparing, first.vid))
+    runner.updateProps(preparing)
+    local reset = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
+    expect("reset moves that object to its pad", reset and reset.object == first.object
+        and #propSpawnOptions == 4 and #releaseImpulses == 1)
+    expect("stale reset ACK cannot authorize cycle", not runner.onPropCycleResetAck(reset.vid,
+        reset.token, reset.round, reset.epoch, reset.cycle - 1))
+    expect("exact reset ACK is accepted", runner.onPropCycleResetAck(reset.vid,
+        reset.token, reset.round, reset.epoch, reset.cycle))
+    runner.updateProps(preparing)
+    nowMs = nowMs + 500
+    runner.updateProps(preparing)
+    nowMs = nowMs + 1500
+    runner.updateProps(preparing)
+    nowMs = nowMs + 500
+    runner.updateProps(preparing)
+    local nextAck
+    for _, candidate in ipairs(pendingReleaseAcks) do
+        if candidate.vid == first.vid and candidate.cycle == first.cycle + 1 then nextAck = candidate end
+    end
+    expect("next cycle reuses the same VID without spawn", nextAck and #propSpawnOptions == 4)
+    nextAck.object.veThawed = true
+    expect("next cycle receives one new impulse", runner.onPropReleaseAck(nextAck.vid,
+        nextAck.token, nextAck.round, nextAck.epoch, nextAck.cycle) and #releaseImpulses == 2)
+    expect("old cycle callback cannot repeat impulse", not runner.onPropReleaseAck(first.vid,
+        first.token, first.round, first.epoch, first.cycle) and #releaseImpulses == 2)
+    propRegistry[first.vid].isLocal = false
+    local owned, identityError = runner.updateProps(preparing)
+    expect("lost local identity cancels the pool", owned == false and identityError
+        and identityError.code == "prop_registry_not_local" and #releaseImpulses == 2)
+    propRegistry[first.vid].isLocal = true
+    mode.onServerLeave()
+end)()
 propFault = nil
 -- Successful release fixtures are conditional on a supported, independently verified hold contract.
 if supportsVerifiedPropHold then
@@ -2007,9 +2112,9 @@ enLocale:close(); ruLocale:close()
 expect("pool plan rejection has en-US and ru_RU translations",
     enLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid"', 1, true) ~= nil
         and ruLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_pool_plan_invalid"', 1, true) ~= nil)
-expect("unverifiable prop hold blocker has en-US and ru_RU translations",
-    enLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_hold_unverifiable"', 1, true) ~= nil
-        and ruLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.prop_hold_unverifiable"', 1, true) ~= nil)
+expect("reserve pad failure has en-US and ru_RU translations",
+    enLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.pad_candidate_unavailable"', 1, true) ~= nil
+        and ruLocaleText:find('"beamjoy.window.main.tabs.avalanche.errors.pad_candidate_unavailable"', 1, true) ~= nil)
 mode.onServerLeave()
 
 end)()
