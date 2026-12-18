@@ -126,7 +126,10 @@ local function onVehicleSpawn(playerID, vehID, vehDataStr)
         local modeOwned = isModeOwnedSpawn(player, jbeam, vehData, vehID)
         if not addVehicle(player, group, vehID, vehData, jbeam, modeOwned) then
             local avalanche = services_avalanche
-            if modeOwned and avalanche and type(avalanche.onNativeVehicleRegistrationFailed) == "function" then
+            if jbeam == "rocks" and avalanche and type(avalanche.onNativeVehicleSpawnRejected) == "function" then
+                local currentCount = player.vehicles:filter(function(v) return not v.isAi end):length()
+                avalanche.onNativeVehicleSpawnRejected(playerID, vehID, vehData, group, currentCount)
+            elseif modeOwned and avalanche and type(avalanche.onNativeVehicleRegistrationFailed) == "function" then
                 avalanche.onNativeVehicleRegistrationFailed(playerID, vehID)
             end
             return 1

@@ -15,6 +15,8 @@ local RETURN_MOVE_INTERVAL_MS = 500
 local cleanupProps, pollRetiredProps
 local nextReleaseToken = 0
 local nextParticipantHoldToken = 0
+local pendingSinceMs = {}
+local pendingSinceCount = 0
 local RELEASE_ACK_TIMEOUT_MS = 3000
 local PARTICIPANT_HOLD_TIMEOUT_MS = 3000
 local PROP_CYCLE_RESET_TIMEOUT_MS = 5000
@@ -24,6 +26,26 @@ local function status(code)
     return { code = code }
 end
 local function diagnostic(code, context)
+    if type(context) == "table" and type(context.reason) == "string" then
+        local now
+        if type(GetCurrentTimeMillis) == "function" then
+            local ok, value = pcall(GetCurrentTimeMillis)
+            if ok then now = value end
+        end
+        if type(now) == "number" and now == now and now ~= math.huge and now ~= -math.huge then
+            local key = table.concat({ tostring(context.reason), tostring(context.vid or "-"),
+                tostring(context.index or context.slot or "-") }, ":")
+            local started = pendingSinceMs[key]
+            if not started then
+                if pendingSinceCount >= 64 then pendingSinceMs, pendingSinceCount = {}, 0 end
+                started = now
+                pendingSinceMs[key] = started
+                pendingSinceCount = pendingSinceCount + 1
+            end
+            context.waitMs = math.max(0, now - started)
+            context.stage = context.stage or context.reason
+        end
+    end
     return { code = code, context = context }
 end
 local function identityFailureCode(identity)
@@ -148,6 +170,8 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
         return false, "prop_replacement_wait", {
             vid = entry and entry.vid or slot.networkVID,
             index = slot.index,
+            slot = slot.index,
+            generation = tonumber(slot.generation),
             reason = "server_vacancy_not_confirmed",
         }
     end
@@ -180,7 +204,7 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
             and allowTopUp and tonumber(slot.generation) > tonumber(entry.slotGeneration or 0) then
             if not serverVacancy(slot) then return waitForVacancy(slot, entry) end
             local lookupOk, liveObject = pcall(function() return be:getObjectByID(entry.vid) end)
-            if not lookupOk then return false, "prop_replacement_wait", entry end
+            if not lookupOk then return waitForVacancy(slot, entry) end
             if liveObject ~= nil then return waitForVacancy(slot, entry) end
             local registryOk, registry = pcall(function()
                 return beamjoy_vehicles and beamjoy_vehicles.getVehicle(entry.vid, true)
@@ -239,6 +263,10 @@ local function applyPropFreeze(entry, freeze, releaseToken)
     local object, registry, identity = registeredProp(entry)
     if not object then return false, identityFailureCode(identity) end
     if not registry then return false, "prop_sync_pending" end
+    -- BeamJoy v2.0.1 exposes setFreeze as a queued VE command plus a mirrored field;
+    -- neither proves the exact object remains physically held. Fail closed until the
+    -- pinned runtime provides a verifiable hold contract.
+    if freeze then return false, "prop_hold_unverifiable", "no authoritative sustained-hold API" end
     local expected = freeze and "1" or "0"
     if registry.veh.froze ~= expected then
         local ok, err = pcall(beamjoy_vehicles.setFreeze, entry.vid, freeze)
@@ -859,6 +887,19 @@ local function updateProps(state)
     old.assignedPlan = assignedPlan
     local expectedPoolSize = #assignedPlan
     if old.propsFailed then return false, old.propFailure or status("prop_pool_failed") end
+    if state.phase == "PREPARING" or state.phase == "COUNTDOWN" then
+        local firstPlanSlot, firstProp = assignedPlan[1], old.props[1]
+        propFailure(old, "prop_hold_unverifiable", {
+            phase = state.phase, stage = "sustained_hold_verification",
+            vid = firstProp and firstProp.vid or firstPlanSlot and firstPlanSlot.networkVID,
+            index = firstProp and firstProp.poolIndex or firstPlanSlot and firstPlanSlot.index,
+            slot = firstProp and firstProp.poolIndex or firstPlanSlot and firstPlanSlot.index,
+            generation = firstProp and firstProp.slotGeneration or firstPlanSlot and firstPlanSlot.generation,
+            detail = "BeamJoy v2.0.1 has no authoritative sustained-hold API",
+        })
+        if #old.props > 0 then cleanupProps() end
+        return false, old.propFailure
+    end
     if not pollRetiredProps(old) then
         return false, diagnostic("prop_sync_pending", { reason = "retired_prop_cleanup_pending" })
     end
@@ -874,7 +915,11 @@ local function updateProps(state)
     if not planReconciled then
         if planError == "prop_replacement_wait" then
             return false, diagnostic("prop_sync_pending", { reason = "replacement_object_removal_pending",
-                vid = type(missingSlots) == "table" and missingSlots.vid or nil })
+                vid = type(missingSlots) == "table" and missingSlots.vid or nil,
+                index = type(missingSlots) == "table" and missingSlots.index or nil,
+                slot = type(missingSlots) == "table" and missingSlots.index or nil,
+                generation = type(missingSlots) == "table" and missingSlots.generation or nil,
+                stage = type(missingSlots) == "table" and missingSlots.reason or nil })
         end
         propFailure(old, planError, { expected = expectedPoolSize, actual = #old.props,
             phase = state.phase, vid = type(missingSlots) == "table" and missingSlots.vid or nil })
@@ -1065,13 +1110,14 @@ local function updateProps(state)
             cleanupProps()
             return false, old.propFailure
         end
-        local allConfirmed, pending, pendingReason, pendingVID = true, false, nil, nil
+        local allConfirmed, pending, pendingReason, pendingVID, pendingSlot, pendingGeneration = true, false, nil, nil, nil, nil
         for _, entry in ipairs(old.props) do
             local object, registry, identity = registeredProp(entry)
             if identity == "pending" then
                 pending = true
                 pendingReason = pendingReason or "network_registration_pending"
                 pendingVID = pendingVID or entry.vid
+                pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
                 allConfirmed = false
             elseif not object or not registry then
                 local code = identityFailureCode(identity)
@@ -1086,9 +1132,11 @@ local function updateProps(state)
                         pending = true
                         pendingReason = pendingReason or freezeCode
                         pendingVID = pendingVID or entry.vid
+                        pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
                         allConfirmed = false
                     else
-                        propFailure(old, freezeCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                        propFailure(old, freezeCode, { vid = entry.vid, index = entry.poolIndex, slot = entry.poolIndex,
+                            generation = entry.slotGeneration, phase = state.phase, detail = detail })
                         cleanupProps()
                         return false, old.propFailure
                     end
@@ -1098,7 +1146,8 @@ local function updateProps(state)
         if not allConfirmed then
             return false, diagnostic("prop_sync_pending", {
                 reason = pendingReason or "pool_confirmation_pending",
-                vid = pendingVID,
+                vid = pendingVID, index = pendingSlot, slot = pendingSlot, generation = pendingGeneration,
+                phase = state.phase,
             })
         end
         old.propsReady = true
@@ -1110,7 +1159,7 @@ local function updateProps(state)
         end
         -- ACTIVE may be the first client snapshot after reconnect/restart. The pool starts frozen
         -- but still must pass the same exact-identity/registration gate before release.
-        local allConfirmed, pending, pendingReason, pendingVID = true, false, nil, nil
+        local allConfirmed, pending, pendingReason, pendingVID, pendingSlot, pendingGeneration = true, false, nil, nil, nil, nil
         for _, entry in ipairs(old.props) do
             local object, registry, identity = registeredProp(entry)
             if identity == "pending" then
@@ -1124,6 +1173,7 @@ local function updateProps(state)
                 pending, allConfirmed = true, false
                 pendingReason = pendingReason or "network_registration_pending"
                 pendingVID = pendingVID or entry.vid
+                pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
             elseif not object or not registry then
                 local code = identityFailureCode(identity)
                 propFailure(old, code, { vid = entry.vid, phase = state.phase })
@@ -1137,8 +1187,10 @@ local function updateProps(state)
                         pending, allConfirmed = true, false
                         pendingReason = pendingReason or freezeCode
                         pendingVID = pendingVID or entry.vid
+                        pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
                     else
-                        propFailure(old, freezeCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                        propFailure(old, freezeCode, { vid = entry.vid, index = entry.poolIndex, slot = entry.poolIndex,
+                            generation = entry.slotGeneration, phase = state.phase, detail = detail })
                         cleanupProps()
                         return false, old.propFailure
                     end
@@ -1148,7 +1200,8 @@ local function updateProps(state)
         if not allConfirmed then
             return false, diagnostic("prop_sync_pending", {
                 reason = pendingReason or "pool_confirmation_pending",
-                vid = pendingVID,
+                vid = pendingVID, index = pendingSlot, slot = pendingSlot, generation = pendingGeneration,
+                phase = state.phase,
             })
         end
         old.propsReady = true
@@ -1258,7 +1311,9 @@ local function updateProps(state)
                 local object, registry, identity = registeredProp(entry)
                 if identity == "pending" then
                     return false, diagnostic("prop_sync_pending", {
-                        reason = "network_registration_pending", vid = entry.vid, phase = state.phase,
+                        reason = "network_registration_pending", vid = entry.vid, index = entry.poolIndex,
+                        slot = entry.poolIndex,
+                        generation = entry.slotGeneration, phase = state.phase,
                     })
                 end
                 if not object or not registry or registry.isLocal ~= true

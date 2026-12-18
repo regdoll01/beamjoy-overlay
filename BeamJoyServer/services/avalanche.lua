@@ -107,6 +107,10 @@ function M.onNativeVehicleRegistrationFailed(playerID, vehID)
     return services_avalancheGrid.onNativeVehicleRegistrationFailed(playerID, vehID)
 end
 
+function M.onNativeVehicleSpawnRejected(playerID, vehID, vehData, group, currentCount)
+    return services_avalancheGrid.onNativeVehicleSpawnRejected(playerID, vehID, vehData, group, currentCount)
+end
+
 function M.onMapChanged()
     loadSettings()
     services_avalancheGrid.configure(settings, availableTracks, enabledTracks())

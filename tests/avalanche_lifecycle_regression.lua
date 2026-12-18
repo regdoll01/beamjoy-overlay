@@ -1,7 +1,8 @@
 -- Avalanche server lifecycle regressions. Run from the repository root:
 --   luajit tests/avalanche_lifecycle_regression.lua
-local scheduled, sent, players, errorLogs = {}, {}, {}, {}
+local scheduled, sent, players, errorLogs, infoLogs = {}, {}, {}, {}, {}
 LogError = function(message) errorLogs[#errorLogs + 1] = message end
+LogInfo = function(message) infoLogs[#infoLogs + 1] = message end
 local mockTime = 100
 os.time = function() return mockTime end
 local function settleProps() mockTime = mockTime + 5 end
@@ -92,6 +93,12 @@ services_avalanche = service
 
 local function context(id)
     return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
+end
+local function hasInfoLog(fragment)
+    for _, message in ipairs(infoLogs) do
+        if message:find(fragment, 1, true) then return true end
+    end
+    return false
 end
 local function lastMessage(event, target)
     for i = #sent, 1, -1 do
@@ -645,10 +652,23 @@ settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
 local pendingRound = state(1).round
 propsReady(1, diagnosticSession, pendingRound, "pending", {
-    state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending", vid = 104 },
+    state = "pending", code = "prop_sync_pending", context = {
+        reason = "network_registration_pending", vid = 104, index = 1, generation = 1, waitMs = 1500,
+    },
 })
 check("intermediate registration ACK does not activate or reset the countdown",
     state(1).phase == "PREPARING" and not state(1).propsReady)
+grid.onNativeVehicleSpawnRejected(1, 104, {
+    jbm = "rocks", configName = nil, configurationName = nil,
+    vcf = { configName = nil, configurationName = nil },
+}, { vehicleCap = 1 }, 1)
+local capDiagnostic = infoLogs[#infoLogs]
+check("group-cap diagnostic is bounded to the VID and slot and records native fields and limits",
+    capDiagnostic and capDiagnostic:find("event=native_spawn", 1, true)
+        and capDiagnostic:find("vid=104", 1, true) and capDiagnostic:find("slot=1", 1, true)
+        and capDiagnostic:find("generation=1", 1, true) and capDiagnostic:find("vehicleCap=1", 1, true)
+        and capDiagnostic:find("currentCount=1", 1, true) and capDiagnostic:find("effectiveMaxCars=20", 1, true)
+        and capDiagnostic:find("outcome=group_or_native_registration_rejected", 1, true))
 local timeoutTask = #scheduled
 finishCountdown(timeoutTask)
 check("pending registration times out distinctly with its last known cause",
@@ -656,6 +676,9 @@ check("pending registration times out distinctly with its last known cause",
         and errorLogs[#errorLogs - 1]:find("prop_registration_timeout", 1, true)
         and errorLogs[#errorLogs - 1]:find("network_registration_pending", 1, true)
         and errorLogs[#errorLogs - 1]:find("vid=104", 1, true)
+        and errorLogs[#errorLogs - 1]:find("index=1", 1, true)
+        and errorLogs[#errorLogs - 1]:find("generation=1", 1, true)
+        and errorLogs[#errorLogs - 1]:find("waitMs=1500", 1, true)
         and errorLogs[#errorLogs]:find("code=round_reset", 1, true))
 confirmCleanup(1)
 settleProps()
@@ -673,6 +696,9 @@ propsReady(1, diagnosticSession, resumedRound, "pending", {
     state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending" },
 })
 registerPlannedProps(state(1))
+check("native register outcome is logged with its VID and slot",
+    hasInfoLog("event=native_register") and hasInfoLog("outcome=accepted")
+        and hasInfoLog("slot=1") and hasInfoLog("generation=1"))
 startReady(1, diagnosticSession, resumedRound)
 check("successful ready ACK supersedes the intermediate pending state",
     state(1).phase == "COUNTDOWN" and state(1).propsReady)
@@ -692,6 +718,9 @@ service.onNativeVehicleDeleted = function(playerID, vehID, registered)
     return deleteDelegate(playerID, vehID, registered)
 end
 services_vehicles.onVehicleDeleted(ownerID, oldVID)
+check("native delete outcome is logged with its VID and slot",
+    hasInfoLog("event=native_delete") and hasInfoLog("vid=" .. tostring(oldVID))
+        and hasInfoLog("slot=1") and hasInfoLog("outcome=deleted"))
 local vacant = state(1)
 local replacementTimeoutTask = #scheduled
 check("native deletion vacates the same desired slot and advances generation",

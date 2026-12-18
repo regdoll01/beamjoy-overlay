@@ -7,6 +7,7 @@ local routeForwardX, routeForwardY = 0, 1
 local segmentWidth, propFault, playerVehicleReads = 20, nil, 0
 local vec3Calls = 0
 local spawnCallsThisBatch = 0
+local sustainedPropHoldContractAvailable = false
 local propQueueReleaseCalls = 0
 local propDeleteFailures = 0
 local clientLogs = {}
@@ -830,9 +831,14 @@ countdown.propPoolSize = 4
 countdown.startCount = 1
 countdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
 propFault = "selector_fallback_after_hook"
+local readyReportsBeforeUnverifiableHold = #propReadyReports
 callbacks.avalancheState(countdown)
-expect("cap=1 nil after the allowed hook uses the base wrapper for the exact four props",
-    #propSpawnOptions == 4 and #freezeCommands == 4 and fallbackSpawnCalls == 1)
+expect("unverifiable sustained hold fails closed before the pool is accepted",
+    #propSpawnOptions == 0 and #freezeCommands == 0 and fallbackSpawnCalls == 0
+        and #propReadyReports == readyReportsBeforeUnverifiableHold + 1
+        and propReadyReports[#propReadyReports].ready == false
+        and propReadyReports[#propReadyReports].diagnostic.code == "prop_hold_unverifiable"
+        and propReadyReports[#propReadyReports].diagnostic.context.slot == 1)
 expect("system prop authorization does not cover a user config or model", (function()
     local wrongConfig, wrongModel = { state = true }, { state = true }
     mode.onBJRequestCanSpawnVehicle(wrongConfig, "rocks", "user-config")
@@ -840,6 +846,9 @@ expect("system prop authorization does not cover a user config or model", (funct
     return wrongConfig.state == false and wrongModel.state == false
 end)())
 propFault = nil
+-- These historical success-path fixtures require a sustained-hold contract. The pinned
+-- BeamJoy v2.0.1 path has none, so production now refuses to reach release safely.
+if sustainedPropHoldContractAvailable then
 runnerRegressions.replicaState = { poolPlan = {}, phase = "PREPARING", sessionId = countdown.sessionId,
     round = countdown.round, epoch = 1 }
 for vid, registry in pairs(propRegistry) do
@@ -1553,6 +1562,7 @@ end
 activePropDiagnosticCase("position_query_failed", "prop_position_query_failed")
 activePropDiagnosticCase("position_unavailable", "prop_position_unavailable")
 activePropDiagnosticCase("position_invalid", "prop_position_invalid")
+end
 
 -- Exercise the complete RESULTS -> single INACTIVE -> replacement LOBBY path.
 -- Cleanup retries are owned by one backoff even when network snapshots arrive.
@@ -1835,11 +1845,17 @@ for index = 1, 4 do
         status = "PLANNED", generation = 1, sessionId = delayedSurface.sessionId, round = 1, planEpoch = delayedSurface.epoch }
 end
 callbacks.avalancheState(delayedSurface)
-expect("stale collision height waits without rejecting", mode.state.runtimeErrorCode ~= "prop_surface_height_mismatch")
+expect("missing hold verification blocks spawn before collision waiting begins",
+    mode.state.runtimeErrorCode == "prop_hold_unverifiable" and #propSpawnOptions == delayedSpawnCount)
 nowMs = nowMs + 400
-local delayedOk = runner.updateProps(mode.state)
-expect("collision becoming ready after 400 ms spawns the system pool",
-    delayedOk == true and #propSpawnOptions == delayedSpawnCount + 4)
+local delayedOk, delayedResult = runner.updateProps(mode.state)
+expect("collision readiness does not bypass unavailable sustained-hold verification",
+    delayedOk == false and delayedResult.code == "prop_hold_unverifiable"
+        and #propSpawnOptions == delayedSpawnCount)
+propFault = nil
+mode.onServerLeave()
+-- These former top-up and release-success fixtures require a physical-hold verifier.
+if sustainedPropHoldContractAvailable then
 local topUpBefore = #propSpawnOptions
 local topUpVID = 101 + topUpBefore - 4 -- first VID in this four-object spawn batch
 local topUpSlot = mode.state.poolPlan[1]
@@ -1887,6 +1903,7 @@ expect("collision timeout preserves exact terminal height mismatch", staleOk == 
     and staleResult.code == "prop_surface_height_mismatch" and staleResult.context.delta == 3)
 propFault = nil
 mode.onServerLeave()
+end
 
 -- Exercise the exact client pool-plan validator without spawning props. LOBBY snapshots
 -- validate the plan but cannot enter preparation, keeping these failure cases side-effect free.

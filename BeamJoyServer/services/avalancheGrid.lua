@@ -55,6 +55,21 @@ local function logPropFailure(code, session, playerID, detail)
         tostring(session and session.trackId), tostring(playerID), detail and (" " .. detail) or ""))
 end
 
+local function logPropSlotEvent(event, session, playerID, item, vid, detail)
+    if type(LogInfo) ~= "function" or not item then return end
+    local generation = tonumber(item.generation) or 0
+    if item.diagnosticGeneration ~= generation then
+        item.diagnosticGeneration, item.diagnosticEvents = generation, {}
+    end
+    item.diagnosticEvents = item.diagnosticEvents or {}
+    if item.diagnosticEvents[event] then return end
+    item.diagnosticEvents[event] = true
+    pcall(LogInfo, string.format("Avalanche prop event=%s session=%s round=%s epoch=%s owner=%s vid=%s slot=%s generation=%s%s",
+        tostring(event), tostring(session and session.id), tostring(session and session.round),
+        tostring(session and session.epoch), tostring(playerID), tostring(vid), tostring(item.index),
+        tostring(generation), detail and (" " .. boundedDiagnosticValue(detail, 480)) or ""))
+end
+
 local function poolPlanSummary(plan)
     local entries = {}
     for index, item in ipairs(type(plan) == "table" and plan or {}) do
@@ -570,13 +585,16 @@ function M.onNativeVehicleDeleted(playerID, vehID, registered)
             and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
             and tonumber(item.planEpoch) == tonumber(session.epoch) then
             if session.phase == "ACTIVE" then
+                logPropSlotEvent("native_delete", session, ownerID, item, id, "outcome=deleted_active_reset")
                 resetRound(session, "active_pool_prop_deleted", { ownerID = ownerID, vid = id })
                 broadcast(session, "props_not_ready")
                 return
             end
             if session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN" then return end
+            logPropSlotEvent("native_delete", session, ownerID, item, id, "outcome=deleted")
             item.networkVID, item.epoch, item.status = nil, nil, "PLANNED"
             item.generation = (tonumber(item.generation) or 0) + 1
+            item.diagnosticGeneration, item.diagnosticEvents = nil, nil
             bumpPoolGeneration(session)
             session.propReadyOwners[ownerID] = false
             session.poolReleaseOwners[ownerID] = nil
@@ -623,6 +641,7 @@ function M.onNativeVehicleRegistered(playerID, vehID, registered, config)
             and item.model == registered.jbeam and item.config == config
             and propCatalog.isAllowed(item.model, item.config) then
             item.status = "REGISTERED"
+            logPropSlotEvent("native_register", session, ownerID, item, id, "outcome=accepted config=" .. config)
             broadcast(session)
             return true
         end
@@ -639,11 +658,41 @@ function M.onNativeVehicleRegistrationFailed(playerID, vehID)
             and tonumber(item.epoch) == tonumber(session.epoch) and item.status == "REGISTERING"
             and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
             and tonumber(item.planEpoch) == tonumber(session.epoch) then
+            logPropSlotEvent("native_register", session, ownerID, item, id, "outcome=rejected")
             item.networkVID, item.epoch, item.status = nil, nil, "PLANNED"
             item.generation = (tonumber(item.generation) or 0) + 1
+            item.diagnosticGeneration, item.diagnosticEvents = nil, nil
             bumpPoolGeneration(session)
             resetRound(session, "replacement_registration_failed", { ownerID = ownerID, index = item.index })
             broadcast(session, "props_not_ready")
+            return
+        end
+    end
+end
+
+function M.onNativeVehicleSpawnRejected(playerID, vehID, vehData, group, currentCount)
+    local ownerID, id = tonumber(playerID), tonumber(vehID)
+    local session = M.findSessionByParticipant(ownerID)
+    if not id or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
+        or tonumber(session.propOwnerID) ~= ownerID then return end
+    for _, item in ipairs(session.poolPlan or {}) do
+        if tonumber(item.ownerID) == ownerID and item.status == "PLANNED"
+            and item.sessionId == session.id and tonumber(item.round) == tonumber(session.round)
+            and tonumber(item.planEpoch) == tonumber(session.epoch) then
+            local vcf = type(vehData) == "table" and type(vehData.vcf) == "table" and vehData.vcf or {}
+            logPropSlotEvent("native_spawn", session, ownerID, item, id, table.concat({
+                "vid=" .. tostring(id), "slot=" .. tostring(item.index),
+                "generation=" .. tostring(item.generation), "epoch=" .. tostring(session.epoch),
+                "jbm=" .. boundedDiagnosticValue(type(vehData) == "table" and vehData.jbm, 80),
+                "configName=" .. boundedDiagnosticValue(type(vehData) == "table" and vehData.configName, 80),
+                "configurationName=" .. boundedDiagnosticValue(type(vehData) == "table" and vehData.configurationName, 80),
+                "vcfConfigName=" .. boundedDiagnosticValue(vcf.configName, 80),
+                "vcfConfigurationName=" .. boundedDiagnosticValue(vcf.configurationName, 80),
+                "vehicleCap=" .. tostring(group and group.vehicleCap),
+                "currentCount=" .. tostring(currentCount),
+                "effectiveMaxCars=" .. tostring(services_core.data and services_core.data.MaxCars),
+                "outcome=group_or_native_registration_rejected",
+            }, " "))
             return
         end
     end
