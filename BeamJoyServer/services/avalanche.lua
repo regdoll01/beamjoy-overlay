@@ -99,6 +99,10 @@ function M.onNativeVehicleDeleted(playerID, vehID, registered)
     services_avalancheGrid.onNativeVehicleDeleted(playerID, vehID, registered)
 end
 
+function M.resolvePropConfig(jbeam, vehData)
+    return services_avalancheGrid.resolvePropConfig(jbeam, vehData)
+end
+
 function M.onNativeVehicleRegistered(playerID, vehID, registered, config)
     return services_avalancheGrid.onNativeVehicleRegistered(playerID, vehID, registered, config)
 end

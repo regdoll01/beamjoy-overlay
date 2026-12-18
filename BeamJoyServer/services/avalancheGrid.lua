@@ -271,33 +271,45 @@ local function participantCount(session)
     return count
 end
 
---- Native services_vehicles mode-owned cap exception. BeamMP still enforces its global MaxCars;
---- this excludes only the number of props assigned to an owner from BeamJoy's per-player cap.
---- Ordinary rocks already registered at round start are baselined and never consume pool slots.
---- The native callback has no reliable source marker, so the exception is restricted to an
---- assigned owner, preparation phase, exact allowlisted model/config, and free planned slots.
---- Callback v2.0.1 does not guarantee an exact config field; missing or conflicting names receive
---- the ordinary vehicle-cap path instead of a guessed Avalanche identity.
-local function namedPropConfig(vehData)
-    if type(vehData) ~= "table" then return nil, false end
-    local vcf = type(vehData.vcf) == "table" and vehData.vcf or nil
-    local config
-    for _, field in ipairs({ "configName", "configurationName" }) do
-        local namedConfig = vehData[field]
-        if namedConfig ~= nil then
-            if type(namedConfig) ~= "string" or namedConfig == "" then return nil, false end
-            if config ~= nil and config ~= namedConfig then return nil, false end
-            config = namedConfig
-        end
+--- The native payload may identify the config through the selected JBeam part alone.
+function M.resolvePropConfig(jbeam, vehData)
+    if type(vehData) ~= "table" or type(vehData.vcf) ~= "table" or not propCatalog then return nil, false end
+    local vcf = vehData.vcf
+    if (vcf.model ~= nil and vcf.model ~= jbeam) or (vcf.mainPartName ~= nil and vcf.mainPartName ~= jbeam) then
+        return nil, false
     end
-    if vcf then
+    local config
+    for _, source in ipairs({ vehData, vcf }) do
         for _, field in ipairs({ "configName", "configurationName" }) do
-            local namedConfig = vcf[field]
+            local namedConfig = source[field]
             if namedConfig ~= nil then
                 if type(namedConfig) ~= "string" or namedConfig == "" then return nil, false end
                 if config ~= nil and config ~= namedConfig then return nil, false end
                 config = namedConfig
             end
+        end
+    end
+
+    local parts = vcf.parts
+    if parts ~= nil then
+        if type(parts) ~= "table" then return nil, false end
+        local partConfig, hasPart
+        for _, entry in ipairs(propCatalog.entries) do
+            if entry.model == jbeam and entry.partSlot then
+                local selected = parts[entry.partSlot]
+                if selected ~= nil then
+                    hasPart = true
+                    if type(selected) ~= "string" then return nil, false end
+                    if selected == entry.partName then
+                        if partConfig ~= nil then return nil, false end
+                        partConfig = entry.config
+                    end
+                end
+            end
+        end
+        if hasPart then
+            if not partConfig or (config and config ~= partConfig) then return nil, false end
+            config = partConfig
         end
     end
     return config, config ~= nil
@@ -306,6 +318,9 @@ end
 local function nativeSpawnDiagnosticFields(vehData)
     local data = type(vehData) == "table" and vehData or {}
     local vcf = type(data.vcf) == "table" and data.vcf or {}
+    local parts = type(vcf.parts) == "table" and vcf.parts or {}
+    local partsCount = 0
+    for _ in pairs(parts) do partsCount = partsCount + 1 end
     return {
         jbm = boundedDiagnosticValue(data.jbm, 80),
         configName = boundedDiagnosticValue(data.configName, 80),
@@ -314,11 +329,14 @@ local function nativeSpawnDiagnosticFields(vehData)
         vcfMainPartName = boundedDiagnosticValue(vcf.mainPartName, 80),
         vcfConfigName = boundedDiagnosticValue(vcf.configName, 80),
         vcfConfigurationName = boundedDiagnosticValue(vcf.configurationName, 80),
+        partsRocks = boundedDiagnosticValue(parts.rocks, 40),
+        partsCount = tostring(partsCount),
+        vcfPartConfigFilename = boundedDiagnosticValue(vcf.partConfigFilename, 80),
     }
 end
 
 local function exactRejectedSpawnSlot(session, ownerID, vid, jbeam, vehData)
-    local config, hasExactConfig = namedPropConfig(vehData)
+    local config, hasExactConfig = M.resolvePropConfig(jbeam, vehData)
     if not hasExactConfig then return nil end
     local match, matchCount = nil, 0
     for _, item in ipairs(session.poolPlan or {}) do
@@ -339,7 +357,8 @@ local function logNativeSpawnRejected(session, ownerID, vid, jbeam, vehData, gro
     local fields = nativeSpawnDiagnosticFields(vehData)
     local signature = table.concat({ tostring(ownerID), tostring(vid), boundedDiagnosticValue(jbeam, 80),
         fields.jbm, fields.configName, fields.configurationName, fields.vcfModel, fields.vcfMainPartName,
-        fields.vcfConfigName, fields.vcfConfigurationName }, "\31")
+        fields.vcfConfigName, fields.vcfConfigurationName, fields.partsRocks, fields.partsCount,
+        fields.vcfPartConfigFilename }, "\31")
     local state = session.nativeSpawnDiagnosticState
     if type(state) ~= "table" or state.round ~= session.round or state.epoch ~= session.epoch then
         state = { round = session.round, epoch = session.epoch, seen = {}, count = 0 }
@@ -354,11 +373,13 @@ local function logNativeSpawnRejected(session, ownerID, vid, jbeam, vehData, gro
     pcall(LogInfo, string.format(
         "Avalanche prop event=native_spawn session=%s round=%s epoch=%s owner=%s vid=%s slot=%s generation=%s " ..
             "jbm=%s configName=%s configurationName=%s vcfModel=%s vcfMainPartName=%s " ..
-            "vcfConfigName=%s vcfConfigurationName=%s vehicleCap=%s currentCount=%s effectiveMaxCars=%s " ..
+            "vcfConfigName=%s vcfConfigurationName=%s partsRocks=%s partsCount=%s vcfPartConfigFilename=%s " ..
+            "vehicleCap=%s currentCount=%s effectiveMaxCars=%s " ..
             "outcome=group_or_native_registration_rejected",
         boundedDiagnosticValue(session.id, 80), tostring(session.round), tostring(session.epoch), tostring(ownerID),
         tostring(vid), slot, generation, fields.jbm, fields.configName, fields.configurationName,
         fields.vcfModel, fields.vcfMainPartName, fields.vcfConfigName, fields.vcfConfigurationName,
+        fields.partsRocks, fields.partsCount, fields.vcfPartConfigFilename,
         boundedDiagnosticValue(group and group.vehicleCap, 40), boundedDiagnosticValue(currentCount, 40),
         boundedDiagnosticValue(services_core.data and services_core.data.MaxCars, 40)))
 end
@@ -522,13 +543,18 @@ local function buildPoolPlan(session, participants)
     return plan, ownerList
 end
 
+--- Native services_vehicles mode-owned cap exception. BeamMP still enforces its global MaxCars;
+--- this excludes only the number of props assigned to an owner from BeamJoy's per-player cap.
+--- Ordinary rocks already registered at round start are baselined and never consume pool slots.
+--- The native callback has no reliable source marker, so the exception is restricted to an
+--- assigned owner, preparation phase, exact allowlisted model/config, and free planned slots.
 local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
     local session = player and playerSessions[player.playerID]
     local baseline = session and session.propBaselines and session.propBaselines[player.playerID]
     if not player or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
         or session.propsReady == true or session.propBaselineReady ~= true
         or type(baseline) ~= "table" then return false end
-    local config, hasExactConfig = namedPropConfig(vehData)
+    local config, hasExactConfig = M.resolvePropConfig(jbeam, vehData)
     if not hasExactConfig or not propCatalog or not propCatalog.isAllowed(jbeam, config) then return false end
     local id = tonumber(vehID)
     if not id then return false end

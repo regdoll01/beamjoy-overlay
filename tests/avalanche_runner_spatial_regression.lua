@@ -2630,10 +2630,11 @@ end)()
     padMock.realisticTerrain = true
     padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
     local cos45 = math.sqrt(0.5)
+    local triggerScale = require("ffi").new("struct { double x, y, z; }", 30, 30, 20)
     padMock.customTriggers = {
         avalancheResetTrigger = {
-            getPosition = function() return { x = 235, y = 20, z = 265 } end,
-            getScale = function() return { x = 30, y = 30, z = 20 } end,
+            getPosition = function() return { x = 255, y = 20, z = 265 } end,
+            getScale = function() return triggerScale end,
             rotationMatrix = { cos45, -cos45, 0, cos45, cos45, 0, 0, 0, 1 },
         },
         avalancheResetTrigger1 = {
@@ -2644,7 +2645,7 @@ end)()
     local sideFallback = buildPlanState("trigger-side-fallback", "Bumps", 0, "PREPARING", 1, 4, 1)
     callbacks.avalancheState(sideFallback)
     nowMs = nowMs + 500
-    expect("rotated/scaled trigger on +right moves pad to -right",
+    expect("rotated trigger with FFI scale on +right moves pad to -right",
         runner.updateProps(mode.state) == true and padMock.activeMeshes[1].pos.x < 200)
 
     resetPadHarness()

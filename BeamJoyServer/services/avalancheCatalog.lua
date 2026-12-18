@@ -4,10 +4,13 @@ local M = {}
 
 M.entries = {
     { model = "rocks", config = "rock2", category = "rocks", massKg = 1440,
+        partSlot = "rocks", partName = "rocks_2",
         estimatedBounds = { x = 1.01, y = 0.97, z = 0.91 }, status = "current", enabled = true },
     { model = "rocks", config = "rock7", category = "rocks", massKg = 230,
+        partSlot = "rocks", partName = "rocks_7",
         estimatedBounds = { x = 0.38, y = 0.48, z = 0.33 }, status = "experimental", enabled = false },
     { model = "rocks", config = "rock5", category = "rocks", massKg = 400,
+        partSlot = "rocks", partName = "rocks_5",
         estimatedBounds = { x = 0.78, y = 0.62, z = 0.57 }, status = "experimental", enabled = false },
     { model = "tirestacks", config = "4tires", category = "tirestacks", massKg = 125,
         estimatedBounds = { x = 0.65, y = 0.54, z = nil }, status = "experimental", enabled = false },

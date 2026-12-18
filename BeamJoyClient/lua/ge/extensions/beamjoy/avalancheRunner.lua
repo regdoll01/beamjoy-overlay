@@ -941,10 +941,12 @@ local function collectResetTriggers(trackId, offsetX)
             local posOk, pos = pcall(function() return child:getPosition() end)
             local scale
             if type(child.getScale) == "function" then
-                local sOk, s = pcall(function() return child:getScale() end)
-                if sOk and type(s) == "table" and finiteNumber(s.x) and finiteNumber(s.y)
-                    and finiteNumber(s.z) then
-                    scale = { math.abs(s.x), math.abs(s.y), math.abs(s.z) }
+                local sOk, x, y, z = pcall(function()
+                    local s = child:getScale()
+                    return s.x, s.y, s.z
+                end)
+                if sOk and finiteNumber(x) and finiteNumber(y) and finiteNumber(z) then
+                    scale = { math.abs(x), math.abs(y), math.abs(z) }
                 end
             end
             if not scale and type(child.getWorldBox) == "function" then

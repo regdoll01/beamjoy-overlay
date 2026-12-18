@@ -136,10 +136,9 @@ local function onVehicleSpawn(playerID, vehID, vehDataStr)
         end
         if modeOwned then
             local avalanche = services_avalanche
-            local vcf = type(vehData.vcf) == "table" and vehData.vcf or {}
-            local config = vehData.configName or vehData.configurationName
-                or vcf.configName or vcf.configurationName
-            if avalanche and type(avalanche.onNativeVehicleRegistered) == "function" then
+            if avalanche and type(avalanche.resolvePropConfig) == "function"
+                and type(avalanche.onNativeVehicleRegistered) == "function" then
+                local config = avalanche.resolvePropConfig(jbeam, vehData)
                 avalanche.onNativeVehicleRegistered(playerID, vehID, player.vehicles[vehID], config)
             end
         end
