@@ -1096,11 +1096,18 @@ local function updatePropsImpl(state)
     end
     local allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize)
     if not allPads then
+        local now = GetCurrentTimeMillis()
+        old.padWaitStartedAt = old.padWaitStartedAt or now
+        if #old.props == 0 and now - old.padWaitStartedAt < PROP_COLLISION_WAIT_MS then
+            return false, diagnostic("prop_sync_pending", { phase = state.phase,
+                reason = "pad_geometry_not_ready", stage = padError, poolSize = declaredPoolSize })
+        end
         propFailure(old, padError, { phase = state.phase, reason = padError,
             sampleCount = #old.route.samples, poolSize = declaredPoolSize, offsetX = old.offsetX })
         cleanupProps()
         return false, old.propFailure
     end
+    old.padWaitStartedAt = nil
     local pads = {}
     for i, item in ipairs(assignedPlan) do
         pads[i] = allPads[tonumber(item.index) or i]
