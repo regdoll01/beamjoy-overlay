@@ -23,6 +23,7 @@ local activeDiagnosticScopeKey
 local RELEASE_ACK_TIMEOUT_MS = 3000
 local PARTICIPANT_HOLD_TIMEOUT_MS = 3000
 local PROP_CYCLE_RESET_TIMEOUT_MS = 5000
+local PROP_CYCLE_RESET_ACK_RETRY_MS = 250
 local PROP_CYCLE_COOLDOWN_MS = 1500
 -- rock2's measured AABB is about 1.22 x 1.24 x 1.16 metres. Keep the
 -- footprint and row spacing derived from that single allowlisted prop.
@@ -341,6 +342,26 @@ local function stableOnPad(entry, object, now)
     return true
 end
 
+local function resetDiagnostic(entry)
+    local context = { vid = entry.vid, cycle = entry.cycle, stage = entry.resetStage,
+        reason = entry.resetStage, resetAck = entry.resetAck == true }
+    local pad = entry.padPoint
+    if pad then
+        if finiteNumber(pad.surfaceZ) then context.surfaceZ = pad.surfaceZ end
+        if finiteNumber(pad.z) then context.z = pad.z end
+    end
+    local position = entry.object and propPosition(entry.object)
+    if position then
+        context.pos = { x = position.x, y = position.y, z = position.z }
+        if pad and finiteNumber(pad.x) and finiteNumber(pad.y) then
+            context.delta = math.sqrt((position.x - pad.x) ^ 2 + (position.y - pad.y) ^ 2)
+        end
+    end
+    local speed = entry.object and frozenVelocity(entry.object)
+    if finiteNumber(speed) then context.speed = speed end
+    return context
+end
+
 -- Reconcile the authoritative local slice of the server plan with exact owned
 -- objects. This is the gate shared by preparation, release, reset and health
 -- processing; a GE VID or a matching count alone never satisfies a slot.
@@ -620,6 +641,7 @@ function M.requestPropCycleReset(state, vehicleId)
             entry.resetStartedAtMs = now
             entry.resetDeadlineAtMs = now + PROP_CYCLE_RESET_TIMEOUT_MS
             entry.resetCommandQueued, entry.resetAck = false, false
+            entry.resetStage, entry.resetAckQueuedAtMs = "cycle_reset_command_pending", nil
             entry.resetAttempt = nil
             entry.lastCycleResetAtMs = now
             entry.releaseToken, entry.releaseAttempt, entry.releaseAck = nil, nil, nil
@@ -669,12 +691,15 @@ function M.onPropCycleResetAck(vehicleId, token, round, epoch, cycle)
 end
 
 local function progressPropCycleReset(record, entry, now)
-    if entry.resetAckRejected then return false, "prop_cycle_reset_ack_identity_invalid" end
     if not entry.resetDeadlineAtMs or now >= entry.resetDeadlineAtMs then
         return false, "prop_cycle_reset_timeout"
     end
+    if entry.resetAckRejected then return false, "prop_cycle_reset_ack_identity_invalid" end
     local object, registry, identity = registeredProp(entry)
-    if identity == "pending" then return nil, "network_registration_pending" end
+    if identity == "pending" then
+        entry.resetStage = "network_registration_pending"
+        return nil, entry.resetStage
+    end
     if object ~= entry.object or not registry or registry.isLocal ~= true
         or registry.type ~= beamjoy_vehicles.TYPES.PROP or registry.veh ~= entry.object then
         return false, identityFailureCode(identity or "prop_registration_locality_invalid")
@@ -692,16 +717,39 @@ local function progressPropCycleReset(record, entry, now)
         local moved, code, detail = moveRegisteredProp(entry, entry.padPoint, command)
         if not moved then return false, code, detail end
         entry.resetCommandQueued = true
-        return nil, "cycle_reset_command_pending"
+        entry.resetAckQueuedAtMs = now
+        entry.resetStage = "cycle_reset_command_pending"
+        return nil, entry.resetStage
     end
-    if not entry.resetAck then return nil, "cycle_reset_ack_pending" end
+    if not entry.resetAck then
+        entry.resetStage = "cycle_reset_ack_pending"
+        if now - (entry.resetAckQueuedAtMs or now) >= PROP_CYCLE_RESET_ACK_RETRY_MS then
+            local attempt = entry.resetAttempt
+            if not attempt or attempt.sessionId ~= record.sessionId or attempt.round ~= record.propsRound
+                or attempt.epoch ~= record.propsEpoch or attempt.cycle ~= entry.cycle
+                or attempt.vid ~= entry.vid or attempt.object ~= object then
+                return false, "prop_cycle_reset_ack_identity_invalid"
+            end
+            local command = string.format(
+                "obj:queueGameEngineLua('beamjoy_avalanche.onPropCycleResetAck(%d, %d, %d, %d, %d)')",
+                entry.vid, attempt.token, attempt.round, attempt.epoch, attempt.cycle)
+            local queued, err = pcall(function() object:queueLuaCommand(command) end)
+            if not queued then return false, "prop_transform_ack_command_failed", boundedError(err) end
+            entry.resetAckQueuedAtMs = now
+        end
+        return nil, entry.resetStage
+    end
     local stable, stableCode = stableOnPad(entry, object, now)
     if stable == false then return false, stableCode end
-    if not stable then return nil, stableCode end
+    if not stable then
+        entry.resetStage = stableCode
+        return nil, stableCode
+    end
     entry.status = "COOLDOWN"
     entry.releaseAtMs = now + math.max(PROP_CYCLE_COOLDOWN_MS, record.releaseIntervalMs or 1000)
     entry.resetCommandQueued, entry.resetAck = false, false
     entry.resetAttempt, entry.resetDeadlineAtMs = nil, nil
+    entry.resetStage, entry.resetAckQueuedAtMs = nil, nil
     return true
 end
 
@@ -1800,7 +1848,7 @@ local function updatePropsImpl(state)
             })
         end
         old.propsReady = true
-        local releasePending, pendingVID = false, nil
+        local releasePending, pendingVID, resetPending = false, nil, nil
         local now = GetCurrentTimeMillis()
         old.activeStartedAtMs = old.activeStartedAtMs or now
         local releaseInterval = tonumber(state.releaseInterval) or 1
@@ -1818,12 +1866,17 @@ local function updatePropsImpl(state)
             if entry.status == "RESETTING" then
                 local resetOK, resetCode, detail = progressPropCycleReset(old, entry, now)
                 if resetOK == false then
-                    propFailure(old, resetCode, { vid = entry.vid, phase = state.phase, cycle = entry.cycle,
-                        detail = detail })
+                    local context = resetDiagnostic(entry)
+                    context.phase, context.detail = state.phase, detail
+                    propFailure(old, resetCode, context)
                     cleanupProps()
                     return false, old.propFailure
                 end
                 releasePending = true
+                if not resetPending then
+                    resetPending = resetDiagnostic(entry)
+                    resetPending.reason = resetCode or resetPending.stage
+                end
             elseif entry.status == "HELD" or entry.status == "COOLDOWN" then
                 local planItem
                 for _, item in ipairs(assignedPlan) do
@@ -1893,9 +1946,9 @@ local function updatePropsImpl(state)
             ::continue_release::
         end
         if releasePending then
-            return false, diagnostic("prop_sync_pending", {
-                reason = "vehicle_engine_release_pending", vid = pendingVID, phase = state.phase,
-            })
+            local context = resetPending or { reason = "vehicle_engine_release_pending", vid = pendingVID }
+            context.phase = state.phase
+            return false, diagnostic("prop_sync_pending", context)
         end
         old.propsReleased = poolInitiallyReleased(old)
         if old.propsReleased then old.propsHealthCheckAtMs = old.propsHealthCheckAtMs

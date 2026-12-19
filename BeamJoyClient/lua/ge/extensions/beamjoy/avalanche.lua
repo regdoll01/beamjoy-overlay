@@ -134,10 +134,20 @@ local function updatePropsAndReport()
             if propPendingAckSignature ~= signature then
                 propPendingAckSignature = signature
                 if type(log) == "function" then
+                    local pos = type(context.pos) == "table" and context.pos or {}
+                    local function finite(v)
+                        return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+                    end
+                    local position = finite(pos.x) and finite(pos.y) and finite(pos.z)
+                        and string.format("%.3f,%.3f,%.3f", pos.x, pos.y, pos.z) or "unknown"
                     pcall(log, "I", "BeamJoy Avalanche", string.format(
-                        "prop preparation pending code=%s session=%s round=%s track=%s reason=%s vid=%s",
+                        "prop preparation pending code=%s session=%s round=%s track=%s reason=%s stage=%s cycle=%s vid=%s resetAck=%s pos=%s surfaceZ=%s z=%s speed=%s delta=%s",
                         tostring(result.code), tostring(state.sessionId), tostring(state.round),
-                        tostring(state.trackId), tostring(context.reason or "unknown"), tostring(context.vid or "unknown")))
+                        tostring(state.trackId), tostring(context.reason or "unknown"),
+                        tostring(context.stage or "unknown"), tostring(context.cycle or "unknown"),
+                        tostring(context.vid or "unknown"), tostring(context.resetAck), position,
+                        tostring(context.surfaceZ or "unknown"), tostring(context.z or "unknown"),
+                        tostring(context.speed or "unknown"), tostring(context.delta or "unknown")))
                 end
                 beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, "pending",
                     { state = "pending", code = result.code, context = context }, state.epoch,
@@ -149,13 +159,21 @@ local function updatePropsAndReport()
             propPendingAckSignature = nil
             local context = type(result.context) == "table" and result.context or {}
             local fields = {}
-            for _, name in ipairs({ "reason", "index", "vid", "model", "config", "expected", "actual",
+            for _, name in ipairs({ "reason", "stage", "cycle", "vid", "resetAck", "pos", "surfaceZ", "z", "speed", "delta",
+                "index", "model", "config", "expected", "actual",
                 "declared", "poolSize", "propPoolSize", "planCount", "poolPlanSummary", "participantIDs",
                 "enabledModelConfigs",
-                "delta", "phase", "progress", "lateral", "z", "x", "y", "minZ", "maxZ",
+                "phase", "progress", "lateral", "x", "y", "minZ", "maxZ",
                 "trackLength", "lateralLimit", "sampleCount", "valueType", "value", "beforeVID", "currentVID",
                 "error", "detail" }) do
                 local value = context[name]
+                if name == "pos" and type(value) == "table" then
+                    local function finite(v)
+                        return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+                    end
+                    value = finite(value.x) and finite(value.y) and finite(value.z)
+                        and string.format("%.3f,%.3f,%.3f", value.x, value.y, value.z) or nil
+                end
                 if value ~= nil then
                     local limit = name == "poolPlanSummary" and 2400 or 160
                     local rendered = tostring(value):gsub("[%c]", " "):sub(1, limit)

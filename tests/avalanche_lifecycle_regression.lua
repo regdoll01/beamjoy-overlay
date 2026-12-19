@@ -91,6 +91,28 @@ local service = dofile(servicesDir .. "avalanche.lua")
 local grid = services_avalancheGrid
 services_avalanche = service
 
+do
+    local render
+    for index = 1, 60 do
+        local name, value = debug.getupvalue(grid.avalanchePropsReady, index)
+        if not name then break end
+        if name == "propDiagnosticText" then render = value; break end
+    end
+    assert(type(render) == "function")
+    local rendered = render({ code = "prop_cycle_reset_timeout", context = {
+        stage = "cycle_reset_ack_pending", cycle = 2, vid = 75903, resetAck = false,
+        pos = { x = 1, y = 2, z = 3 }, surfaceZ = 2.9, z = 3.58, speed = 0, delta = 0,
+    } })
+    for _, field in ipairs({ "stage=cycle_reset_ack_pending", "cycle=2", "vid=75903",
+        "resetAck=false", "pos=1.000,2.000,3.000", "surfaceZ=2.9", "z=3.58",
+        "speed=0", "delta=0" }) do
+        assert(rendered:find(field, 1, true), field)
+    end
+    assert(not render({ code = "prop_cycle_reset_timeout", context = {
+        pos = { x = 0 / 0, y = 2, z = 3 }, speed = math.huge,
+    } }):find("pos=", 1, true))
+end
+
 local function context(id)
     return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
 end

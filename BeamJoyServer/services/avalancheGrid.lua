@@ -36,9 +36,31 @@ local function propDiagnosticText(diagnostic)
     local context = type(diagnostic.context) == "table" and diagnostic.context or {}
     local fields = {}
     local count = 0
+    local pos = context.pos
+    if type(pos) == "table" then
+        local function finite(value)
+            return type(value) == "number" and value == value
+                and value ~= math.huge and value ~= -math.huge
+        end
+        if finite(pos.x) and finite(pos.y) and finite(pos.z) then
+            fields[#fields + 1] = string.format("pos=%.3f,%.3f,%.3f", pos.x, pos.y, pos.z)
+            count = count + 1
+        end
+    end
+    for _, key in ipairs({ "stage", "cycle", "vid", "resetAck", "surfaceZ", "z", "speed", "delta" }) do
+        local value = context[key]
+        if type(value) == "string" or type(value) == "boolean"
+            or type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge then
+            fields[#fields + 1] = key .. "=" .. boundedDiagnosticValue(value)
+            count = count + 1
+        end
+    end
     for key, value in pairs(context) do
         if count < 12 and type(key) == "string" and key:match("^[%w_]+$")
-            and (type(value) == "string" or type(value) == "number" or type(value) == "boolean") then
+            and key ~= "stage" and key ~= "cycle" and key ~= "vid" and key ~= "resetAck"
+            and key ~= "surfaceZ" and key ~= "z" and key ~= "speed" and key ~= "delta"
+            and (type(value) == "string" or type(value) == "boolean" or type(value) == "number"
+                and value == value and value ~= math.huge and value ~= -math.huge) then
             fields[#fields + 1] = key .. "=" .. boundedDiagnosticValue(value,
                 key == "poolPlanSummary" and 2400 or 160)
             count = count + 1

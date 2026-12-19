@@ -1425,6 +1425,29 @@ beamjoy_vehicles.vehicles = propRegistry
         and math.abs(first.object.position.z - first.object.padSpawnTarget.z + 0.68) < 0.001)
     expect("stale reset ACK cannot authorize cycle", not runner.onPropCycleResetAck(reset.vid,
         reset.token, reset.round, reset.epoch, reset.cycle - 1))
+    expect("wrong reset token cannot authorize cycle", not runner.onPropCycleResetAck(reset.vid,
+        reset.token + 1, reset.round, reset.epoch, reset.cycle))
+    expect("wrong reset round and epoch cannot authorize cycle",
+        not runner.onPropCycleResetAck(reset.vid, reset.token, reset.round + 1, reset.epoch, reset.cycle)
+        and not runner.onPropCycleResetAck(reset.vid, reset.token, reset.round, reset.epoch + 1, reset.cycle))
+    local resetRecord = findUpvalue(runner.updateProps, "current")
+    local resetEntry = resetRecord.props[1]
+    local pending, pendingStatus = runner.updateProps(preparing)
+    expect("RESETTING pending retains stage VID and physical sample", not pending
+        and pendingStatus.code == "prop_sync_pending"
+        and pendingStatus.context.stage == "cycle_reset_ack_pending"
+        and pendingStatus.context.vid == first.vid and pendingStatus.context.resetAck == false
+        and pendingStatus.context.pos.z == first.object.position.z
+        and pendingStatus.context.surfaceZ == resetEntry.padPoint.surfaceZ
+        and pendingStatus.context.speed == 0)
+    local movesBeforeRetry = #vehicleMoves
+    nowMs = nowMs + 250
+    runner.updateProps(preparing)
+    local retriedReset = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
+    expect("lost VE callback is retried after reset without another teleport", retriedReset ~= reset
+        and retriedReset.vid == reset.vid and retriedReset.token == reset.token
+        and retriedReset.object == reset.object and #propSpawnOptions == 4
+        and #vehicleMoves == movesBeforeRetry)
     expect("exact reset ACK is accepted", runner.onPropCycleResetAck(reset.vid,
         reset.token, reset.round, reset.epoch, reset.cycle))
     runner.updateProps(preparing)
@@ -1586,9 +1609,26 @@ propFault = nil
     runner.updateProps(active)
     local stalled = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
     expect("stalled prop resets only its own VID after eight seconds", stalled
-        and #runnerRegressions.pendingCycleResetAcks == resetsBeforeStall + 1
+        and #runnerRegressions.pendingCycleResetAcks >= resetsBeforeStall + 1
         and stalled.vid == first.vid and stalled.object == first.object
         and #propSpawnOptions == 4 and #releaseImpulses == 5)
+    local resetRecord = findUpvalue(runner.updateProps, "current")
+    local resetEntry
+    for _, entry in ipairs(resetRecord.props) do
+        if entry.vid == first.vid then resetEntry = entry; break end
+    end
+    nowMs = resetEntry.resetDeadlineAtMs
+    expect("expired reset ACK is rejected", not runner.onPropCycleResetAck(stalled.vid,
+        stalled.token, stalled.round, stalled.epoch, stalled.cycle))
+    local timeoutOK, timeoutStatus = runner.updateProps(active)
+    expect("reset timeout reports stage VID and finite pad telemetry", not timeoutOK
+        and timeoutStatus.code == "prop_cycle_reset_timeout"
+        and timeoutStatus.context.stage == "cycle_reset_ack_pending"
+        and timeoutStatus.context.cycle == stalled.cycle and timeoutStatus.context.vid == first.vid
+        and timeoutStatus.context.resetAck == false and timeoutStatus.context.pos
+        and timeoutStatus.context.surfaceZ == resetEntry.padPoint.surfaceZ
+        and timeoutStatus.context.z == resetEntry.padPoint.z
+        and timeoutStatus.context.speed == 0 and timeoutStatus.context.delta == 0)
     mode.onServerLeave()
 
     preparing, active = freshPool("matrix-remote")
