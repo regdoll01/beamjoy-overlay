@@ -2,11 +2,16 @@ local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "uti
 
 local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "blockwall", "engine_props" }
 local propCatalog = services_avalancheCatalog
--- Only the confirmed model/config is enabled. Every plan is bounded and preflighted against
+-- Plans use enabled catalog entries and are bounded and preflighted against
 -- BeamMP MaxCars; the existing narrow activity vehicleCap exception remains unchanged.
 local MAX_PROP_POOL_SIZE = 12
 local MAX_NATIVE_SPAWN_DIAGNOSTICS = 24
-local PROP_MODEL = "rocks"
+local function isCatalogModel(model)
+    for _, entry in ipairs(propCatalog and propCatalog.entries or {}) do
+        if entry.enabled == true and entry.model == model then return true end
+    end
+    return false
+end
 local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
 -- A slot outlives its lobby while a connected client still owns its geometry.
@@ -297,8 +302,18 @@ end
 function M.resolvePropConfig(jbeam, vehData)
     if type(vehData) ~= "table" or type(vehData.vcf) ~= "table" or not propCatalog then return nil, false end
     local vcf = vehData.vcf
-    if (vcf.model ~= nil and vcf.model ~= jbeam) or (vcf.mainPartName ~= nil and vcf.mainPartName ~= jbeam) then
+    if vcf.model ~= nil and vcf.model ~= jbeam then
         return nil, false
+    end
+    if vcf.mainPartName ~= nil and vcf.mainPartName ~= jbeam then
+        local matchesCatalogMainPart = false
+        for _, entry in ipairs(propCatalog.entries) do
+            if entry.model == jbeam and entry.mainPartName == vcf.mainPartName then
+                matchesCatalogMainPart = true
+                break
+            end
+        end
+        if not matchesCatalogMainPart then return nil, false end
     end
     local config
     for _, source in ipairs({ vehData, vcf }) do
@@ -334,6 +349,10 @@ function M.resolvePropConfig(jbeam, vehData)
             config = partConfig
         end
     end
+    if config and vcf.mainPartName ~= nil then
+        local entry = propCatalog.find(jbeam, config)
+        if not entry or vcf.mainPartName ~= (entry.mainPartName or jbeam) then return nil, false end
+    end
     return config, config ~= nil
 end
 
@@ -352,6 +371,7 @@ local function nativeSpawnDiagnosticFields(vehData)
         vcfConfigName = boundedDiagnosticValue(vcf.configName, 80),
         vcfConfigurationName = boundedDiagnosticValue(vcf.configurationName, 80),
         partsRocks = boundedDiagnosticValue(parts.rocks, 40),
+        partsSteelCoilType = boundedDiagnosticValue(parts.steel_coil_type, 40),
         partsCount = tostring(partsCount),
         vcfPartConfigFilename = boundedDiagnosticValue(vcf.partConfigFilename, 80),
     }
@@ -379,7 +399,7 @@ local function logNativeSpawnRejected(session, ownerID, vid, jbeam, vehData, gro
     local fields = nativeSpawnDiagnosticFields(vehData)
     local signature = table.concat({ tostring(ownerID), tostring(vid), boundedDiagnosticValue(jbeam, 80),
         fields.jbm, fields.configName, fields.configurationName, fields.vcfModel, fields.vcfMainPartName,
-        fields.vcfConfigName, fields.vcfConfigurationName, fields.partsRocks, fields.partsCount,
+        fields.vcfConfigName, fields.vcfConfigurationName, fields.partsRocks, fields.partsSteelCoilType, fields.partsCount,
         fields.vcfPartConfigFilename }, "\31")
     local state = session.nativeSpawnDiagnosticState
     if type(state) ~= "table" or state.round ~= session.round or state.epoch ~= session.epoch then
@@ -395,13 +415,13 @@ local function logNativeSpawnRejected(session, ownerID, vid, jbeam, vehData, gro
     pcall(LogInfo, string.format(
         "Avalanche prop event=native_spawn session=%s round=%s epoch=%s owner=%s vid=%s slot=%s generation=%s " ..
             "jbm=%s configName=%s configurationName=%s vcfModel=%s vcfMainPartName=%s " ..
-            "vcfConfigName=%s vcfConfigurationName=%s partsRocks=%s partsCount=%s vcfPartConfigFilename=%s " ..
+            "vcfConfigName=%s vcfConfigurationName=%s partsRocks=%s partsSteelCoilType=%s partsCount=%s vcfPartConfigFilename=%s " ..
             "vehicleCap=%s currentCount=%s effectiveMaxCars=%s " ..
             "outcome=group_or_native_registration_rejected",
         boundedDiagnosticValue(session.id, 80), tostring(session.round), tostring(session.epoch), tostring(ownerID),
         tostring(vid), slot, generation, fields.jbm, fields.configName, fields.configurationName,
         fields.vcfModel, fields.vcfMainPartName, fields.vcfConfigName, fields.vcfConfigurationName,
-        fields.partsRocks, fields.partsCount, fields.vcfPartConfigFilename,
+        fields.partsRocks, fields.partsSteelCoilType, fields.partsCount, fields.vcfPartConfigFilename,
         boundedDiagnosticValue(group and group.vehicleCap, 40), boundedDiagnosticValue(currentCount, 40),
         boundedDiagnosticValue(services_core.data and services_core.data.MaxCars, 40)))
 end
@@ -416,7 +436,7 @@ local function snapshotPropBaseline(player)
     local baseline = {}
     local function add(v, key)
         local id = vehicleID(v, key)
-        if id and v and not v.isAi and v.jbeam == PROP_MODEL then baseline[id] = true end
+        if id and v and not v.isAi and isCatalogModel(v.jbeam) then baseline[id] = true end
     end
     if type(vehicles) == "table" and type(vehicles.forEach) == "function" then
         vehicles:forEach(add)
@@ -430,7 +450,7 @@ local function countNewPoolProps(player, baseline)
     local total = 0
     local function visit(v, key)
         local id = vehicleID(v, key)
-        if id and not (baseline and baseline[id]) and v and not v.isAi and v.jbeam == PROP_MODEL then
+        if id and not (baseline and baseline[id]) and v and not v.isAi and isCatalogModel(v.jbeam) then
             total = total + 1
         end
     end
@@ -580,9 +600,10 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
     if not hasExactConfig or not propCatalog or not propCatalog.isAllowed(jbeam, config) then return false end
     local id = tonumber(vehID)
     if not id then return false end
-    local assigned = 0
+    local assigned, totalAssigned = 0, 0
     local matchingVIDSlot, matchingVIDCount = nil, 0
     for _, item in ipairs(session.poolPlan or {}) do
+        if tonumber(item.ownerID) == tonumber(player.playerID) then totalAssigned = totalAssigned + 1 end
         if tonumber(item.ownerID) == tonumber(player.playerID) and item.model == jbeam and item.config == config then
             assigned = assigned + 1
             if item.sessionId ~= session.id or tonumber(item.round) ~= tonumber(session.round)
@@ -623,7 +644,7 @@ local function isModeOwnedAvalancheProp(player, jbeam, vehData, vehID)
     local current = player.vehicles and player.vehicles[id]
     if current then return false end
     local count = countNewPoolProps(player, baseline)
-    if count >= assigned then return false end
+    if count >= totalAssigned then return false end
     reserved.networkVID, reserved.epoch, reserved.status = id, session.epoch, "REGISTERING"
     reserved.ownerID = tonumber(player.playerID)
     bumpPoolGeneration(session)
@@ -682,7 +703,7 @@ function M.onNativeVehicleDeleted(playerID, vehID, registered)
         return tonumber(player.playerID) == ownerID
     end)
     if not id or not session or session.poolAssignments and not session.poolAssignments[ownerID]
-        or type(registered) ~= "table" or registered.jbeam ~= PROP_MODEL
+        or type(registered) ~= "table" or not isCatalogModel(registered.jbeam)
         or tonumber(registered.vehicleID) ~= id or tonumber(registered.pid) ~= ownerID
         or registered.serverVehicleID ~= (tostring(ownerID) .. "-" .. tostring(id))
         or not owner or type(owner.vehicles) ~= "table" or owner.vehicles[id] ~= nil then return end
@@ -740,7 +761,7 @@ function M.onNativeVehicleRegistered(playerID, vehID, registered, config)
     local session = M.findSessionByParticipant(ownerID)
     if not id or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
         or not registered or tonumber(registered.vehicleID) ~= id
-        or tonumber(registered.pid) ~= ownerID or registered.jbeam ~= PROP_MODEL
+        or tonumber(registered.pid) ~= ownerID or not isCatalogModel(registered.jbeam)
         or type(config) ~= "string" then return false end
     for _, item in ipairs(session.poolPlan or {}) do
         if tonumber(item.ownerID) == ownerID and tonumber(item.networkVID) == id
@@ -785,7 +806,7 @@ function M.onNativeVehicleSpawnRejected(playerID, vehID, jbeam, vehData, group, 
     local isPoolOwner = session and ((session.poolAssignments and session.poolAssignments[ownerID])
         or tonumber(session.propOwnerID) == ownerID)
     if not id or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
-        or not isPoolOwner or jbeam ~= PROP_MODEL then return end
+        or not isPoolOwner or not isCatalogModel(jbeam) then return end
     logNativeSpawnRejected(session, ownerID, id, jbeam, vehData, group, currentCount)
 end
 

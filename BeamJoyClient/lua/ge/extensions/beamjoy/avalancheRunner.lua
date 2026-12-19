@@ -25,8 +25,7 @@ local PARTICIPANT_HOLD_TIMEOUT_MS = 3000
 local PROP_CYCLE_RESET_TIMEOUT_MS = 5000
 local PROP_CYCLE_RESET_ACK_RETRY_MS = 250
 local PROP_CYCLE_COOLDOWN_MS = 1500
--- rock2's measured AABB is about 1.22 x 1.24 x 1.16 metres. Keep the
--- footprint and row spacing derived from that single allowlisted prop.
+-- The reserve pad footprint accommodates the measured enabled props.
 local ROCK_HALF_WIDTH, ROCK_HALF_LENGTH, ROCK_HALF_HEIGHT = 0.62, 0.61, 0.58
 local PAD_GAP, PAD_SURFACE_TOLERANCE = 0.5, 0.25
 local PAD_STABLE_MS, PAD_POSITION_TOLERANCE, PAD_SPEED_TOLERANCE = 500, 0.35, 0.05
@@ -323,9 +322,10 @@ local function stableOnPad(entry, object, now)
     local speed = frozenVelocity(object)
     if speed == nil or not finiteNumber(speed) then return false, "prop_velocity_unavailable" end
     local surfaceZ = pad.surfaceZ or pad.z
+    local referenceZ = surfaceZ + (entry.padReferenceHeight or 0)
     local outsideHeight = pad.surfaceZ ~= nil
-        and (position.z < surfaceZ - PAD_SURFACE_BELOW_TOLERANCE
-            or position.z > surfaceZ + PAD_SURFACE_ABOVE_TOLERANCE)
+        and (position.z < referenceZ - PAD_SURFACE_BELOW_TOLERANCE
+            or position.z > referenceZ + PAD_SURFACE_ABOVE_TOLERANCE)
         or pad.surfaceZ == nil and math.abs(position.z - pad.z) > PAD_POSITION_TOLERANCE
     if dx * dx + dy * dy > PAD_POSITION_TOLERANCE ^ 2
         or speed > PAD_SPEED_TOLERANCE or outsideHeight then
@@ -844,6 +844,7 @@ cleanupProps = function()
 end
 
 local function spawnProp(model, opt)
+    if current then current.spawningModel, current.spawningConfig = model, opt.config end
     local vehicles = beamjoy_vehicles
     local previousHandler = vehicles and vehicles.onBJRequestCanSpawnVehicle
     local authExtensions = extensions
@@ -851,8 +852,8 @@ local function spawnProp(model, opt)
     local authorizationDenied = false
     if vehicles then
         vehicles.onBJRequestCanSpawnVehicle = function(req, requestedModel, config, action)
-            if current and current.spawningProps and requestedModel == PROP_MODEL
-                and config == PROP_CONFIG then
+            if current and current.spawningProps and requestedModel == current.spawningModel
+                and config == current.spawningConfig then
                 req.state = true
                 return
             end
@@ -862,8 +863,8 @@ local function spawnProp(model, opt)
     if type(previousHook) == "function" then
         authExtensions.hook = function(name, request, requestedModel, requestedConfig, action, ...)
             local result = previousHook(name, request, requestedModel, requestedConfig, action, ...)
-            if name == "onBJRequestCanSpawnVehicle" and requestedModel == PROP_MODEL
-                and requestedConfig == PROP_CONFIG and action == "spawn"
+            if name == "onBJRequestCanSpawnVehicle" and current and requestedModel == current.spawningModel
+                and requestedConfig == current.spawningConfig and action == "spawn"
                 and type(request) == "table" and request.state == false then
                 authorizationDenied = true
             end
@@ -874,13 +875,14 @@ local function spawnProp(model, opt)
     local function restoreAuthHook()
         if vehicles then vehicles.onBJRequestCanSpawnVehicle = previousHandler end
         if authExtensions and authExtensions.hook ~= previousHook then authExtensions.hook = previousHook end
+        if current then current.spawningModel, current.spawningConfig = nil, nil end
     end
     local function discardDeniedObject(deniedObject)
         local idOk, vid = pcall(function() return deniedObject:getID() end)
         if current then
             current.props = current.props or {}
             current.props[#current.props + 1] = {
-                vid = idOk and vid or nil, object = deniedObject, model = PROP_MODEL,
+                vid = idOk and vid or nil, object = deniedObject, model = model,
             }
         end
         local deleted, result = pcall(function() return deniedObject:delete() end)
@@ -923,7 +925,7 @@ end
 
 function M.isSpawningProp(model, config)
     return current ~= nil and current.spawningProps == true
-        and model == PROP_MODEL and config == PROP_CONFIG
+        and model == current.spawningModel and config == current.spawningConfig
 end
 
 local function ownPlayerID(state)
@@ -1686,6 +1688,15 @@ local function updatePropsImpl(state)
             local pointContext = { index = i, x = point.x, y = point.y, z = point.z }
             local surface = surfaces[i]
             local model, config = item.model, item.config
+            local referenceHeight = 0
+            for _, candidate in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
+                if candidate.model == model and candidate.config == config
+                    and type(candidate.measuredBounds) == "table" and type(candidate.centerToRef) == "table"
+                    and finiteNumber(candidate.measuredBounds.z) and finiteNumber(candidate.centerToRef.z) then
+                    referenceHeight = candidate.measuredBounds.z * 0.5 - candidate.centerToRef.z
+                    break
+                end
+            end
             local transformOk, opt = pcall(function()
                 local direction = propDirection(old)
                 local pad = pads[i]
@@ -1722,6 +1733,7 @@ local function updatePropsImpl(state)
                 planSessionId = item.sessionId,
                 planRound = tonumber(item.round), planEpoch = tonumber(item.planEpoch),
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
+                padReferenceHeight = referenceHeight,
                 padPoint = { x = pads[i].x, y = pads[i].y, z = pads[i].z, surfaceZ = pads[i].surfaceZ },
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry

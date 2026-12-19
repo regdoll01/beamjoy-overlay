@@ -1184,6 +1184,12 @@ end
     position, velocity = vector(10, 20, 265), vector(0, 0, 0)
     expect("return to pad restarts full dwell", stableOnPad(entry, object, 2000) == nil
         and stableOnPad(entry, object, 2499) == nil and stableOnPad(entry, object, 2500) == true)
+    entry.padReferenceHeight = 0.56
+    position.z = 265.56
+    entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
+    expect("steel coil reference at its measured half-height settles on pad",
+        stableOnPad(entry, object, 2600) == nil and stableOnPad(entry, object, 3100) == true)
+    entry.padReferenceHeight = nil
     entry.padPoint.surfaceZ = nil
     position.z = 265.68
     entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
@@ -2797,6 +2803,45 @@ end)()
             propRegistry[vid].vid = vid
         end
     end
+
+    resetPadHarness()
+    segmentRise = 30
+    local mixed = buildPlanState("mixed-catalog-props", "Bumps", 0, "PREPARING", 1, 3, 1)
+    local candidates = {
+        { model = "rocks", config = "rock7", height = 0.005 },
+        { model = "steel_coil", config = "2ton_brass", height = 0.48 },
+        { model = "steel_coil", config = "2ton_alu", height = 0.56 },
+    }
+    mixed.propCatalog = {}
+    for index, candidate in ipairs(candidates) do
+        mixed.poolPlan[index].model, mixed.poolPlan[index].config = candidate.model, candidate.config
+        mixed.propCatalog[index] = { model = candidate.model, config = candidate.config, enabled = true,
+            measuredBounds = { z = candidate.model == "rocks" and 0.33 or candidate.height * 2 },
+            centerToRef = { z = candidate.model == "rocks" and 0.16 or 0 } }
+    end
+    local originalSpawn = core_vehicles.spawnNewVehicle
+    local checkedSpawns = {}
+    core_vehicles.spawnNewVehicle = function(model, options)
+        local config = options.config
+        local allowed = runner.isSpawningProp(model, config)
+        local wrongModel = runner.isSpawningProp("pickup", config)
+        local wrongConfig = runner.isSpawningProp(model, "unknown")
+        checkedSpawns[model .. "/" .. config] = allowed and not wrongModel and not wrongConfig
+        return originalSpawn(model, options)
+    end
+    callbacks.avalancheState(mixed)
+    core_vehicles.spawnNewVehicle = originalSpawn
+    local mixedRecord = findUpvalue(runner.updateProps, "current")
+    local referenceHeightsMatch = mixedRecord and #mixedRecord.props == 3
+    for index, candidate in ipairs(candidates) do
+        referenceHeightsMatch = referenceHeightsMatch
+            and math.abs(mixedRecord.props[index].padReferenceHeight - candidate.height) < 0.001
+        expect("exact spawning authorization for " .. candidate.model .. "/" .. candidate.config,
+            checkedSpawns[candidate.model .. "/" .. candidate.config] == true)
+    end
+    expect("mixed catalog pad reference heights derive from measured bounds", referenceHeightsMatch == true)
+    expect("spawning authorization closes after the batch", not runner.isSpawningProp("steel_coil", "2ton_alu"))
+    resetPadHarness()
 
     -- 1. Dense ~1.32 m spline tracks on both arenas (offsetX = 0 and 2600), no natural ground
     for _, arena in ipairs({
