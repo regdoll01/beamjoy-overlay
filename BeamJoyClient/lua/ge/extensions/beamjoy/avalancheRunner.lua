@@ -140,6 +140,10 @@ local function identityFailureCode(identity)
         prop_registration_type_invalid = "prop_registration_type_invalid",
         prop_registration_object_mismatch = "prop_registration_object_mismatch",
         prop_registration_lost = "prop_registration_lost",
+        prop_pool_generation_changed = "prop_pool_generation_changed",
+        prop_registration_owner_mismatch = "prop_registration_owner_mismatch",
+        prop_registration_identity_mismatch = "prop_registration_identity_mismatch",
+        prop_pool_entry_mismatch = "prop_pool_entry_mismatch",
     }
     return codes[identity] or "prop_object_identity_invalid"
 end
@@ -158,6 +162,21 @@ local function finiteNumber(value)
 end
 local function usableVehicleID(value)
     return finiteNumber(value) and value >= 0 and value % 1 == 0
+end
+local function registryServerKey(registry, expectedOwnerID)
+    if type(registry) ~= "table" or expectedOwnerID == nil then return nil end
+    if registry.ownerID ~= nil and tonumber(registry.ownerID) ~= tonumber(expectedOwnerID) then return nil end
+    local serverVID = tostring(registry.serverVID or "")
+    if serverVID:find("-", 1, true) then
+        local prefix = tostring(expectedOwnerID) .. "-"
+        if serverVID:sub(1, #prefix) ~= prefix then return nil end
+        local suffix = serverVID:sub(#prefix + 1)
+        if not suffix:match("^%d+$") or not usableVehicleID(tonumber(suffix)) then return nil end
+        return serverVID
+    end
+    if registry.ownerID == nil or tonumber(registry.ownerID) ~= tonumber(expectedOwnerID)
+        or not usableVehicleID(tonumber(registry.serverVID)) then return nil end
+    return tostring(registry.ownerID) .. "-" .. tostring(tonumber(registry.serverVID))
 end
 local function cleanupError(operation, err)
     if type(log) == "function" then pcall(log, "E", "BeamJoy Avalanche", operation .. " failed: " .. tostring(err)) end
@@ -247,8 +266,7 @@ local function registeredProp(entry)
     if not current or entry.sessionId ~= current.sessionId
         or entry.round ~= current.propsRound or entry.epoch ~= current.propsEpoch
         or entry.trackId ~= current.trackId or entry.arenaOffsetX ~= current.offsetX
-        or entry.ownerID ~= current.localPropOwnerID
-        or entry.poolGeneration ~= current.poolGeneration then
+        or entry.ownerID ~= current.localPropOwnerID then
         return nil, nil, "prop_pool_generation_changed"
     end
     if not registry then
@@ -258,11 +276,25 @@ local function registeredProp(entry)
     if registry.isLocal ~= true then return nil, nil, "prop_registration_locality_invalid" end
     if registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil, nil, "prop_registration_type_invalid" end
     if registry.veh ~= object then return nil, nil, "prop_registration_object_mismatch" end
-    local expectedServerVID = entry.ownerID and (tostring(entry.ownerID) .. "-" .. tostring(entry.vid)) or nil
-    if type(expectedServerVID) ~= "string" or registry.serverVID ~= expectedServerVID
-        or not usableVehicleID(tonumber(registry.remoteVID)) then
+    if registry.ownerID ~= nil and tonumber(registry.ownerID) ~= tonumber(entry.ownerID) then
+        return nil, nil, entry.registered and "prop_registration_lost" or "prop_registration_owner_mismatch"
+    end
+    if registry.vid ~= nil and tonumber(registry.vid) ~= tonumber(entry.vid) then
+        return nil, nil, entry.registered and "prop_registration_lost" or "prop_registration_identity_mismatch"
+    end
+    if (entry.planSessionId ~= nil and entry.networkVID == nil) or registry.serverVID == nil then
         if entry.registered then return nil, nil, "prop_registration_lost" end
         return object, registry, "pending"
+    end
+    if not usableVehicleID(tonumber(registry.remoteVID)) then
+        return nil, nil, entry.registered and "prop_registration_lost" or "prop_registration_identity_mismatch"
+    end
+    local serverKey = registryServerKey(registry, entry.ownerID)
+    local expectedServerVID = entry.networkVID ~= nil
+        and (tostring(entry.ownerID) .. "-" .. tostring(entry.networkVID)) or nil
+    if not serverKey or (entry.planSessionId ~= nil and serverKey ~= expectedServerVID) then
+        if entry.registered then return nil, nil, "prop_registration_lost" end
+        return nil, nil, "prop_registration_identity_mismatch"
     end
     entry.registered = true
     return object, registry
@@ -371,6 +403,19 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
             or entry.model ~= slot.model or entry.config ~= slot.config then
             return false, "prop_pool_entry_mismatch"
         else
+            if slot.networkVID ~= nil then
+                local networkVID = tonumber(slot.networkVID)
+                if not usableVehicleID(networkVID) then return false, "prop_pool_entry_mismatch" end
+                for _, other in ipairs(record.props or {}) do
+                    if other ~= entry and tonumber(other.networkVID) == networkVID then
+                        return false, "prop_pool_entry_mismatch"
+                    end
+                end
+                if entry.networkVID ~= nil and tonumber(entry.networkVID) ~= networkVID then
+                    return false, "prop_pool_entry_mismatch"
+                end
+                entry.networkVID = networkVID
+            end
             local ok, liveObject = pcall(function() return be:getObjectByID(entry.vid) end)
             if not ok then
                 -- Leave engine lookup failures to the phase validator so its
@@ -1301,9 +1346,13 @@ local function updatePropsImpl(state)
         end
         local declared = tonumber(state.poolSize or state.propPoolSize)
         local planReason
-        if not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE then
+        local activePoolPhase = state.active == true and (state.phase == "PREPARING"
+            or state.phase == "COUNTDOWN" or state.phase == "ACTIVE")
+        if #plan == 0 and not activePoolPhase then
+            old.poolPlanDiagnostic = nil
+        elseif activePoolPhase and (not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE) then
             planInvalid, planReason = true, "declared_size_invalid"
-        elseif #plan ~= declared then
+        elseif activePoolPhase and #plan ~= declared then
             planInvalid, planReason = true, "declared_size_mismatch"
         end
         for _, item in ipairs(plan) do
@@ -2386,7 +2435,7 @@ function M.poolReplicasReady(state)
         if item.status ~= "HELD" or not usableVehicleID(tonumber(item.networkVID)) then return false end
         local found = false
         for _, registry in pairs(vehicles) do
-            local stableIDMatches = registry and registry.serverVID == expected
+            local stableIDMatches = registry and registryServerKey(registry, item.ownerID) == expected
             if registry and stableIDMatches and registry.type == beamjoy_vehicles.TYPES.PROP
                 and tonumber(registry.ownerID) == tonumber(item.ownerID) and registry.veh then
                 found = true

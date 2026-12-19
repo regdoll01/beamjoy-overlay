@@ -1019,6 +1019,7 @@ quatFromDir = function(direction, up)
     return { direction = direction, up = up }
 end
 local denyPropSpawn, holdPropDeletion, fallbackSpawnCalls = false, false, 0
+local propVIDBase, deferPropRegistry = 100, false
 extensions.vehicleSelector = { baseFunctions = { core_vehicles = { spawnNewVehicle = function(model, options)
     fallbackSpawnCalls = fallbackSpawnCalls + 1
     if propFault == "deny_base_after_spawn" then
@@ -1045,7 +1046,7 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     if propFault == "spawn_rejected_after_one" and spawnCallsThisBatch > 1 then return nil end
     if propFault == "spawn_rejected" then return nil end
     if denyPropSpawn then return nil end
-    local vid = 100 + #propSpawnOptions + 1
+    local vid = propVIDBase + #propSpawnOptions + 1
     local object
     object = {
         jbeam = model,
@@ -1126,8 +1127,10 @@ core_vehicles = { spawnNewVehicle = function(model, options)
     }
     object.position, object.velocity = options.pos, vector(0, 0, 0)
     propObjects[vid] = object
-    propRegistry[vid] = { isLocal = true, type = "prop", veh = object, ownerID = 7,
-        serverVID = "7-" .. tostring(vid), remoteVID = vid }
+    if not deferPropRegistry then
+        propRegistry[vid] = { isLocal = true, type = "prop", veh = object, ownerID = 7,
+            serverVID = "7-" .. tostring(vid), remoteVID = vid }
+    end
     propSpawnOptions[#propSpawnOptions + 1] = options
     return object
 end }
@@ -1187,8 +1190,8 @@ propFault = nil
     runnerRegressions.firstReplica = propRegistry[runnerRegressions.replicaState.poolPlan[1].networkVID]
     runnerRegressions.realServerVID = runnerRegressions.firstReplica.serverVID
     runnerRegressions.firstReplica.serverVID = runnerRegressions.firstReplica.remoteVID
-    expect("numeric serverVID cannot bypass the real string identity format",
-        not runner.poolReplicasReady(runnerRegressions.replicaState))
+    expect("numeric serverVID with matching owner and network ID confirms a replica",
+        runner.poolReplicasReady(runnerRegressions.replicaState))
     runnerRegressions.firstReplica.serverVID = runnerRegressions.realServerVID
 
     runnerRegressions.deferParticipantHoldAck = true
@@ -1434,7 +1437,7 @@ propFault = nil
     local firstRegistry = propRegistry[replica.poolPlan[1].networkVID]
     local originalServerVID = firstRegistry.serverVID
     firstRegistry.serverVID = firstRegistry.remoteVID
-    expect("numeric remote identity cannot confirm a replica", not runner.poolReplicasReady(replica))
+    expect("numeric serverVID confirms a replica when owner and network ID match", runner.poolReplicasReady(replica))
     firstRegistry.serverVID = originalServerVID
     runner.updateProps(active)
     expect("scheduler queues only first slot at ACTIVE boundary", #pendingReleaseAcks == 1
@@ -2402,6 +2405,17 @@ for _, size in ipairs({ 4, 8 }) do
     local valid, result = runner.updateProps(validPlan)
     expect("a valid poolPlan of size " .. tostring(size) .. " passes validation", valid == true and result == nil)
 end
+local emptyLobby = poolPlanSnapshot(4)
+emptyLobby.poolPlan = {}
+expect("empty LOBBY poolPlan with retained poolSize is valid",
+    runner.updateProps(emptyLobby) == true)
+for _, phase in ipairs({ "PREPARING", "COUNTDOWN", "ACTIVE" }) do
+    local emptyActive = poolPlanSnapshot(4)
+    emptyActive.phase, emptyActive.round, emptyActive.poolPlan = phase, 1, {}
+    local ok, failure = runner.updateProps(emptyActive)
+    expect("empty " .. phase .. " poolPlan fails closed", not ok and failure
+        and failure.code == "prop_pool_plan_invalid" and failure.context.reason == "declared_size_mismatch")
+end
 local planCases = {
     { "declared_size_invalid", function(s) s.poolSize = 0 end },
     { "declared_size_mismatch", function(s) s.poolSize = 5 end },
@@ -2448,6 +2462,10 @@ for _, code in ipairs({
     "prop_pad_missing",
     "prop_pad_index_invalid",
     "prop_cycle_reset_ack_identity_invalid",
+    "prop_pool_generation_changed",
+    "prop_registration_owner_mismatch",
+    "prop_registration_identity_mismatch",
+    "prop_pool_entry_mismatch",
 }) do
     local key = '"beamjoy.window.main.tabs.avalanche.errors.' .. code .. '"'
     expect(code .. " has en-US and ru_RU translations",
@@ -2455,6 +2473,115 @@ for _, code in ipairs({
 end
 mode.onServerLeave()
 
+end)()
+
+;(function()
+    local function startModern(label)
+        mode.onServerLeave()
+        propObjects, propRegistry, propSpawnOptions = {}, {}, {}
+        beamjoy_vehicles.vehicles = propRegistry
+        propVIDBase, deferPropRegistry = 75882, true
+        diagnosticSequence = diagnosticSequence + 1
+        local state = lobby(label, diagnosticSequence, 0)
+        state.phase, state.round, state.hostID, state.propOwnerID = "PREPARING", 1, 7, 7
+        state.poolSize, state.propPoolSize, state.poolGeneration = 4, 4, 1
+        state.participants = { { playerID = 7, playerName = "local player", status = "RACING" } }
+        state.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
+        state.poolPlan = {}
+        for i = 1, 4 do
+            state.poolPlan[i] = { index = i, ownerID = 7, model = "rocks", config = "rock2",
+                status = "PLANNED", generation = 1, sessionId = label, round = 1, planEpoch = state.epoch }
+        end
+        callbacks.avalancheState(state)
+        local ok, reason = runner.updateProps(state)
+        expect("modern pool waits after local spawn without network registration", not ok
+            and reason.code == "prop_sync_pending" and #propSpawnOptions == 4)
+        return state
+    end
+    local function register(i, serverVID)
+        local vid = propVIDBase + i
+        propRegistry[vid] = { isLocal = true, type = "prop", veh = propObjects[vid],
+            vid = vid, ownerID = 7, remoteVID = vid, serverVID = serverVID or i }
+        return vid
+    end
+    local function bind(state, i)
+        state.poolGeneration = state.poolGeneration + 1
+        state.poolPlan[i].networkVID, state.poolPlan[i].status = i, "HELD"
+        return runner.updateProps(state)
+    end
+    local state = startModern("network-order")
+    local firstVID = register(1, 1)
+    local ok, reason = runner.updateProps(state)
+    expect("registry before slot networkVID remains pending", not ok and reason.code == "prop_sync_pending")
+    ok, reason = bind(state, 1)
+    expect("poolGeneration 1 to 2 does not invalidate first registered prop",
+        not ok and reason.code == "prop_sync_pending")
+    ok, reason = bind(state, 2)
+    expect("slot networkVID before registry remains pending", not ok and reason.code == "prop_sync_pending")
+    register(2, 2)
+    register(3, "7-3")
+    bind(state, 3)
+    register(4, 4)
+    bind(state, 4)
+    nowMs = nowMs + 500
+    runner.updateProps(state)
+    nowMs = nowMs + 500
+    expect("numeric and owner-prefixed server keys settle after poolGeneration reaches five",
+        runner.updateProps(state) == true and state.poolGeneration == 5
+            and runner.poolReplicasReady(state))
+    local registeredProp = findUpvalue(runner.updateProps, "registeredProp")
+    local ownedPool = findUpvalue(registeredProp, "current")
+    assert(type(registeredProp) == "function" and ownedPool and ownedPool.props[1])
+    local legacyEntry = ownedPool.props[1]
+    local savedSession, savedNetworkVID = legacyEntry.planSessionId, legacyEntry.networkVID
+    legacyEntry.planSessionId, legacyEntry.networkVID = nil, nil
+    expect("legacy entry without planSessionId accepts valid numeric server key",
+        registeredProp(legacyEntry) ~= nil)
+    legacyEntry.planSessionId, legacyEntry.networkVID = savedSession, savedNetworkVID
+    local first = propRegistry[firstVID]
+    first.serverVID = first.remoteVID
+    expect("serverVID equal to remote GE VID cannot confirm a different network VID",
+        not runner.poolReplicasReady(state))
+    first.serverVID = 1
+    first.ownerID = 8
+    expect("foreign registry owner cannot confirm a replica", not runner.poolReplicasReady(state))
+    first.ownerID = 7
+    first.serverVID = "7-1junk"
+    expect("nonnumeric server key suffix cannot confirm a replica", not runner.poolReplicasReady(state))
+    first.serverVID = 1
+    legacyEntry.registered = false
+    for _, case in ipairs({
+        { "foreign owner", function() first.ownerID = 8 end,
+            "prop_registration_owner_mismatch" },
+        { "remote GE ID used as server ID", function() first.serverVID = first.remoteVID end,
+            "prop_registration_identity_mismatch" },
+        { "nonnumeric server key suffix", function() first.serverVID = "7-1junk" end,
+            "prop_registration_identity_mismatch" },
+        { "invalid remote VID", function() first.remoteVID = "bad" end,
+            "prop_registration_identity_mismatch" },
+        { "different local registry VID", function() first.vid = firstVID + 1 end,
+            "prop_registration_identity_mismatch" },
+    }) do
+        case[2]()
+        local object, _, failure = registeredProp(legacyEntry)
+        expect(case[1] .. " fails before registration", object == nil and failure == case[3])
+        first.ownerID, first.serverVID, first.remoteVID, first.vid = 7, 1, firstVID, firstVID
+    end
+    legacyEntry.registered = true
+    local reconcileOwnedPool = findUpvalue(runner.updateProps, "reconcileOwnedPool")
+    assert(type(reconcileOwnedPool) == "function")
+    for _, case in ipairs({
+        { "network VID change", function(s) s.poolPlan[1].networkVID = 99 end },
+        { "slot generation change", function(s) s.poolPlan[1].generation = 2 end },
+    }) do
+        local savedNetwork, savedGeneration = state.poolPlan[1].networkVID, state.poolPlan[1].generation
+        case[2](state)
+        local valid, failure = reconcileOwnedPool(ownedPool, state.poolPlan, 7, false)
+        expect(case[1] .. " fails after registration", not valid and failure == "prop_pool_entry_mismatch")
+        state.poolPlan[1].networkVID, state.poolPlan[1].generation = savedNetwork, savedGeneration
+    end
+    mode.onServerLeave()
+    propVIDBase, deferPropRegistry = 100, false
 end)()
 
 ;(function()
@@ -2514,6 +2641,15 @@ end)()
         end
         return s
     end
+    local function attachNetworkIDs(state)
+        for idx, slot in ipairs(state.poolPlan) do
+            local vid = propVIDBase + idx
+            slot.networkVID, slot.status = idx, "HELD"
+            propRegistry[vid].serverVID = idx
+            propRegistry[vid].remoteVID = vid
+            propRegistry[vid].vid = vid
+        end
+    end
 
     -- 1. Dense ~1.32 m spline tracks on both arenas (offsetX = 0 and 2600), no natural ground
     for _, arena in ipairs({
@@ -2550,9 +2686,14 @@ end)()
         callbacks.avalancheState(buildPlanState("dense-switch-" .. arena.offsetX, arena.trackId, arena.offsetX,
             "LOBBY", 0, 4, seq))
         seq = seq + 1
-        callbacks.avalancheState(buildPlanState("dense-switch-" .. arena.offsetX, arena.trackId, arena.offsetX,
-            "PREPARING", 1, 12, seq))
+        local switchPrep = buildPlanState("dense-switch-" .. arena.offsetX, arena.trackId, arena.offsetX,
+            "PREPARING", 1, 12, seq)
+        callbacks.avalancheState(switchPrep)
+        attachNetworkIDs(switchPrep)
+        callbacks.avalancheState(switchPrep)
         seq = seq + 1
+        nowMs = nowMs + 500
+        runner.updateProps(mode.state)
         nowMs = nowMs + 500
         local switchReady = runner.updateProps(mode.state)
         expect("changing poolSize (1 -> 4 -> 12) before round start reuses single 12x10x1 padMesh at offsetX="
@@ -2573,6 +2714,10 @@ end)()
                 "PREPARING", roundIdx, poolSize, seq)
             seq = seq + 1
             callbacks.avalancheState(prep)
+            attachNetworkIDs(prep)
+            callbacks.avalancheState(prep)
+            nowMs = nowMs + 500
+            runner.updateProps(mode.state)
             nowMs = nowMs + 500
             local readyOk = runner.updateProps(mode.state)
             local padMesh = padMock.activeMeshes[#padMock.activeMeshes]
@@ -2595,8 +2740,7 @@ end)()
                 "ACTIVE", roundIdx, poolSize, seq)
             seq = seq + 1
             for idx = 1, poolSize do
-                local vid = 100 + idx
-                activeSt.poolPlan[idx].networkVID = vid
+                activeSt.poolPlan[idx].networkVID = idx
                 activeSt.poolPlan[idx].status = "HELD"
             end
             local firstAckIdx = #pendingReleaseAcks + 1
@@ -2646,7 +2790,7 @@ end)()
     callbacks.avalancheState(sideFallback)
     nowMs = nowMs + 500
     expect("rotated trigger with FFI scale on +right moves pad to -right",
-        runner.updateProps(mode.state) == true and padMock.activeMeshes[1].pos.x < 200)
+        runner.updateProps(mode.state) == false and padMock.activeMeshes[1].pos.x < 200)
 
     resetPadHarness()
     padMock.realisticTerrain = true
@@ -2677,7 +2821,7 @@ end)()
     callbacks.avalancheState(edgeSide)
     nowMs = nowMs + 500
     expect("pad outside arena bounds on +right flips to -right inside bounds",
-        runner.updateProps(mode.state) == true and padMock.activeMeshes[1].pos.x <= 1400 - 5)
+        runner.updateProps(mode.state) == false and padMock.activeMeshes[1].pos.x <= 1400 - 5)
 
     resetPadHarness()
     padMock.realisticTerrain = true
@@ -2720,13 +2864,17 @@ end)()
     local unknownPrep = buildPlanState("unknown-dense", "Unknown Linear", 0, "PREPARING", 1, 4, 1)
     unknownPrep.propProfiles = nil
     callbacks.avalancheState(unknownPrep)
+    attachNetworkIDs(unknownPrep)
+    callbacks.avalancheState(unknownPrep)
+    nowMs = nowMs + 500
+    runner.updateProps(mode.state)
     nowMs = nowMs + 500
     expect("unknown short linear track with dense samples prepares on pad",
         runner.updateProps(mode.state) == true and #propSpawnOptions == 4)
     local unknownAct = buildPlanState("unknown-dense", "Unknown Linear", 0, "ACTIVE", 1, 4, 2)
     unknownAct.propProfiles = nil
     for idx = 1, 4 do
-        unknownAct.poolPlan[idx].networkVID = 100 + idx
+        unknownAct.poolPlan[idx].networkVID = idx
         unknownAct.poolPlan[idx].status = "HELD"
     end
     local unkAckStart = #pendingReleaseAcks + 1
@@ -2751,7 +2899,7 @@ end)()
     callbacks.avalancheState(hillState)
     nowMs = nowMs + 500
     expect("arbitrary track lifts padTopZ above local terrain (272 -> >=274)",
-        runner.updateProps(mode.state) == true and padMock.activeMeshes[1].pos.z >= 274)
+        runner.updateProps(mode.state) == false and padMock.activeMeshes[1].pos.z >= 274)
     padMock.localTerrainZ = nil
 
     -- 5. Early rollback (#old.props == 0) and repeated pollRetiredProps retry cleanup
@@ -2772,6 +2920,10 @@ end)()
     padMock.denseCount, padMock.denseStep, segmentRise = 150, 1.2, 30
     local retryPrep = buildPlanState("retry-pad-cleanup", "Bumps", 0, "PREPARING", 1, 4, 1)
     callbacks.avalancheState(retryPrep)
+    attachNetworkIDs(retryPrep)
+    callbacks.avalancheState(retryPrep)
+    nowMs = nowMs + 500
+    runner.updateProps(mode.state)
     nowMs = nowMs + 500
     assert(runner.updateProps(mode.state) == true)
     holdPropDeletion = true
