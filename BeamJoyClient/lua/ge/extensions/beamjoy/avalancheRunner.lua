@@ -480,6 +480,22 @@ frozenVelocity = function(object)
     end
 end
 
+local function propDirection(record)
+    local heading = record.propProfile and record.propProfile.heading
+    local x, y
+    if type(heading) == "table" and finiteNumber(heading.x) and finiteNumber(heading.y)
+        and heading.x * heading.x + heading.y * heading.y > 0 then
+        x, y = heading.x, heading.y
+    else
+        x, y = -record.route.forward.x, -record.route.forward.y
+    end
+    local direction = vec3(x, y, 0)
+    if not finiteNumber(x) or not finiteNumber(y) or x * x + y * y == 0 then
+        direction = vec3(0, -1, 0)
+    end
+    return direction:normalized()
+end
+
 local function moveRegisteredProp(entry, destination, callback)
     local object, registry, identity = registeredProp(entry)
     if not object then return false, identityFailureCode(identity) end
@@ -487,10 +503,11 @@ local function moveRegisteredProp(entry, destination, callback)
     if not destination or not finiteNumber(destination.x) or not finiteNumber(destination.y)
         or not finiteNumber(destination.z) then return false, "prop_transform_invalid" end
     local ok, result = pcall(function()
-        local direction = vec3(-current.route.forward.x, -current.route.forward.y, 0)
+        local direction = propDirection(current)
         local moved = beamjoy_vehicles.setVehiclePositionRotation(object,
-            vec3(destination.x, destination.y, destination.z), direction, vec3(0, 0, 1),
-            { cling = false, safe = false })
+            vec3(destination.x, destination.y, destination.z),
+            vec3(-direction.x, -direction.y, 0), vec3(0, 0, 1),
+            { cling = false, safe = false, preserveRefNode = true })
         if moved == false then return false end
         local cleared = object:applyClusterVelocityScaleAdd(object:getRefNodeId(), 0, 0, 0, 0)
         return cleared ~= false
@@ -1670,13 +1687,10 @@ local function updatePropsImpl(state)
             local surface = surfaces[i]
             local model, config = item.model, item.config
             local transformOk, opt = pcall(function()
-                local heading = old.propProfile and old.propProfile.heading
-                local direction = type(heading) == "table"
-                    and vec3(heading.x, heading.y, 0)
-                    or vec3(-old.route.forward.x, -old.route.forward.y, 0)
+                local direction = propDirection(old)
                 local pad = pads[i]
                 local pos = vec3(pad.x, pad.y, pad.z)
-                return { pos = pos, rot = quatFromDir(direction:normalized(), vec3(0, 0, 1)),
+                return { pos = pos, rot = quatFromDir(direction, vec3(0, 0, 1)),
                     config = config, autoEnterVehicle = false }
             end)
             if not transformOk then

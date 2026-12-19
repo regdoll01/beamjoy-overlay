@@ -887,8 +887,9 @@ beamjoy_vehicles = {
     vehicles = propRegistry,
     getCurrentOwn = function() return { vid = 55, veh = baseVehicle, type = "car" } end,
     getVehiclePositionRotation = function() return currentPosition, currentDirection, currentUp end,
-    setVehiclePositionRotation = function(veh, position, direction, up)
-        vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position }
+    setVehiclePositionRotation = function(veh, position, direction, up, options)
+        vehicleMoves[#vehicleMoves + 1] = { vehicle = veh, position = position,
+            direction = direction, up = up, options = options }
         if propFault == "release_transform_failed" and veh.jbeam == "rocks" then
             return false
         end
@@ -1423,6 +1424,13 @@ beamjoy_vehicles.vehicles = propRegistry
     expect("reset moves that object to its pad", reset and reset.object == first.object
         and #propSpawnOptions == 4 and #releaseImpulses == 1
         and math.abs(first.object.position.z - first.object.padSpawnTarget.z + 0.68) < 0.001)
+    local resetMove = vehicleMoves[#vehicleMoves]
+    local spawnDirection = propSpawnOptions[1].rot.direction
+    expect("Bumps reset preserves refNode and initial spawn orientation",
+        resetMove.vehicle == first.object and resetMove.options.preserveRefNode == true
+        and resetMove.options.safe == false and resetMove.options.cling == false
+        and math.abs(resetMove.direction.x + spawnDirection.x) < 0.001
+        and math.abs(resetMove.direction.y + spawnDirection.y) < 0.001)
     expect("stale reset ACK cannot authorize cycle", not runner.onPropCycleResetAck(reset.vid,
         reset.token, reset.round, reset.epoch, reset.cycle - 1))
     expect("wrong reset token cannot authorize cycle", not runner.onPropCycleResetAck(reset.vid,
@@ -1699,7 +1707,8 @@ local function runReleaseRegressions()
         countdownState.propPoolSize = 4
         countdownState.propProfiles = {
             Bumps = { releaseSpeed = 12, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
-            ["Straight Up"] = { releaseSpeed = 18, spawnProgress = { 0.78, 0.66, 0.54, 0.42 }, offsetAware = true },
+            ["Straight Up"] = { releaseSpeed = 18, spawnProgress = { 0.78, 0.66, 0.54, 0.42 },
+                offsetAware = true, heading = { x = 0.229, y = 0.973 } },
         }
         countdownState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
         callbacks.avalancheState(countdownState)
@@ -1756,6 +1765,18 @@ local function runReleaseRegressions()
         #releaseImpulses == 4 and releaseImpulses[1].vx > 0 and releaseImpulses[1].vy > 0
             and math.abs(math.sqrt(releaseImpulses[1].vx ^ 2 + releaseImpulses[1].vy ^ 2
                 + releaseImpulses[1].vz ^ 2) - 18) < 0.01)
+    local straightObject = pendingReleaseAcks[straightFirstAck].object
+    straightObject.position = vector(1000, 1000, 500)
+    expect("Straight Up prop enters another cycle", runner.requestPropCycleReset(straightActive,
+        straightObject:getID()))
+    runner.updateProps(straightActive)
+    local straightMove = vehicleMoves[#vehicleMoves]
+    local straightDirection = propSpawnOptions[1].rot.direction
+    expect("Straight Up reset uses configured heading and preserves refNode",
+        straightMove.vehicle == straightObject and straightMove.options.preserveRefNode == true
+        and math.abs(straightDirection.x - 0.229 / math.sqrt(0.229 ^ 2 + 0.973 ^ 2)) < 0.001
+        and math.abs(straightMove.direction.x + straightDirection.x) < 0.001
+        and math.abs(straightMove.direction.y + straightDirection.y) < 0.001)
     mode.onServerLeave()
 
     local unknownActive, unknownFirstAck = startReleaseTest("unknown-release-profile", "Unknown Track")
