@@ -1190,6 +1190,11 @@ end
     expect("steel coil reference at its measured half-height settles on pad",
         stableOnPad(entry, object, 2600) == nil and stableOnPad(entry, object, 3100) == true)
     entry.padReferenceHeight = nil
+    position.z, velocity = 265, vector(0.051, 0, 0)
+    local rockStable, rockReason = stableOnPad(entry, object, 3200)
+    expect("rock2 keeps the strict 0.05 m/s pad speed limit",
+        rockStable == nil and rockReason == "prop_pad_unstable")
+    velocity = vector(0, 0, 0)
     entry.padPoint.surfaceZ = nil
     position.z = 265.68
     entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
@@ -2809,15 +2814,16 @@ end)()
     local mixed = buildPlanState("mixed-catalog-props", "Bumps", 0, "PREPARING", 1, 3, 1)
     local candidates = {
         { model = "rocks", config = "rock7", height = 0.005 },
-        { model = "steel_coil", config = "2ton_brass", height = 0.48 },
-        { model = "steel_coil", config = "2ton_alu", height = 0.56 },
+        { model = "steel_coil", config = "2ton_brass", height = 0.48, speedTolerance = 0.15 },
+        { model = "steel_coil", config = "2ton_alu", height = 0.56, speedTolerance = 0.15 },
     }
     mixed.propCatalog = {}
     for index, candidate in ipairs(candidates) do
         mixed.poolPlan[index].model, mixed.poolPlan[index].config = candidate.model, candidate.config
         mixed.propCatalog[index] = { model = candidate.model, config = candidate.config, enabled = true,
             measuredBounds = { z = candidate.model == "rocks" and 0.33 or candidate.height * 2 },
-            centerToRef = { z = candidate.model == "rocks" and 0.16 or 0 } }
+            centerToRef = { z = candidate.model == "rocks" and 0.16 or 0 },
+            padSpeedTolerance = candidate.speedTolerance }
     end
     local originalSpawn = core_vehicles.spawnNewVehicle
     local checkedSpawns = {}
@@ -2832,14 +2838,43 @@ end)()
     callbacks.avalancheState(mixed)
     core_vehicles.spawnNewVehicle = originalSpawn
     local mixedRecord = findUpvalue(runner.updateProps, "current")
+    local stableOnPad = findUpvalue(runner.updateProps, "stableOnPad")
     local referenceHeightsMatch = mixedRecord and #mixedRecord.props == 3
     for index, candidate in ipairs(candidates) do
-        referenceHeightsMatch = referenceHeightsMatch
-            and math.abs(mixedRecord.props[index].padReferenceHeight - candidate.height) < 0.001
+        local entry = mixedRecord and mixedRecord.props[index]
+        referenceHeightsMatch = referenceHeightsMatch and entry
+            and math.abs(entry.padReferenceHeight - candidate.height) < 0.001
         expect("exact spawning authorization for " .. candidate.model .. "/" .. candidate.config,
             checkedSpawns[candidate.model .. "/" .. candidate.config] == true)
+        expect("catalog pad speed limit for " .. candidate.model .. "/" .. candidate.config,
+            entry and entry.padSpeedTolerance == (candidate.speedTolerance or 0.05))
+        local velocity = vector(candidate.speedTolerance and 0.065 or 0.051, 0, 0)
+        local padPosition = vector(entry.padPoint.x, entry.padPoint.y,
+            entry.padPoint.surfaceZ + entry.padReferenceHeight)
+        local object = { getPosition = function() return padPosition end,
+            getVelocity = function() return velocity end }
+        entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
+        local first, firstReason = stableOnPad(entry, object, 1000)
+        if candidate.speedTolerance then
+            expect("coil rest jitter keeps pad dwell for " .. candidate.config,
+                first == nil and firstReason == "prop_pad_control_pending"
+                    and stableOnPad(entry, object, 1500) == true)
+            velocity = vector(0.16, 0, 0)
+            local tooFast, tooFastReason = stableOnPad(entry, object, 1600)
+            expect("coil motion above 0.15 m/s clears pad dwell for " .. candidate.config,
+                tooFast == nil and tooFastReason == "prop_pad_unstable"
+                    and entry.padStableSinceMs == nil)
+        else
+            expect("rock7 rejects 0.051 m/s pad motion",
+                first == nil and firstReason == "prop_pad_unstable"
+                    and entry.padStableSinceMs == nil)
+        end
     end
     expect("mixed catalog pad reference heights derive from measured bounds", referenceHeightsMatch == true)
+    local boundedPadSpeedTolerance = findUpvalue(runner.updateProps, "boundedPadSpeedTolerance")
+    expect("invalid pad speed limits fall back and excessive limits stay capped",
+        boundedPadSpeedTolerance("bad") == 0.05 and boundedPadSpeedTolerance(nil) == 0.05
+            and boundedPadSpeedTolerance(5.0) == 0.2 and boundedPadSpeedTolerance(0.01) == 0.05)
     expect("spawning authorization closes after the batch", not runner.isSpawningProp("steel_coil", "2ton_alu"))
     resetPadHarness()
 

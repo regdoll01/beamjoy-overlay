@@ -33,17 +33,20 @@ M.entries = {
         measuredBounds = { x = 0.65, y = 0.54, z = 1.23 }, centerToRef = { x = -0.18, y = -0.27, z = 0.61 },
         nodeCount = 18, clusterCount = 1, verifiedTracks = { Bumps = false, ["Straight Up"] = false },
         status = "rejected", rejectionReason = "stuck_early_on_both_tracks", enabled = false },
+    -- The 75-node coils jitter at rest at 0.027-0.071 m/s in live measurements.
     { model = "steel_coil", config = "2ton_brass", category = "steel_coil", massKg = 2000,
         mainPartName = "steel_coil", partSlot = "steel_coil_type", partName = "steel_coil_brass",
         estimatedBounds = { x = 0.96, y = 0.762, z = nil },
         measuredBounds = { x = 0.38, y = 0.96, z = 0.96 }, centerToRef = { x = 0, y = 0, z = 0 },
         nodeCount = 75, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
+        padSpeedTolerance = 0.15,
         status = "verified", enabled = true },
     { model = "steel_coil", config = "2ton_alu", category = "steel_coil", massKg = 2000,
         mainPartName = "steel_coil", partSlot = "steel_coil_type", partName = "steel_coil_aluminium",
         estimatedBounds = { x = 1.12, y = 0.889, z = nil },
         measuredBounds = { x = 0.88, y = 1.12, z = 1.12 }, centerToRef = { x = 0, y = 0, z = 0 },
         nodeCount = 75, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
+        padSpeedTolerance = 0.15,
         -- Narrow live margins: Bumps ceiling 0.540 m; Straight Up lateral about 0.035 m.
         status = "verified", enabled = true },
 }

@@ -313,6 +313,11 @@ local function propPosition(object)
     return position
 end
 
+local function boundedPadSpeedTolerance(value)
+    if not finiteNumber(value) then return PAD_SPEED_TOLERANCE end
+    return math.max(PAD_SPEED_TOLERANCE, math.min(value, 0.2))
+end
+
 local function stableOnPad(entry, object, now)
     local position, positionError = propPosition(object)
     if not position then return false, positionError end
@@ -328,7 +333,7 @@ local function stableOnPad(entry, object, now)
             or position.z > referenceZ + PAD_SURFACE_ABOVE_TOLERANCE)
         or pad.surfaceZ == nil and math.abs(position.z - pad.z) > PAD_POSITION_TOLERANCE
     if dx * dx + dy * dy > PAD_POSITION_TOLERANCE ^ 2
-        or speed > PAD_SPEED_TOLERANCE or outsideHeight then
+        or speed > (entry.padSpeedTolerance or PAD_SPEED_TOLERANCE) or outsideHeight then
         entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
         return nil, "prop_pad_unstable"
     end
@@ -1689,11 +1694,14 @@ local function updatePropsImpl(state)
             local surface = surfaces[i]
             local model, config = item.model, item.config
             local referenceHeight = 0
+            local speedTolerance = PAD_SPEED_TOLERANCE
             for _, candidate in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
-                if candidate.model == model and candidate.config == config
-                    and type(candidate.measuredBounds) == "table" and type(candidate.centerToRef) == "table"
-                    and finiteNumber(candidate.measuredBounds.z) and finiteNumber(candidate.centerToRef.z) then
-                    referenceHeight = candidate.measuredBounds.z * 0.5 - candidate.centerToRef.z
+                if candidate.model == model and candidate.config == config then
+                    if type(candidate.measuredBounds) == "table" and type(candidate.centerToRef) == "table"
+                        and finiteNumber(candidate.measuredBounds.z) and finiteNumber(candidate.centerToRef.z) then
+                        referenceHeight = candidate.measuredBounds.z * 0.5 - candidate.centerToRef.z
+                    end
+                    speedTolerance = boundedPadSpeedTolerance(candidate.padSpeedTolerance)
                     break
                 end
             end
@@ -1734,6 +1742,7 @@ local function updatePropsImpl(state)
                 planRound = tonumber(item.round), planEpoch = tonumber(item.planEpoch),
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
                 padReferenceHeight = referenceHeight,
+                padSpeedTolerance = speedTolerance,
                 padPoint = { x = pads[i].x, y = pads[i].y, z = pads[i].z, surfaceZ = pads[i].surfaceZ },
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry
