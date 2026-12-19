@@ -15,15 +15,118 @@ local RETURN_MOVE_INTERVAL_MS = 500
 local cleanupProps, pollRetiredProps
 local nextReleaseToken = 0
 local nextParticipantHoldToken = 0
+local pendingSinceMs = {}
+local pendingSinceCount = 0
+local pendingSinceSequence = 0
+local activeDiagnosticScope
+local activeDiagnosticScopeKey
 local RELEASE_ACK_TIMEOUT_MS = 3000
 local PARTICIPANT_HOLD_TIMEOUT_MS = 3000
 local PROP_CYCLE_RESET_TIMEOUT_MS = 5000
+local PROP_CYCLE_RESET_ACK_RETRY_MS = 250
 local PROP_CYCLE_COOLDOWN_MS = 1500
+-- rock2's measured AABB is about 1.22 x 1.24 x 1.16 metres. Keep the
+-- footprint and row spacing derived from that single allowlisted prop.
+local ROCK_HALF_WIDTH, ROCK_HALF_LENGTH, ROCK_HALF_HEIGHT = 0.62, 0.61, 0.58
+local PAD_GAP, PAD_SURFACE_TOLERANCE = 0.5, 0.25
+local PAD_STABLE_MS, PAD_POSITION_TOLERANCE, PAD_SPEED_TOLERANCE = 500, 0.35, 0.05
+local PAD_SURFACE_BELOW_TOLERANCE, PAD_SURFACE_ABOVE_TOLERANCE = 0.25, 0.35
+local PAD_LENGTH, PAD_WIDTH, PAD_THICKNESS = 12, 10, 1
+local PAD_HALF_LENGTH, PAD_HALF_WIDTH = PAD_LENGTH * 0.5, PAD_WIDTH * 0.5
+local PAD_GRID_COLS, PAD_GRID_ROWS = 4, 3
+local PAD_MATERIAL_NAME = "bj_avalanche_reserve_pad"
+local PAD_TRIGGER_MARGIN = 1.0
 
+local function diagnosticKey(...)
+    local encoded = {}
+    for index = 1, select("#", ...) do
+        local value = select(index, ...)
+        local rendered = value == nil and "-" or tostring(value)
+        encoded[index] = tostring(#rendered) .. ":" .. rendered
+    end
+    return table.concat(encoded, "|")
+end
+local function clearPendingSince(scopeKey)
+    for key, entry in pairs(pendingSinceMs) do
+        if scopeKey == nil or entry.scopeKey == scopeKey then
+            pendingSinceMs[key] = nil
+            pendingSinceCount = math.max(0, pendingSinceCount - 1)
+        end
+    end
+end
+local function pendingDiagnosticIdentity(context)
+    local scope = activeDiagnosticScope or {}
+    local identity = {
+        reason = context.reason,
+        sessionId = context.sessionId or scope.sessionId,
+        round = context.round or scope.round,
+        epoch = context.epoch or scope.epoch,
+        poolGeneration = context.poolGeneration or scope.poolGeneration,
+        generation = context.generation,
+        vid = context.vid,
+        slot = context.index or context.slot,
+    }
+    identity.scopeKey = diagnosticKey(identity.sessionId, identity.round, identity.epoch,
+        identity.poolGeneration)
+    identity.baseKey = diagnosticKey(identity.reason, identity.sessionId, identity.round,
+        identity.epoch, identity.poolGeneration, identity.vid, identity.slot)
+    identity.key = diagnosticKey(identity.reason, identity.sessionId, identity.round,
+        identity.epoch, identity.poolGeneration, identity.generation, identity.vid, identity.slot)
+    return identity
+end
+local function evictOldestPendingSince()
+    local oldestKey, oldestSequence
+    for key, entry in pairs(pendingSinceMs) do
+        if oldestSequence == nil or entry.sequence < oldestSequence then
+            oldestKey, oldestSequence = key, entry.sequence
+        end
+    end
+    if oldestKey then
+        pendingSinceMs[oldestKey] = nil
+        pendingSinceCount = math.max(0, pendingSinceCount - 1)
+    end
+end
 local function status(code)
     return { code = code }
 end
 local function diagnostic(code, context)
+    if type(context) == "table" and type(context.reason) == "string" then
+        local identity = pendingDiagnosticIdentity(context)
+        for key, entry in pairs(pendingSinceMs) do
+            if entry.baseKey == identity.baseKey and key ~= identity.key then
+                pendingSinceMs[key] = nil
+                pendingSinceCount = math.max(0, pendingSinceCount - 1)
+            end
+        end
+        for field, value in pairs({ sessionId = identity.sessionId, round = identity.round,
+            epoch = identity.epoch, poolGeneration = identity.poolGeneration }) do
+            if context[field] == nil and value ~= nil then context[field] = value end
+        end
+        local now
+        if type(GetCurrentTimeMillis) == "function" then
+            local ok, value = pcall(GetCurrentTimeMillis)
+            if ok then now = value end
+        end
+        if type(now) == "number" and now == now and now ~= math.huge and now ~= -math.huge then
+            local entry = pendingSinceMs[identity.key]
+            if code == "prop_sync_pending" then
+                if not entry then
+                    if pendingSinceCount >= 64 then evictOldestPendingSince() end
+                    pendingSinceSequence = pendingSinceSequence + 1
+                    entry = { started = now, sequence = pendingSinceSequence,
+                        baseKey = identity.baseKey, scopeKey = identity.scopeKey }
+                    pendingSinceMs[identity.key] = entry
+                    pendingSinceCount = pendingSinceCount + 1
+                end
+                context.waitMs = math.max(0, now - entry.started)
+            elseif entry then
+                context.waitMs = math.max(0, now - entry.started)
+                pendingSinceMs[identity.key] = nil
+                pendingSinceCount = math.max(0, pendingSinceCount - 1)
+            end
+            context.stage = context.stage or context.reason
+        end
+    end
     return { code = code, context = context }
 end
 local function identityFailureCode(identity)
@@ -38,6 +141,11 @@ local function identityFailureCode(identity)
         prop_registration_locality_invalid = "prop_registration_locality_invalid",
         prop_registration_type_invalid = "prop_registration_type_invalid",
         prop_registration_object_mismatch = "prop_registration_object_mismatch",
+        prop_registration_lost = "prop_registration_lost",
+        prop_pool_generation_changed = "prop_pool_generation_changed",
+        prop_registration_owner_mismatch = "prop_registration_owner_mismatch",
+        prop_registration_identity_mismatch = "prop_registration_identity_mismatch",
+        prop_pool_entry_mismatch = "prop_pool_entry_mismatch",
     }
     return codes[identity] or "prop_object_identity_invalid"
 end
@@ -57,10 +165,26 @@ end
 local function usableVehicleID(value)
     return finiteNumber(value) and value >= 0 and value % 1 == 0
 end
+local function registryServerKey(registry, expectedOwnerID)
+    if type(registry) ~= "table" or expectedOwnerID == nil then return nil end
+    if registry.ownerID ~= nil and tonumber(registry.ownerID) ~= tonumber(expectedOwnerID) then return nil end
+    local serverVID = tostring(registry.serverVID or "")
+    if serverVID:find("-", 1, true) then
+        local prefix = tostring(expectedOwnerID) .. "-"
+        if serverVID:sub(1, #prefix) ~= prefix then return nil end
+        local suffix = serverVID:sub(#prefix + 1)
+        if not suffix:match("^%d+$") or not usableVehicleID(tonumber(suffix)) then return nil end
+        return serverVID
+    end
+    if registry.ownerID == nil or tonumber(registry.ownerID) ~= tonumber(expectedOwnerID)
+        or not usableVehicleID(tonumber(registry.serverVID)) then return nil end
+    return tostring(registry.ownerID) .. "-" .. tostring(tonumber(registry.serverVID))
+end
 local function cleanupError(operation, err)
     if type(log) == "function" then pcall(log, "E", "BeamJoy Avalanche", operation .. " failed: " .. tostring(err)) end
 end
 local function cleanup()
+    clearPendingSince()
     local old = current
     if not old then return true end
     old.ready = false
@@ -82,6 +206,34 @@ local function cleanup()
             else failed = true; cleanupError("builder.removeTrack", ok and "returned false" or result) end
         else
             failed = true; cleanupError("builder.removeTrack", "API unavailable")
+        end
+    end
+    if old.padMesh and not old.padMeshDeleted then
+        local delOk, delRes = pcall(function()
+            if type(simObjectExists) ~= "function" or simObjectExists(old.padMesh) then
+                return old.padMesh:delete()
+            end
+            return true
+        end)
+        if delOk and delRes ~= false then
+            old.padMeshDeleted = true
+            old.padMesh = nil
+            old.padSpec = nil
+        else
+            failed = true
+            cleanupError("deletePadMesh", delOk and "returned false" or delRes)
+        end
+    end
+    if old.padMeshDeleted and not old.padMeshRemoved then
+        local reloadOk, reloadRes = true, true
+        if be and type(be.reloadCollision) == "function" then
+            reloadOk, reloadRes = pcall(function() return be:reloadCollision() end)
+        end
+        if reloadOk and reloadRes ~= false then
+            old.padMeshRemoved = true
+        else
+            failed = true
+            cleanupError("reloadPadCollision", reloadOk and "returned false" or reloadRes)
         end
     end
     local propsRemoved = pollRetiredProps(old)
@@ -119,17 +271,95 @@ local function registeredProp(entry)
         or entry.ownerID ~= current.localPropOwnerID then
         return nil, nil, "prop_pool_generation_changed"
     end
-    if not registry then return object, nil, "pending" end
+    if not registry then
+        if entry.registered then return nil, nil, "prop_registration_lost" end
+        return object, nil, "pending"
+    end
     if registry.isLocal ~= true then return nil, nil, "prop_registration_locality_invalid" end
     if registry.type ~= beamjoy_vehicles.TYPES.PROP then return nil, nil, "prop_registration_type_invalid" end
     if registry.veh ~= object then return nil, nil, "prop_registration_object_mismatch" end
-    local expectedServerVID = entry.ownerID and (tostring(entry.ownerID) .. "-" .. tostring(entry.vid)) or nil
-    if type(expectedServerVID) ~= "string" or registry.serverVID ~= expectedServerVID
-        or not usableVehicleID(tonumber(registry.remoteVID)) then
+    if registry.ownerID ~= nil and tonumber(registry.ownerID) ~= tonumber(entry.ownerID) then
+        return nil, nil, entry.registered and "prop_registration_lost" or "prop_registration_owner_mismatch"
+    end
+    if registry.vid ~= nil and tonumber(registry.vid) ~= tonumber(entry.vid) then
+        return nil, nil, entry.registered and "prop_registration_lost" or "prop_registration_identity_mismatch"
+    end
+    if (entry.planSessionId ~= nil and entry.networkVID == nil) or registry.serverVID == nil then
+        if entry.registered then return nil, nil, "prop_registration_lost" end
         return object, registry, "pending"
+    end
+    if not usableVehicleID(tonumber(registry.remoteVID)) then
+        return nil, nil, entry.registered and "prop_registration_lost" or "prop_registration_identity_mismatch"
+    end
+    local serverKey = registryServerKey(registry, entry.ownerID)
+    local expectedServerVID = entry.networkVID ~= nil
+        and (tostring(entry.ownerID) .. "-" .. tostring(entry.networkVID)) or nil
+    if not serverKey or (entry.planSessionId ~= nil and serverKey ~= expectedServerVID) then
+        if entry.registered then return nil, nil, "prop_registration_lost" end
+        return nil, nil, "prop_registration_identity_mismatch"
     end
     entry.registered = true
     return object, registry
+end
+
+local frozenVelocity
+local function propPosition(object)
+    local ok, position = pcall(function()
+        local raw = object:getPosition()
+        return raw and vec3(raw) or nil
+    end)
+    if not ok then return nil, "prop_position_query_failed" end
+    if not position or not finiteNumber(position.x) or not finiteNumber(position.y)
+        or not finiteNumber(position.z) then return nil, "prop_position_invalid" end
+    return position
+end
+
+local function stableOnPad(entry, object, now)
+    local position, positionError = propPosition(object)
+    if not position then return false, positionError end
+    local pad = entry.padPoint
+    if not pad then return false, "prop_pad_missing" end
+    local dx, dy = position.x - pad.x, position.y - pad.y
+    local speed = frozenVelocity(object)
+    if speed == nil or not finiteNumber(speed) then return false, "prop_velocity_unavailable" end
+    local surfaceZ = pad.surfaceZ or pad.z
+    local outsideHeight = pad.surfaceZ ~= nil
+        and (position.z < surfaceZ - PAD_SURFACE_BELOW_TOLERANCE
+            or position.z > surfaceZ + PAD_SURFACE_ABOVE_TOLERANCE)
+        or pad.surfaceZ == nil and math.abs(position.z - pad.z) > PAD_POSITION_TOLERANCE
+    if dx * dx + dy * dy > PAD_POSITION_TOLERANCE ^ 2
+        or speed > PAD_SPEED_TOLERANCE or outsideHeight then
+        entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
+        return nil, "prop_pad_unstable"
+    end
+    if entry.lastPadSampleMs and (now < entry.lastPadSampleMs
+        or now - entry.lastPadSampleMs > PAD_STABLE_MS * 2) then
+        entry.padStableSinceMs = nil
+    end
+    entry.padStableSinceMs = entry.padStableSinceMs or now
+    entry.lastPadSampleMs = now
+    if now - entry.padStableSinceMs < PAD_STABLE_MS then return nil, "prop_pad_control_pending" end
+    return true
+end
+
+local function resetDiagnostic(entry)
+    local context = { vid = entry.vid, cycle = entry.cycle, stage = entry.resetStage,
+        reason = entry.resetStage, resetAck = entry.resetAck == true }
+    local pad = entry.padPoint
+    if pad then
+        if finiteNumber(pad.surfaceZ) then context.surfaceZ = pad.surfaceZ end
+        if finiteNumber(pad.z) then context.z = pad.z end
+    end
+    local position = entry.object and propPosition(entry.object)
+    if position then
+        context.pos = { x = position.x, y = position.y, z = position.z }
+        if pad and finiteNumber(pad.x) and finiteNumber(pad.y) then
+            context.delta = math.sqrt((position.x - pad.x) ^ 2 + (position.y - pad.y) ^ 2)
+        end
+    end
+    local speed = entry.object and frozenVelocity(entry.object)
+    if finiteNumber(speed) then context.speed = speed end
+    return context
 end
 
 -- Reconcile the authoritative local slice of the server plan with exact owned
@@ -148,6 +378,8 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
         return false, "prop_replacement_wait", {
             vid = entry and entry.vid or slot.networkVID,
             index = slot.index,
+            slot = slot.index,
+            generation = tonumber(slot.generation),
             reason = "server_vacancy_not_confirmed",
         }
     end
@@ -180,7 +412,7 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
             and allowTopUp and tonumber(slot.generation) > tonumber(entry.slotGeneration or 0) then
             if not serverVacancy(slot) then return waitForVacancy(slot, entry) end
             local lookupOk, liveObject = pcall(function() return be:getObjectByID(entry.vid) end)
-            if not lookupOk then return false, "prop_replacement_wait", entry end
+            if not lookupOk then return waitForVacancy(slot, entry) end
             if liveObject ~= nil then return waitForVacancy(slot, entry) end
             local registryOk, registry = pcall(function()
                 return beamjoy_vehicles and beamjoy_vehicles.getVehicle(entry.vid, true)
@@ -198,6 +430,19 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
             or entry.model ~= slot.model or entry.config ~= slot.config then
             return false, "prop_pool_entry_mismatch"
         else
+            if slot.networkVID ~= nil then
+                local networkVID = tonumber(slot.networkVID)
+                if not usableVehicleID(networkVID) then return false, "prop_pool_entry_mismatch" end
+                for _, other in ipairs(record.props or {}) do
+                    if other ~= entry and tonumber(other.networkVID) == networkVID then
+                        return false, "prop_pool_entry_mismatch"
+                    end
+                end
+                if entry.networkVID ~= nil and tonumber(entry.networkVID) ~= networkVID then
+                    return false, "prop_pool_entry_mismatch"
+                end
+                entry.networkVID = networkVID
+            end
             local ok, liveObject = pcall(function() return be:getObjectByID(entry.vid) end)
             if not ok then
                 -- Leave engine lookup failures to the phase validator so its
@@ -224,7 +469,7 @@ local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
     return true, nil, missing
 end
 
-local function frozenVelocity(object)
+frozenVelocity = function(object)
     local ok, velocity = pcall(function() return object:getVelocity() end)
     if not ok or not velocity then return nil end
     local gotLength, length = pcall(function() return velocity:length() end)
@@ -235,35 +480,42 @@ local function frozenVelocity(object)
     end
 end
 
-local function applyPropFreeze(entry, freeze, releaseToken)
+local function propDirection(record)
+    local heading = record.propProfile and record.propProfile.heading
+    local x, y
+    if type(heading) == "table" and finiteNumber(heading.x) and finiteNumber(heading.y)
+        and heading.x * heading.x + heading.y * heading.y > 0 then
+        x, y = heading.x, heading.y
+    else
+        x, y = -record.route.forward.x, -record.route.forward.y
+    end
+    local direction = vec3(x, y, 0)
+    if not finiteNumber(x) or not finiteNumber(y) or x * x + y * y == 0 then
+        direction = vec3(0, -1, 0)
+    end
+    return direction:normalized()
+end
+
+local function moveRegisteredProp(entry, destination, callback)
     local object, registry, identity = registeredProp(entry)
     if not object then return false, identityFailureCode(identity) end
     if not registry then return false, "prop_sync_pending" end
-    local expected = freeze and "1" or "0"
-    if registry.veh.froze ~= expected then
-        local ok, err = pcall(beamjoy_vehicles.setFreeze, entry.vid, freeze)
-        if not ok then return false, "prop_freeze_request_failed", boundedError(err) end
-    end
-    -- setFreeze only queues the VE command and writes the mirrored `froze` field. The field
-    -- confirms the freeze request; the zero velocity is checked for COUNTDOWN. Release execution
-    -- is confirmed separately by the VE callback queued after controller.setFreeze returns.
-    if registry.veh.froze ~= expected then return false, "prop_freeze_not_applied" end
-    if not freeze then
-        -- The pool's initial freeze can be queued before BeamMP assigns its network identity.
-        -- Queue a final release on the exact object after registration so the last VE command wins.
-        local queued, err = pcall(function()
-            object:queueLuaCommand(string.format(
-                "controller.setFreeze(0); obj:queueGameEngineLua('beamjoy_avalanche.onPropReleaseAck(%d, %d, %d, %d, %d)')",
-                entry.vid, releaseToken, entry.releaseAttempt.round, entry.releaseAttempt.epoch,
-                entry.releaseAttempt.cycle))
-        end)
-        if not queued then cleanupError("prop release", err); return false, "prop_release_command_failed", boundedError(err) end
-    end
-    if freeze then
-        local speed = frozenVelocity(object)
-        if speed == nil then return false, "prop_velocity_unavailable" end
-        if not finiteNumber(speed) then return false, "prop_velocity_invalid" end
-        if speed > 0.05 then return false, "prop_velocity_nonzero", speed end
+    if not destination or not finiteNumber(destination.x) or not finiteNumber(destination.y)
+        or not finiteNumber(destination.z) then return false, "prop_transform_invalid" end
+    local ok, result = pcall(function()
+        local direction = propDirection(current)
+        local moved = beamjoy_vehicles.setVehiclePositionRotation(object,
+            vec3(destination.x, destination.y, destination.z),
+            vec3(-direction.x, -direction.y, 0), vec3(0, 0, 1),
+            { cling = false, safe = false, preserveRefNode = true })
+        if moved == false then return false end
+        local cleared = object:applyClusterVelocityScaleAdd(object:getRefNodeId(), 0, 0, 0, 0)
+        return cleared ~= false
+    end)
+    if not ok or result == false then return false, "prop_transform_failed", boundedError(result) end
+    if callback then
+        local queued, err = pcall(function() object:queueLuaCommand(callback) end)
+        if not queued then return false, "prop_transform_ack_command_failed", boundedError(err) end
     end
     return true
 end
@@ -345,9 +597,15 @@ function M.onPropReleaseAck(vehicleId, token, round, epoch, cycle)
                 entry.releaseAckRejected = true
                 return false
             end
-            -- Once accepted, this ACK is idempotent for the lifetime of this exact
-            -- session/round/epoch/cycle/VID/object attempt, even if a duplicate arrives later.
+            -- An accepted duplicate may arrive after physics has moved the prop.
             if entry.releaseAck == true then return true end
+            local position = propPosition(object)
+            local target = entry.spawnPoint
+            if not position or not target or (position.x - target.x) ^ 2
+                + (position.y - target.y) ^ 2 + (position.z - target.z) ^ 2 > 4 then
+                entry.releaseAckRejected = true
+                return false
+            end
             local receivedAt = GetCurrentTimeMillis()
             if type(receivedAt) ~= "number" or type(entry.releaseQueuedAtMs) ~= "number"
                 or receivedAt - entry.releaseQueuedAtMs >= RELEASE_ACK_TIMEOUT_MS then
@@ -400,12 +658,14 @@ function M.requestPropCycleReset(state, vehicleId)
             entry.resetStartedAtMs = now
             entry.resetDeadlineAtMs = now + PROP_CYCLE_RESET_TIMEOUT_MS
             entry.resetCommandQueued, entry.resetAck = false, false
+            entry.resetStage, entry.resetAckQueuedAtMs = "cycle_reset_command_pending", nil
             entry.resetAttempt = nil
             entry.lastCycleResetAtMs = now
             entry.releaseToken, entry.releaseAttempt, entry.releaseAck = nil, nil, nil
             entry.releaseComplete, entry.releaseAckRejected = false, false
             entry.releaseQueuedAtMs, entry.releaseAtMs = nil, nil
             entry.stuckSample = nil
+            entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
             record.propsReleased = false
             return true
         end
@@ -448,62 +708,65 @@ function M.onPropCycleResetAck(vehicleId, token, round, epoch, cycle)
 end
 
 local function progressPropCycleReset(record, entry, now)
-    if entry.resetAckRejected then return false, "prop_cycle_reset_ack_identity_invalid" end
     if not entry.resetDeadlineAtMs or now >= entry.resetDeadlineAtMs then
         return false, "prop_cycle_reset_timeout"
     end
+    if entry.resetAckRejected then return false, "prop_cycle_reset_ack_identity_invalid" end
     local object, registry, identity = registeredProp(entry)
-    if identity == "pending" then return nil, "network_registration_pending" end
+    if identity == "pending" then
+        entry.resetStage = "network_registration_pending"
+        return nil, entry.resetStage
+    end
     if object ~= entry.object or not registry or registry.isLocal ~= true
         or registry.type ~= beamjoy_vehicles.TYPES.PROP or registry.veh ~= entry.object then
         return false, identityFailureCode(identity or "prop_registration_locality_invalid")
     end
     if not entry.resetCommandQueued then
-        local frozen, freezeCode, detail = applyPropFreeze(entry, true)
-        if not frozen then
-            if freezeCode == "prop_sync_pending" or freezeCode == "prop_freeze_not_applied"
-                or freezeCode == "prop_velocity_unavailable" or freezeCode == "prop_velocity_nonzero" then
-                return nil, freezeCode
-            end
-            return false, freezeCode, detail
-        end
         nextReleaseToken = nextReleaseToken + 1
         local token = nextReleaseToken
         entry.resetAttempt = {
             sessionId = record.sessionId, round = record.propsRound, epoch = record.propsEpoch,
             cycle = entry.cycle or 1, vid = entry.vid, object = entry.object, token = token,
         }
-        local queued, err = pcall(function()
-            entry.object:queueLuaCommand(string.format(
-                "controller.setFreeze(1); recovery.loadHome(); controller.setFreeze(1); " ..
-                    "obj:queueGameEngineLua('beamjoy_avalanche.onPropCycleResetAck(%d, %d, %d, %d, %d)')",
-                entry.vid, token, record.propsRound, record.propsEpoch, entry.cycle or 1))
-        end)
-        if not queued then return false, "prop_cycle_reset_command_failed", boundedError(err) end
+        local command = string.format(
+            "obj:queueGameEngineLua('beamjoy_avalanche.onPropCycleResetAck(%d, %d, %d, %d, %d)')",
+            entry.vid, token, record.propsRound, record.propsEpoch, entry.cycle or 1)
+        local moved, code, detail = moveRegisteredProp(entry, entry.padPoint, command)
+        if not moved then return false, code, detail end
         entry.resetCommandQueued = true
-        return nil, "cycle_reset_command_pending"
+        entry.resetAckQueuedAtMs = now
+        entry.resetStage = "cycle_reset_command_pending"
+        return nil, entry.resetStage
     end
-    if not entry.resetAck then return nil, "cycle_reset_ack_pending" end
-    local speed = frozenVelocity(object)
-    if registry.veh.froze ~= "1" or speed == nil or not finiteNumber(speed) or speed > 0.05 then
-        return nil, "cycle_reset_hold_pending"
+    if not entry.resetAck then
+        entry.resetStage = "cycle_reset_ack_pending"
+        if now - (entry.resetAckQueuedAtMs or now) >= PROP_CYCLE_RESET_ACK_RETRY_MS then
+            local attempt = entry.resetAttempt
+            if not attempt or attempt.sessionId ~= record.sessionId or attempt.round ~= record.propsRound
+                or attempt.epoch ~= record.propsEpoch or attempt.cycle ~= entry.cycle
+                or attempt.vid ~= entry.vid or attempt.object ~= object then
+                return false, "prop_cycle_reset_ack_identity_invalid"
+            end
+            local command = string.format(
+                "obj:queueGameEngineLua('beamjoy_avalanche.onPropCycleResetAck(%d, %d, %d, %d, %d)')",
+                entry.vid, attempt.token, attempt.round, attempt.epoch, attempt.cycle)
+            local queued, err = pcall(function() object:queueLuaCommand(command) end)
+            if not queued then return false, "prop_transform_ack_command_failed", boundedError(err) end
+            entry.resetAckQueuedAtMs = now
+        end
+        return nil, entry.resetStage
     end
-    if type(entry.spawnPoint) ~= "table" then return false, "prop_cycle_spawnpoint_missing" end
-    local ok, position = pcall(function()
-        local raw = object:getPosition()
-        return raw and vec3(raw) or nil
-    end)
-    if not ok then return false, "prop_cycle_position_query_failed", boundedError(position) end
-    if not position or not finiteNumber(position.x) or not finiteNumber(position.y) or not finiteNumber(position.z) then
-        return nil, "cycle_reset_position_pending"
+    local stable, stableCode = stableOnPad(entry, object, now)
+    if stable == false then return false, stableCode end
+    if not stable then
+        entry.resetStage = stableCode
+        return nil, stableCode
     end
-    local dx, dy, dz = position.x - entry.spawnPoint.x, position.y - entry.spawnPoint.y,
-        position.z - entry.spawnPoint.z
-    if dx * dx + dy * dy + dz * dz > 25 then return nil, "cycle_reset_position_pending" end
     entry.status = "COOLDOWN"
     entry.releaseAtMs = now + math.max(PROP_CYCLE_COOLDOWN_MS, record.releaseIntervalMs or 1000)
     entry.resetCommandQueued, entry.resetAck = false, false
     entry.resetAttempt, entry.resetDeadlineAtMs = nil, nil
+    entry.resetStage, entry.resetAckQueuedAtMs = nil, nil
     return true
 end
 
@@ -576,6 +839,8 @@ cleanupProps = function()
     old.props = {}
     old.propsReady = false
     old.propsReleased = false
+    old.reservedPads = nil
+    old.padWaitStartedAt = nil
 end
 
 local function spawnProp(model, opt)
@@ -718,7 +983,411 @@ local function inclineSpawnPoints(route, profile, poolSize)
     return points
 end
 
-local function updateProps(state)
+local function arenaBounds(offsetX)
+    return {
+        minX = offsetX - 1000,
+        maxX = offsetX + 1400,
+        minY = -1300,
+        maxY = 1400,
+        minZ = 200,
+        maxZ = 900,
+    }
+end
+
+-- Compare live reset-trigger centers to the two vetted prefab assets after translation.
+-- Fail before creating any network props if the engine did not move the child objects.
+local resetTriggers = {
+    Bumps = {
+        { 199.783981, -194.433517, 255.235764, scale = { 12.8787107, 12.1229496, 18.0022717 } },
+        { 199.783981, 194.65657, 245.712494, scale = { 176.423401, 1000, 5.18234634 } },
+    },
+    ["Straight Up"] = {
+        { 185.459076, 404.60672, 643.588684, scale = { 25.7749157, 3.55912304, 6.633008 },
+            rotationMatrix = { 0.973101139, -0.230378345, 0, 0.230378345, 0.973101139, 0, 0, 0, 1 } },
+        { 158.345215, 308.204529, 636.93396, scale = { 433.176758, 1000, 6.633008 },
+            rotationMatrix = { 0.973101139, -0.230378345, 0, 0.230378345, 0.973101139, 0, 0, 0, 1 } },
+    },
+}
+
+local function normalize2D(x, y, fallbackX, fallbackY)
+    local len = finiteNumber(x) and finiteNumber(y) and math.sqrt(x * x + y * y) or 0
+    if len > 1e-6 then return { x = x / len, y = y / len } end
+    return { x = fallbackX, y = fallbackY }
+end
+
+local function parseTriggerRotation(child, preset)
+    if child and type(child.getTransform) == "function" then
+        local ok, transform = pcall(function() return child:getTransform() end)
+        if ok and transform and type(transform.getColumn) == "function" then
+            local c0Ok, c0 = pcall(function() return transform:getColumn(0) end)
+            local c1Ok, c1 = pcall(function() return transform:getColumn(1) end)
+            if c0Ok and c0 and c1Ok and c1 and finiteNumber(c0.x) and finiteNumber(c0.y)
+                and finiteNumber(c1.x) and finiteNumber(c1.y) then
+                local ax = normalize2D(c0.x, c0.y, 1, 0)
+                local ay = normalize2D(c1.x, c1.y, -ax.y, ax.x)
+                return ax, ay, math.abs(tonumber(c0.z) or 0), math.abs(tonumber(c1.z) or 0), 1
+            end
+        end
+    end
+    local matrix = child and type(child.getRotationMatrix) == "function"
+        and select(2, pcall(function() return child:getRotationMatrix() end))
+        or (child and type(child.rotationMatrix) == "table" and child.rotationMatrix)
+        or (preset and preset.rotationMatrix)
+    if type(matrix) == "table" and #matrix >= 9 then
+        local ax = normalize2D(tonumber(matrix[1]), tonumber(matrix[4]), 1, 0)
+        local ay = normalize2D(tonumber(matrix[2]), tonumber(matrix[5]), -ax.y, ax.x)
+        return ax, ay, math.abs(tonumber(matrix[7]) or 0), math.abs(tonumber(matrix[8]) or 0),
+            math.abs(tonumber(matrix[9]) or 1)
+    end
+    return { x = 1, y = 0 }, { x = 0, y = 1 }, 0, 0, 1
+end
+
+local function collectResetTriggers(trackId, offsetX)
+    local boxes = {}
+    local presets = trackId and resetTriggers[trackId] or nil
+    for i, name in ipairs({ "avalancheResetTrigger", "avalancheResetTrigger1" }) do
+        local preset = presets and presets[i] or nil
+        local child
+        if scenetree and type(scenetree.findObject) == "function" then
+            local ok, found = pcall(scenetree.findObject, name)
+            if ok then child = found end
+        end
+        local box
+        if child then
+            local posOk, pos = pcall(function() return child:getPosition() end)
+            local scale
+            if type(child.getScale) == "function" then
+                local sOk, x, y, z = pcall(function()
+                    local s = child:getScale()
+                    return s.x, s.y, s.z
+                end)
+                if sOk and finiteNumber(x) and finiteNumber(y) and finiteNumber(z) then
+                    scale = { math.abs(x), math.abs(y), math.abs(z) }
+                end
+            end
+            if not scale and type(child.getWorldBox) == "function" then
+                local wbOk, wb = pcall(function() return child:getWorldBox() end)
+                local minV = wbOk and wb and (wb.minExtents or wb.min) or nil
+                local maxV = wbOk and wb and (wb.maxExtents or wb.max) or nil
+                if minV and maxV and finiteNumber(minV.x) and finiteNumber(maxV.x)
+                    and finiteNumber(minV.y) and finiteNumber(maxV.y)
+                    and finiteNumber(minV.z) and finiteNumber(maxV.z) then
+                    box = {
+                        cx = (minV.x + maxV.x) * 0.5,
+                        cy = (minV.y + maxV.y) * 0.5,
+                        minZ = minV.z,
+                        maxZ = maxV.z,
+                        hx = (maxV.x - minV.x) * 0.5,
+                        hy = (maxV.y - minV.y) * 0.5,
+                        ax = { x = 1, y = 0 },
+                        ay = { x = 0, y = 1 },
+                    }
+                end
+            end
+            if not box and posOk and pos and finiteNumber(pos.x) and finiteNumber(pos.y)
+                and finiteNumber(pos.z) then
+                scale = scale or (preset and preset.scale) or { 1, 1, 1 }
+                local ax, ay, axz, ayz, azz = parseTriggerRotation(child, preset)
+                local hx, hy, hz = scale[1] * 0.5, scale[2] * 0.5, scale[3] * 0.5
+                local extentZ = axz * hx + ayz * hy + azz * hz
+                box = {
+                    cx = pos.x, cy = pos.y,
+                    minZ = pos.z - extentZ, maxZ = pos.z + extentZ,
+                    hx = hx, hy = hy, ax = ax, ay = ay,
+                }
+            end
+        elseif preset then
+            local ax, ay, axz, ayz, azz = parseTriggerRotation(nil, preset)
+            local scale = preset.scale or { 1, 1, 1 }
+            local hx, hy, hz = scale[1] * 0.5, scale[2] * 0.5, scale[3] * 0.5
+            local extentZ = axz * hx + ayz * hy + azz * hz
+            box = {
+                cx = preset[1] + (offsetX or 0), cy = preset[2],
+                minZ = preset[3] - extentZ, maxZ = preset[3] + extentZ,
+                hx = hx, hy = hy, ax = ax, ay = ay,
+            }
+        end
+        if box then boxes[#boxes + 1] = box end
+    end
+    return boxes
+end
+
+local function padOverlapsTrigger(padSpec, trigger)
+    local padMinZ = padSpec.topZ - PAD_THICKNESS - PAD_TRIGGER_MARGIN
+    local padMaxZ = padSpec.topZ + ROCK_HALF_HEIGHT * 2 + PAD_TRIGGER_MARGIN
+    if padMaxZ < trigger.minZ or padMinZ > trigger.maxZ then return false end
+    local dx, dy = trigger.cx - padSpec.cx, trigger.cy - padSpec.cy
+    local padHalfL = PAD_HALF_LENGTH + PAD_TRIGGER_MARGIN
+    local padHalfW = PAD_HALF_WIDTH + PAD_TRIGGER_MARGIN
+    for _, axis in ipairs({ padSpec.forward, padSpec.right, trigger.ax, trigger.ay }) do
+        local dist = math.abs(dx * axis.x + dy * axis.y)
+        local padProj = padHalfL * math.abs(padSpec.forward.x * axis.x + padSpec.forward.y * axis.y)
+            + padHalfW * math.abs(padSpec.right.x * axis.x + padSpec.right.y * axis.y)
+        local trigProj = trigger.hx * math.abs(trigger.ax.x * axis.x + trigger.ax.y * axis.y)
+            + trigger.hy * math.abs(trigger.ay.x * axis.x + trigger.ay.y * axis.y)
+        if dist > padProj + trigProj then return false end
+    end
+    return true
+end
+
+local function choosePadSpec(route, offsetX, trackId)
+    if type(route) ~= "table" or type(route.samples) ~= "table" or #route.samples < 2
+        or type(route.start) ~= "table" or type(route.forward) ~= "table"
+        or not finiteNumber(route.start.x) or not finiteNumber(route.start.y)
+        or not finiteNumber(route.forward.x) or not finiteNumber(route.forward.y)
+        or (offsetX ~= 0 and offsetX ~= 2600) then
+        return nil, "pad_route_invalid"
+    end
+    local forwardLen = math.sqrt(route.forward.x * route.forward.x + route.forward.y * route.forward.y)
+    if not finiteNumber(forwardLen) or forwardLen < 1e-6 then
+        return nil, "pad_route_invalid"
+    end
+    local forward = { x = route.forward.x / forwardLen, y = route.forward.y / forwardLen }
+    local right = { x = forward.y, y = -forward.x }
+    local routeLength = finiteNumber(route.length) and route.length
+        or (finiteNumber(route.samples[#route.samples].progress) and finiteNumber(route.samples[1].progress)
+            and (route.samples[#route.samples].progress - route.samples[1].progress) or nil)
+    if not finiteNumber(routeLength) or routeLength < 10 then
+        return nil, "pad_candidate_unavailable"
+    end
+    local maxWidth = finiteNumber(route.width) and route.width or 0
+    for _, sample in ipairs(route.samples) do
+        if finiteNumber(sample.width) then maxWidth = math.max(maxWidth, sample.width) end
+    end
+    if not finiteNumber(maxWidth) or maxWidth <= 0 then
+        return nil, "pad_route_invalid"
+    end
+    local bounds = arenaBounds(offsetX)
+    local progress = math.min(20, routeLength * 0.5)
+    local startZ = finiteNumber(route.start.z) and route.start.z or bounds.minZ
+    local baseTopZ = math.max(bounds.minZ + 5, math.min(bounds.maxZ - 20, startZ + 15))
+    local triggers = collectResetTriggers(trackId, offsetX)
+    for _, side in ipairs({ 1, -1 }) do
+        local lateral = side * (maxWidth * 0.5 + 20 + PAD_HALF_WIDTH)
+        local cx = route.start.x + forward.x * progress + right.x * lateral
+        local cy = route.start.y + forward.y * progress + right.y * lateral
+        local corners = {}
+        local inBounds = true
+        for _, du in ipairs({ -PAD_HALF_LENGTH, PAD_HALF_LENGTH }) do
+            for _, dv in ipairs({ -PAD_HALF_WIDTH, PAD_HALF_WIDTH }) do
+                local px = cx + forward.x * du + right.x * dv
+                local py = cy + forward.y * du + right.y * dv
+                if px < bounds.minX or px > bounds.maxX or py < bounds.minY or py > bounds.maxY then
+                    inBounds = false
+                    break
+                end
+                corners[#corners + 1] = { x = px, y = py }
+            end
+            if not inBounds then break end
+        end
+        if inBounds then
+            local topZ = baseTopZ
+            local terrainFits = true
+            if be and type(be.getSurfaceHeightBelow) == "function" then
+                local probeZ = math.min(bounds.maxZ, baseTopZ + 50)
+                local probes = { { x = cx, y = cy } }
+                for _, corner in ipairs(corners) do probes[#probes + 1] = corner end
+                for _, pt in ipairs(probes) do
+                    local ok, height = pcall(function()
+                        return be:getSurfaceHeightBelow(vec3(pt.x, pt.y, probeZ))
+                    end)
+                    if ok and finiteNumber(height) then
+                        if height + 2 > bounds.maxZ - 20 then
+                            terrainFits = false
+                            break
+                        end
+                        topZ = math.max(topZ, height + 2)
+                    end
+                end
+            end
+            if terrainFits and topZ - PAD_THICKNESS >= bounds.minZ
+                and topZ + ROCK_HALF_HEIGHT * 2 <= bounds.maxZ then
+                local candidate = {
+                    cx = cx, cy = cy, topZ = topZ, side = side, progress = progress, lateral = lateral,
+                    forward = forward, right = right, bounds = bounds,
+                }
+                local overlaps = false
+                for _, trigger in ipairs(triggers) do
+                    if padOverlapsTrigger(candidate, trigger) then
+                        overlaps = true
+                        break
+                    end
+                end
+                if not overlaps then return candidate end
+            end
+        end
+    end
+    return nil, "pad_candidate_unavailable"
+end
+
+local function ensurePadMaterial()
+    if scenetree and type(scenetree.findObject) == "function" then
+        local ok, existing = pcall(scenetree.findObject, PAD_MATERIAL_NAME)
+        if ok and existing then return PAD_MATERIAL_NAME end
+    end
+    if type(createObject) ~= "function" then return nil end
+    local ok, mat = pcall(createObject, "Material")
+    if not ok or not mat then return nil end
+    mat.mapTo = PAD_MATERIAL_NAME
+    mat.canSave = false
+    if type(mat.setField) == "function" then
+        mat:setField("diffuseColor", 0, "0.65 0.65 0.62 1")
+        mat:setField("colorMap", 0, "core/art/trackBuilder/track_editor_base_d.dds")
+        mat:setField("specularPower", 0, "8")
+        mat:setField("specular", 0, "0.1 0.1 0.1 1")
+        mat:setField("doubleSided", 0, "1")
+        mat:setField("translucentBlendOp", 0, "None")
+        mat:setField("materialTag0", 0, "beamng")
+        mat:setField("groundType", 0, "CONCRETE")
+    end
+    local regOk, regRes = pcall(function() return mat:registerObject(PAD_MATERIAL_NAME) end)
+    local exists = regOk and regRes ~= false and (type(simObjectExists) ~= "function" or simObjectExists(mat))
+    if not exists then
+        pcall(function() mat:delete() end)
+        return nil
+    end
+    return PAD_MATERIAL_NAME
+end
+
+local function buildPadSubmesh(padSpec, materialName)
+    local f, r = padSpec.forward, padSpec.right
+    local hl, hw, dz = PAD_HALF_LENGTH, PAD_HALF_WIDTH, -PAD_THICKNESS
+    local function pt(u, v, z)
+        return { x = f.x * u + r.x * v, y = f.y * u + r.y * v, z = z }
+    end
+    local tfl, tfr = pt(hl, -hw, 0), pt(hl, hw, 0)
+    local tbr, tbl = pt(-hl, hw, 0), pt(-hl, -hw, 0)
+    local bfl, bfr = pt(hl, -hw, dz), pt(hl, hw, dz)
+    local bbr, bbl = pt(-hl, hw, dz), pt(-hl, -hw, dz)
+    local sub = { verts = {}, normals = {}, uvs = {}, faces = {}, material = materialName }
+    local function addVert(pos, normal, u, v)
+        local index = #sub.verts
+        sub.verts[index + 1] = { x = pos.x, y = pos.y, z = pos.z }
+        sub.normals[index + 1] = { x = normal.x, y = normal.y, z = normal.z }
+        sub.uvs[index + 1] = { u = u, v = v }
+        return index
+    end
+    local function addTri(a, b, c)
+        local fList = sub.faces
+        fList[#fList + 1] = { v = a, n = a, u = a }
+        fList[#fList + 1] = { v = b, n = b, u = b }
+        fList[#fList + 1] = { v = c, n = c, u = c }
+    end
+    -- Wound clockwise seen from the outside (same convention as BeamJoy props.lua).
+    local function addQuad(aPos, bPos, cPos, dPos, normal, uSpan, vSpan)
+        local a = addVert(aPos, normal, 0, 0)
+        local b = addVert(bPos, normal, uSpan, 0)
+        local c = addVert(cPos, normal, uSpan, vSpan)
+        local d = addVert(dPos, normal, 0, vSpan)
+        addTri(a, b, c)
+        addTri(a, c, d)
+    end
+    addQuad(tfr, tbr, tbl, tfl, { x = 0, y = 0, z = 1 }, PAD_LENGTH, PAD_WIDTH)
+    addQuad(bfl, bbl, bbr, bfr, { x = 0, y = 0, z = -1 }, PAD_LENGTH, PAD_WIDTH)
+    addQuad(tfr, tfl, bfl, bfr, { x = f.x, y = f.y, z = 0 }, PAD_WIDTH, PAD_THICKNESS)
+    addQuad(tbl, tbr, bbr, bbl, { x = -f.x, y = -f.y, z = 0 }, PAD_WIDTH, PAD_THICKNESS)
+    addQuad(tbr, tfr, bfr, bbr, { x = r.x, y = r.y, z = 0 }, PAD_LENGTH, PAD_THICKNESS)
+    addQuad(tfl, tbl, bbl, bfl, { x = -r.x, y = -r.y, z = 0 }, PAD_LENGTH, PAD_THICKNESS)
+    return sub
+end
+
+local function createPadMesh(padSpec)
+    if type(createObject) ~= "function" then return nil, "pad_candidate_unavailable" end
+    local materialName = ensurePadMaterial()
+    if not materialName then return nil, "pad_candidate_unavailable" end
+    local ok, obj = pcall(createObject, "ProceduralMesh")
+    if not ok or not obj then return nil, "pad_candidate_unavailable" end
+    obj.canSave = false
+    local regOk, regRes = pcall(function() return obj:registerObject("") end)
+    local exists = regOk and regRes ~= false and (type(simObjectExists) ~= "function" or simObjectExists(obj))
+    if not exists then
+        pcall(function() obj:delete() end)
+        return nil, "pad_candidate_unavailable"
+    end
+    local submesh = buildPadSubmesh(padSpec, materialName)
+    local built, buildRes = pcall(function()
+        local meshRes = obj:createMesh({ { submesh } })
+        if meshRes == false then return false end
+        obj:setPosition(vec3(padSpec.cx, padSpec.cy, padSpec.topZ))
+        return true
+    end)
+    if not built or buildRes == false then
+        pcall(function() obj:delete() end)
+        return nil, "pad_candidate_unavailable"
+    end
+    if scenetree and type(scenetree.findObject) == "function" then
+        local groupOk, missionGroup = pcall(scenetree.findObject, "MissionGroup")
+        if groupOk and missionGroup and type(missionGroup.addObject) == "function" then
+            pcall(function() missionGroup:addObject(obj) end)
+        end
+    end
+    if be and type(be.reloadCollision) == "function" then
+        local reloadOk, reloadRes = pcall(function() return be:reloadCollision() end)
+        if not reloadOk or reloadRes == false then
+            pcall(function() obj:delete() end)
+            pcall(function() be:reloadCollision() end)
+            return nil, "pad_candidate_unavailable"
+        end
+    end
+    return obj
+end
+
+local function reservePadPoints(route, offsetX, poolSize, padSpec)
+    if type(route) ~= "table" or type(route.samples) ~= "table" or #route.samples < 2
+        or type(route.start) ~= "table" or type(route.forward) ~= "table"
+        or (offsetX ~= 0 and offsetX ~= 2600) or not finiteNumber(poolSize)
+        or poolSize < 1 or poolSize > MAX_PROP_POOL_SIZE or poolSize % 1 ~= 0 then
+        return nil, "pad_route_invalid"
+    end
+    local spec, specErr = padSpec, nil
+    if not spec then
+        spec, specErr = choosePadSpec(route, offsetX)
+        if not spec then return nil, specErr or "pad_candidate_unavailable" end
+    end
+    local bounds = spec.bounds or arenaBounds(offsetX)
+    local stepAlong = ROCK_HALF_LENGTH * 2 + PAD_GAP
+    local stepAcross = ROCK_HALF_WIDTH * 2 + PAD_GAP
+    local probes = { { 0, 0 }, { ROCK_HALF_LENGTH, ROCK_HALF_WIDTH },
+        { ROCK_HALF_LENGTH, -ROCK_HALF_WIDTH }, { -ROCK_HALF_LENGTH, ROCK_HALF_WIDTH },
+        { -ROCK_HALF_LENGTH, -ROCK_HALF_WIDTH } }
+    local row = {}
+    for index = 1, poolSize do
+        local col = (index - 1) % PAD_GRID_COLS
+        local gridRow = math.floor((index - 1) / PAD_GRID_COLS)
+        if gridRow >= PAD_GRID_ROWS then return nil, "pad_candidate_unavailable" end
+        local alongOffset = (col - (PAD_GRID_COLS - 1) * 0.5) * stepAlong
+        local acrossOffset = (gridRow - (PAD_GRID_ROWS - 1) * 0.5) * stepAcross
+        local x = spec.cx + spec.forward.x * alongOffset + spec.right.x * acrossOffset
+        local y = spec.cy + spec.forward.y * alongOffset + spec.right.y * acrossOffset
+        local heights = {}
+        for _, probe in ipairs(probes) do
+            local px = x + spec.forward.x * probe[1] + spec.right.x * probe[2]
+            local py = y + spec.forward.y * probe[1] + spec.right.y * probe[2]
+            if px < bounds.minX or px > bounds.maxX or py < bounds.minY or py > bounds.maxY then
+                return nil, "pad_candidate_unavailable"
+            end
+            local ok, height = pcall(function()
+                return be:getSurfaceHeightBelow(vec3(px, py, spec.topZ + 5))
+            end)
+            if not ok then return nil, "pad_surface_query_failed" end
+            if not finiteNumber(height) or height < bounds.minZ
+                or height + ROCK_HALF_HEIGHT * 2 > bounds.maxZ
+                or math.abs(height - spec.topZ) > PAD_SURFACE_TOLERANCE then
+                return nil, "pad_candidate_unavailable"
+            end
+            heights[#heights + 1] = height
+        end
+        local low, high = math.huge, -math.huge
+        for _, height in ipairs(heights) do
+            low, high = math.min(low, height), math.max(high, height)
+        end
+        if high - low > PAD_SURFACE_TOLERANCE then return nil, "pad_candidate_unavailable" end
+        row[index] = { x = x, y = y, surfaceZ = heights[1], z = heights[1] + ROCK_HALF_HEIGHT + 0.1 }
+    end
+    return row
+end
+
+local function updatePropsImpl(state)
     local old = current
     if not old then return false, status("track_unavailable") end
     pollRetiredProps(old)
@@ -748,9 +1417,13 @@ local function updateProps(state)
         end
         local declared = tonumber(state.poolSize or state.propPoolSize)
         local planReason
-        if not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE then
+        local activePoolPhase = state.active == true and (state.phase == "PREPARING"
+            or state.phase == "COUNTDOWN" or state.phase == "ACTIVE")
+        if #plan == 0 and not activePoolPhase then
+            old.poolPlanDiagnostic = nil
+        elseif activePoolPhase and (not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE) then
             planInvalid, planReason = true, "declared_size_invalid"
-        elseif #plan ~= declared then
+        elseif activePoolPhase and #plan ~= declared then
             planInvalid, planReason = true, "declared_size_mismatch"
         end
         for _, item in ipairs(plan) do
@@ -853,9 +1526,11 @@ local function updateProps(state)
         old.propsRound, old.propsFailed, old.propFailure = state.round, false, nil
         old.activeStartedAtMs = nil
         old.releaseDeadlines = nil
+        old.reservedPads, old.padWaitStartedAt = nil, nil
         old.collisionWaitStartedAt, old.collisionNextPollAt = nil, nil
     end
     old.propsEpoch = tonumber(state.epoch) or tonumber(state.round) or 0
+    old.poolGeneration = state.poolGeneration
     old.assignedPlan = assignedPlan
     local expectedPoolSize = #assignedPlan
     if old.propsFailed then return false, old.propFailure or status("prop_pool_failed") end
@@ -869,12 +1544,19 @@ local function updateProps(state)
         cleanupProps()
         return false, old.propFailure
     end
-    local canTopUp = state.phase == "PREPARING" or state.phase == "COUNTDOWN"
+    -- Once the first object exists, any missing slot is a lost pool identity.
+    -- The approved pool has no replacement spawn or ownership handoff.
+    local canTopUp = #old.props == 0
+        and (state.phase == "PREPARING" or state.phase == "COUNTDOWN")
     local planReconciled, planError, missingSlots = reconcileOwnedPool(old, assignedPlan, localID, canTopUp)
     if not planReconciled then
         if planError == "prop_replacement_wait" then
             return false, diagnostic("prop_sync_pending", { reason = "replacement_object_removal_pending",
-                vid = type(missingSlots) == "table" and missingSlots.vid or nil })
+                vid = type(missingSlots) == "table" and missingSlots.vid or nil,
+                index = type(missingSlots) == "table" and missingSlots.index or nil,
+                slot = type(missingSlots) == "table" and missingSlots.index or nil,
+                generation = type(missingSlots) == "table" and missingSlots.generation or nil,
+                stage = type(missingSlots) == "table" and missingSlots.reason or nil })
         end
         propFailure(old, planError, { expected = expectedPoolSize, actual = #old.props,
             phase = state.phase, vid = type(missingSlots) == "table" and missingSlots.vid or nil })
@@ -906,6 +1588,33 @@ local function updateProps(state)
         return false, old.propFailure
     end
     if #missingSlots > 0 and not old.propsFailed then
+        local allPads, padError = old.reservedPads, nil
+        if type(allPads) ~= "table" or #allPads ~= declaredPoolSize then
+            allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize, old.padSpec)
+        end
+        if not allPads then
+            local now = GetCurrentTimeMillis()
+            old.padWaitStartedAt = old.padWaitStartedAt or now
+            if #old.props == 0 and now - old.padWaitStartedAt < PROP_COLLISION_WAIT_MS then
+                return false, diagnostic("prop_sync_pending", { phase = state.phase,
+                    reason = "pad_geometry_not_ready", stage = padError, poolSize = declaredPoolSize })
+            end
+            propFailure(old, padError, { phase = state.phase, reason = padError,
+                sampleCount = #old.route.samples, poolSize = declaredPoolSize, offsetX = old.offsetX })
+            cleanupProps()
+            return false, old.propFailure
+        end
+        old.padWaitStartedAt = nil
+        old.reservedPads = allPads
+        local pads = {}
+        for i, item in ipairs(assignedPlan) do
+            pads[i] = allPads[tonumber(item.index) or i]
+            if not pads[i] then
+                propFailure(old, "prop_pad_index_invalid", { index = item.index })
+                cleanupProps()
+                return false, old.propFailure
+            end
+        end
         old.spawningProps = true
         local playerVehicleOk, playerVehicle = pcall(function() return be:getPlayerVehicle(0) end)
         local playerVehicleIsProp = playerVehicle and playerVehicle.jbeam == PROP_MODEL
@@ -978,15 +1687,10 @@ local function updateProps(state)
             local surface = surfaces[i]
             local model, config = item.model, item.config
             local transformOk, opt = pcall(function()
-                local heading = old.propProfile and old.propProfile.heading
-                local downhill = type(heading) == "table"
-                    and vec3(heading.x, heading.y, -point.slope)
-                    or vec3(-old.route.forward.x, -old.route.forward.y, -point.slope)
-                local pos = vec3(point.x, point.y, surface + (point.height or 1))
-                local slopeUp = type(heading) == "table"
-                    and vec3(-heading.x * point.slope, -heading.y * point.slope, 1)
-                    or vec3(-old.route.forward.x * point.slope, -old.route.forward.y * point.slope, 1)
-                return { pos = pos, rot = quatFromDir(downhill:normalized(), slopeUp:normalized()),
+                local direction = propDirection(old)
+                local pad = pads[i]
+                local pos = vec3(pad.x, pad.y, pad.z)
+                return { pos = pos, rot = quatFromDir(direction, vec3(0, 0, 1)),
                     config = config, autoEnterVehicle = false }
             end)
             if not transformOk then
@@ -1014,21 +1718,13 @@ local function updateProps(state)
             local entry = { vid = vid, object = object, ownerID = localID, model = model, config = config,
                 sessionId = old.sessionId, round = old.propsRound, epoch = old.propsEpoch,
                 trackId = old.trackId, arenaOffsetX = old.offsetX,
-                slotGeneration = tonumber(item.generation), planSessionId = item.sessionId,
+                slotGeneration = tonumber(item.generation), poolGeneration = old.poolGeneration,
+                planSessionId = item.sessionId,
                 planRound = tonumber(item.round), planEpoch = tonumber(item.planEpoch),
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
+                padPoint = { x = pads[i].x, y = pads[i].y, z = pads[i].z, surfaceZ = pads[i].surfaceZ },
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry
-            -- Hold the prop while BeamMP registers it; ACTIVE sends a final release against this
-            -- exact object after the registry-backed freeze API confirms the pool.
-            local freezeQueued, freezeErr = pcall(function()
-                object:queueLuaCommand("controller.setFreeze(1)")
-            end)
-            if not freezeQueued then
-                propFailure(old, "prop_initial_freeze_command_failed", { index = i, vid = vid, error = boundedError(freezeErr) })
-                cleanupError("initial prop freeze", freezeErr)
-                break
-            end
             end
         end
         old.spawningProps = false
@@ -1059,19 +1755,21 @@ local function updateProps(state)
         return false, old.propFailure
     end
     if state.phase == "PREPARING" or state.phase == "COUNTDOWN" then
+        local wasReady = old.propsReady == true
         old.propsReady = false
         if #old.props ~= expectedPoolSize then
             propFailure(old, "prop_pool_incomplete", { expected = expectedPoolSize, actual = #old.props, phase = state.phase })
             cleanupProps()
             return false, old.propFailure
         end
-        local allConfirmed, pending, pendingReason, pendingVID = true, false, nil, nil
+        local allConfirmed, pending, pendingReason, pendingVID, pendingSlot, pendingGeneration = true, false, nil, nil, nil, nil
         for _, entry in ipairs(old.props) do
             local object, registry, identity = registeredProp(entry)
             if identity == "pending" then
                 pending = true
                 pendingReason = pendingReason or "network_registration_pending"
                 pendingVID = pendingVID or entry.vid
+                pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
                 allConfirmed = false
             elseif not object or not registry then
                 local code = identityFailureCode(identity)
@@ -1079,16 +1777,24 @@ local function updateProps(state)
                 cleanupProps()
                 return false, old.propFailure
             else
-                local frozen, freezeCode, detail = applyPropFreeze(entry, true)
-                if not frozen then
-                    if freezeCode == "prop_sync_pending" or freezeCode == "prop_freeze_not_applied"
-                        or freezeCode == "prop_velocity_unavailable" or freezeCode == "prop_velocity_nonzero" then
+                local stable, stableCode = stableOnPad(entry, object, GetCurrentTimeMillis())
+                if not stable then
+                    if wasReady then
+                        propFailure(old, "prop_pad_departed", { vid = entry.vid,
+                            index = entry.poolIndex, generation = entry.slotGeneration, phase = state.phase,
+                            reason = stableCode })
+                        cleanupProps()
+                        return false, old.propFailure
+                    end
+                    if stable ~= false or stableCode == "prop_velocity_unavailable" then
                         pending = true
-                        pendingReason = pendingReason or freezeCode
+                        pendingReason = pendingReason or stableCode
                         pendingVID = pendingVID or entry.vid
+                        pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
                         allConfirmed = false
                     else
-                        propFailure(old, freezeCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                        propFailure(old, stableCode, { vid = entry.vid, index = entry.poolIndex, slot = entry.poolIndex,
+                            generation = entry.slotGeneration, phase = state.phase })
                         cleanupProps()
                         return false, old.propFailure
                     end
@@ -1098,7 +1804,8 @@ local function updateProps(state)
         if not allConfirmed then
             return false, diagnostic("prop_sync_pending", {
                 reason = pendingReason or "pool_confirmation_pending",
-                vid = pendingVID,
+                vid = pendingVID, index = pendingSlot, slot = pendingSlot, generation = pendingGeneration,
+                phase = state.phase,
             })
         end
         old.propsReady = true
@@ -1110,7 +1817,7 @@ local function updateProps(state)
         end
         -- ACTIVE may be the first client snapshot after reconnect/restart. The pool starts frozen
         -- but still must pass the same exact-identity/registration gate before release.
-        local allConfirmed, pending, pendingReason, pendingVID = true, false, nil, nil
+        local allConfirmed, pending, pendingReason, pendingVID, pendingSlot, pendingGeneration = true, false, nil, nil, nil, nil
         for _, entry in ipairs(old.props) do
             local object, registry, identity = registeredProp(entry)
             if identity == "pending" then
@@ -1124,21 +1831,23 @@ local function updateProps(state)
                 pending, allConfirmed = true, false
                 pendingReason = pendingReason or "network_registration_pending"
                 pendingVID = pendingVID or entry.vid
+                pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
             elseif not object or not registry then
                 local code = identityFailureCode(identity)
                 propFailure(old, code, { vid = entry.vid, phase = state.phase })
                 cleanupProps()
                 return false, old.propFailure
             elseif not old.propsReady then
-                local frozen, freezeCode, detail = applyPropFreeze(entry, true)
-                if not frozen then
-                    if freezeCode == "prop_sync_pending" or freezeCode == "prop_freeze_not_applied"
-                        or freezeCode == "prop_velocity_unavailable" or freezeCode == "prop_velocity_nonzero" then
+                local stable, stableCode = stableOnPad(entry, object, GetCurrentTimeMillis())
+                if not stable then
+                    if stable ~= false or stableCode == "prop_velocity_unavailable" then
                         pending, allConfirmed = true, false
-                        pendingReason = pendingReason or freezeCode
+                        pendingReason = pendingReason or stableCode
                         pendingVID = pendingVID or entry.vid
+                        pendingSlot, pendingGeneration = pendingSlot or entry.poolIndex, pendingGeneration or entry.slotGeneration
                     else
-                        propFailure(old, freezeCode, { vid = entry.vid, phase = state.phase, detail = detail })
+                        propFailure(old, stableCode, { vid = entry.vid, index = entry.poolIndex, slot = entry.poolIndex,
+                            generation = entry.slotGeneration, phase = state.phase })
                         cleanupProps()
                         return false, old.propFailure
                     end
@@ -1148,11 +1857,12 @@ local function updateProps(state)
         if not allConfirmed then
             return false, diagnostic("prop_sync_pending", {
                 reason = pendingReason or "pool_confirmation_pending",
-                vid = pendingVID,
+                vid = pendingVID, index = pendingSlot, slot = pendingSlot, generation = pendingGeneration,
+                phase = state.phase,
             })
         end
         old.propsReady = true
-        local releasePending, pendingVID = false, nil
+        local releasePending, pendingVID, resetPending = false, nil, nil
         local now = GetCurrentTimeMillis()
         old.activeStartedAtMs = old.activeStartedAtMs or now
         local releaseInterval = tonumber(state.releaseInterval) or 1
@@ -1170,12 +1880,17 @@ local function updateProps(state)
             if entry.status == "RESETTING" then
                 local resetOK, resetCode, detail = progressPropCycleReset(old, entry, now)
                 if resetOK == false then
-                    propFailure(old, resetCode, { vid = entry.vid, phase = state.phase, cycle = entry.cycle,
-                        detail = detail })
+                    local context = resetDiagnostic(entry)
+                    context.phase, context.detail = state.phase, detail
+                    propFailure(old, resetCode, context)
                     cleanupProps()
                     return false, old.propFailure
                 end
                 releasePending = true
+                if not resetPending then
+                    resetPending = resetDiagnostic(entry)
+                    resetPending.reason = resetCode or resetPending.stage
+                end
             elseif entry.status == "HELD" or entry.status == "COOLDOWN" then
                 local planItem
                 for _, item in ipairs(assignedPlan) do
@@ -1204,13 +1919,28 @@ local function updateProps(state)
                     releasePending, pendingVID = true, pendingVID or entry.vid
                     goto continue_release
                 end
+                local stable, stableCode = stableOnPad(entry, entry.object, now)
+                if stable == false or stableCode == "prop_pad_unstable" then
+                    propFailure(old, "prop_pad_departed", { vid = entry.vid,
+                        index = entry.poolIndex, generation = entry.slotGeneration, phase = state.phase,
+                        reason = stableCode })
+                    cleanupProps()
+                    return false, old.propFailure
+                end
+                if not stable then
+                    releasePending, pendingVID = true, pendingVID or entry.vid
+                    goto continue_release
+                end
                 nextReleaseToken = nextReleaseToken + 1
                 entry.releaseToken = nextReleaseToken
                 entry.releaseAttempt = {
                     sessionId = old.sessionId, round = old.propsRound, epoch = old.propsEpoch,
                     cycle = entry.cycle or 1, vid = entry.vid, object = entry.object,
                 }
-                local released, releaseCode, detail = applyPropFreeze(entry, false, entry.releaseToken)
+                local command = string.format(
+                    "obj:queueGameEngineLua('beamjoy_avalanche.onPropReleaseAck(%d, %d, %d, %d, %d)')",
+                    entry.vid, entry.releaseToken, old.propsRound, old.propsEpoch, entry.cycle or 1)
+                local released, releaseCode, detail = moveRegisteredProp(entry, entry.spawnPoint, command)
                 if not released then
                     propFailure(old, releaseCode, { vid = entry.vid, phase = state.phase, detail = detail })
                     cleanupProps()
@@ -1230,9 +1960,9 @@ local function updateProps(state)
             ::continue_release::
         end
         if releasePending then
-            return false, diagnostic("prop_sync_pending", {
-                reason = "vehicle_engine_release_pending", vid = pendingVID, phase = state.phase,
-            })
+            local context = resetPending or { reason = "vehicle_engine_release_pending", vid = pendingVID }
+            context.phase = state.phase
+            return false, diagnostic("prop_sync_pending", context)
         end
         old.propsReleased = poolInitiallyReleased(old)
         if old.propsReleased then old.propsHealthCheckAtMs = old.propsHealthCheckAtMs
@@ -1258,7 +1988,9 @@ local function updateProps(state)
                 local object, registry, identity = registeredProp(entry)
                 if identity == "pending" then
                     return false, diagnostic("prop_sync_pending", {
-                        reason = "network_registration_pending", vid = entry.vid, phase = state.phase,
+                        reason = "network_registration_pending", vid = entry.vid, index = entry.poolIndex,
+                        slot = entry.poolIndex,
+                        generation = entry.slotGeneration, phase = state.phase,
                     })
                 end
                 if not object or not registry or registry.isLocal ~= true
@@ -1699,6 +2431,8 @@ function M.crossedFinish()
         and math.abs(pos.z - route.finish.z) <= (route.finishHeight or 25)
 end
 function M.stop()
+    activeDiagnosticScopeKey = nil
+    clearPendingSince()
     return cleanup()
 end
 local function copyPoint(point)
@@ -1736,6 +2470,24 @@ end
 function M.needsCleanup(state)
     return current ~= nil and (state.cleanupTrack or not M.isTrackReady(state))
 end
+local function updateProps(state)
+    local input = type(state) == "table" and state or {}
+    local scope = {
+        sessionId = input.sessionId,
+        round = input.round,
+        epoch = input.epoch,
+        poolGeneration = input.poolGeneration or input.generation,
+    }
+    local scopeKey = diagnosticKey(scope.sessionId, scope.round, scope.epoch, scope.poolGeneration)
+    if activeDiagnosticScopeKey ~= scopeKey then clearPendingSince() end
+    activeDiagnosticScopeKey, activeDiagnosticScope = scopeKey, scope
+    local ok, result = updatePropsImpl(input)
+    if ok ~= false or type(result) ~= "table" or result.code ~= "prop_sync_pending" then
+        clearPendingSince(scopeKey)
+    end
+    activeDiagnosticScope = nil
+    return ok, result
+end
 function M.updateProps(state)
     return updateProps(type(state) == "table" and state or {})
 end
@@ -1756,7 +2508,7 @@ function M.poolReplicasReady(state)
         if item.status ~= "HELD" or not usableVehicleID(tonumber(item.networkVID)) then return false end
         local found = false
         for _, registry in pairs(vehicles) do
-            local stableIDMatches = registry and registry.serverVID == expected
+            local stableIDMatches = registry and registryServerKey(registry, item.ownerID) == expected
             if registry and stableIDMatches and registry.type == beamjoy_vehicles.TYPES.PROP
                 and tonumber(registry.ownerID) == tonumber(item.ownerID) and registry.veh then
                 found = true
@@ -1775,13 +2527,6 @@ function M.getActiveOwnedProp(state, vehicleId)
         if entry.vid == vehicleId then return registeredProp(entry) end
     end
 end
-
--- Compare live reset-trigger centers to the two vetted prefab assets after translation.
--- Fail before creating any network props if the engine did not move the child objects.
-local resetTriggers = {
-    Bumps = { { 199.783981, -194.433517, 255.235764 }, { 199.783981, 194.65657, 245.712494 } },
-    ["Straight Up"] = { { 185.459076, 404.60672, 643.588684 }, { 158.345215, 308.204529, 636.93396 } },
-}
 
 local function prefabTriggersMatch(id, offsetX)
     local expected = resetTriggers[id]
@@ -1863,6 +2608,12 @@ function M.apply(state)
         local checked, correct = pcall(prefabTriggersMatch, id, offsetX)
         if not checked or not correct then return false, status("prefab_spawn_failed") end
     end
+    local padSpec, padErr = choosePadSpec(record.route, offsetX, id)
+    if not padSpec then return false, status(padErr or "pad_candidate_unavailable") end
+    local padMesh, meshErr = createPadMesh(padSpec)
+    if not padMesh then return false, status(meshErr or "pad_candidate_unavailable") end
+    record.padSpec = padSpec
+    record.padMesh = padMesh
     record.ready = true
     return true
 end

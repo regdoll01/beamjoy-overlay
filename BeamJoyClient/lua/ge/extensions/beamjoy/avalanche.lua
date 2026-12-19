@@ -20,6 +20,7 @@ local roundStartedAtMs
 local finishReported
 local finishElapsedMs, finishRetryAtMs
 local propAckKey, propAckValue
+local propReadyRetryAtMs
 local releaseAckKey
 local propPendingAckSignature
 local startReadyReported
@@ -113,9 +114,17 @@ local function updatePropsAndReport()
     if owner and (state.phase == "PREPARING" or state.phase == "COUNTDOWN" or state.phase == "ACTIVE") then
         local key = tostring(state.sessionId) .. ":" .. tostring(state.round)
             .. ":" .. tostring(state.poolGeneration or 0)
+        local now = type(GetCurrentTimeMillis) == "function" and GetCurrentTimeMillis() or nil
+        local acknowledged = type(state.poolPlan) == "table"
+        for _, item in ipairs(type(state.poolPlan) == "table" and state.poolPlan or {}) do
+            if tonumber(item.ownerID) == tonumber(self and self.playerID)
+                and item.status ~= "HELD" then acknowledged = false; break end
+        end
         if (state.phase == "PREPARING" or state.phase == "COUNTDOWN")
-            and ok and (propAckKey ~= key or propAckValue ~= true) then
+            and ok and (propAckKey ~= key or propAckValue ~= true
+                or (not acknowledged and now and now >= (propReadyRetryAtMs or 0))) then
             propAckKey, propAckValue = key, true
+            propReadyRetryAtMs = now and now + EVENT_RETRY_INTERVAL_MS or nil
             propPendingAckSignature = nil
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true, nil,
                 state.epoch, state.poolGeneration)
@@ -125,10 +134,20 @@ local function updatePropsAndReport()
             if propPendingAckSignature ~= signature then
                 propPendingAckSignature = signature
                 if type(log) == "function" then
+                    local pos = type(context.pos) == "table" and context.pos or {}
+                    local function finite(v)
+                        return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+                    end
+                    local position = finite(pos.x) and finite(pos.y) and finite(pos.z)
+                        and string.format("%.3f,%.3f,%.3f", pos.x, pos.y, pos.z) or "unknown"
                     pcall(log, "I", "BeamJoy Avalanche", string.format(
-                        "prop preparation pending code=%s session=%s round=%s track=%s reason=%s vid=%s",
+                        "prop preparation pending code=%s session=%s round=%s track=%s reason=%s stage=%s cycle=%s vid=%s resetAck=%s pos=%s surfaceZ=%s z=%s speed=%s delta=%s",
                         tostring(result.code), tostring(state.sessionId), tostring(state.round),
-                        tostring(state.trackId), tostring(context.reason or "unknown"), tostring(context.vid or "unknown")))
+                        tostring(state.trackId), tostring(context.reason or "unknown"),
+                        tostring(context.stage or "unknown"), tostring(context.cycle or "unknown"),
+                        tostring(context.vid or "unknown"), tostring(context.resetAck), position,
+                        tostring(context.surfaceZ or "unknown"), tostring(context.z or "unknown"),
+                        tostring(context.speed or "unknown"), tostring(context.delta or "unknown")))
                 end
                 beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, "pending",
                     { state = "pending", code = result.code, context = context }, state.epoch,
@@ -140,13 +159,21 @@ local function updatePropsAndReport()
             propPendingAckSignature = nil
             local context = type(result.context) == "table" and result.context or {}
             local fields = {}
-            for _, name in ipairs({ "reason", "index", "vid", "model", "config", "expected", "actual",
+            for _, name in ipairs({ "reason", "stage", "cycle", "vid", "resetAck", "pos", "surfaceZ", "z", "speed", "delta",
+                "index", "model", "config", "expected", "actual",
                 "declared", "poolSize", "propPoolSize", "planCount", "poolPlanSummary", "participantIDs",
                 "enabledModelConfigs",
-                "delta", "phase", "progress", "lateral", "z", "x", "y", "minZ", "maxZ",
+                "phase", "progress", "lateral", "x", "y", "minZ", "maxZ",
                 "trackLength", "lateralLimit", "sampleCount", "valueType", "value", "beforeVID", "currentVID",
                 "error", "detail" }) do
                 local value = context[name]
+                if name == "pos" and type(value) == "table" then
+                    local function finite(v)
+                        return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+                    end
+                    value = finite(value.x) and finite(value.y) and finite(value.z)
+                        and string.format("%.3f,%.3f,%.3f", value.x, value.y, value.z) or nil
+                end
                 if value ~= nil then
                     local limit = name == "poolPlanSummary" and 2400 or 160
                     local rendered = tostring(value):gsub("[%c]", " "):sub(1, limit)
@@ -170,7 +197,7 @@ local function updatePropsAndReport()
                 state.poolGeneration)
         end
     else
-        propAckKey, propAckValue, propPendingAckSignature = nil, nil, nil
+        propAckKey, propAckValue, propPendingAckSignature, propReadyRetryAtMs = nil, nil, nil, nil
     end
     if not ok and result and result.code ~= "prop_sync_pending" and result.code ~= "track_unavailable" then
         roundError = result.code
@@ -279,7 +306,7 @@ local function onState(state)
     lastSessionId = state.sessionId
     if sessionChanged or state.round ~= currentRound then
         currentRound = state.round
-        propAckKey, propAckValue, propPendingAckSignature = nil, nil, nil
+        propAckKey, propAckValue, propPendingAckSignature, propReadyRetryAtMs = nil, nil, nil, nil
         releaseAckKey = nil
         roundStartedAtMs, finishReported, startReadyReported = nil, false, false
         finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil
@@ -461,7 +488,7 @@ function M.onClientEndMission()
     runner.abandonReturn()
     lobbyList, resetDebounce = {}, {}
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
-    propAckKey, propAckValue, propPendingAckSignature, startReadyReported = nil, nil, nil, nil
+    propAckKey, propAckValue, propPendingAckSignature, propReadyRetryAtMs, startReadyReported = nil, nil, nil, nil, nil
     releaseAckKey = nil
     returnReadyReportedAtMs, cleanupReadyReportedAtMs, returnDeadlineAtMs = nil, nil, nil
     finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil

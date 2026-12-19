@@ -646,13 +646,14 @@ end
 ---@param pos vec3
 ---@param dir vec3?
 ---@param up vec3?
----@param options {cling: false?, autoEnterVehicle: true?, safe: false?, noReset: true?}?
+---@param options {cling: false?, autoEnterVehicle: true?, safe: false?, noReset: true?, preserveRefNode: true?}?
 local function setVehiclePositionRotation(veh, pos, dir, up, options)
     options = options or {}
     options.cling = options.cling ~= false -- default true
     options.autoEnterVehicle = options.autoEnterVehicle == true
     options.safe = options.safe ~= false   -- default true
     options.noReset = options.noReset == true
+    local preserveRefNode = options.preserveRefNode == true
 
     if options.cling then
         pos.z = be:getSurfaceHeightBelow(pos + vec3(0, 0, 10))
@@ -671,10 +672,12 @@ local function setVehiclePositionRotation(veh, pos, dir, up, options)
         veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, 0, 0, 0)
     else
         veh:setPosRot(pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w)
-        local center = rot * veh.initialNodePosBB:getCenter()
-        local refnode = rot * veh:getInitialNodePosition(veh:getRefNodeId())
-        local centerToRefnode = refnode - center
-        pos = pos + centerToRefnode
+        if not preserveRefNode then
+            local center = rot * veh.initialNodePosBB:getCenter()
+            local refnode = rot * veh:getInitialNodePosition(veh:getRefNodeId())
+            local centerToRefnode = refnode - center
+            pos = pos + centerToRefnode
+        end
         if options.safe then
             rot = rot * quat(0, 0, 1, 0)
             spawn.safeTeleport(veh, pos, rot, false)

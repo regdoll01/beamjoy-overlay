@@ -1,7 +1,8 @@
 -- Avalanche server lifecycle regressions. Run from the repository root:
 --   luajit tests/avalanche_lifecycle_regression.lua
-local scheduled, sent, players, errorLogs = {}, {}, {}, {}
+local scheduled, sent, players, errorLogs, infoLogs = {}, {}, {}, {}, {}
 LogError = function(message) errorLogs[#errorLogs + 1] = message end
+LogInfo = function(message) infoLogs[#infoLogs + 1] = message end
 local mockTime = 100
 os.time = function() return mockTime end
 local function settleProps() mockTime = mockTime + 5 end
@@ -90,8 +91,36 @@ local service = dofile(servicesDir .. "avalanche.lua")
 local grid = services_avalancheGrid
 services_avalanche = service
 
+do
+    local render
+    for index = 1, 60 do
+        local name, value = debug.getupvalue(grid.avalanchePropsReady, index)
+        if not name then break end
+        if name == "propDiagnosticText" then render = value; break end
+    end
+    assert(type(render) == "function")
+    local rendered = render({ code = "prop_cycle_reset_timeout", context = {
+        stage = "cycle_reset_ack_pending", cycle = 2, vid = 75903, resetAck = false,
+        pos = { x = 1, y = 2, z = 3 }, surfaceZ = 2.9, z = 3.58, speed = 0, delta = 0,
+    } })
+    for _, field in ipairs({ "stage=cycle_reset_ack_pending", "cycle=2", "vid=75903",
+        "resetAck=false", "pos=1.000,2.000,3.000", "surfaceZ=2.9", "z=3.58",
+        "speed=0", "delta=0" }) do
+        assert(rendered:find(field, 1, true), field)
+    end
+    assert(not render({ code = "prop_cycle_reset_timeout", context = {
+        pos = { x = 0 / 0, y = 2, z = 3 }, speed = math.huge,
+    } }):find("pos=", 1, true))
+end
+
 local function context(id)
     return { senderID = id, sender = { playerName = "Player " .. id }, time = os.time() }
+end
+local function hasInfoLog(fragment)
+    for _, message in ipairs(infoLogs) do
+        if message:find(fragment, 1, true) then return true end
+    end
+    return false
 end
 local function lastMessage(event, target)
     for i = #sent, 1, -1 do
@@ -144,6 +173,11 @@ local function membershipGeneration(target)
         if participant.playerID == target then return participant.membershipGeneration end
     end
 end
+local function nativeRockSpawn(ownerID, vid, rockPart)
+    return { jbm = "rocks", vid = vid, pid = ownerID,
+        vcf = { model = "rocks", mainPartName = "rocks", parts = { rocks = rockPart }, paints = {} } }
+end
+
 local function registerPlannedProps(snapshot)
     local assigned = {}
     local testedSpawnCap = false
@@ -155,26 +189,44 @@ local function registerPlannedProps(snapshot)
             spawnDataToParse = data
             return services_vehicles.onVehicleSpawn(item.ownerID, vid, "{}")
         end
-        local vcf = { model = item.model, mainPartName = item.model, parts = {}, paints = {} }
+        local nativeRock2 = nativeRockSpawn(item.ownerID, vid, "rocks_2")
         if not testedSpawnCap then
             testedSpawnCap = true
-            local missingConfig = spawnWith({ jbm = item.model, vcf = vcf, vid = vid, pid = item.ownerID })
-            check("missing native config follows vehicleCap and leaves the planned slot free",
-                missingConfig ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
-            local rock7 = spawnWith({ jbm = item.model, configName = "rock7", vcf = vcf,
-                vid = vid, pid = item.ownerID })
-            check("unknown rock7 config cannot use the Avalanche vehicleCap exception",
-                rock7 ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
-            local conflict = spawnWith({ jbm = item.model, configName = item.config,
-                vcf = { model = item.model, configurationName = "rock7", parts = {}, paints = {} },
-                vid = vid, pid = item.ownerID })
-            check("conflicting config fields follow vehicleCap instead of guessing identity",
-                conflict ~= nil and item.networkVID == nil and owner.vehicles[vid] == nil)
+            local function checkCap(label, data)
+                check(label, spawnWith(data) == 1 and item.status == "PLANNED"
+                    and item.networkVID == nil and owner.vehicles[vid] == nil)
+            end
+            checkCap("empty native parts with no config name follow vehicleCap", nativeRockSpawn(item.ownerID, vid))
+            checkCap("disabled rocks_7 follows vehicleCap", nativeRockSpawn(item.ownerID, vid, "rocks_7"))
+            checkCap("default rocks_1 follows vehicleCap", nativeRockSpawn(item.ownerID, vid, "rocks_1"))
+            checkCap("non-string rocks part follows vehicleCap", nativeRockSpawn(item.ownerID, vid, 2))
+
+            local conflict = nativeRockSpawn(item.ownerID, vid, "rocks_7")
+            conflict.configName = "rock2"
+            checkCap("conflict between explicit name and catalog part follows vehicleCap", conflict)
+            conflict.vcf.parts.rocks = "rocks_2"
+            conflict.vcf.configurationName = "rock7"
+            checkCap("conflicting explicit names follow vehicleCap despite a recognized part", conflict)
+
+            local wrongModel = nativeRockSpawn(item.ownerID, vid, "rocks_2")
+            wrongModel.vcf.model = "pickup"
+            checkCap("native vcf.model mismatch follows vehicleCap", wrongModel)
+            wrongModel.vcf.model, wrongModel.vcf.mainPartName = "rocks", "pickup"
+            checkCap("native vcf.mainPartName mismatch follows vehicleCap", wrongModel)
         end
-        local accepted = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
-            vid = vid, pid = item.ownerID })
-        assert(accepted == nil and tonumber(item.networkVID) == vid,
-            "server accepts only a planned prop spawn (owner=" .. tostring(item.ownerID)
+        if not testedVIDOwnershipContracts and item.index == 1 then
+            local baselineVID = 101
+            local baselineRock = owner.vehicles[baselineVID]
+            assert(baselineRock and baselineRock.jbeam == "rocks", "baseline rock belongs to the first pool owner")
+            spawnDataToParse = nativeRockSpawn(item.ownerID, baselineVID, "rocks_2")
+            check("existing baseline rock cannot claim an assigned slot",
+                services_vehicles.onVehicleSpawn(item.ownerID, baselineVID, "{}") == 1
+                    and owner.vehicles[baselineVID] == baselineRock
+                    and item.status == "PLANNED" and item.networkVID == nil)
+        end
+        local accepted = spawnWith(nativeRock2)
+        assert(accepted == nil and tonumber(item.networkVID) == vid and item.status == "REGISTERED",
+            "native rocks_2 without config names passes vehicleCap and registers (owner=" .. tostring(item.ownerID)
                 .. ", index=" .. tostring(item.index) .. ", planStatus=" .. tostring(item.status) .. ")")
         if testedSpawnCap and item.index == 1 and not testedVIDOwnershipContracts then
             local otherOwnerSlot, sameOwnerSlot
@@ -193,11 +245,7 @@ local function registerPlannedProps(snapshot)
             testedVIDOwnershipContracts = true
             if otherOwnerSlot then
                 otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = vid, snapshot.epoch, "REGISTERING"
-                local crossPayload = { jbm = otherOwnerSlot.model, configName = otherOwnerSlot.config,
-                    configurationName = otherOwnerSlot.config,
-                    vcf = { model = otherOwnerSlot.model, mainPartName = otherOwnerSlot.model,
-                        configName = otherOwnerSlot.config, configurationName = otherOwnerSlot.config,
-                        parts = {}, paints = {} }, vid = vid, pid = otherOwnerSlot.ownerID }
+                local crossPayload = nativeRockSpawn(otherOwnerSlot.ownerID, vid, "rocks_2")
                 spawnDataToParse = crossPayload
                 assert(utils_json.parse("{}") == crossPayload, "cross-owner spawn fixture returns its exact payload")
                 local crossOwner = services_vehicles.onVehicleSpawn(otherOwnerSlot.ownerID, vid, "{}")
@@ -211,13 +259,13 @@ local function registerPlannedProps(snapshot)
             local previousCap = services_groups.data[1].vehicleCap
             services_groups.data[1].vehicleCap = 10
             local freeCap = owner.vehicles:length() < services_groups.data[1].vehicleCap
-            local duplicateVID = spawnWith({ jbm = item.model, configName = item.config, vcf = vcf,
-                vid = vid, pid = item.ownerID })
+            local duplicateVID = spawnWith(nativeRock2)
             services_groups.data[1].vehicleCap = previousCap
             sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, "PLANNED"
             check("exact assigned rock2 config alone receives the planned vehicleCap exception",
                 item.model == "rocks" and item.config == "rock2"
-                    and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model)
+                    and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model
+                    and owner.vehicles[vid].parts.rocks == "rocks_2")
             check("same-owner duplicate VID is rejected without losing first registration",
                 freeCap and duplicateVID ~= nil and owner.vehicles[vid] == firstRegistration)
             duplicateVIDReadinessFixture = { ownerID = item.ownerID, slot = sameOwnerSlot,
@@ -237,6 +285,12 @@ local function registerPlannedProps(snapshot)
         duplicateVIDReadinessFixture = nil
     end
     for ownerID in pairs(assigned) do
+        local generation = state(ownerID).poolGeneration
+        nextTestVID = nextTestVID + 1
+        spawnDataToParse = nativeRockSpawn(ownerID, nextTestVID, "rocks_2")
+        check("an extra native rocks_2 cannot exceed the owner's assigned plan",
+            services_vehicles.onVehicleSpawn(ownerID, nextTestVID, "{}") == 1
+                and players[ownerID].vehicles[nextTestVID] == nil and state(ownerID).poolGeneration == generation)
         propsReady(ownerID, snapshot.sessionId, snapshot.round, true)
     end
 end
@@ -320,8 +374,14 @@ check("native MaxCars capacity rejects an oversized pool before preparation",
     state(1).phase == "LOBBY" and state(1).errorCode == "native_vehicle_capacity")
 services_core.data.MaxCars = 20
 
+spawnDataToParse = nativeRockSpawn(1, 104, "rocks_2")
+check("native rocks_2 in LOBBY follows the ordinary vehicleCap",
+    services_vehicles.onVehicleSpawn(1, 104, "{}") == 1 and players[1].vehicles[104] == nil)
+
 -- Regression: a stale countdown callback from the old host must not activate the replacement round.
+players[1].vehicles[101].jbeam = "rocks"
 local oldTask, oldRound = beginRound(1, sessionId)
+players[1].vehicles[101].jbeam = "pickup"
 local oldHostMembership = membershipGeneration(1)
 handlers.avalancheLeave(context(1), sessionId)
 local afterCountdownLeave = state()
@@ -645,10 +705,69 @@ settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)
 local pendingRound = state(1).round
 propsReady(1, diagnosticSession, pendingRound, "pending", {
-    state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending", vid = 104 },
+    state = "pending", code = "prop_sync_pending", context = {
+        reason = "network_registration_pending", vid = 104, index = 1, generation = 1, waitMs = 1500,
+    },
 })
 check("intermediate registration ACK does not activate or reset the countdown",
     state(1).phase == "PREPARING" and not state(1).propsReady)
+local plannedForOwner = 0
+for _, item in ipairs(state(1).poolPlan or {}) do
+    if tonumber(item.ownerID) == 1 and item.status == "PLANNED" then plannedForOwner = plannedForOwner + 1 end
+end
+check("native rejection regression begins with two planned slots", plannedForOwner >= 2)
+local nativeSpawnLogStart = #infoLogs
+local firstRejectedPayload = nativeRockSpawn(1, 104, "rocks_7")
+local diagnosticFilename = ("x"):rep(100)
+firstRejectedPayload.vcf.partConfigFilename = diagnosticFilename
+firstRejectedPayload.vcf.parts.additional = "unlogged_part"
+spawnDataToParse = firstRejectedPayload
+local firstRejected = services_vehicles.onVehicleSpawn(1, 104, "{}")
+local secondRejectedPayload = {
+    jbm = "rocks", configName = "rock8", configurationName = "rock9",
+    vcf = { model = "rocks", mainPartName = "rocks", configName = "rock8",
+        configurationName = "rock9", parts = {}, paints = {} },
+    vid = 105, pid = 1,
+}
+spawnDataToParse = secondRejectedPayload
+local secondRejected = services_vehicles.onVehicleSpawn(1, 105, "{}")
+local nativeSpawnLogs = {}
+for index = nativeSpawnLogStart + 1, #infoLogs do
+    if infoLogs[index]:find("event=native_spawn", 1, true) then
+        nativeSpawnLogs[#nativeSpawnLogs + 1] = infoLogs[index]
+    end
+end
+local firstNativeLog, secondNativeLog = nativeSpawnLogs[1], nativeSpawnLogs[2]
+check("two distinct cap-rejected native VIDs keep their own bounded payload diagnostics",
+    firstRejected ~= nil and secondRejected ~= nil and #nativeSpawnLogs == 2
+        and firstNativeLog and firstNativeLog:find("vid=104", 1, true)
+        and firstNativeLog:find("configName=nil", 1, true)
+        and firstNativeLog:find("vcfModel=rocks", 1, true)
+        and firstNativeLog:find("partsRocks=rocks_7", 1, true)
+        and firstNativeLog:find("partsCount=2", 1, true)
+        and firstNativeLog:find("vcfPartConfigFilename=" .. diagnosticFilename:sub(1, 80) .. " ", 1, true)
+        and firstNativeLog:find("slot=unknown", 1, true)
+        and firstNativeLog:find("generation=unknown", 1, true)
+        and firstNativeLog:find("vehicleCap=1", 1, true)
+        and firstNativeLog:find("currentCount=1", 1, true)
+        and firstNativeLog:find("effectiveMaxCars=20", 1, true)
+        and firstNativeLog:find("outcome=group_or_native_registration_rejected", 1, true)
+        and secondNativeLog and secondNativeLog:find("vid=105", 1, true)
+        and secondNativeLog:find("configName=rock8", 1, true)
+        and secondNativeLog:find("configurationName=rock9", 1, true)
+        and secondNativeLog:find("vcfConfigurationName=rock9", 1, true)
+        and secondNativeLog:find("partsCount=0", 1, true)
+        and secondNativeLog:find("slot=unknown", 1, true)
+        and secondNativeLog:find("generation=unknown", 1, true)
+        and #firstNativeLog <= 1200 and #secondNativeLog <= 1200)
+check("native rejection diagnostics do not leak other configs or planned slot identities",
+    firstNativeLog and not firstNativeLog:find("rock2", 1, true)
+        and not firstNativeLog:find("unlogged_part", 1, true)
+        and not firstNativeLog:find("rock8", 1, true) and not firstNativeLog:find("rock9", 1, true)
+        and not firstNativeLog:find("slot=1", 1, true) and not firstNativeLog:find("slot=2", 1, true)
+        and secondNativeLog and not secondNativeLog:find("rock2", 1, true)
+        and not secondNativeLog:find("rock7", 1, true)
+        and not secondNativeLog:find("slot=1", 1, true) and not secondNativeLog:find("slot=2", 1, true))
 local timeoutTask = #scheduled
 finishCountdown(timeoutTask)
 check("pending registration times out distinctly with its last known cause",
@@ -656,6 +775,9 @@ check("pending registration times out distinctly with its last known cause",
         and errorLogs[#errorLogs - 1]:find("prop_registration_timeout", 1, true)
         and errorLogs[#errorLogs - 1]:find("network_registration_pending", 1, true)
         and errorLogs[#errorLogs - 1]:find("vid=104", 1, true)
+        and errorLogs[#errorLogs - 1]:find("index=1", 1, true)
+        and errorLogs[#errorLogs - 1]:find("generation=1", 1, true)
+        and errorLogs[#errorLogs - 1]:find("waitMs=1500", 1, true)
         and errorLogs[#errorLogs]:find("code=round_reset", 1, true))
 confirmCleanup(1)
 settleProps()
@@ -673,6 +795,9 @@ propsReady(1, diagnosticSession, resumedRound, "pending", {
     state = "pending", code = "prop_sync_pending", context = { reason = "network_registration_pending" },
 })
 registerPlannedProps(state(1))
+check("native register outcome is logged with its VID and slot",
+    hasInfoLog("event=native_register") and hasInfoLog("outcome=accepted")
+        and hasInfoLog("slot=1") and hasInfoLog("generation=1"))
 startReady(1, diagnosticSession, resumedRound)
 check("successful ready ACK supersedes the intermediate pending state",
     state(1).phase == "COUNTDOWN" and state(1).propsReady)
@@ -692,6 +817,9 @@ service.onNativeVehicleDeleted = function(playerID, vehID, registered)
     return deleteDelegate(playerID, vehID, registered)
 end
 services_vehicles.onVehicleDeleted(ownerID, oldVID)
+check("native delete outcome is logged with its VID and slot",
+    hasInfoLog("event=native_delete") and hasInfoLog("vid=" .. tostring(oldVID))
+        and hasInfoLog("slot=1") and hasInfoLog("outcome=deleted"))
 local vacant = state(1)
 local replacementTimeoutTask = #scheduled
 check("native deletion vacates the same desired slot and advances generation",
@@ -707,10 +835,7 @@ check("duplicate stale deletion cannot advance or rebind a vacant slot",
     state(1).poolGeneration == vacancyGeneration and state(1).poolPlan[1].networkVID == nil)
 
 local replacementVID = nextTestVID + 100
-local replacementData = { jbm = replacementSlot.model, configName = replacementSlot.config,
-    vcf = { model = replacementSlot.model, mainPartName = replacementSlot.model,
-        configName = replacementSlot.config, parts = {}, paints = {} },
-    vid = replacementVID, pid = ownerID }
+local replacementData = nativeRockSpawn(ownerID, replacementVID, "rocks_2")
 spawnDataToParse = replacementData
 local wrongOwnerVID = replacementVID + 1
 replacementData.vid, replacementData.pid = wrongOwnerVID, 2
@@ -788,4 +913,30 @@ service.onNativeVehicleRegistrationFailed(failedOwner, failedVID)
 check("failed replacement registration resets and drains the pool",
     state(4).phase == "LOBBY" and #state(4).poolPlan == 0)
 confirmCleanup(4)
+settleProps()
+handlers.avalancheJoin(context(3), failedSession)
+confirmCleanup(3)
+handlers.avalancheSetPool(context(4), failedSession, { difficulty = "hard", poolSize = 6, releaseInterval = 1 })
+handlers.avalancheStart(context(4), failedSession)
+local multiOwnerState = state(4)
+local nonHostOwner
+for _, item in ipairs(multiOwnerState.poolPlan or {}) do
+    if tonumber(item.ownerID) ~= 4 then nonHostOwner = tonumber(item.ownerID); break end
+end
+check("multi-owner pool assigns slots to a non-host owner", nonHostOwner == 3)
+local nonHostLogStart = #infoLogs
+spawnDataToParse = {
+    jbm = "rocks", configName = "rock7",
+    vcf = { model = "rocks", mainPartName = "rocks", configName = "rock7", parts = {}, paints = {} },
+    vid = replacementVID + 4, pid = 3,
+}
+local nonHostRejected = services_vehicles.onVehicleSpawn(3, replacementVID + 4, "{}")
+local nonHostSpawnLog
+for index = nonHostLogStart + 1, #infoLogs do
+    if infoLogs[index]:find("event=native_spawn", 1, true) then nonHostSpawnLog = infoLogs[index] end
+end
+check("non-host pool owner spawn rejection is logged via poolAssignments",
+    nonHostRejected ~= nil and nonHostSpawnLog ~= nil
+        and nonHostSpawnLog:find("owner=3", 1, true) ~= nil
+        and nonHostSpawnLog:find("vid=" .. tostring(replacementVID + 4), 1, true) ~= nil)
 print("All Avalanche lifecycle regression checks passed.")
