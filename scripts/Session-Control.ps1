@@ -14,12 +14,15 @@ param(
     [string] $BeamMcpUrl = 'http://127.0.0.1:23512/mcp',
     [string] $CdpUrl = 'http://127.0.0.1:8080/json',
     [string] $BeamNgLogPath,
+    [string] $BeamNgUserPath,
     [string] $ServerLogPath,
     [string] $ConfigPath,
+    [string] $Renderer,
 
     [switch] $SkipDeploy,
     [switch] $SkipMcp,
     [switch] $NoKillClient,
+    [switch] $ClearCache,
     [switch] $WaitForMcp,
     [switch] $WaitForCdp,
     [switch] $GuestLogin,
@@ -149,6 +152,148 @@ function Resolve-Setting([bool] $WasBound, [string] $ExplicitValue, $ConfigValue
         return $fromConfig
     }
     return $DefaultValue
+}
+
+function Resolve-BoolSetting([bool] $WasBound, [bool] $ExplicitValue, $ConfigValues, [string[]] $ConfigNames, [bool] $DefaultValue = $false) {
+    if ($WasBound) {
+        return $ExplicitValue
+    }
+    if ($null -ne $ConfigValues) {
+        foreach ($name in $ConfigNames) {
+            $val = Get-PropValue $ConfigValues $name $null
+            if ($null -ne $val) {
+                if ($val -is [bool]) { return $val }
+                $text = ([string]$val).Trim().ToLowerInvariant()
+                if ($text -in @('true', '1', 'yes')) { return $true }
+                if ($text -in @('false', '0', 'no')) { return $false }
+                return [bool]$val
+            }
+        }
+    }
+    return $DefaultValue
+}
+
+function Resolve-RendererSetting([bool] $WasBound, [string] $ExplicitValue, $ConfigValues) {
+    $raw = $null
+    $hasValue = $false
+    if ($WasBound) {
+        $raw = $ExplicitValue
+        $hasValue = $true
+    } elseif ($null -ne $ConfigValues) {
+        foreach ($name in @('Renderer', 'renderer', 'Gfx', 'gfx')) {
+            $val = Get-PropValue $ConfigValues $name $null
+            if ($null -ne $val) {
+                $raw = [string]$val
+                $hasValue = $true
+                break
+            }
+        }
+    }
+    if (-not $hasValue) {
+        return [ordered]@{ valid = $true; value = 'Vulkan'; raw = $null; error = $null }
+    }
+    $normalized = if ($null -eq $raw) { '' } else { $raw.Trim().ToLowerInvariant() }
+    switch ($normalized) {
+        'vk'     { return [ordered]@{ valid = $true; value = 'Vulkan'; raw = $raw; error = $null } }
+        'vulkan' { return [ordered]@{ valid = $true; value = 'Vulkan'; raw = $raw; error = $null } }
+        'dx11'   { return [ordered]@{ valid = $true; value = 'D3D11'; raw = $raw; error = $null } }
+        'd3d11'  { return [ordered]@{ valid = $true; value = 'D3D11'; raw = $raw; error = $null } }
+        default {
+            return [ordered]@{
+                valid = $false
+                value = $null
+                raw   = $raw
+                error = "Invalid Renderer value '$raw'. Allowed values: vk, vulkan, dx11, d3d11."
+            }
+        }
+    }
+}
+
+function Test-ReparsePointOrSymlink([string] $Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $item = Get-Item -LiteralPath $Path -Force
+    return (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ($null -ne $item.PSObject.Properties['LinkType'] -and -not [string]::IsNullOrWhiteSpace([string]$item.LinkType))
+}
+
+function Clear-BeamNgCacheDirectories([string] $UserPath) {
+    if ([string]::IsNullOrWhiteSpace($UserPath) -or -not (Test-Path -LiteralPath $UserPath -PathType Container)) {
+        return [ordered]@{
+            ok              = $false
+            user_path       = $UserPath
+            cleared_paths   = @()
+            skipped_missing = @()
+            error           = "BeamNG user path does not exist or is not a directory: '$UserPath'."
+        }
+    }
+    $normUserPath = Get-FullNormalizedPath $UserPath
+    $rootPath = [IO.Path]::GetPathRoot($normUserPath)
+    $normRoot = if ([string]::IsNullOrWhiteSpace($rootPath)) { $null } else { $rootPath.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) }
+    if ([string]::IsNullOrWhiteSpace($normUserPath) -or (-not [string]::IsNullOrWhiteSpace($normRoot) -and [string]::Equals($normUserPath, $normRoot, [StringComparison]::OrdinalIgnoreCase))) {
+        return [ordered]@{
+            ok              = $false
+            user_path       = $normUserPath
+            cleared_paths   = @()
+            skipped_missing = @()
+            error           = "Refusing to clear cache in drive root: '$normUserPath'."
+        }
+    }
+    $probe = $normUserPath
+    while (-not [string]::IsNullOrWhiteSpace($probe)) {
+        if (-not [string]::IsNullOrWhiteSpace($normRoot) -and [string]::Equals($probe.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar), $normRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        if (Test-ReparsePointOrSymlink $probe) {
+            return [ordered]@{
+                ok              = $false
+                user_path       = $normUserPath
+                cleared_paths   = @()
+                skipped_missing = @()
+                error           = "Refusing to clear cache through reparse point / symlink / junction path: '$probe'."
+            }
+        }
+        $parent = Split-Path -Parent $probe
+        if ([string]::IsNullOrWhiteSpace($parent) -or [string]::Equals($parent, $probe, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $probe = $parent
+    }
+
+    $clearedPaths = [Collections.Generic.List[string]]::new()
+    $skippedMissing = [Collections.Generic.List[string]]::new()
+    foreach ($subName in @('temp', 'cache')) {
+        $targetPath = Join-Path $normUserPath $subName
+        if (Test-Path -LiteralPath $targetPath) {
+            $item = Get-Item -LiteralPath $targetPath -Force
+            if (Test-ReparsePointOrSymlink $targetPath) {
+                return [ordered]@{
+                    ok              = $false
+                    user_path       = $normUserPath
+                    cleared_paths   = @($clearedPaths)
+                    skipped_missing = @($skippedMissing)
+                    error           = "Refusing to clear reparse point / symlink / junction directory: '$targetPath'."
+                }
+            }
+            if (-not $item.PSIsContainer) {
+                return [ordered]@{
+                    ok              = $false
+                    user_path       = $normUserPath
+                    cleared_paths   = @($clearedPaths)
+                    skipped_missing = @($skippedMissing)
+                    error           = "Expected cache directory, found file: '$targetPath'."
+                }
+            }
+            Remove-Item -LiteralPath $targetPath -Recurse -Force
+            $clearedPaths.Add($targetPath)
+        } else {
+            $skippedMissing.Add($targetPath)
+        }
+    }
+
+    return [ordered]@{
+        ok              = $true
+        user_path       = $normUserPath
+        cleared_paths   = @($clearedPaths)
+        skipped_missing = @($skippedMissing)
+        error           = $null
+    }
 }
 
 function Add-CheckResult([Collections.Generic.List[object]] $Checks, [string] $Name, [string] $Status, [string] $Detail, $Data = $null) {
@@ -542,21 +687,48 @@ function Resolve-BeamNgLogSource([string] $ExplicitLogPath, $McpSnapshot, [strin
     return [pscustomobject]@{ found = $false; missing_explicit = $false; text = $null; source = $null }
 }
 
-function Inspect-BeamNgLogText([string] $Text, [string] $ExpectedOverlay = $null, [string] $ExpectedBuild = $null, [bool] $RequireClientLoaded = $true) {
+function Inspect-BeamNgLogText([string] $Text, [string] $ExpectedOverlay = $null, [string] $ExpectedBuild = $null, [bool] $RequireClientLoaded = $true, [string] $ExpectedRenderer = 'Vulkan') {
     $errors = [Collections.Generic.List[string]]::new()
     if ([string]::IsNullOrWhiteSpace($Text)) {
         $errors.Add('beamng.log content is empty.')
-        return [ordered]@{ ok = $false; errors = @($errors) }
+        return [ordered]@{ ok = $false; errors = @($errors); expected_renderer = $ExpectedRenderer }
     }
 
-    $vulkanDetected = ($Text -match '(?im)\bGFXVulkanDevice\b|(?:^|\s)-gfx\s+vk(?:\s|$)')
-    $d3d11Detected = ($Text -match '(?im)\bGFXD3D11Device\b|\bD3D11\b')
-    $renderer = if ($vulkanDetected) { 'Vulkan' } elseif ($d3d11Detected) { 'D3D11' } else { 'unknown' }
+    $vulkanDeviceDetected = ($Text -match '(?im)\bGFXVulkanDevice\b')
+    $d3d11DeviceDetected = ($Text -match '(?im)\bGFXD3D11Device\b|\bD3D11\b')
+    $vkArgDetected = ($Text -match '(?im)(?:^|\s)-gfx\s+vk(?:\s|$)')
 
-    if ($vulkanDetected) {
-        $errors.Add('beamng.log indicates Vulkan renderer (expected D3D11).')
-    } elseif (-not $d3d11Detected) {
-        $errors.Add('beamng.log does not confirm D3D11 renderer.')
+    if ($vulkanDeviceDetected -and $d3d11DeviceDetected) {
+        $renderer = 'ambiguous'
+        $errors.Add('beamng.log contains both Vulkan (GFXVulkanDevice) and D3D11 device markers.')
+    } elseif ($vulkanDeviceDetected) {
+        $renderer = 'Vulkan'
+    } elseif ($d3d11DeviceDetected) {
+        $renderer = 'D3D11'
+    } else {
+        $renderer = 'unknown'
+    }
+
+    if ($ExpectedRenderer -eq 'Vulkan') {
+        if (-not ($vulkanDeviceDetected -and -not $d3d11DeviceDetected)) {
+            if ($d3d11DeviceDetected -and -not $vulkanDeviceDetected) {
+                $errors.Add('beamng.log indicates D3D11 renderer (expected Vulkan; silent fallback is not allowed).')
+            } elseif (-not $vulkanDeviceDetected -and $vkArgDetected) {
+                $errors.Add('beamng.log contains -gfx vk argument without GFXVulkanDevice confirmation.')
+            } elseif (-not $vulkanDeviceDetected) {
+                $errors.Add('beamng.log does not confirm Vulkan renderer (GFXVulkanDevice not found).')
+            }
+        }
+    } elseif ($ExpectedRenderer -eq 'D3D11') {
+        if (-not ($d3d11DeviceDetected -and -not $vulkanDeviceDetected -and -not $vkArgDetected)) {
+            if ($vulkanDeviceDetected -and -not $d3d11DeviceDetected) {
+                $errors.Add('beamng.log indicates Vulkan renderer (expected D3D11).')
+            } elseif ($vkArgDetected) {
+                $errors.Add('beamng.log contains -gfx vk launch argument (expected D3D11).')
+            } elseif (-not $d3d11DeviceDetected) {
+                $errors.Add('beamng.log does not confirm D3D11 renderer.')
+            }
+        }
     }
 
     $loadedMatches = [regex]::Matches($Text, 'BeamJoyClient loaded \(v([^,]+),\s*build\s+(\d+),\s*overlay\s+([^\)\s]+)\)')
@@ -591,15 +763,17 @@ function Inspect-BeamNgLogText([string] $Text, [string] $ExpectedOverlay = $null
     }
 
     return [ordered]@{
-        ok              = ($errors.Count -eq 0)
-        errors          = @($errors)
-        renderer        = $renderer
-        d3d11_detected  = $d3d11Detected
-        vulkan_detected = $vulkanDetected
-        version         = $version
-        build           = $build
-        overlay_short   = $overlayToken
-        loaded_line     = $loadedLine
+        ok                = ($errors.Count -eq 0)
+        errors            = @($errors)
+        expected_renderer = $ExpectedRenderer
+        renderer          = $renderer
+        d3d11_detected    = $d3d11DeviceDetected
+        vulkan_detected   = $vulkanDeviceDetected
+        vk_arg_detected   = $vkArgDetected
+        version           = $version
+        build             = $build
+        overlay_short     = $overlayToken
+        loaded_line       = $loadedLine
     }
 }
 
@@ -1351,6 +1525,14 @@ try {
     $resolvedMcpUrl = Resolve-Setting ($PSBoundParameters.ContainsKey('BeamMcpUrl')) $BeamMcpUrl $cfg @('BeamMcpUrl', 'beamMcpUrl', 'beam_mcp_url') 'http://127.0.0.1:23512/mcp'
     $resolvedCdpUrl = Resolve-Setting ($PSBoundParameters.ContainsKey('CdpUrl')) $CdpUrl $cfg @('CdpUrl', 'cdpUrl', 'cdp_url') 'http://127.0.0.1:8080/json'
     $resolvedBeamNgLogPath = Resolve-Setting ($PSBoundParameters.ContainsKey('BeamNgLogPath')) $BeamNgLogPath $cfg @('BeamNgLogPath', 'beamNgLogPath', 'beamng_log_path')
+    $resolvedBeamNgUserPath = Resolve-Setting ($PSBoundParameters.ContainsKey('BeamNgUserPath')) $BeamNgUserPath $cfg @('BeamNgUserPath', 'beamng_user_path')
+    $resolvedClearCache = Resolve-BoolSetting ($PSBoundParameters.ContainsKey('ClearCache')) ([bool]$ClearCache) $cfg @('ClearCache', 'clear_cache') $false
+    $rendererResolution = Resolve-RendererSetting ($PSBoundParameters.ContainsKey('Renderer')) $Renderer $cfg
+    $resolvedRenderer = $rendererResolution.value
+    $evidence.expected_renderer = $resolvedRenderer
+    if (-not $rendererResolution.valid) {
+        Add-Blocker $blockers $rendererResolution.error
+    }
     $resolvedServerLogPath = if (-not [string]::IsNullOrWhiteSpace($ServerLogPath)) {
         $ServerLogPath
     } elseif (-not [string]::IsNullOrWhiteSpace($resolvedServerRoot)) {
@@ -1410,9 +1592,19 @@ try {
             }
         }
     }
+    if ($resolvedClearCache -and $Mode -notin @('Launch', 'Full')) {
+        $msg = "-ClearCache is only supported in Launch or Full mode (not '$Mode')."
+        Add-Blocker $blockers $msg
+        Add-CheckResult $checks 'cache_clear' 'BLOCKED' $msg
+    }
     if ($Mode -in @('Launch', 'Full')) {
         if ([string]::IsNullOrWhiteSpace($resolvedLauncherDir)) {
             Add-Blocker $blockers "Mode '$Mode' requires LauncherDir (via -LauncherDir or config)."
+        }
+        if ($resolvedClearCache -and $NoKillClient) {
+            $msg = '-ClearCache cannot be used together with -NoKillClient.'
+            Add-Blocker $blockers $msg
+            Add-CheckResult $checks 'cache_clear' 'BLOCKED' $msg
         }
     }
 
@@ -1465,84 +1657,120 @@ try {
                     Stop-MatchingExecutableProcesses $LauncherExeName $normLauncherDir | Out-Null
                     Stop-MatchingExecutableProcesses 'BeamNG.drive%' $null | Out-Null
                 }
-                $launchArgs = @('--game', '-gfx', 'dx11', '-cefdev')
-                $launcherProc = Start-Process -FilePath $launcherExe -WorkingDirectory $normLauncherDir -ArgumentList $launchArgs -PassThru
-                $evidence.launcher_process = [ordered]@{
-                    pid  = $launcherProc.Id
-                    exe  = $launcherExe
-                    args = $launchArgs
-                }
-                Add-CheckResult $checks 'client_launch' 'PASS' 'Started BeamMP-Launcher with --game -gfx dx11 -cefdev.' $evidence.launcher_process
-
-                $shouldWaitMcp = [bool]$WaitForMcp
-                $shouldWaitCdp = $WaitForCdp -or ($Mode -eq 'Full' -and -not $PSBoundParameters.ContainsKey('WaitForMcp'))
-                $launchMcpSnap = $null
-
-                if ($shouldWaitCdp) {
-                    $deadline = [DateTime]::UtcNow.AddSeconds($CdpTimeoutSec)
-                    $cdpTarget = $null
-                    $lastCdpErr = $null
-                    while ([DateTime]::UtcNow -lt $deadline) {
-                        try {
-                            $cdpTarget = Get-CdpMainTarget $resolvedCdpUrl $HttpTimeoutSec
-                            if ($null -ne $cdpTarget) { break }
-                            $lastCdpErr = 'No local://*main/index.html* CDP target yet.'
-                        } catch {
-                            $lastCdpErr = $_.Exception.Message
-                        }
-                        Start-Sleep -Milliseconds 1000
-                    }
-                    if ($null -eq $cdpTarget) {
-                        Add-Blocker $blockers "Timed out waiting for CDP at $resolvedCdpUrl ($lastCdpErr)."
-                        Add-CheckResult $checks 'wait_for_cdp' 'BLOCKED' "Timed out waiting for CDP: $lastCdpErr"
+                if ($resolvedClearCache) {
+                    $candidateUserPath = $null
+                    if (-not [string]::IsNullOrWhiteSpace($resolvedBeamNgUserPath)) {
+                        $candidateUserPath = $resolvedBeamNgUserPath
                     } else {
-                        $evidence.cdp = [ordered]@{
-                            url        = $resolvedCdpUrl
-                            target_url = [string]$cdpTarget.url
-                            title      = if ($null -ne $cdpTarget.PSObject.Properties['title']) { [string]$cdpTarget.title } else { $null }
+                        $candidateUserPath = Resolve-UserPathFromLauncherLog $normLauncherDir
+                        if ([string]::IsNullOrWhiteSpace($candidateUserPath) -and -not [string]::IsNullOrWhiteSpace($resolvedBeamNgLogPath)) {
+                            $candidateUserPath = Split-Path -Parent $resolvedBeamNgLogPath
                         }
-                        Add-CheckResult $checks 'wait_for_cdp' 'PASS' "CDP main UI target responded ($($cdpTarget.url))." $evidence.cdp
                     }
-                } elseif ($shouldWaitMcp -and -not $SkipMcp) {
-                    $deadline = [DateTime]::UtcNow.AddSeconds($McpTimeoutSec)
-                    $lastErr = $null
-                    while ([DateTime]::UtcNow -lt $deadline) {
-                        try {
-                            $launchMcpSnap = Get-BeamMcpSnapshot $resolvedMcpUrl $HttpTimeoutSec -QueryConsoleLogs
-                            break
-                        } catch {
-                            $lastErr = $_.Exception.Message
-                        }
-                        Start-Sleep -Milliseconds 1000
-                    }
-                    if ($null -eq $launchMcpSnap) {
-                        Add-Blocker $blockers "Timed out waiting for BeamMCP at $resolvedMcpUrl ($lastErr)."
-                        Add-CheckResult $checks 'wait_for_mcp' 'BLOCKED' "Timed out waiting for BeamMCP: $lastErr"
+                    if ([string]::IsNullOrWhiteSpace($candidateUserPath) -or -not (Test-Path -LiteralPath $candidateUserPath -PathType Container)) {
+                        $msg = "Cannot clear cache: unable to resolve an existing BeamNG user path directory (checked -BeamNgUserPath, Launcher.log, and -BeamNgLogPath parent)."
+                        Add-Blocker $blockers $msg
+                        Add-CheckResult $checks 'cache_clear' 'BLOCKED' $msg
                     } else {
-                        $evidence.beammcp = $launchMcpSnap
-                        Add-CheckResult $checks 'wait_for_mcp' 'PASS' 'BeamMCP responded.'
-                    }
-                }
-
-                if ($blockers.Count -eq 0 -and ($shouldWaitCdp -or ($shouldWaitMcp -and -not $SkipMcp) -or -not [string]::IsNullOrWhiteSpace($resolvedBeamNgLogPath))) {
-                    $logDeadline = [DateTime]::UtcNow.AddSeconds(5)
-                    $logSource = Resolve-BeamNgLogSource $resolvedBeamNgLogPath $launchMcpSnap $normLauncherDir
-                    while ((-not $logSource.found -or $logSource.text -notmatch '(?im)\bGFXD3D11Device\b|\bD3D11\b|\bGFXVulkanDevice\b|(?:^|\s)-gfx\s+vk(?:\s|$)') -and [DateTime]::UtcNow -lt $logDeadline) {
-                        Start-Sleep -Milliseconds 250
-                        $logSource = Resolve-BeamNgLogSource $resolvedBeamNgLogPath $launchMcpSnap $normLauncherDir
-                    }
-                    if ($logSource.found) {
-                        $ngCheck = Inspect-BeamNgLogText $logSource.text $expectedOverlay $expectedClientBuild $false
-                        $ngCheck['source'] = $logSource.source
-                        $evidence.beamng_log = $ngCheck
-                        if (-not $ngCheck.ok) {
-                            foreach ($err in $ngCheck.errors) { Add-Blocker $blockers $err }
-                            Add-CheckResult $checks 'launch_renderer_log' 'BLOCKED' ($ngCheck.errors -join '; ') $ngCheck
+                        $clearRes = Clear-BeamNgCacheDirectories $candidateUserPath
+                        if (-not $clearRes.ok) {
+                            Add-Blocker $blockers $clearRes.error
+                            Add-CheckResult $checks 'cache_clear' 'BLOCKED' $clearRes.error
                         } else {
-                            Add-CheckResult $checks 'launch_renderer_log' 'PASS' "Renderer confirmed: $($ngCheck.renderer) ($($logSource.source))." $ngCheck
+                            $evidence.cache_clear = [ordered]@{
+                                user_path       = $clearRes.user_path
+                                cleared_paths   = $clearRes.cleared_paths
+                                skipped_missing = $clearRes.skipped_missing
+                            }
+                            Add-CheckResult $checks 'cache_clear' 'PASS' "Cleared BeamNG cache directories under $($clearRes.user_path)." $evidence.cache_clear
                         }
-                    } elseif ($shouldWaitCdp -or ($shouldWaitMcp -and -not $SkipMcp)) {
-                        $msg = "Could not locate beamng.log via -BeamNgLogPath or Launcher.log in $normLauncherDir."
+                    }
+                }
+                if ($blockers.Count -eq 0) {
+                    $gfxFlag = if ($resolvedRenderer -eq 'Vulkan') { 'vk' } else { 'dx11' }
+                    $launchArgs = @('--game', '-gfx', $gfxFlag, '-cefdev')
+                    $launcherProc = Start-Process -FilePath $launcherExe -WorkingDirectory $normLauncherDir -ArgumentList $launchArgs -PassThru
+                    $evidence.launcher_process = [ordered]@{
+                        pid  = $launcherProc.Id
+                        exe  = $launcherExe
+                        args = $launchArgs
+                    }
+                    Add-CheckResult $checks 'client_launch' 'PASS' "Started BeamMP-Launcher with $($launchArgs -join ' ')." $evidence.launcher_process
+
+                    $shouldWaitMcp = [bool]$WaitForMcp
+                    $shouldWaitCdp = $WaitForCdp -or ($Mode -eq 'Full' -and -not $PSBoundParameters.ContainsKey('WaitForMcp'))
+                    $launchMcpSnap = $null
+
+                    if ($shouldWaitCdp) {
+                        $deadline = [DateTime]::UtcNow.AddSeconds($CdpTimeoutSec)
+                        $cdpTarget = $null
+                        $lastCdpErr = $null
+                        while ([DateTime]::UtcNow -lt $deadline) {
+                            try {
+                                $cdpTarget = Get-CdpMainTarget $resolvedCdpUrl $HttpTimeoutSec
+                                if ($null -ne $cdpTarget) { break }
+                                $lastCdpErr = 'No local://*main/index.html* CDP target yet.'
+                            } catch {
+                                $lastCdpErr = $_.Exception.Message
+                            }
+                            Start-Sleep -Milliseconds 1000
+                        }
+                        if ($null -eq $cdpTarget) {
+                            Add-Blocker $blockers "Timed out waiting for CDP at $resolvedCdpUrl ($lastCdpErr)."
+                            Add-CheckResult $checks 'wait_for_cdp' 'BLOCKED' "Timed out waiting for CDP: $lastCdpErr"
+                        } else {
+                            $evidence.cdp = [ordered]@{
+                                url        = $resolvedCdpUrl
+                                target_url = [string]$cdpTarget.url
+                                title      = if ($null -ne $cdpTarget.PSObject.Properties['title']) { [string]$cdpTarget.title } else { $null }
+                            }
+                            Add-CheckResult $checks 'wait_for_cdp' 'PASS' "CDP main UI target responded ($($cdpTarget.url))." $evidence.cdp
+                        }
+                    } elseif ($shouldWaitMcp -and -not $SkipMcp) {
+                        $deadline = [DateTime]::UtcNow.AddSeconds($McpTimeoutSec)
+                        $lastErr = $null
+                        while ([DateTime]::UtcNow -lt $deadline) {
+                            try {
+                                $launchMcpSnap = Get-BeamMcpSnapshot $resolvedMcpUrl $HttpTimeoutSec -QueryConsoleLogs
+                                break
+                            } catch {
+                                $lastErr = $_.Exception.Message
+                            }
+                            Start-Sleep -Milliseconds 1000
+                        }
+                        if ($null -eq $launchMcpSnap) {
+                            Add-Blocker $blockers "Timed out waiting for BeamMCP at $resolvedMcpUrl ($lastErr)."
+                            Add-CheckResult $checks 'wait_for_mcp' 'BLOCKED' "Timed out waiting for BeamMCP: $lastErr"
+                        } else {
+                            $evidence.beammcp = $launchMcpSnap
+                            Add-CheckResult $checks 'wait_for_mcp' 'PASS' 'BeamMCP responded.'
+                        }
+                    }
+
+                    if ($blockers.Count -eq 0 -and ($shouldWaitCdp -or ($shouldWaitMcp -and -not $SkipMcp) -or -not [string]::IsNullOrWhiteSpace($resolvedBeamNgLogPath))) {
+                        $logDeadline = [DateTime]::UtcNow.AddSeconds(5)
+                        $logSource = Resolve-BeamNgLogSource $resolvedBeamNgLogPath $launchMcpSnap $normLauncherDir
+                        while ((-not $logSource.found -or $logSource.text -notmatch '(?im)\bGFXD3D11Device\b|\bD3D11\b|\bGFXVulkanDevice\b') -and [DateTime]::UtcNow -lt $logDeadline) {
+                            Start-Sleep -Milliseconds 250
+                            $logSource = Resolve-BeamNgLogSource $resolvedBeamNgLogPath $launchMcpSnap $normLauncherDir
+                        }
+                        if ($logSource.found) {
+                            $ngCheck = Inspect-BeamNgLogText $logSource.text $expectedOverlay $expectedClientBuild $false $resolvedRenderer
+                            $ngCheck['source'] = $logSource.source
+                            $evidence.beamng_log = $ngCheck
+                            if (-not $ngCheck.ok) {
+                                foreach ($err in $ngCheck.errors) { Add-Blocker $blockers $err }
+                                Add-CheckResult $checks 'launch_renderer_log' 'BLOCKED' ($ngCheck.errors -join '; ') $ngCheck
+                            } else {
+                                Add-CheckResult $checks 'launch_renderer_log' 'PASS' "Renderer confirmed: $($ngCheck.renderer) ($($logSource.source))." $ngCheck
+                            }
+                        } else {
+                            $msg = "Could not locate beamng.log via -BeamNgLogPath or Launcher.log in $normLauncherDir."
+                            Add-Blocker $blockers $msg
+                            Add-CheckResult $checks 'launch_renderer_log' 'BLOCKED' $msg
+                        }
+                    } elseif ($blockers.Count -eq 0 -and $Mode -eq 'Launch') {
+                        $msg = 'Launch mode requires -WaitForCdp, -WaitForMcp, or -BeamNgLogPath to confirm the actual renderer in beamng.log.'
                         Add-Blocker $blockers $msg
                         Add-CheckResult $checks 'launch_renderer_log' 'BLOCKED' $msg
                     }
@@ -1671,7 +1899,7 @@ try {
                 Add-Blocker $blockers $msg
                 Add-CheckResult $checks 'beamng_log' 'BLOCKED' $msg
             } elseif ($logSource.found) {
-                $ngCheck = Inspect-BeamNgLogText $logSource.text $expectedOverlay $expectedClientBuild $true
+                $ngCheck = Inspect-BeamNgLogText $logSource.text $expectedOverlay $expectedClientBuild $true $resolvedRenderer
                 $ngCheck['source'] = $logSource.source
                 $evidence.beamng_log = $ngCheck
                 if (-not $ngCheck.ok) {
