@@ -29,6 +29,7 @@ local PROP_CYCLE_COOLDOWN_MS = 1500
 local ROCK_HALF_WIDTH, ROCK_HALF_LENGTH, ROCK_HALF_HEIGHT = 0.62, 0.61, 0.58
 local PAD_GAP, PAD_SURFACE_TOLERANCE = 0.5, 0.25
 local PAD_STABLE_MS, PAD_POSITION_TOLERANCE, PAD_SPEED_TOLERANCE = 500, 0.35, 0.05
+local PAD_SURFACE_BELOW_TOLERANCE, PAD_SURFACE_ABOVE_TOLERANCE = 0.25, 0.35
 local PAD_LENGTH, PAD_WIDTH, PAD_THICKNESS = 12, 10, 1
 local PAD_HALF_LENGTH, PAD_HALF_WIDTH = PAD_LENGTH * 0.5, PAD_WIDTH * 0.5
 local PAD_GRID_COLS, PAD_GRID_ROWS = 4, 3
@@ -317,11 +318,16 @@ local function stableOnPad(entry, object, now)
     if not position then return false, positionError end
     local pad = entry.padPoint
     if not pad then return false, "prop_pad_missing" end
-    local dx, dy, dz = position.x - pad.x, position.y - pad.y, position.z - pad.z
+    local dx, dy = position.x - pad.x, position.y - pad.y
     local speed = frozenVelocity(object)
     if speed == nil or not finiteNumber(speed) then return false, "prop_velocity_unavailable" end
-    if dx * dx + dy * dy + dz * dz > PAD_POSITION_TOLERANCE ^ 2
-        or speed > PAD_SPEED_TOLERANCE then
+    local surfaceZ = pad.surfaceZ or pad.z
+    local outsideHeight = pad.surfaceZ ~= nil
+        and (position.z < surfaceZ - PAD_SURFACE_BELOW_TOLERANCE
+            or position.z > surfaceZ + PAD_SURFACE_ABOVE_TOLERANCE)
+        or pad.surfaceZ == nil and math.abs(position.z - pad.z) > PAD_POSITION_TOLERANCE
+    if dx * dx + dy * dy > PAD_POSITION_TOLERANCE ^ 2
+        or speed > PAD_SPEED_TOLERANCE or outsideHeight then
         entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
         return nil, "prop_pad_unstable"
     end
@@ -1311,7 +1317,7 @@ local function reservePadPoints(route, offsetX, poolSize, padSpec)
             low, high = math.min(low, height), math.max(high, height)
         end
         if high - low > PAD_SURFACE_TOLERANCE then return nil, "pad_candidate_unavailable" end
-        row[index] = { x = x, y = y, z = heights[1] + ROCK_HALF_HEIGHT + 0.1 }
+        row[index] = { x = x, y = y, surfaceZ = heights[1], z = heights[1] + ROCK_HALF_HEIGHT + 0.1 }
     end
     return row
 end
@@ -1654,7 +1660,7 @@ local function updatePropsImpl(state)
                 planSessionId = item.sessionId,
                 planRound = tonumber(item.round), planEpoch = tonumber(item.planEpoch),
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
-                padPoint = { x = pads[i].x, y = pads[i].y, z = pads[i].z },
+                padPoint = { x = pads[i].x, y = pads[i].y, z = pads[i].z, surfaceZ = pads[i].surfaceZ },
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry
             end

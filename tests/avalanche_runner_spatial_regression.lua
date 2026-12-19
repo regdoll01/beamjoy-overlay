@@ -896,7 +896,12 @@ beamjoy_vehicles = {
             ignoreNextVehicleMove = false
             return
         end
-        if veh.jbeam == "rocks" then veh.position = position
+        if veh.jbeam == "rocks" then
+            -- BeamNG rock2 reports a settled origin 0.68 m below the requested pad transform.
+            veh.position = veh.padSpawnTarget and position.x == veh.padSpawnTarget.x
+                and position.y == veh.padSpawnTarget.y
+                and math.abs(position.z - veh.padSpawnTarget.z) < 0.001
+                and vector(position.x, position.y, position.z - 0.68) or position
         else currentPosition, currentDirection, currentUp = position, direction, up end
     end,
     getVehicle = function(vid)
@@ -1125,7 +1130,9 @@ core_vehicles = { spawnNewVehicle = function(model, options)
             if not holdPropDeletion then propObjects[vid], propRegistry[vid] = nil, nil end
         end,
     }
-    object.position, object.velocity = options.pos, vector(0, 0, 0)
+    object.padSpawnTarget = options.pos
+    object.position = vector(options.pos.x, options.pos.y, options.pos.z - 0.68)
+    object.velocity = vector(0, 0, 0)
     propObjects[vid] = object
     if not deferPropRegistry then
         propRegistry[vid] = { isLocal = true, type = "prop", veh = object, ownerID = 7,
@@ -1142,6 +1149,46 @@ local function confirmReleaseAck(index)
     return callbackTarget and callbackTarget.onPropReleaseAck(pendingAck.vid, pendingAck.token,
         pendingAck.round, pendingAck.epoch, pendingAck.cycle)
 end
+;(function()
+    local stableOnPad = findUpvalue(runner.updateProps, "stableOnPad")
+    assert(type(stableOnPad) == "function")
+    local position = vector(10, 20, 265)
+    local velocity = vector(0, 0, 0)
+    local object = { getPosition = function() return position end,
+        getVelocity = function() return velocity end }
+    local entry = { padPoint = { x = 10, y = 20, z = 265.68, surfaceZ = 265 } }
+    expect("settled rock2 starts pad dwell at measured surface",
+        stableOnPad(entry, object, 1000) == nil and entry.padStableSinceMs == 1000)
+    position.z = 265.2
+    expect("small vertical landing motion keeps pad dwell",
+        stableOnPad(entry, object, 1250) == nil and entry.padStableSinceMs == 1000)
+    position.z = 265
+    expect("surface origin completes pad dwell despite elevated spawn transform",
+        stableOnPad(entry, object, 1500) == true)
+    for _, bad in ipairs({
+        { name = "below surface", z = 264.74 },
+        { name = "above surface", z = 265.36 },
+        { name = "still at spawn height", z = 265.68 },
+        { name = "outside horizontal radius", x = 10.351 },
+        { name = "moving on pad", speed = 0.051 },
+    }) do
+        entry.padStableSinceMs, entry.lastPadSampleMs = 1000, 1500
+        position = vector(bad.x or 10, 20, bad.z or 265)
+        velocity = vector(bad.speed or 0, 0, 0)
+        local stable, reason = stableOnPad(entry, object, 1750)
+        expect(bad.name .. " invalidates pad dwell",
+            stable == nil and reason == "prop_pad_unstable"
+                and entry.padStableSinceMs == nil and entry.lastPadSampleMs == nil)
+    end
+    position, velocity = vector(10, 20, 265), vector(0, 0, 0)
+    expect("return to pad restarts full dwell", stableOnPad(entry, object, 2000) == nil
+        and stableOnPad(entry, object, 2499) == nil and stableOnPad(entry, object, 2500) == true)
+    entry.padPoint.surfaceZ = nil
+    position.z = 265.68
+    entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
+    expect("legacy pad without measured surface retains transform Z comparison",
+        stableOnPad(entry, object, 3000) == nil and entry.padStableSinceMs == 3000)
+end)()
 local countdown = lobby("props", 37, 0)
 countdown.phase, countdown.round, countdown.hostID, countdown.propOwnerID = "COUNTDOWN", 1, 7, 7
 countdown.propPoolSize, countdown.poolSize, countdown.poolGeneration = 4, 4, 1
@@ -1352,8 +1399,13 @@ beamjoy_vehicles.vehicles = propRegistry
     preparing.phase, preparing.round, preparing.hostID, preparing.propOwnerID = "PREPARING", 1, 7, 7
     preparing.propPoolSize, preparing.participants = 4, countdown.participants
     callbacks.avalancheState(preparing)
+    expect("ProceduralMesh spawn requests elevated transform but rock2 rests at surface",
+        #propSpawnOptions == 4 and math.abs(propSpawnOptions[1].pos.z
+            - propObjects[propVIDBase + 1].position.z - 0.68) < 0.001)
     nowMs = nowMs + 500
     expect("new pool confirms after its own control interval", runner.updateProps(mode.state) == true)
+    preparing.phase = "COUNTDOWN"
+    expect("settled rock2 remains ready through COUNTDOWN", runner.updateProps(preparing) == true)
     preparing.phase, preparing.releaseInterval = "ACTIVE", 1
     runner.updateProps(preparing)
     local first = pendingReleaseAcks[1]
@@ -1369,7 +1421,8 @@ beamjoy_vehicles.vehicles = propRegistry
     runner.updateProps(preparing)
     local reset = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
     expect("reset moves that object to its pad", reset and reset.object == first.object
-        and #propSpawnOptions == 4 and #releaseImpulses == 1)
+        and #propSpawnOptions == 4 and #releaseImpulses == 1
+        and math.abs(first.object.position.z - first.object.padSpawnTarget.z + 0.68) < 0.001)
     expect("stale reset ACK cannot authorize cycle", not runner.onPropCycleResetAck(reset.vid,
         reset.token, reset.round, reset.epoch, reset.cycle - 1))
     expect("exact reset ACK is accepted", runner.onPropCycleResetAck(reset.vid,
@@ -1391,11 +1444,44 @@ beamjoy_vehicles.vehicles = propRegistry
         nextAck.token, nextAck.round, nextAck.epoch, nextAck.cycle) and #releaseImpulses == 2)
     expect("old cycle callback cannot repeat impulse", not runner.onPropReleaseAck(first.vid,
         first.token, first.round, first.epoch, first.cycle) and #releaseImpulses == 2)
+    expect("second release starts another reset of the same registered object",
+        runner.requestPropCycleReset(preparing, first.vid))
+    runner.updateProps(preparing)
+    local secondReset = runnerRegressions.pendingCycleResetAcks[#runnerRegressions.pendingCycleResetAcks]
+    expect("second reset returns origin to measured pad surface without Z drift",
+        secondReset and secondReset.object == first.object and secondReset.cycle == 3
+            and math.abs(first.object.position.z - first.object.padSpawnTarget.z + 0.68) < 0.001)
+    expect("second exact reset ACK is accepted", runner.onPropCycleResetAck(secondReset.vid,
+        secondReset.token, secondReset.round, secondReset.epoch, secondReset.cycle))
+    runner.updateProps(preparing)
+    nowMs = nowMs + 500
+    runner.updateProps(preparing)
+    local currentRecord = findUpvalue(runner.updateProps, "current")
+    expect("second reset completes pad dwell into COOLDOWN",
+        currentRecord and currentRecord.props[1].status == "COOLDOWN")
     propRegistry[first.vid].isLocal = false
     local owned, identityError = runner.updateProps(preparing)
     expect("lost local identity cancels the pool", owned == false and identityError
         and identityError.code == "prop_registry_not_local" and #releaseImpulses == 2)
     propRegistry[first.vid].isLocal = true
+    mode.onServerLeave()
+end)()
+;(function()
+    propObjects, propRegistry, propSpawnOptions = {}, {}, {}
+    beamjoy_vehicles.vehicles = propRegistry
+    diagnosticSequence = diagnosticSequence + 1
+    local preparing = lobby("pad-departed", diagnosticSequence, 0)
+    preparing.phase, preparing.round, preparing.hostID, preparing.propOwnerID = "PREPARING", 1, 7, 7
+    preparing.propPoolSize, preparing.participants = 4, countdown.participants
+    callbacks.avalancheState(preparing)
+    nowMs = nowMs + 500
+    local ready = runner.updateProps(mode.state)
+    expect("settled pool confirms readiness on measured pad surface", ready == true)
+    local object = propObjects[propVIDBase + 1]
+    object.position = vector(object.position.x + 0.36, object.position.y, object.position.z)
+    local stillReady, failure = runner.updateProps(mode.state)
+    expect("leaving pad after propsReady fails as prop_pad_departed",
+        stillReady == false and failure and failure.code == "prop_pad_departed")
     mode.onServerLeave()
 end)()
 propFault = nil
