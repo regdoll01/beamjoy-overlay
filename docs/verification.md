@@ -23,7 +23,7 @@ python -B scripts/check.py --require-node --require-luajit
 pwsh -NoProfile -File .\tests\deploy_overlay_regression.ps1
 pwsh -NoProfile -File .\tests\session_control_regression.ps1
 ```
-Проверяют dry-run, пути/хеши, lock, install/rollback, сохранность посторонних данных, сверку `Server.log`/`beamng.log` и строгий протокол `BeamMCP`. CI: [overlay-regression.yml](../.github/workflows/overlay-regression.yml) — строгий check.py и PR whitespace; [overlay-package.yml](../.github/workflows/overlay-package.yml) — build/deploy fixture. Production отдельно по [BUILD.md](BUILD.md).
+Проверяют dry-run, пути/хеши, lock, install/rollback, сохранность посторонних данных, сверку `Server.log`/`beamng.log` (Vulkan по умолчанию, `-Renderer dx11`, безопасную очистку кэша `-ClearCache`) и строгий протокол `BeamMCP`. CI: [overlay-regression.yml](../.github/workflows/overlay-regression.yml) — строгий check.py и PR whitespace; [overlay-package.yml](../.github/workflows/overlay-package.yml) — build/deploy fixture. Production отдельно по [BUILD.md](BUILD.md).
 
 ### Ручные браузерные харнессы
 

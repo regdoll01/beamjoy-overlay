@@ -552,7 +552,7 @@ try {
     Write-Utf8NoBomLf (Join-Path $serverRoot 'Server.log') $validServerLog
 
     $validBeamNgLog = @"
-  0.512|I|GFXD3D11Device::init| D3D11 device initialized
+  0.512|I|GFXVulkanDevice::init| Vulkan device initialized
   8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $overlayPrefix)
 "@
     Write-Utf8NoBomLf $beamNgLogPath $validBeamNgLog
@@ -653,23 +653,54 @@ try {
 
     Write-Utf8NoBomLf (Join-Path $serverRoot 'Server.log') $validServerLog
 
-    # 4. beamng.log parsing (DX11 PASS, Vulkan BLOCKED, mismatched overlaybuild BLOCKED, latest entry wins).
-    Write-Utf8NoBomLf $beamNgLogPath @"
-  0.512|I|GFXVulkanDevice::init| Creating Vulkan device (-gfx vk)
+    # 4. beamng.log parsing (default Vulkan PASS, -Renderer dx11 PASS, spoofing/fallback/ambiguous BLOCKED, mismatched overlaybuild BLOCKED, latest entry wins).
+    $dx11BeamNgLog = @"
+  0.512|I|GFXD3D11Device::init| D3D11 device initialized
   8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $overlayPrefix)
 "@
-    $vulkanBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
-    Assert-True ($vulkanBlocked.ExitCode -eq 2 -and $vulkanBlocked.Json.status -eq 'BLOCKED') 'Vulkan beamng.log must be BLOCKED.'
+    Write-Utf8NoBomLf $beamNgLogPath $dx11BeamNgLog
+    $dx11WithDefaultBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($dx11WithDefaultBlocked.ExitCode -eq 2 -and $dx11WithDefaultBlocked.Json.status -eq 'BLOCKED') 'D3D11 beamng.log must be BLOCKED under default Vulkan renderer.'
+
+    $dx11ExplicitReady = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-Renderer', 'dx11', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($dx11ExplicitReady.ExitCode -eq 0 -and $dx11ExplicitReady.Json.status -eq 'READY' -and $dx11ExplicitReady.Json.evidence.beamng_log.renderer -eq 'D3D11') "D3D11 beamng.log with -Renderer dx11 must be READY: $($dx11ExplicitReady.Output)"
 
     Write-Utf8NoBomLf $beamNgLogPath @"
-  0.512|I|GFXD3D11Device::init| D3D11 device initialized
+  0.512|I|LaunchArgs| -gfx vk
+  8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $overlayPrefix)
+"@
+    $vkArgOnlyBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($vkArgOnlyBlocked.ExitCode -eq 2 -and $vkArgOnlyBlocked.Json.status -eq 'BLOCKED' -and $vkArgOnlyBlocked.Json.evidence.beamng_log.renderer -eq 'unknown') 'Vulkan Verify with only -gfx vk (no GFXVulkanDevice) must be BLOCKED.'
+
+    Write-Utf8NoBomLf $beamNgLogPath @"
+  0.512|I|LaunchArgs| -gfx vk
+  0.520|I|GFXD3D11Device::init| D3D11 device initialized
+  8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $overlayPrefix)
+"@
+    $vkFallbackBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($vkFallbackBlocked.ExitCode -eq 2 -and $vkFallbackBlocked.Json.status -eq 'BLOCKED') 'Vulkan Verify with -gfx vk + GFXD3D11Device silent fallback must be BLOCKED.'
+
+    Write-Utf8NoBomLf $beamNgLogPath @"
+  0.512|I|GFXVulkanDevice::init| Vulkan device initialized
+  0.520|I|GFXD3D11Device::init| D3D11 device initialized
+  8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $overlayPrefix)
+"@
+    $ambiguousBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($ambiguousBlocked.ExitCode -eq 2 -and $ambiguousBlocked.Json.status -eq 'BLOCKED' -and $ambiguousBlocked.Json.evidence.beamng_log.renderer -eq 'ambiguous') 'Verify with both GFXVulkanDevice and GFXD3D11Device must be BLOCKED as ambiguous.'
+
+    Write-Utf8NoBomLf $beamNgLogPath $validBeamNgLog
+    $dx11WithVulkanBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-Renderer', 'dx11', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($dx11WithVulkanBlocked.ExitCode -eq 2 -and $dx11WithVulkanBlocked.Json.status -eq 'BLOCKED') 'Verify -Renderer dx11 with GFXVulkanDevice must be BLOCKED.'
+
+    Write-Utf8NoBomLf $beamNgLogPath @"
+  0.512|I|GFXVulkanDevice::init| Vulkan device initialized
   8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $altOverlayPrefix)
 "@
     $clientMismatchBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
     Assert-True ($clientMismatchBlocked.ExitCode -eq 2 -and $clientMismatchBlocked.Json.status -eq 'BLOCKED') 'Mismatched client overlay in beamng.log must be BLOCKED.'
 
     Write-Utf8NoBomLf $beamNgLogPath @"
-  0.512|I|GFXD3D11Device::init| D3D11 device initialized
+  0.512|I|GFXVulkanDevice::init| Vulkan device initialized
   4.000|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay unknown)
   8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $overlayPrefix)
 "@
@@ -751,7 +782,7 @@ try {
     $zeroMatches = @(Get-MatchingExecutableProcesses 'BeamJoyNonExistentFixtureProcess.exe' $launcherDir)
     Assert-True ($zeroMatches.Count -eq 0) 'Expected 0 matching processes under StrictMode.'
 
-    # 9. -Mode Launch with mock CDP /json endpoint, dummy launcher, and Launcher.log (D3D11 PASS vs Vulkan BLOCKED).
+    # 9. -Mode Launch with mock CDP /json endpoint, dummy launcher, and Launcher.log (default Vulkan PASS, -Renderer dx11 PASS, mismatch BLOCKED, Renderer config/CLI validation, -ClearCache).
     $mockCdp = Start-MockCdpServer $mock.State
     $launcherArgsFile = Join-Path $launcherDir 'captured-args.txt'
     $mockLauncherCmd = Join-Path $launcherDir 'mock-launcher.cmd'
@@ -772,13 +803,29 @@ try {
             if ($null -ne $p -and -not $p.HasExited) { $null = $p.WaitForExit(3000) }
         } catch {}
     }
-    Assert-True ($launchReady.ExitCode -eq 0 -and $launchReady.Json.status -eq 'READY') "Expected Launch -WaitForCdp READY: $($launchReady.Output)"
+    Assert-True ($launchReady.ExitCode -eq 0 -and $launchReady.Json.status -eq 'READY') "Expected Launch -WaitForCdp default Vulkan READY: $($launchReady.Output)"
     Assert-True ($launchReady.Json.evidence.cdp.target_url -eq 'local://local/ui/entrypoints/main/index.html') 'Launch did not capture expected CDP target URL.'
-    Assert-True ($launchReady.Json.evidence.beamng_log.renderer -eq 'D3D11') 'Launch did not confirm D3D11 renderer from Launcher.log.'
+    Assert-True ($launchReady.Json.evidence.expected_renderer -eq 'Vulkan') 'Launch did not record expected_renderer=Vulkan.'
+    Assert-True ($launchReady.Json.evidence.beamng_log.renderer -eq 'Vulkan') 'Launch did not confirm Vulkan renderer from Launcher.log.'
+    Assert-True ((Get-Content -LiteralPath $launcherArgsFile -Raw).Trim() -eq '--game -gfx vk -cefdev') 'Mock launcher did not receive expected --game -gfx vk -cefdev args.'
+
+    Write-Utf8NoBomLf (Join-Path $launcherUserPath 'beamng.log') "  0.512|I|GFXD3D11Device::init| D3D11 device initialized`n"
+    $launchDx11Ready = Invoke-SessionScript $isolatedSessionScript @(
+        '-Mode', 'Launch',
+        '-Renderer', 'dx11',
+        '-LauncherDir', $launcherDir,
+        '-LauncherExeName', 'mock-launcher.cmd',
+        '-CdpUrl', $mockCdp.Url,
+        '-WaitForCdp',
+        '-NoKillClient',
+        '-Json'
+    )
+    Assert-True ($launchDx11Ready.ExitCode -eq 0 -and $launchDx11Ready.Json.status -eq 'READY') "Expected Launch -Renderer dx11 READY: $($launchDx11Ready.Output)"
+    Assert-True ($launchDx11Ready.Json.evidence.expected_renderer -eq 'D3D11') 'Launch -Renderer dx11 did not record expected_renderer=D3D11.'
+    Assert-True ($launchDx11Ready.Json.evidence.beamng_log.renderer -eq 'D3D11') 'Launch -Renderer dx11 did not confirm D3D11 renderer.'
     Assert-True ((Get-Content -LiteralPath $launcherArgsFile -Raw).Trim() -eq '--game -gfx dx11 -cefdev') 'Mock launcher did not receive expected --game -gfx dx11 -cefdev args.'
 
-    Write-Utf8NoBomLf (Join-Path $launcherUserPath 'beamng.log') "  0.512|I|GFXVulkanDevice::init| Creating Vulkan device (-gfx vk)`n"
-    $launchVulkanBlocked = Invoke-SessionScript $isolatedSessionScript @(
+    $launchVulkanMismatchBlocked = Invoke-SessionScript $isolatedSessionScript @(
         '-Mode', 'Launch',
         '-LauncherDir', $launcherDir,
         '-LauncherExeName', 'mock-launcher.cmd',
@@ -787,8 +834,8 @@ try {
         '-NoKillClient',
         '-Json'
     )
-    Assert-True ($launchVulkanBlocked.ExitCode -eq 2 -and $launchVulkanBlocked.Json.status -eq 'BLOCKED') "Expected Launch -WaitForCdp with Vulkan log to be BLOCKED: $($launchVulkanBlocked.Output)"
-    foreach ($procId in @($launchReady.Json.evidence.launcher_process.pid, $launchVulkanBlocked.Json.evidence.launcher_process.pid)) {
+    Assert-True ($launchVulkanMismatchBlocked.ExitCode -eq 2 -and $launchVulkanMismatchBlocked.Json.status -eq 'BLOCKED') "Expected Launch default Vulkan with D3D11 log to be BLOCKED: $($launchVulkanMismatchBlocked.Output)"
+    foreach ($procId in @($launchReady.Json.evidence.launcher_process.pid, $launchDx11Ready.Json.evidence.launcher_process.pid, $launchVulkanMismatchBlocked.Json.evidence.launcher_process.pid)) {
         if ($null -ne $procId) {
             try {
                 $p = Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue
@@ -800,6 +847,73 @@ try {
             } catch {}
         }
     }
+
+    # 9b. Renderer validation (CLI invalid, Config invalid, CLI precedence over Config).
+    $invalidCliRenderer = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-Renderer', 'opengl', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($invalidCliRenderer.ExitCode -eq 2 -and $invalidCliRenderer.Json.status -eq 'BLOCKED') 'Invalid CLI -Renderer must be BLOCKED.'
+
+    $rendererCfgPath = Join-Path $testRoot 'renderer-invalid-config.json'
+    Write-Utf8NoBomLf $rendererCfgPath (@{
+        ServerRoot    = $serverRoot
+        BeamNgLogPath = $beamNgLogPath
+        Renderer      = 'metal'
+    } | ConvertTo-Json)
+    $invalidCfgRenderer = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ConfigPath', $rendererCfgPath, '-ManifestPath', $manifestPath, '-SkipMcp', '-Json')
+    Assert-True ($invalidCfgRenderer.ExitCode -eq 2 -and $invalidCfgRenderer.Json.status -eq 'BLOCKED') 'Invalid config Renderer must be BLOCKED.'
+
+    $dx11CfgPath = Join-Path $testRoot 'renderer-dx11-config.json'
+    Write-Utf8NoBomLf $dx11CfgPath (@{
+        ServerRoot    = $serverRoot
+        BeamNgLogPath = $beamNgLogPath
+        Renderer      = 'dx11'
+    } | ConvertTo-Json)
+    Write-Utf8NoBomLf $beamNgLogPath $validBeamNgLog
+    $cliOverridesConfig = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ConfigPath', $dx11CfgPath, '-Renderer', 'vulkan', '-ManifestPath', $manifestPath, '-SkipMcp', '-Json')
+    Assert-True ($cliOverridesConfig.ExitCode -eq 0 -and $cliOverridesConfig.Json.status -eq 'READY' -and $cliOverridesConfig.Json.evidence.expected_renderer -eq 'Vulkan') "CLI -Renderer must override config Renderer: $($cliOverridesConfig.Output)"
+
+    # 9c. -ClearCache safety tests in Launch mode.
+    $clearNoKillBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Launch', '-LauncherDir', $launcherDir, '-LauncherExeName', 'mock-launcher.cmd', '-ClearCache', '-NoKillClient', '-Json')
+    Assert-True ($clearNoKillBlocked.ExitCode -eq 2 -and $clearNoKillBlocked.Json.status -eq 'BLOCKED') '-ClearCache with -NoKillClient must be BLOCKED.'
+
+    $noUserPathLauncherDir = Join-Path $testRoot 'no-userpath-launcher'
+    [IO.Directory]::CreateDirectory($noUserPathLauncherDir) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $noUserPathLauncherDir 'mock-launcher.cmd'), "@echo off`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
+    $clearMissingUserPathBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Launch', '-LauncherDir', $noUserPathLauncherDir, '-LauncherExeName', 'mock-launcher.cmd', '-ClearCache', '-Json')
+    Assert-True ($clearMissingUserPathBlocked.ExitCode -eq 2 -and $clearMissingUserPathBlocked.Json.status -eq 'BLOCKED') '-ClearCache without resolvable user path must be BLOCKED.'
+
+    $cacheUserDir = Join-Path $testRoot 'cache-test-user-dir'
+    [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'temp')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'cache')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'settings')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'mods')) | Out-Null
+    Write-Utf8NoBomLf (Join-Path $cacheUserDir 'temp/stale.tmp') 'stale'
+    Write-Utf8NoBomLf (Join-Path $cacheUserDir 'cache/shader.bin') 'shader'
+    Write-Utf8NoBomLf (Join-Path $cacheUserDir 'settings/settings.json') '{"gfx":"vk"}'
+    Write-Utf8NoBomLf (Join-Path $cacheUserDir 'mods/my_mod.zip') 'zipdata'
+    Write-Utf8NoBomLf (Join-Path $cacheUserDir 'beamng.log') $validBeamNgLog
+
+    $clearCacheReady = Invoke-SessionScript $isolatedSessionScript @(
+        '-Mode', 'Launch',
+        '-LauncherDir', $launcherDir,
+        '-LauncherExeName', 'mock-launcher.cmd',
+        '-BeamNgUserPath', $cacheUserDir,
+        '-BeamNgLogPath', (Join-Path $cacheUserDir 'beamng.log'),
+        '-ClearCache',
+        '-CdpUrl', $mockCdp.Url,
+        '-WaitForCdp',
+        '-Json'
+    )
+    if ($null -ne $clearCacheReady.Json -and $null -ne $clearCacheReady.Json.evidence.launcher_process.pid) {
+        try {
+            $p = Get-Process -Id ([int]$clearCacheReady.Json.evidence.launcher_process.pid) -ErrorAction SilentlyContinue
+            if ($null -ne $p -and -not $p.HasExited) { $null = $p.WaitForExit(3000) }
+        } catch {}
+    }
+    Assert-True ($clearCacheReady.ExitCode -eq 0 -and $clearCacheReady.Json.status -eq 'READY') "Launch -ClearCache should succeed: $($clearCacheReady.Output)"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $cacheUserDir 'temp'))) 'temp directory must be removed by -ClearCache.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $cacheUserDir 'cache'))) 'cache directory must be removed by -ClearCache.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $cacheUserDir 'settings/settings.json')) 'settings/settings.json must be preserved by -ClearCache.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $cacheUserDir 'mods/my_mod.zip')) 'mods/my_mod.zip must be preserved by -ClearCache.'
 
     # 10. CDP WebSocket AutoConnect flow (autoLogin -> GuestLogin -> connectToServer -> BeamMCP).
     $mock.State.isMPSession = $false

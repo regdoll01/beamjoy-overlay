@@ -17,7 +17,7 @@
 
 Для подготовки, запуска и проверки сессии используй [Session-Control.ps1](../../scripts/Session-Control.ps1) (PowerShell 7 `pwsh`):
 
-- **Полный цикл (`Full`)** — деплой через [Deploy-Overlay.ps1](../../scripts/Deploy-Overlay.ps1) (при передаче `-ArtifactPath` и `-ManifestPath`), рестарт `BeamMP-Server.exe` только из `ServerRoot`, запуск `BeamMP-Launcher.exe --game -gfx dx11 -cefdev` с `-WorkingDirectory $LauncherDir`, ожидание CDP `:8080`, опциональное автоподключение (`-AutoConnect`, при необходимости `-GuestLogin` для гостевого входа после таймаута `autoLogin()`) и финальный `Verify`:
+- **Полный цикл (`Full`)** — деплой через [Deploy-Overlay.ps1](../../scripts/Deploy-Overlay.ps1) (при передаче `-ArtifactPath` и `-ManifestPath`), рестарт `BeamMP-Server.exe` только из `ServerRoot`, опциональная очистка кэша (`-ClearCache` — удаляет только `temp` и `cache` в user path BeamNG после остановки клиента, не затрагивая `settings`, `mods` и пользовательские файлы), запуск `BeamMP-Launcher.exe --game -gfx vk -cefdev` по умолчанию (или `-gfx dx11` при `-Renderer dx11` / `d3d11`) с `-WorkingDirectory $LauncherDir`, ожидание CDP `:8080`, опциональное автоподключение (`-AutoConnect`, при необходимости `-GuestLogin` для гостевого входа после таймаута `autoLogin()`) и финальный `Verify`:
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Session-Control.ps1 -Mode Full `
@@ -34,7 +34,7 @@ pwsh -NoProfile -File .\scripts\Session-Control.ps1 -Mode ServerOnly `
   -ManifestPath .\artifacts\BeamJoy-Overlay.manifest.json -Json
 ```
 
-- **Проверка готовности (`Verify`)** — ничего не перезапускает; сверяет установленные файлы и `overlaybuild` с манифестом, последнюю сессию `Server.log`, `beamng.log` (D3D11 и отсутствие Vulkan) и состояние `BeamMCP` (`get_game_state`, `lua_eval`, при `-CheckCef` также `cef_eval`):
+- **Проверка готовности (`Verify`)** — ничего не перезапускает; сверяет установленные файлы и `overlaybuild` с манифестом, последнюю сессию `Server.log`, `beamng.log` (подтверждение устройства ожидаемого рендерера: по умолчанию Vulkan `GFXVulkanDevice`, либо D3D11 при `-Renderer dx11`) и состояние `BeamMCP` (`get_game_state`, `lua_eval`, при `-CheckCef` также `cef_eval`):
 
 ```powershell
 pwsh -NoProfile -File .\scripts\Session-Control.ps1 -Mode Verify `
@@ -53,8 +53,8 @@ pwsh -NoProfile -File .\scripts\Session-Control.ps1 -Mode Verify `
 
 Приводит стенд в состояние `READY` и восстанавливает сессию при сбоях, не тестируя механику.
 
-1. Запусти `Session-Control.ps1 -Mode Full` (или `-Mode ServerOnly`, если клиент не перезапускается). При смене сборки и отсутствии подтверждения от владельца выполни штатную очистку кэша в окне BeamMP Launcher («Средства поддержки» → «Очистка кэша»).
-2. Убедись, что клиент запущен с `--game -gfx dx11 -cefdev` и подключён к `127.0.0.1:30814` (при `-AutoConnect` проверяет `MPCoreNetwork.isMPSession()`, `world_ready`, `client_ready` и закрытие окна `<bj-login>` через `cef_eval`). Если автоподключение или CEF недоступны, используй Computer Use или запроси подключение у владельца без перезапуска проверенного сервера.
+1. Запусти `Session-Control.ps1 -Mode Full` (или `-Mode ServerOnly`, если клиент не перезапускается). При смене сборки и отсутствии подтверждения от владельца передай `-ClearCache` (очищает только `temp` и `cache` в user path BeamNG без затрагивания пользовательских настроек и модов) или выполни штатную очистку кэша в окне BeamMP Launcher («Средства поддержки» → «Очистка кэша»).
+2. Убедись, что клиент запущен с `--game -gfx vk -cefdev` (по умолчанию Vulkan; при необходимости D3D11 — `-Renderer dx11` для `--game -gfx dx11 -cefdev`) и подключён к `127.0.0.1:30814` (при `-AutoConnect` проверяет `MPCoreNetwork.isMPSession()`, `world_ready`, `client_ready` и закрытие окна `<bj-login>` через `cef_eval`). Если автоподключение или CEF недоступны, используй Computer Use или запроси подключение у владельца без перезапуска проверенного сервера.
 3. Зафиксируй `READY` через `Session-Control.ps1 -Mode Verify -ManifestPath ... -Json`. Без подтверждённых `Server.log`, `beamng.log`, обоих `overlaybuild` и `MPGameNetwork.launcherConnected()` статус `READY` не выдавай.
 
 ## Tester
@@ -66,7 +66,8 @@ pwsh -NoProfile -File .\scripts\Session-Control.ps1 -Mode Verify `
 
 ## Блокеры и ограничения
 
-- При обнаружении Vulkan (`GFXVulkanDevice` / `-gfx vk`) перезапусти только клиент через `Session-Control.ps1 -Mode Launch -WaitForCdp` с `--game -gfx dx11 -cefdev` (renderer проверяется по `beamng.log` через `Launcher.log`), не перезапуская проверенный сервер.
+- При несовпадении рендерера в `beamng.log` (например, тихий откат на D3D11 при ожидаемом Vulkan или отсутствие `GFXVulkanDevice`) перезапусти только клиент через `Session-Control.ps1 -Mode Launch -WaitForCdp` (или с `-Renderer dx11` при явном переключении на D3D11), не перезапуская проверенный сервер.
+- Параметр `-ClearCache` запрещён вместе с `-NoKillClient` и требует корректного user path BeamNG (`-BeamNgUserPath`, `Launcher.log` или родитель `-BeamNgLogPath`).
 - Недоступность CEF debug endpoint (`:8080` / `cef_eval`) сама по себе не блокирует тест: переключись на `lua_eval`, Computer Use или помощь владельца, не ослабляя проверки маркеров.
 - При недоступном Computer Use и невозможности автоподключения попроси владельца выполнить GUI-шаги (очистка кэша, Direct Connect, «Продолжить»), затем подтверди состояние через `-Mode Verify`. Не запускай GUI в изолированном сеансе.
 - При `overlay unknown`, ошибке `BeamJoyServerHooks plugin not found` или расхождении хешей/`overlaybuild` — немедленный `BLOCKED`. Никогда не подменяй маркеры, не меняй среду и конфиги без разрешения и не публикуй локальные пути и секреты.
