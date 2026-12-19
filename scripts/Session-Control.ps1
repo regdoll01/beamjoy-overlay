@@ -256,34 +256,52 @@ function Clear-BeamNgCacheDirectories([string] $UserPath) {
         $probe = $parent
     }
 
+    $targetRoots = [Collections.Generic.List[string]]::new()
+    $targetRoots.Add($normUserPath)
+    $currentSubdir = Join-Path $normUserPath 'current'
+    if (Test-Path -LiteralPath $currentSubdir -PathType Container) {
+        if (Test-ReparsePointOrSymlink $currentSubdir) {
+            return [ordered]@{
+                ok              = $false
+                user_path       = $normUserPath
+                cleared_paths   = @()
+                skipped_missing = @()
+                error           = "Refusing to clear cache through reparse point / symlink / junction path: '$currentSubdir'."
+            }
+        }
+        $targetRoots.Add($currentSubdir)
+    }
+
     $clearedPaths = [Collections.Generic.List[string]]::new()
     $skippedMissing = [Collections.Generic.List[string]]::new()
-    foreach ($subName in @('temp', 'cache')) {
-        $targetPath = Join-Path $normUserPath $subName
-        if (Test-Path -LiteralPath $targetPath) {
-            $item = Get-Item -LiteralPath $targetPath -Force
-            if (Test-ReparsePointOrSymlink $targetPath) {
-                return [ordered]@{
-                    ok              = $false
-                    user_path       = $normUserPath
-                    cleared_paths   = @($clearedPaths)
-                    skipped_missing = @($skippedMissing)
-                    error           = "Refusing to clear reparse point / symlink / junction directory: '$targetPath'."
+    foreach ($rootDir in $targetRoots) {
+        foreach ($subName in @('temp', 'cache')) {
+            $targetPath = Join-Path $rootDir $subName
+            if (Test-Path -LiteralPath $targetPath) {
+                $item = Get-Item -LiteralPath $targetPath -Force
+                if (Test-ReparsePointOrSymlink $targetPath) {
+                    return [ordered]@{
+                        ok              = $false
+                        user_path       = $normUserPath
+                        cleared_paths   = @($clearedPaths)
+                        skipped_missing = @($skippedMissing)
+                        error           = "Refusing to clear reparse point / symlink / junction directory: '$targetPath'."
+                    }
                 }
-            }
-            if (-not $item.PSIsContainer) {
-                return [ordered]@{
-                    ok              = $false
-                    user_path       = $normUserPath
-                    cleared_paths   = @($clearedPaths)
-                    skipped_missing = @($skippedMissing)
-                    error           = "Expected cache directory, found file: '$targetPath'."
+                if (-not $item.PSIsContainer) {
+                    return [ordered]@{
+                        ok              = $false
+                        user_path       = $normUserPath
+                        cleared_paths   = @($clearedPaths)
+                        skipped_missing = @($skippedMissing)
+                        error           = "Expected cache directory, found file: '$targetPath'."
+                    }
                 }
+                Remove-Item -LiteralPath $targetPath -Recurse -Force
+                $clearedPaths.Add($targetPath)
+            } else {
+                $skippedMissing.Add($targetPath)
             }
-            Remove-Item -LiteralPath $targetPath -Recurse -Force
-            $clearedPaths.Add($targetPath)
-        } else {
-            $skippedMissing.Add($targetPath)
         }
     }
 
@@ -694,7 +712,7 @@ function Inspect-BeamNgLogText([string] $Text, [string] $ExpectedOverlay = $null
         return [ordered]@{ ok = $false; errors = @($errors); expected_renderer = $ExpectedRenderer }
     }
 
-    $vulkanDeviceDetected = ($Text -match '(?im)\bGFXVulkanDevice\b')
+    $vulkanDeviceDetected = ($Text -match '(?im)\bGFXVulkanDevice\b|\bFound vulkan device\b|\bgfx\.vk\b|\bgfx:Vulkan\b|Attempting to create GFX device.*\(Vulkan\)')
     $d3d11DeviceDetected = ($Text -match '(?im)\bGFXD3D11Device\b|\bD3D11\b')
     $vkArgDetected = ($Text -match '(?im)(?:^|\s)-gfx\s+vk(?:\s|$)')
 
@@ -1750,7 +1768,7 @@ try {
                     if ($blockers.Count -eq 0 -and ($shouldWaitCdp -or ($shouldWaitMcp -and -not $SkipMcp) -or -not [string]::IsNullOrWhiteSpace($resolvedBeamNgLogPath))) {
                         $logDeadline = [DateTime]::UtcNow.AddSeconds(5)
                         $logSource = Resolve-BeamNgLogSource $resolvedBeamNgLogPath $launchMcpSnap $normLauncherDir
-                        while ((-not $logSource.found -or $logSource.text -notmatch '(?im)\bGFXD3D11Device\b|\bD3D11\b|\bGFXVulkanDevice\b') -and [DateTime]::UtcNow -lt $logDeadline) {
+                        while ((-not $logSource.found -or $logSource.text -notmatch '(?im)\bGFXD3D11Device\b|\bD3D11\b|\bGFXVulkanDevice\b|\bFound vulkan device\b|\bgfx\.vk\b|\bgfx:Vulkan\b|Attempting to create GFX device.*\(Vulkan\)') -and [DateTime]::UtcNow -lt $logDeadline) {
                             Start-Sleep -Milliseconds 250
                             $logSource = Resolve-BeamNgLogSource $resolvedBeamNgLogPath $launchMcpSnap $normLauncherDir
                         }

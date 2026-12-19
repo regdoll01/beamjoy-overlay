@@ -707,6 +707,15 @@ try {
     $clientLatestPass = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
     Assert-True ($clientLatestPass.ExitCode -eq 0 -and $clientLatestPass.Json.status -eq 'READY') "Latest valid BeamJoyClient loaded entry should pass: $($clientLatestPass.Output)"
 
+    Write-Utf8NoBomLf $beamNgLogPath @"
+  0.410|I|Attempting to create GFX device: adapter 0 (Vulkan)
+  0.420|I|gfx:Vulkan| Found vulkan device: Test GPU
+  0.430|I|gfx.vk| Bindless rendering enabled
+  8.120|I|beamjoy_main| BeamJoyClient loaded (v3.0.0, build $clientBuild, overlay $overlayPrefix)
+"@
+    $realVulkanLogPass = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-SkipMcp', '-BeamNgLogPath', $beamNgLogPath, '-Json')
+    Assert-True ($realVulkanLogPass.ExitCode -eq 0 -and $realVulkanLogPass.Json.status -eq 'READY' -and $realVulkanLogPass.Json.evidence.beamng_log.renderer -eq 'Vulkan') "Real BeamNG Vulkan log markers must pass: $($realVulkanLogPass.Output)"
+
     Write-Utf8NoBomLf $beamNgLogPath $validBeamNgLog
 
     # 5. Full Verify against mock BeamMCP (including console_logs(source="file") fallback).
@@ -919,10 +928,14 @@ try {
     [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'cache')) | Out-Null
     [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'settings')) | Out-Null
     [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'mods')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'current/temp')) | Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $cacheUserDir 'current/settings')) | Out-Null
     Write-Utf8NoBomLf (Join-Path $cacheUserDir 'temp/stale.tmp') 'stale'
     Write-Utf8NoBomLf (Join-Path $cacheUserDir 'cache/shader.bin') 'shader'
     Write-Utf8NoBomLf (Join-Path $cacheUserDir 'settings/settings.json') '{"gfx":"vk"}'
     Write-Utf8NoBomLf (Join-Path $cacheUserDir 'mods/my_mod.zip') 'zipdata'
+    Write-Utf8NoBomLf (Join-Path $cacheUserDir 'current/temp/nested.tmp') 'nested'
+    Write-Utf8NoBomLf (Join-Path $cacheUserDir 'current/settings/cloud.json') '{"keep":true}'
     Write-Utf8NoBomLf (Join-Path $cacheUserDir 'beamng.log') $validBeamNgLog
 
     $clearCacheReady = Invoke-SessionScript $isolatedSessionScript @(
@@ -947,6 +960,8 @@ try {
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $cacheUserDir 'cache'))) 'cache directory must be removed by -ClearCache.'
     Assert-True (Test-Path -LiteralPath (Join-Path $cacheUserDir 'settings/settings.json')) 'settings/settings.json must be preserved by -ClearCache.'
     Assert-True (Test-Path -LiteralPath (Join-Path $cacheUserDir 'mods/my_mod.zip')) 'mods/my_mod.zip must be preserved by -ClearCache.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $cacheUserDir 'current/temp'))) 'current/temp directory must be removed by -ClearCache.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $cacheUserDir 'current/settings/cloud.json')) 'current/settings/cloud.json must be preserved by -ClearCache.'
 
     $clearVerifyBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-BeamMcpUrl', $mock.Url, '-ClearCache', '-Json')
     Assert-True ($clearVerifyBlocked.ExitCode -eq 2 -and $clearVerifyBlocked.Json.status -eq 'BLOCKED') '-ClearCache in Verify mode must be BLOCKED.'
