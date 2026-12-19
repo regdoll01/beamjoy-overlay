@@ -209,6 +209,12 @@ function Resolve-RendererSetting([bool] $WasBound, [string] $ExplicitValue, $Con
     }
 }
 
+function Test-ReparsePointOrSymlink([string] $Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    $item = Get-Item -LiteralPath $Path -Force
+    return (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ($null -ne $item.PSObject.Properties['LinkType'] -and -not [string]::IsNullOrWhiteSpace([string]$item.LinkType))
+}
+
 function Clear-BeamNgCacheDirectories([string] $UserPath) {
     if ([string]::IsNullOrWhiteSpace($UserPath) -or -not (Test-Path -LiteralPath $UserPath -PathType Container)) {
         return [ordered]@{
@@ -231,6 +237,24 @@ function Clear-BeamNgCacheDirectories([string] $UserPath) {
             error           = "Refusing to clear cache in drive root: '$normUserPath'."
         }
     }
+    $probe = $normUserPath
+    while (-not [string]::IsNullOrWhiteSpace($probe)) {
+        if (-not [string]::IsNullOrWhiteSpace($normRoot) -and [string]::Equals($probe.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar), $normRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        if (Test-ReparsePointOrSymlink $probe) {
+            return [ordered]@{
+                ok              = $false
+                user_path       = $normUserPath
+                cleared_paths   = @()
+                skipped_missing = @()
+                error           = "Refusing to clear cache through reparse point / symlink / junction path: '$probe'."
+            }
+        }
+        $parent = Split-Path -Parent $probe
+        if ([string]::IsNullOrWhiteSpace($parent) -or [string]::Equals($parent, $probe, [StringComparison]::OrdinalIgnoreCase)) { break }
+        $probe = $parent
+    }
 
     $clearedPaths = [Collections.Generic.List[string]]::new()
     $skippedMissing = [Collections.Generic.List[string]]::new()
@@ -238,8 +262,7 @@ function Clear-BeamNgCacheDirectories([string] $UserPath) {
         $targetPath = Join-Path $normUserPath $subName
         if (Test-Path -LiteralPath $targetPath) {
             $item = Get-Item -LiteralPath $targetPath -Force
-            $isReparse = (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) -or ($null -ne $item.PSObject.Properties['LinkType'] -and -not [string]::IsNullOrWhiteSpace([string]$item.LinkType))
-            if ($isReparse) {
+            if (Test-ReparsePointOrSymlink $targetPath) {
                 return [ordered]@{
                     ok              = $false
                     user_path       = $normUserPath
@@ -1569,6 +1592,11 @@ try {
             }
         }
     }
+    if ($resolvedClearCache -and $Mode -notin @('Launch', 'Full')) {
+        $msg = "-ClearCache is only supported in Launch or Full mode (not '$Mode')."
+        Add-Blocker $blockers $msg
+        Add-CheckResult $checks 'cache_clear' 'BLOCKED' $msg
+    }
     if ($Mode -in @('Launch', 'Full')) {
         if ([string]::IsNullOrWhiteSpace($resolvedLauncherDir)) {
             Add-Blocker $blockers "Mode '$Mode' requires LauncherDir (via -LauncherDir or config)."
@@ -1741,6 +1769,10 @@ try {
                             Add-Blocker $blockers $msg
                             Add-CheckResult $checks 'launch_renderer_log' 'BLOCKED' $msg
                         }
+                    } elseif ($blockers.Count -eq 0 -and $Mode -eq 'Launch') {
+                        $msg = 'Launch mode requires -WaitForCdp, -WaitForMcp, or -BeamNgLogPath to confirm the actual renderer in beamng.log.'
+                        Add-Blocker $blockers $msg
+                        Add-CheckResult $checks 'launch_renderer_log' 'BLOCKED' $msg
                     }
                 }
             }

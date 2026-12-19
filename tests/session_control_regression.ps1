@@ -788,6 +788,21 @@ try {
     $mockLauncherCmd = Join-Path $launcherDir 'mock-launcher.cmd'
     [IO.File]::WriteAllText($mockLauncherCmd, "@echo off`r`necho %* > `"$launcherArgsFile`"`r`nexit /b 0`r`n", [Text.Encoding]::ASCII)
 
+    $waitLauncherArgs = {
+        param($Result, [string]$ArgsFile)
+        if ($null -ne $Result.Json -and $null -ne $Result.Json.evidence.launcher_process.pid) {
+            try {
+                $p = Get-Process -Id ([int]$Result.Json.evidence.launcher_process.pid) -ErrorAction SilentlyContinue
+                if ($null -ne $p -and -not $p.HasExited) { $null = $p.WaitForExit(5000) }
+            } catch {}
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds(2)
+        while (-not (Test-Path -LiteralPath $ArgsFile -PathType Leaf) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 50
+        }
+    }
+
+    if (Test-Path -LiteralPath $launcherArgsFile) { Remove-Item -LiteralPath $launcherArgsFile -Force }
     $launchReady = Invoke-SessionScript $isolatedSessionScript @(
         '-Mode', 'Launch',
         '-LauncherDir', $launcherDir,
@@ -797,18 +812,14 @@ try {
         '-NoKillClient',
         '-Json'
     )
-    if ($null -ne $launchReady.Json -and $null -ne $launchReady.Json.evidence.launcher_process.pid) {
-        try {
-            $p = Get-Process -Id ([int]$launchReady.Json.evidence.launcher_process.pid) -ErrorAction SilentlyContinue
-            if ($null -ne $p -and -not $p.HasExited) { $null = $p.WaitForExit(3000) }
-        } catch {}
-    }
+    & $waitLauncherArgs $launchReady $launcherArgsFile
     Assert-True ($launchReady.ExitCode -eq 0 -and $launchReady.Json.status -eq 'READY') "Expected Launch -WaitForCdp default Vulkan READY: $($launchReady.Output)"
     Assert-True ($launchReady.Json.evidence.cdp.target_url -eq 'local://local/ui/entrypoints/main/index.html') 'Launch did not capture expected CDP target URL.'
     Assert-True ($launchReady.Json.evidence.expected_renderer -eq 'Vulkan') 'Launch did not record expected_renderer=Vulkan.'
     Assert-True ($launchReady.Json.evidence.beamng_log.renderer -eq 'Vulkan') 'Launch did not confirm Vulkan renderer from Launcher.log.'
     Assert-True ((Get-Content -LiteralPath $launcherArgsFile -Raw).Trim() -eq '--game -gfx vk -cefdev') 'Mock launcher did not receive expected --game -gfx vk -cefdev args.'
 
+    if (Test-Path -LiteralPath $launcherArgsFile) { Remove-Item -LiteralPath $launcherArgsFile -Force }
     Write-Utf8NoBomLf (Join-Path $launcherUserPath 'beamng.log') "  0.512|I|GFXD3D11Device::init| D3D11 device initialized`n"
     $launchDx11Ready = Invoke-SessionScript $isolatedSessionScript @(
         '-Mode', 'Launch',
@@ -820,10 +831,21 @@ try {
         '-NoKillClient',
         '-Json'
     )
+    & $waitLauncherArgs $launchDx11Ready $launcherArgsFile
     Assert-True ($launchDx11Ready.ExitCode -eq 0 -and $launchDx11Ready.Json.status -eq 'READY') "Expected Launch -Renderer dx11 READY: $($launchDx11Ready.Output)"
     Assert-True ($launchDx11Ready.Json.evidence.expected_renderer -eq 'D3D11') 'Launch -Renderer dx11 did not record expected_renderer=D3D11.'
     Assert-True ($launchDx11Ready.Json.evidence.beamng_log.renderer -eq 'D3D11') 'Launch -Renderer dx11 did not confirm D3D11 renderer.'
     Assert-True ((Get-Content -LiteralPath $launcherArgsFile -Raw).Trim() -eq '--game -gfx dx11 -cefdev') 'Mock launcher did not receive expected --game -gfx dx11 -cefdev args.'
+
+    $launchNoWaitBlocked = Invoke-SessionScript $isolatedSessionScript @(
+        '-Mode', 'Launch',
+        '-LauncherDir', $launcherDir,
+        '-LauncherExeName', 'mock-launcher.cmd',
+        '-NoKillClient',
+        '-Json'
+    )
+    & $waitLauncherArgs $launchNoWaitBlocked $launcherArgsFile
+    Assert-True ($launchNoWaitBlocked.ExitCode -eq 2 -and $launchNoWaitBlocked.Json.status -eq 'BLOCKED') "Launch without -WaitForCdp/-WaitForMcp/-BeamNgLogPath must be BLOCKED: $($launchNoWaitBlocked.Output)"
 
     $launchVulkanMismatchBlocked = Invoke-SessionScript $isolatedSessionScript @(
         '-Mode', 'Launch',
@@ -914,6 +936,25 @@ try {
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $cacheUserDir 'cache'))) 'cache directory must be removed by -ClearCache.'
     Assert-True (Test-Path -LiteralPath (Join-Path $cacheUserDir 'settings/settings.json')) 'settings/settings.json must be preserved by -ClearCache.'
     Assert-True (Test-Path -LiteralPath (Join-Path $cacheUserDir 'mods/my_mod.zip')) 'mods/my_mod.zip must be preserved by -ClearCache.'
+
+    $clearVerifyBlocked = Invoke-SessionScript $isolatedSessionScript @('-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath, '-BeamMcpUrl', $mock.Url, '-ClearCache', '-Json')
+    Assert-True ($clearVerifyBlocked.ExitCode -eq 2 -and $clearVerifyBlocked.Json.status -eq 'BLOCKED') '-ClearCache in Verify mode must be BLOCKED.'
+
+    $junctionTargetDir = Join-Path $testRoot 'junction-real-user-dir'
+    $junctionUserDir = Join-Path $testRoot 'junction-link-user-dir'
+    [IO.Directory]::CreateDirectory((Join-Path $junctionTargetDir 'temp')) | Out-Null
+    Write-Utf8NoBomLf (Join-Path $junctionTargetDir 'temp/keep.tmp') 'keep'
+    New-Item -ItemType Junction -Path $junctionUserDir -Target $junctionTargetDir | Out-Null
+    $clearJunctionBlocked = Invoke-SessionScript $isolatedSessionScript @(
+        '-Mode', 'Launch',
+        '-LauncherDir', $launcherDir,
+        '-LauncherExeName', 'mock-launcher.cmd',
+        '-BeamNgUserPath', $junctionUserDir,
+        '-ClearCache',
+        '-Json'
+    )
+    Assert-True ($clearJunctionBlocked.ExitCode -eq 2 -and $clearJunctionBlocked.Json.status -eq 'BLOCKED') '-ClearCache through junction BeamNgUserPath must be BLOCKED.'
+    Assert-True (Test-Path -LiteralPath (Join-Path $junctionTargetDir 'temp/keep.tmp')) 'Junction target temp file must remain untouched when -ClearCache is blocked.'
 
     # 10. CDP WebSocket AutoConnect flow (autoLogin -> GuestLogin -> connectToServer -> BeamMCP).
     $mock.State.isMPSession = $false
