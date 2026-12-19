@@ -847,6 +847,17 @@ try {
     & $waitLauncherArgs $launchNoWaitBlocked $launcherArgsFile
     Assert-True ($launchNoWaitBlocked.ExitCode -eq 2 -and $launchNoWaitBlocked.Json.status -eq 'BLOCKED') "Launch without -WaitForCdp/-WaitForMcp/-BeamNgLogPath must be BLOCKED: $($launchNoWaitBlocked.Output)"
 
+    $launchMissingLogBlocked = Invoke-SessionScript $isolatedSessionScript @(
+        '-Mode', 'Launch',
+        '-LauncherDir', $launcherDir,
+        '-LauncherExeName', 'mock-launcher.cmd',
+        '-BeamNgLogPath', (Join-Path $testRoot 'does-not-exist-beamng.log'),
+        '-NoKillClient',
+        '-Json'
+    )
+    & $waitLauncherArgs $launchMissingLogBlocked $launcherArgsFile
+    Assert-True ($launchMissingLogBlocked.ExitCode -eq 2 -and $launchMissingLogBlocked.Json.status -eq 'BLOCKED') "Launch with missing explicit -BeamNgLogPath must be BLOCKED: $($launchMissingLogBlocked.Output)"
+
     $launchVulkanMismatchBlocked = Invoke-SessionScript $isolatedSessionScript @(
         '-Mode', 'Launch',
         '-LauncherDir', $launcherDir,

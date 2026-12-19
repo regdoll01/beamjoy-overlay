@@ -1764,7 +1764,7 @@ try {
                             } else {
                                 Add-CheckResult $checks 'launch_renderer_log' 'PASS' "Renderer confirmed: $($ngCheck.renderer) ($($logSource.source))." $ngCheck
                             }
-                        } elseif ($shouldWaitCdp -or ($shouldWaitMcp -and -not $SkipMcp)) {
+                        } else {
                             $msg = "Could not locate beamng.log via -BeamNgLogPath or Launcher.log in $normLauncherDir."
                             Add-Blocker $blockers $msg
                             Add-CheckResult $checks 'launch_renderer_log' 'BLOCKED' $msg
