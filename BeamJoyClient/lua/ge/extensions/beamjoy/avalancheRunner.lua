@@ -1705,10 +1705,14 @@ local function updatePropsImpl(state)
                     break
                 end
             end
+            local padTarget = { x = pads[i].x, y = pads[i].y,
+                z = pads[i].z, surfaceZ = pads[i].surfaceZ }
+            if speedTolerance > PAD_SPEED_TOLERANCE and referenceHeight > 0 then
+                padTarget.z = padTarget.surfaceZ + referenceHeight + 0.02
+            end
             local transformOk, opt = pcall(function()
                 local direction = propDirection(old)
-                local pad = pads[i]
-                local pos = vec3(pad.x, pad.y, pad.z)
+                local pos = vec3(padTarget.x, padTarget.y, padTarget.z)
                 return { pos = pos, rot = quatFromDir(direction, vec3(0, 0, 1)),
                     config = config, autoEnterVehicle = false }
             end)
@@ -1743,7 +1747,7 @@ local function updatePropsImpl(state)
                 poolIndex = tonumber(item.index) or i, cycle = 1, status = "HELD",
                 padReferenceHeight = referenceHeight,
                 padSpeedTolerance = speedTolerance,
-                padPoint = { x = pads[i].x, y = pads[i].y, z = pads[i].z, surfaceZ = pads[i].surfaceZ },
+                padPoint = padTarget,
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry
             end

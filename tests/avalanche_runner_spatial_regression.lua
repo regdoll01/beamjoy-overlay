@@ -903,7 +903,10 @@ beamjoy_vehicles = {
                 and position.y == veh.padSpawnTarget.y
                 and math.abs(position.z - veh.padSpawnTarget.z) < 0.001
                 and vector(position.x, position.y, position.z - 0.68) or position
-        else currentPosition, currentDirection, currentUp = position, direction, up end
+        else
+            veh.position = position
+            currentPosition, currentDirection, currentUp = position, direction, up
+        end
     end,
     getVehicle = function(vid)
         if vid == 55 then return { isLocal = true, veh = baseVehicle } end
@@ -1132,7 +1135,8 @@ core_vehicles = { spawnNewVehicle = function(model, options)
         end,
     }
     object.padSpawnTarget = options.pos
-    object.position = vector(options.pos.x, options.pos.y, options.pos.z - 0.68)
+    object.position = vector(options.pos.x, options.pos.y,
+        options.pos.z - (model == "steel_coil" and 0.02 or 0.68))
     object.velocity = vector(0, 0, 0)
     propObjects[vid] = object
     if not deferPropRegistry then
@@ -2839,6 +2843,8 @@ end)()
     core_vehicles.spawnNewVehicle = originalSpawn
     local mixedRecord = findUpvalue(runner.updateProps, "current")
     local stableOnPad = findUpvalue(runner.updateProps, "stableOnPad")
+    local progressPropCycleReset = findUpvalue(runner.updateProps, "progressPropCycleReset")
+    local resetDiagnostic = findUpvalue(runner.updateProps, "resetDiagnostic")
     local referenceHeightsMatch = mixedRecord and #mixedRecord.props == 3
     for index, candidate in ipairs(candidates) do
         local entry = mixedRecord and mixedRecord.props[index]
@@ -2848,6 +2854,34 @@ end)()
             checkedSpawns[candidate.model .. "/" .. candidate.config] == true)
         expect("catalog pad speed limit for " .. candidate.model .. "/" .. candidate.config,
             entry and entry.padSpeedTolerance == (candidate.speedTolerance or 0.05))
+        local expectedZ = entry.padPoint.surfaceZ
+            + (candidate.speedTolerance and candidate.height + 0.02 or 0.68)
+        expect("spawn uses measured pad landing for " .. candidate.config,
+            math.abs(propSpawnOptions[index].pos.z - expectedZ) < 0.001
+                and math.abs(entry.padPoint.z - expectedZ) < 0.001
+                and math.abs(entry.object.position.z - (candidate.speedTolerance
+                    and entry.padPoint.surfaceZ + candidate.height
+                    or expectedZ - 0.68)) < 0.001)
+        entry.networkVID = index
+        propRegistry[entry.vid].serverVID = index
+        propRegistry[entry.vid].remoteVID = entry.vid
+        propRegistry[entry.vid].vid = entry.vid
+        entry.cycle, entry.resetDeadlineAtMs = 2, nowMs + 5000
+        local originalX, originalY, originalSurfaceZ = entry.padPoint.x,
+            entry.padPoint.y, entry.padPoint.surfaceZ
+        local resetting, resetStage = progressPropCycleReset(mixedRecord, entry, nowMs)
+        local move = vehicleMoves[#vehicleMoves]
+        local diagnostic = resetDiagnostic(entry)
+        local spawnDirection = propSpawnOptions[index].rot.direction
+        expect("cycle reset uses measured pad landing for " .. candidate.config,
+            resetting == nil and resetStage == "cycle_reset_command_pending"
+                and move.vehicle == entry.object and math.abs(move.position.z - expectedZ) < 0.001
+                and move.position.x == originalX and move.position.y == originalY
+                and entry.padPoint.surfaceZ == originalSurfaceZ
+                and math.abs(diagnostic.z - move.position.z) < 0.001
+                and math.abs(move.direction.x + spawnDirection.x) < 0.001
+                and math.abs(move.direction.y + spawnDirection.y) < 0.001
+                and entry.object.velocity:length() == 0)
         local velocity = vector(candidate.speedTolerance and 0.065 or 0.051, 0, 0)
         local padPosition = vector(entry.padPoint.x, entry.padPoint.y,
             entry.padPoint.surfaceZ + entry.padReferenceHeight)
