@@ -23,6 +23,7 @@ local propAckKey, propAckValue
 local propReadyRetryAtMs
 local releaseAckKey
 local propPendingAckSignature
+local propPendingLogAtMs = {}
 local startReadyReported
 local startReadyRetryAtMs
 local returnReadyReportedAtMs
@@ -125,14 +126,25 @@ local function updatePropsAndReport()
                 or (not acknowledged and now and now >= (propReadyRetryAtMs or 0))) then
             propAckKey, propAckValue = key, true
             propReadyRetryAtMs = now and now + EVENT_RETRY_INTERVAL_MS or nil
-            propPendingAckSignature = nil
+            propPendingAckSignature, propPendingLogAtMs = nil, {}
             beamjoy_communications.send("avalanchePropsReady", state.sessionId, state.round, true, nil,
                 state.epoch, state.poolGeneration)
         elseif not ok and result and result.code == "prop_sync_pending" then
             local context = type(result.context) == "table" and result.context or {}
-            local signature = key .. ":" .. tostring(context.reason or "unknown") .. ":" .. tostring(context.vid or "")
-            if propPendingAckSignature ~= signature then
+            local signature = table.concat({ key, tostring(context.reason or "unknown"),
+                tostring(context.stage or ""), tostring(context.cycle or ""),
+                tostring(context.vid or ""), tostring(context.index or context.slot or "") }, ":")
+            local transientPad = context.reason == "prop_pad_unstable"
+                or context.reason == "prop_pad_control_pending"
+            local slotKey = tostring(state.sessionId) .. "|"
+                .. tostring(context.index or context.slot or context.vid or "unknown")
+            local lastLoggedAt = propPendingLogAtMs[slotKey]
+            local reportPending = transientPad and (lastLoggedAt == nil
+                or now and now - lastLoggedAt >= 2000)
+                or not transientPad and propPendingAckSignature ~= signature
+            if reportPending then
                 propPendingAckSignature = signature
+                if transientPad then propPendingLogAtMs[slotKey] = now or 0 end
                 if type(log) == "function" then
                     local pos = type(context.pos) == "table" and context.pos or {}
                     local function finite(v)
@@ -156,7 +168,7 @@ local function updatePropsAndReport()
         elseif not ok and result and result.code ~= "prop_sync_pending" and
             (propAckKey ~= key or propAckValue ~= false) then
             propAckKey, propAckValue = key, false
-            propPendingAckSignature = nil
+            propPendingAckSignature, propPendingLogAtMs = nil, {}
             local context = type(result.context) == "table" and result.context or {}
             local fields = {}
             for _, name in ipairs({ "reason", "stage", "cycle", "vid", "resetAck", "pos", "surfaceZ", "z", "speed", "delta",
@@ -198,6 +210,7 @@ local function updatePropsAndReport()
         end
     else
         propAckKey, propAckValue, propPendingAckSignature, propReadyRetryAtMs = nil, nil, nil, nil
+        propPendingLogAtMs = {}
     end
     if not ok and result and result.code ~= "prop_sync_pending" and result.code ~= "track_unavailable" then
         roundError = result.code
@@ -307,6 +320,7 @@ local function onState(state)
     if sessionChanged or state.round ~= currentRound then
         currentRound = state.round
         propAckKey, propAckValue, propPendingAckSignature, propReadyRetryAtMs = nil, nil, nil, nil
+        propPendingLogAtMs = {}
         releaseAckKey = nil
         roundStartedAtMs, finishReported, startReadyReported = nil, false, false
         finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil
@@ -489,6 +503,7 @@ function M.onClientEndMission()
     lobbyList, resetDebounce = {}, {}
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
     propAckKey, propAckValue, propPendingAckSignature, propReadyRetryAtMs, startReadyReported = nil, nil, nil, nil, nil
+    propPendingLogAtMs = {}
     releaseAckKey = nil
     returnReadyReportedAtMs, cleanupReadyReportedAtMs, returnDeadlineAtMs = nil, nil, nil
     finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil

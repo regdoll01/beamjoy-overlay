@@ -131,6 +131,19 @@ end
 local function state(target)
     return lastMessage("avalancheState", target)
 end
+local function checkSnapshotFoundation(snapshot)
+    assert(snapshot.snapshotVersion == 1 and type(snapshot.propCounts) == "table")
+    assert(type(snapshot.participantReadyCount) == "number"
+        and type(snapshot.participantTotalCount) == "number")
+    assert(snapshot.participantReadyCount <= snapshot.participantTotalCount)
+    assert(snapshot.propCounts.planned >= snapshot.propCounts.registered
+        and snapshot.propCounts.registered >= snapshot.propCounts.ready
+        and snapshot.propCounts.ready >= snapshot.propCounts.released)
+    assert(snapshot.countdownEndsAt == nil or snapshot.phase == "COUNTDOWN")
+    assert(snapshot.phase == "INACTIVE" or type(snapshot.phaseStartedAt) == "number")
+    assert(snapshot.statusReason == nil or type(snapshot.statusReason) == "string"
+        and #snapshot.statusReason <= 160)
+end
 local leaveHandler = function(ctxt, sessionId, generation)
     if generation == nil then
         for _, participant in ipairs((state(ctxt.senderID) or {}).participants or {}) do
@@ -304,6 +317,9 @@ local function beginRound(id, sessionId, readyIDs)
     handlers.avalancheStart(context(id), sessionId)
     local snapshot = state(id)
     check("host starts preparation", snapshot.phase == "PREPARING")
+    checkSnapshotFoundation(snapshot)
+    check("preparation counts only planned slots", snapshot.propCounts.planned == #snapshot.poolPlan
+        and snapshot.propCounts.registered == 0 and snapshot.countdownEndsAt == nil)
     check("server plan carries each pool slot and multiple owners",
         #snapshot.poolPlan == snapshot.poolSize and #snapshot.propOwners > 0)
     if snapshot.trackId == "Bumps" then
@@ -326,6 +342,8 @@ local function beginRound(id, sessionId, readyIDs)
         planLogged == true and (not lastError or not lastError:find("code=pool_plan_produced", 1, true)))
     registerPlannedProps(snapshot)
     snapshot = state(id)
+    checkSnapshotFoundation(snapshot)
+    check("registered slots are counted from native registration", snapshot.propCounts.registered == #snapshot.poolPlan)
     local allReady = readyIDs
     if not allReady then
         allReady = {}
@@ -335,6 +353,9 @@ local function beginRound(id, sessionId, readyIDs)
         startReady(readyID, sessionId, snapshot.round)
     end
     check("pool and participant barrier starts countdown", state(id).phase == "COUNTDOWN")
+    checkSnapshotFoundation(state(id))
+    check("countdown publishes its single deadline and ready barrier", state(id).countdownEndsAt ~= nil
+        and state(id).participantReadyCount == #allReady)
     return #scheduled, snapshot.round
 end
 local function finishCountdown(taskIndex)
@@ -351,6 +372,9 @@ end
 local function startRound(id, sessionId)
     local taskIndex, round = beginRound(id, sessionId)
     finishCountdown(taskIndex)
+    checkSnapshotFoundation(state(id))
+    check("active phase clears countdown deadline", state(id).phase == "ACTIVE"
+        and state(id).countdownEndsAt == nil and state(id).phaseStartedAt == mockTime)
     return round
 end
 
@@ -360,6 +384,10 @@ handlers._avalancheLeave = handlers.avalancheLeave
 handlers.avalancheLeave = leaveHandler
 handlers.avalancheCreate(context(1), "Bumps")
 local initialState = state(1)
+checkSnapshotFoundation(initialState)
+check("lobby foundation starts with zero real prop slots and participants", initialState.phaseStartedAt == mockTime
+    and initialState.propCounts.planned == 0 and initialState.participantReadyCount == 0
+    and initialState.participantTotalCount == 1 and initialState.countdownEndsAt == nil)
 assert(initialState.propCatalog and #initialState.propCatalog >= 6, "catalog is included in session state")
 assert(initialState.poolSize == 4 and initialState.difficulty == "medium"
     and initialState.releaseInterval == 3,
@@ -385,6 +413,29 @@ for _, difficulty in ipairs({ "easy", "medium", "hard" }) do
                 return true
             end)())
     end
+end
+for _, track in ipairs({ "Unknown Track" }) do
+    local props = services_avalancheCatalog.getAllowedPropsForDifficulty("hard", track)
+    check("hard catalog rejects missing or unknown track " .. tostring(track), props == nil)
+end
+check("hard catalog rejects nil track", services_avalancheCatalog.getAllowedPropsForDifficulty("hard", nil) == nil)
+check("hard catalog rejects empty track", services_avalancheCatalog.getAllowedPropsForDifficulty("hard", "") == nil)
+check("extreme catalog fails closed", services_avalancheCatalog.getAllowedPropsForDifficulty("extreme", "Straight Up") == nil)
+do
+    local buildPoolPlan
+    for index = 1, 80 do
+        local name, value = debug.getupvalue(grid.avalancheStart, index)
+        if not name then break end
+        if name == "buildPoolPlan" then buildPoolPlan = value; break end
+    end
+    assert(type(buildPoolPlan) == "function")
+    local plan = assert(buildPoolPlan({ id = "catalog-plan", difficulty = "hard",
+        trackId = "Straight Up", poolSize = 12, round = 1, epoch = 1 }, { { playerID = 1 } }))
+    local hasRock2 = false
+    for _, item in ipairs(plan) do
+        if item.model == "rocks" and item.config == "rock2" then hasRock2 = true end
+    end
+    check("Straight Up hard pool plan includes verified rock2", hasRock2)
 end
 for _, candidate in ipairs({ { "rocks", "rock2", "rocks", "rocks_2" },
     { "rocks", "rock7", "rocks", "rocks_7" },
@@ -501,6 +552,9 @@ check("stale finish leaves the replacement round active", state().phase == "ACTI
 handlers.avalancheFinish(context(3), sessionId, currentRound, 1200)
 check("finish records winner and results", state().phase == "RESULTS"
     and state().winner and state().winner.playerID == 3 and state().winnerTimeMs == 1200)
+checkSnapshotFoundation(state())
+check("results retain a phase timestamp without a countdown deadline",
+    state().phaseStartedAt == mockTime and state().countdownEndsAt == nil)
 handlers.avalancheReturnReady(context(3), sessionId, currentRound)
 check("return acknowledgement keeps results visible until the display window ends", state().phase == "RESULTS")
 handlers.avalancheStart(context(3), sessionId)
@@ -675,6 +729,7 @@ check("remaining participant can rebuild and start a complete pool after cleanup
 
 service.onMapChanged()
 check("map change clears session", state().active == false and state().phase == "INACTIVE")
+checkSnapshotFoundation(state())
 
 handlers.avalancheCreate(context(1), "Bumps")
 local firstSession = state(1).sessionId
@@ -878,6 +933,7 @@ check("missing readiness ACK uses the separate generic timeout diagnostic",
     state(1).phase == "LOBBY" and errorLogs[#errorLogs - 1]
         and errorLogs[#errorLogs - 1]:find("prop_readiness_timeout", 1, true)
         and errorLogs[#errorLogs]:find("code=round_reset", 1, true))
+check("preparation timeout remains visible in lobby snapshot", state(1).statusReason == "preparation_timeout")
 confirmCleanup(1)
 settleProps()
 handlers.avalancheStart(context(1), diagnosticSession)

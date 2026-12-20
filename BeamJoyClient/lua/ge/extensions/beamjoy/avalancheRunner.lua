@@ -324,9 +324,18 @@ local function boundedPadLandingOffset(value)
 end
 
 local function poolSizeMax(state)
-    local value = state and tonumber(state.poolSizeMax)
+    if not state or state.poolSizeMax == nil then return DEFAULT_PROP_POOL_SIZE_MAX end
+    local value = tonumber(state.poolSizeMax)
     if finiteNumber(value) and value >= 1 and value % 1 == 0 then return value end
-    return DEFAULT_PROP_POOL_SIZE_MAX
+    return nil
+end
+
+local function isPreparationPhase(state)
+    return state.phase == "PREPARING" or state.phase == "COUNTDOWN"
+end
+
+local function isPoolPhase(state)
+    return state.active == true and (isPreparationPhase(state) or state.phase == "ACTIVE")
 end
 
 local function isCatalogModel(state, model)
@@ -1445,11 +1454,11 @@ local function updatePropsImpl(state)
         end
         local declared = tonumber(state.poolSize or state.propPoolSize)
         local planReason
-        local activePoolPhase = state.active == true and (state.phase == "PREPARING"
-            or state.phase == "COUNTDOWN" or state.phase == "ACTIVE")
+        local activePoolPhase = isPoolPhase(state)
         if #plan == 0 and not activePoolPhase then
             old.poolPlanDiagnostic = nil
-        elseif activePoolPhase and (not finiteNumber(declared) or declared < 1 or declared > maxPoolSize) then
+        elseif activePoolPhase and (not maxPoolSize or not finiteNumber(declared)
+            or declared < 1 or declared > maxPoolSize) then
             planInvalid, planReason = true, "declared_size_invalid"
         elseif activePoolPhase and #plan ~= declared then
             planInvalid, planReason = true, "declared_size_mismatch"
@@ -1459,7 +1468,7 @@ local function updatePropsImpl(state)
             local reason
             if type(item) ~= "table" then
                 reason = "entry_invalid"
-            elseif not index or index < 1 or index > maxPoolSize or index % 1 ~= 0 then
+            elseif not maxPoolSize or not index or index < 1 or index > maxPoolSize or index % 1 ~= 0 then
                 reason = "index_invalid"
             elseif seen[index] then
                 reason = "index_duplicate"
@@ -1491,7 +1500,7 @@ local function updatePropsImpl(state)
                 return tostring(value):gsub("[%c;|,]", "_"):sub(1, 48)
             end
             local entries = {}
-            for i = 1, maxPoolSize do
+            for i = 1, maxPoolSize or DEFAULT_PROP_POOL_SIZE_MAX do
                 local item = plan[i]
                 if item == nil then
                     entries[#entries + 1] = tostring(i) .. "=<missing>"
@@ -1523,8 +1532,7 @@ local function updatePropsImpl(state)
         else
             old.poolPlanDiagnostic = nil
         end
-    elseif state.active == true and (state.phase == "PREPARING" or state.phase == "COUNTDOWN"
-        or state.phase == "ACTIVE") then
+    elseif isPoolPhase(state) then
         planInvalid = true
         old.poolPlanDiagnostic = { reason = "pool_plan_missing" }
     end
@@ -1576,7 +1584,7 @@ local function updatePropsImpl(state)
     -- Once the first object exists, any missing slot is a lost pool identity.
     -- The approved pool has no replacement spawn or ownership handoff.
     local canTopUp = #old.props == 0
-        and (state.phase == "PREPARING" or state.phase == "COUNTDOWN")
+        and isPreparationPhase(state)
     local planReconciled, planError, missingSlots = reconcileOwnedPool(old, assignedPlan, localID, canTopUp)
     if not planReconciled then
         if planError == "prop_replacement_wait" then
@@ -1646,7 +1654,8 @@ local function updatePropsImpl(state)
         end
         old.spawningProps = true
         local playerVehicleOk, playerVehicle = pcall(function() return be:getPlayerVehicle(0) end)
-        local playerVehicleIsProp = playerVehicle and isCatalogModel(state, playerVehicle.jbeam)
+        local playerVehicleIsProp = playerVehicleOk and playerVehicle
+            and isCatalogModel(state, playerVehicle.jbeam)
         if playerVehicleOk and playerVehicle and type(playerVehicle.getID) == "function" then
             local identityOk, identity = pcall(function()
                 return beamjoy_vehicles.getVehicle(playerVehicle:getID(), true)
@@ -1803,7 +1812,7 @@ local function updatePropsImpl(state)
         cleanupProps()
         return false, old.propFailure
     end
-    if state.phase == "PREPARING" or state.phase == "COUNTDOWN" then
+    if isPreparationPhase(state) then
         local wasReady = old.propsReady == true
         old.propsReady = false
         if #old.props ~= expectedPoolSize then
@@ -2205,16 +2214,12 @@ local function routeFromBuilder(builder)
     }
 end
 
-local function finite(value)
-    return type(value) == "number" and value == value and math.abs(value) < math.huge
-end
-
 local function applyLayout(route, layout)
     if layout == nil then return true end
     if type(layout) ~= "table" or type(layout.spawns) ~= "table" or #layout.spawns < 1 then return false end
     local spawns = {}
     for _, point in ipairs(layout.spawns) do
-        if type(point) ~= "table" or not finite(point.x) or not finite(point.y) or not finite(point.z) then return false end
+        if type(point) ~= "table" or not finiteNumber(point.x) or not finiteNumber(point.y) or not finiteNumber(point.z) then return false end
         local dx, dy = point.x - route.start.x, point.y - route.start.y
         local progress = dx * route.forward.x + dy * route.forward.y
         local lateral = math.abs(dx * route.forward.y - dy * route.forward.x)
@@ -2222,8 +2227,8 @@ local function applyLayout(route, layout)
         spawns[#spawns + 1] = { x = point.x, y = point.y, z = point.z }
     end
     local finish = layout.finish
-    if type(finish) ~= "table" or not finite(finish.x) or not finite(finish.y) or not finite(finish.z)
-        or not finite(finish.width) or finish.width <= 0 or not finite(finish.height) or finish.height <= 0 then
+    if type(finish) ~= "table" or not finiteNumber(finish.x) or not finiteNumber(finish.y) or not finiteNumber(finish.z)
+        or not finiteNumber(finish.width) or finish.width <= 0 or not finiteNumber(finish.height) or finish.height <= 0 then
         return false
     end
     local dx, dy = finish.x - route.finish.x, finish.y - route.finish.y
@@ -2583,7 +2588,7 @@ local function prefabTriggersMatch(id, offsetX)
         local name = i == 1 and "avalancheResetTrigger" or "avalancheResetTrigger1"
         local child = scenetree.findObject(name)
         local pos = child and child:getPosition()
-        if not pos or not finite(pos.x) or not finite(pos.y) or not finite(pos.z) or math.abs(pos.x - point[1] - offsetX) > 1
+        if not pos or not finiteNumber(pos.x) or not finiteNumber(pos.y) or not finiteNumber(pos.z) or math.abs(pos.x - point[1] - offsetX) > 1
             or math.abs(pos.y - point[2]) > 1 or math.abs(pos.z - point[3]) > 1 then return false end
     end
     return true
@@ -2618,9 +2623,9 @@ function M.apply(state)
     if offsetX ~= 0 then
         local layout = trackData.beamjoyLayout
         if type(layout) ~= "table" or type(layout.spawns) ~= "table" or type(layout.finish) ~= "table"
-            or not finite(layout.finish.x) then return false, status("unsupported_track_geometry") end
+            or not finiteNumber(layout.finish.x) then return false, status("unsupported_track_geometry") end
         for _, spawn in ipairs(layout.spawns) do
-            if type(spawn) ~= "table" or not finite(spawn.x) then return false, status("unsupported_track_geometry") end
+            if type(spawn) ~= "table" or not finiteNumber(spawn.x) then return false, status("unsupported_track_geometry") end
             spawn.x = spawn.x + offsetX
         end
         -- TrackBuilder's horizontal coordinates are quarter-scale. The layout uses world metres.
