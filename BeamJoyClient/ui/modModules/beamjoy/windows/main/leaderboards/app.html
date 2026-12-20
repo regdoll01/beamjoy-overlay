@@ -482,6 +482,9 @@
         <button type="button" ng-class="{on: $ctrl.section === 'escort'}" aria-pressed="{{$ctrl.section === 'escort'}}" ng-click="$ctrl.section = 'escort'">
             {{'beamjoy.leaderboard.escort' | translate}}
         </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'avalanche'}" aria-pressed="{{$ctrl.section === 'avalanche'}}" ng-click="$ctrl.section = 'avalanche'">
+            {{'beamjoy.leaderboard.avalanche' | translate}}
+        </button>
         <button type="button" ng-class="{on: $ctrl.section === 'drift'}" aria-pressed="{{$ctrl.section === 'drift'}}" ng-click="$ctrl.setSection('drift')">
             {{'beamjoy.leaderboard.drift' | translate}}
         </button>
@@ -568,6 +571,9 @@
 
 <main class="lb-main" ng-if="$ctrl.section === 'escort'">
     <bj-escort-leaderboard></bj-escort-leaderboard>
+</main>
+<main class="lb-main" ng-if="$ctrl.section === 'avalanche'">
+    <bj-avalanche-leaderboard></bj-avalanche-leaderboard>
 </main>
 
 <!-- RACES : the picked race's board -->

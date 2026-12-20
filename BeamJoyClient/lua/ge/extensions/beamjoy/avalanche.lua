@@ -453,6 +453,12 @@ function M.onBJRequestCanSpawnVehicle(req, model, config)
     req.state = false
 end
 local function onInit()
+    beamjoy_communications_ui.addHandler("BJAvalancheLeaderboardRequest", function(page, sort, trackId)
+        beamjoy_communications.send("avalancheLeaderboardRequest", page, sort, trackId)
+    end)
+    beamjoy_communications.addHandler("avalancheLeaderboard", function(data)
+        beamjoy_communications_ui.send("BJAvalancheLeaderboard", data or {})
+    end)
     beamjoy_communications.addHandler("avalancheState", onState)
     beamjoy_communications.addHandler("avalancheLobbies", function(payload)
         if type(payload) ~= "table" then return end

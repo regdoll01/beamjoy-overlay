@@ -84,6 +84,7 @@ await import(`/ui/modModules/beamjoy/windows/footballInfo/results/store.js`);
 await import(`/ui/modModules/beamjoy/windows/footballInfo/results/app.js`);
 await import(`/ui/modModules/beamjoy/windows/footballGoalsLeaderboard/app.js`);
 await import(`/ui/modModules/beamjoy/windows/escortLeaderboard/app.js`);
+await import(`/ui/modModules/beamjoy/windows/avalancheLeaderboard/app.js`);
 
 beamjoyModule.component("beamjoy", {
     template: ``,
