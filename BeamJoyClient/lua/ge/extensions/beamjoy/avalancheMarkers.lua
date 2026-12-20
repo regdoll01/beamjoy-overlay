@@ -142,15 +142,17 @@ end
 
 --- Quaternion composition helpers relative to the arch yaw quaternion q_yaw = (0, 0, sz, cz).
 --- q_yaw rotates local +Y onto track forward (fx, fy) and local +X onto track right (fy, -fx).
+--- Torque3D TSStatic:setPosRot applies the conjugate (-qx, -qy, -qz, qw) of a standard
+--- right-handed quaternion (verified live in BeamNG 0.40 across North/Straight Up/East/South).
 local function partQuat(rotKind, sz, cz)
     if rotKind == "beam_right" then
-        -- q_yaw * q_y(+90deg): maps local +Z onto track right (+X in arch frame).
-        return -sz * INV_SQRT2, cz * INV_SQRT2, sz * INV_SQRT2, cz * INV_SQRT2
+        -- conj(q_yaw * q_y(+90deg)): maps local +Z onto track right (+X in arch frame).
+        return sz * INV_SQRT2, -cz * INV_SQRT2, -sz * INV_SQRT2, cz * INV_SQRT2
     elseif rotKind == "along_track" then
-        -- q_yaw * q_z(+90deg): maps local +X onto track forward (+Y in arch frame).
-        return 0, 0, (cz + sz) * INV_SQRT2, (cz - sz) * INV_SQRT2
+        -- conj(q_yaw * q_z(+90deg)): maps local +X onto track forward (+Y in arch frame).
+        return 0, 0, -(cz + sz) * INV_SQRT2, (cz - sz) * INV_SQRT2
     end
-    return 0, 0, sz, cz
+    return 0, 0, -sz, cz
 end
 
 local function createStaticPart(name, shapeName, x, y, z, qx, qy, qz, qw, sx, sy, sz)

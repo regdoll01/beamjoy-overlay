@@ -154,8 +154,10 @@ local function resetMocks()
     failSetPositionReturnsFalse = false
 end
 
+-- Torque3D TSStatic:setPosRot applies the conjugate (-qx, -qy, -qz, qw) of a standard
+-- right-handed quaternion (verified live in BeamNG 0.40 across North/Straight Up/East/South).
 local function quatRotateVec(q, vx, vy, vz)
-    local qx, qy, qz, qw = q.x, q.y, q.z, q.w
+    local qx, qy, qz, qw = -q.x, -q.y, -q.z, q.w
     local tx = 2 * (qy * vz - qz * vy)
     local ty = 2 * (qz * vx - qx * vz)
     local tz = 2 * (qx * vy - qy * vx)
