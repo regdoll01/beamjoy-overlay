@@ -234,6 +234,21 @@ log = function(level, category, message)
 end
 
 local runner = dofile(clientDir .. "avalancheRunner.lua")
+do
+local catalog = dofile(testsDir .. "/../BeamJoyServer/services/avalancheCatalog.lua")
+expect("rock speeds are track specific while steel coil and profile speeds stay unchanged",
+    catalog.find("rocks", "rock7").releaseSpeedByTrack.Bumps == 22
+        and catalog.find("rocks", "rock7").releaseSpeedByTrack["Straight Up"] == 26
+        and catalog.find("rocks", "rock2").releaseSpeedByTrack.Bumps == 26
+        and catalog.find("rocks", "rock2").releaseSpeedByTrack["Straight Up"] == 28
+        and catalog.find("rocks", "rock2").verifiedTracks.Bumps == false
+        and catalog.find("rocks", "rock2").status == "limited"
+        and catalog.find("steel_coil", "2ton_brass").releaseSpeedByTrack == nil
+        and catalog.find("steel_coil", "2ton_alu").releaseSpeedByTrack == nil
+        and catalog.profiles.Bumps.releaseSpeed == 12
+        and catalog.profiles["Straight Up"].releaseSpeed == 18
+        and catalog.profiles["Straight Up"].releaseVelocity.x == 4.096)
+end
 package.loaded["ge/extensions/beamjoy/avalancheRunner"] = runner
 local function findUpvalue(fn, target, seen)
     if type(fn) ~= "function" then return nil end
@@ -1934,13 +1949,34 @@ local function runReleaseRegressions()
         runner.updateProps(activeState)
     end
 
+    local rockActive, rockFirstAck = startReleaseTest("rock-release-speed", "Straight Up")
+    local rockRecord = findUpvalue(runner.updateProps, "current")
+    for _, entry in ipairs(rockRecord.props) do entry.releaseSpeed = 28 end
+    rockActive.propProfiles["Straight Up"].releaseVelocity = { x = 4.096, y = 17.528, z = 0 }
+    releasePoolWithIndividualAcks(rockActive, rockFirstAck)
+    local rockImpulse = releaseImpulses[1]
+    local directionLength = math.sqrt(4.096 ^ 2 + 17.528 ^ 2)
+    expect("rock override normalizes Straight Up profile direction at 28 m/s",
+        rockImpulse and math.abs(rockImpulse.vx - 28 * 4.096 / directionLength) < 0.001
+            and math.abs(rockImpulse.vy - 28 * 17.528 / directionLength) < 0.001)
+    local fallbackActive, fallbackFirstAck = startReleaseTest("rock-route-fallback", "Bumps")
+    local fallbackRecord = findUpvalue(runner.updateProps, "current")
+    for _, entry in ipairs(fallbackRecord.props) do entry.releaseSpeed = 26 end
+    releasePoolWithIndividualAcks(fallbackActive, fallbackFirstAck)
+    expect("rock override follows normalized reverse route without releaseVelocity",
+        releaseImpulses[1] and math.abs(releaseImpulses[1].vy + 26) < 0.001)
+
     local straightActive, straightFirstAck = startReleaseTest("straight-release-profile", "Straight Up")
+    straightActive.propProfiles["Straight Up"].releaseVelocity = { x = 4.096, y = 17.528, z = 0 }
     expect("Straight Up release remains pending until VE confirms move", #releaseImpulses == 0)
     releasePoolWithIndividualAcks(straightActive, straightFirstAck)
     expect("Straight Up profile points down its diagonal route at 18 m/s",
         #releaseImpulses == 4 and releaseImpulses[1].vx > 0 and releaseImpulses[1].vy > 0
             and math.abs(math.sqrt(releaseImpulses[1].vx ^ 2 + releaseImpulses[1].vy ^ 2
                 + releaseImpulses[1].vz ^ 2) - 18) < 0.01)
+    expect("entries without a speed override preserve exact profile velocity",
+        releaseImpulses[1].vx == 4.096 and releaseImpulses[1].vy == 17.528
+            and releaseImpulses[1].vz == 0)
     local straightObject = pendingReleaseAcks[straightFirstAck].object
     straightObject.position = vector(1000, 1000, 500)
     expect("Straight Up prop enters another cycle", runner.requestPropCycleReset(straightActive,
@@ -3050,7 +3086,8 @@ end)()
     segmentRise = 30
     local mixed = buildPlanState("mixed-catalog-props", "Bumps", 0, "PREPARING", 1, 3, 1)
     local candidates = {
-        { model = "rocks", config = "rock7", height = 0.005, speedTolerance = 0.15 },
+        { model = "rocks", config = "rock7", height = 0.005, speedTolerance = 0.15,
+            releaseSpeedByTrack = { Bumps = 22, ["Straight Up"] = 26 } },
         { model = "steel_coil", config = "2ton_brass", height = 0.48, speedTolerance = 0.05, landingOffset = 0.02 },
         { model = "steel_coil", config = "2ton_alu", height = 0.56, speedTolerance = 0.15, landingOffset = 0.02 },
     }
@@ -3060,7 +3097,8 @@ end)()
         mixed.propCatalog[index] = { model = candidate.model, config = candidate.config, enabled = true,
             measuredBounds = { z = candidate.model == "rocks" and 0.33 or candidate.height * 2 },
             centerToRef = { z = candidate.model == "rocks" and 0.16 or 0 },
-            padSpeedTolerance = candidate.speedTolerance, padLandingOffset = candidate.landingOffset }
+            padSpeedTolerance = candidate.speedTolerance, padLandingOffset = candidate.landingOffset,
+            releaseSpeedByTrack = candidate.releaseSpeedByTrack }
     end
     local originalSpawn = core_vehicles.spawnNewVehicle
     local checkedSpawns = {}
@@ -3070,11 +3108,17 @@ end)()
         local wrongModel = runner.isSpawningProp("pickup", config)
         local wrongConfig = runner.isSpawningProp(model, "unknown")
         checkedSpawns[model .. "/" .. config] = allowed and not wrongModel and not wrongConfig
+            and runner.isOwnedProp(nil, model) and not runner.isOwnedProp(nil, "pickup")
         return originalSpawn(model, options)
     end
     callbacks.avalancheState(mixed)
     core_vehicles.spawnNewVehicle = originalSpawn
     local mixedRecord = findUpvalue(runner.updateProps, "current")
+    local avalanche = dofile(clientDir .. "avalanche.lua")
+    expect("tracked Avalanche props are owned through the active runner instance",
+        mixedRecord and avalanche.isOwnedProp(mixedRecord.props[1].vid, "rocks")
+            and runner.isOwnedProp(tostring(mixedRecord.props[1].vid), "rocks")
+            and not runner.isOwnedProp(-1, "rocks"))
     local stableOnPad = findUpvalue(runner.updateProps, "stableOnPad")
     local progressPropCycleReset = findUpvalue(runner.updateProps, "progressPropCycleReset")
     local resetDiagnostic = findUpvalue(runner.updateProps, "resetDiagnostic")
@@ -3087,6 +3131,8 @@ end)()
             checkedSpawns[candidate.model .. "/" .. candidate.config] == true)
         expect("catalog pad speed limit for " .. candidate.model .. "/" .. candidate.config,
             entry and entry.padSpeedTolerance == (candidate.speedTolerance or 0.05))
+        expect("catalog release speed for " .. candidate.model .. "/" .. candidate.config,
+            entry and entry.releaseSpeed == (candidate.releaseSpeedByTrack and 22 or nil))
         local expectedZ = entry.padPoint.surfaceZ
             + (candidate.landingOffset and candidate.height + candidate.landingOffset or 0.68)
         expect("spawn uses measured pad landing for " .. candidate.config,
@@ -3099,6 +3145,25 @@ end)()
         propRegistry[entry.vid].serverVID = index
         propRegistry[entry.vid].remoteVID = entry.vid
         propRegistry[entry.vid].vid = entry.vid
+        if index == 1 then
+            local registeredProp = findUpvalue(runner.updateProps, "registeredProp")
+            local ghostCalls, removedTasks = {}, {}
+            beamjoy_vehicles.setGhostReason = function(vid, reason, state, force)
+                ghostCalls[#ghostCalls + 1] = { vid, reason, state, force }
+            end
+            async = { removeTask = function(name) removedTasks[#removedTasks + 1] = name end }
+            entry.registered = false
+            registeredProp(entry)
+            registeredProp(entry)
+            expect("registration clears four ghost reasons and two respawn tasks exactly once",
+                #ghostCalls == 4 and #removedTasks == 2
+                    and removedTasks[1] == "ghostRespawnProtect-" .. entry.vid
+                    and removedTasks[2] == "ghostRespawnProtectForce-" .. entry.vid
+                    and ghostCalls[1][2] == "respawn" and ghostCalls[2][2] == "zone"
+                    and ghostCalls[3][2] == "nonRacer" and ghostCalls[4][2] == "collisionsDisabled"
+                    and ghostCalls[4][3] == false and ghostCalls[4][4] == true)
+            beamjoy_vehicles.setGhostReason, async = nil, nil
+        end
         entry.cycle, entry.resetDeadlineAtMs = 2, nowMs + 5000
         local originalX, originalY, originalSurfaceZ = entry.padPoint.x,
             entry.padPoint.y, entry.padPoint.surfaceZ
@@ -3143,7 +3208,10 @@ end)()
         boundedPadSpeedTolerance("bad") == 0.05 and boundedPadSpeedTolerance(nil) == 0.05
             and boundedPadSpeedTolerance(5.0) == 0.2 and boundedPadSpeedTolerance(0.01) == 0.05)
     expect("spawning authorization closes after the batch", not runner.isSpawningProp("steel_coil", "2ton_alu"))
+    local ownedVid = mixedRecord.props[1].vid
     resetPadHarness()
+    expect("cleaned Avalanche props are no longer owned",
+        not avalanche.isOwnedProp(ownedVid, "rocks"))
 
     -- 1. Dense ~1.32 m spline tracks on both arenas (offsetX = 0 and 2600), no natural ground
     for _, arena in ipairs({

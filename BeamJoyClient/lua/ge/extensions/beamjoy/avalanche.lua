@@ -1,6 +1,10 @@
 local M = { state = { active = false } }
 local runner = require("ge/extensions/beamjoy/avalancheRunner")
 
+function M.isOwnedProp(vid, model)
+    return runner.isOwnedProp(vid, model)
+end
+
 -- VE commands return through this module so the ACK reaches the same require()-loaded
 -- Runner instance that owns apply/updateProps state, even when the extension loader
 -- has also created a separate beamjoy_avalancheRunner extension instance.

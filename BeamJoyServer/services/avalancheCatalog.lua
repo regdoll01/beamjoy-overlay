@@ -8,6 +8,7 @@ M.entries = {
         estimatedBounds = { x = 1.01, y = 0.97, z = 0.91 },
         measuredBounds = { x = 1.04, y = 0.97, z = 0.91 }, centerToRef = { x = -0.23, y = -0.35, z = 0.45 },
         nodeCount = 16, clusterCount = 1, verifiedTracks = { Bumps = false, ["Straight Up"] = true },
+        releaseSpeedByTrack = { Bumps = 26, ["Straight Up"] = 28 },
         -- Bumps: stuck after 37.625 m (t_stuck = 8.334 s); retained for existing pool compatibility.
         status = "limited", enabled = true },
     { model = "rocks", config = "rock7", category = "rocks", massKg = 230,
@@ -15,6 +16,7 @@ M.entries = {
         estimatedBounds = { x = 0.38, y = 0.48, z = 0.33 },
         measuredBounds = { x = 0.38, y = 0.48, z = 0.33 }, centerToRef = { x = -0.11, y = -0.13, z = 0.16 },
         nodeCount = 14, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
+        releaseSpeedByTrack = { Bumps = 22, ["Straight Up"] = 26 },
         status = "verified", enabled = true },
     { model = "rocks", config = "rock5", category = "rocks", massKg = 400,
         partSlot = "rocks", partName = "rocks_5",
