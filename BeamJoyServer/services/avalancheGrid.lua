@@ -1,5 +1,6 @@
 local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds", "services_avalancheCatalog" } }
 
+-- ==== Constants, state & phase helpers ====
 local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "blockwall", "engine_props" }
 local propCatalog = services_avalancheCatalog
 -- Plans use enabled catalog entries and are bounded and preflighted against
@@ -29,6 +30,7 @@ local drainingSlots = {}
 local resetRound
 local allPoolOwnersReady
 
+-- ==== Normalization, validation & diagnostics ====
 local function boundedDiagnosticValue(value, limit)
     local rendered = tostring(value):gsub("[%c]", " ")
     return rendered:sub(1, limit or 160)
@@ -198,6 +200,7 @@ local function validTrackId(id)
     return false
 end
 
+-- ==== Snapshot projection ====
 local function participantRows(session)
     local rows = {}
     if not session then return rows end
@@ -319,6 +322,7 @@ local function broadcast(session, errorCode)
     publishLobbies()
 end
 
+-- ==== Finish, return, cleanup, leave & disconnect helpers ====
 local function requireCleanup(session, playerID)
     if session.cleanupPending[playerID] then return end
     cleanupSequence = cleanupSequence + 1
@@ -344,7 +348,8 @@ local function participantCount(session)
     return count
 end
 
---- The native payload may identify the config through the selected JBeam part alone.
+-- ==== Prop catalog, capacity, plan building & native registration ====
+-- The native payload may identify the config through the selected JBeam part alone.
 function M.resolvePropConfig(jbeam, vehData)
     if type(vehData) ~= "table" or type(vehData.vcf) ~= "table" or not propCatalog then return nil, false end
     local vcf = vehData.vcf
@@ -514,6 +519,7 @@ local function bumpPoolGeneration(session)
     return session.poolGeneration
 end
 
+-- ==== Lobby settings & pool configuration ====
 function M.findSessionByParticipant(playerID)
     return playerSessions[playerID] or playerSessions[tonumber(playerID)]
 end
@@ -537,11 +543,16 @@ function M.avalancheStateRequest(ctxt)
     end
 end
 
+local function lobbyHostSession(ctxt, sessionId)
+    local session = playerSessions[ctxt.senderID]
+    if session and session.id == sessionId and session.hostID == ctxt.senderID
+        and session.phase == "LOBBY" then return session end
+end
+
 function M.avalancheSetTrack(ctxt, sessionId, trackId)
     if not ctxt or not ctxt.sender then return end
-    local session = playerSessions[ctxt.senderID]
-    if not session or session.id ~= sessionId or session.hostID ~= ctxt.senderID
-        or session.phase ~= "LOBBY" or not validTrackId(trackId) then return end
+    local session = lobbyHostSession(ctxt, sessionId)
+    if not session or not validTrackId(trackId) then return end
     local capacity = trackCapacity(trackId)
     if capacity and participantCount(session) > capacity then return sendTo(ctxt.senderID, "lobby_full") end
     session.trackId = trackId
@@ -550,9 +561,8 @@ end
 
 function M.avalancheSetPool(ctxt, sessionId, options)
     if not ctxt or not ctxt.sender or type(options) ~= "table" then return end
-    local session = playerSessions[ctxt.senderID]
-    if not session or session.id ~= sessionId or session.hostID ~= ctxt.senderID
-        or session.phase ~= "LOBBY" then return end
+    local session = lobbyHostSession(ctxt, sessionId)
+    if not session then return end
     local difficulty = type(options.difficulty) == "string" and options.difficulty or ""
     local preset = propCatalog and propCatalog.difficulties[difficulty]
     if options.difficulty ~= nil and (difficulty == "" or not preset) then
@@ -576,6 +586,7 @@ function M.avalancheSetPool(ctxt, sessionId, options)
     broadcast(session)
 end
 
+-- ==== Prop catalog, capacity, plan building & native registration ====
 local function nativeVehicleCount(player)
     local count = 0
     local function add(vehicle)
@@ -853,6 +864,7 @@ function M.onNativeVehicleSpawnRejected(playerID, vehID, jbeam, vehData, group, 
     logNativeSpawnRejected(session, ownerID, id, jbeam, vehData, group, currentCount)
 end
 
+-- ==== Public handlers & service API ====
 function M.canApplyTracks(candidate, fallback)
     local capacity = trackCapacity(fallback)
     for _, session in pairs(sessions) do
@@ -968,6 +980,7 @@ allPoolOwnersReady = function(session)
     return true
 end
 
+-- ==== Round lifecycle, readiness, countdown & active start ====
 local function allParticipantsReady(session)
     return session.startBarrier ~= nil
         and session.startBarrier.ready == session.startBarrier.expected
@@ -1172,6 +1185,7 @@ function M.avalancheStartReady(ctxt, sessionId, round, epoch)
     end
 end
 
+-- ==== Finish, return, cleanup, leave & disconnect ====
 local function allParticipantsReturned(session)
     for playerID in pairs(session.participants) do
         if not session.returnReady or session.returnReady[playerID] ~= true then return false end
