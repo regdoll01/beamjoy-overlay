@@ -1,23 +1,54 @@
 -- Server allowlist and measured starting profiles for the Avalanche pool.
--- JBeam dimensions are estimates, not collision bounds or a gameplay-safety guarantee.
+-- Measured bounds come from live BeamNG 0.40 OOBB; track checks used the release profiles below.
 local M = {}
 
 M.entries = {
     { model = "rocks", config = "rock2", category = "rocks", massKg = 1440,
         partSlot = "rocks", partName = "rocks_2",
-        estimatedBounds = { x = 1.01, y = 0.97, z = 0.91 }, status = "current", enabled = true },
+        estimatedBounds = { x = 1.01, y = 0.97, z = 0.91 },
+        measuredBounds = { x = 1.04, y = 0.97, z = 0.91 }, centerToRef = { x = -0.23, y = -0.35, z = 0.45 },
+        nodeCount = 16, clusterCount = 1, verifiedTracks = { Bumps = false, ["Straight Up"] = true },
+        -- Bumps: stuck after 37.625 m (t_stuck = 8.334 s); retained for existing pool compatibility.
+        status = "limited", enabled = true },
     { model = "rocks", config = "rock7", category = "rocks", massKg = 230,
         partSlot = "rocks", partName = "rocks_7",
-        estimatedBounds = { x = 0.38, y = 0.48, z = 0.33 }, status = "experimental", enabled = false },
+        estimatedBounds = { x = 0.38, y = 0.48, z = 0.33 },
+        measuredBounds = { x = 0.38, y = 0.48, z = 0.33 }, centerToRef = { x = -0.11, y = -0.13, z = 0.16 },
+        nodeCount = 14, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
+        status = "verified", enabled = true },
     { model = "rocks", config = "rock5", category = "rocks", massKg = 400,
         partSlot = "rocks", partName = "rocks_5",
-        estimatedBounds = { x = 0.78, y = 0.62, z = 0.57 }, status = "experimental", enabled = false },
+        estimatedBounds = { x = 0.78, y = 0.62, z = 0.57 },
+        measuredBounds = { x = 0.85, y = 0.61, z = 0.60 }, centerToRef = { x = -0.27, y = -0.06, z = 0.29 },
+        nodeCount = 16, clusterCount = 1, verifiedTracks = { Bumps = false, ["Straight Up"] = false },
+        status = "rejected", rejectionReason = "stuck_early_on_both_tracks", enabled = false },
     { model = "tirestacks", config = "4tires", category = "tirestacks", massKg = 125,
-        estimatedBounds = { x = 0.65, y = 0.54, z = nil }, status = "experimental", enabled = false },
+        mainPartName = "tirestack", partSlot = "tirestack_type", partName = "tirestack_02a",
+        estimatedBounds = { x = 0.65, y = 0.54, z = nil },
+        measuredBounds = { x = 0.65, y = 0.54, z = 2.50 }, centerToRef = { x = -0.19, y = -0.27, z = 1.25 },
+        nodeCount = 22, clusterCount = 1, verifiedTracks = { Bumps = false, ["Straight Up"] = false },
+        status = "rejected", rejectionReason = "stuck_early_on_both_tracks", enabled = false },
     { model = "tirestacks", config = "6tires", category = "tirestacks", massKg = 65,
-        estimatedBounds = nil, status = "experimental", enabled = false },
+        mainPartName = "tirestack", partSlot = "tirestack_type", partName = "tirestack_01a",
+        measuredBounds = { x = 0.65, y = 0.54, z = 1.23 }, centerToRef = { x = -0.18, y = -0.27, z = 0.61 },
+        nodeCount = 18, clusterCount = 1, verifiedTracks = { Bumps = false, ["Straight Up"] = false },
+        status = "rejected", rejectionReason = "stuck_early_on_both_tracks", enabled = false },
+    -- The 75-node coils jitter at rest at 0.027-0.071 m/s in live measurements.
     { model = "steel_coil", config = "2ton_brass", category = "steel_coil", massKg = 2000,
-        estimatedBounds = { x = 0.96, y = 0.762, z = nil }, status = "experimental", enabled = false },
+        mainPartName = "steel_coil", partSlot = "steel_coil_type", partName = "steel_coil_brass",
+        estimatedBounds = { x = 0.96, y = 0.762, z = nil },
+        measuredBounds = { x = 0.38, y = 0.96, z = 0.96 }, centerToRef = { x = 0, y = 0, z = 0 },
+        nodeCount = 75, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
+        padSpeedTolerance = 0.15,
+        status = "verified", enabled = true },
+    { model = "steel_coil", config = "2ton_alu", category = "steel_coil", massKg = 2000,
+        mainPartName = "steel_coil", partSlot = "steel_coil_type", partName = "steel_coil_aluminium",
+        estimatedBounds = { x = 1.12, y = 0.889, z = nil },
+        measuredBounds = { x = 0.88, y = 1.12, z = 1.12 }, centerToRef = { x = 0, y = 0, z = 0 },
+        nodeCount = 75, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
+        padSpeedTolerance = 0.15,
+        -- Narrow live margins: Bumps ceiling 0.540 m; Straight Up lateral about 0.035 m.
+        status = "verified", enabled = true },
 }
 
 -- The measured locations are references for route validation. Runtime placements still use the
@@ -36,7 +67,7 @@ M.profiles = {
     },
 }
 
--- All presets use the single enabled model/config. Larger pools are code-ready but not
+-- Presets share the enabled catalog pool. Larger pools are code-ready but not
 -- evidence that the current BeamMP MaxCars budget will accept every size on a live server.
 M.difficulties = {
     easy = { poolSize = 4, intervalMin = 4, intervalMax = 6, intervalSeconds = 5 },

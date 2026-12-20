@@ -143,7 +143,7 @@ local function confirmCleanup(id)
     local snapshot = state(id)
     assert(snapshot.awaitingCleanup and snapshot.cleanupTicket)
     for vid, vehicle in pairs(players[id].vehicles) do
-        if vehicle.jbeam == "rocks" then players[id].vehicles[vid] = nil end
+        if vehicle.jbeam == "rocks" or vehicle.jbeam == "steel_coil" then players[id].vehicles[vid] = nil end
     end
     handlers.avalancheCleanupReady(context(id), snapshot.cleanupSessionId, snapshot.cleanupRound, snapshot.cleanupTicket)
     return snapshot.cleanupTicket
@@ -177,6 +177,12 @@ local function nativeRockSpawn(ownerID, vid, rockPart)
     return { jbm = "rocks", vid = vid, pid = ownerID,
         vcf = { model = "rocks", mainPartName = "rocks", parts = { rocks = rockPart }, paints = {} } }
 end
+local function nativePlannedSpawn(item, vid)
+    local entry = services_avalancheCatalog.find(item.model, item.config)
+    return { jbm = item.model, vid = vid, pid = item.ownerID,
+        vcf = { model = item.model, mainPartName = entry.mainPartName or item.model,
+            parts = { [entry.partSlot] = entry.partName }, paints = {} } }
+end
 
 local function registerPlannedProps(snapshot)
     local assigned = {}
@@ -189,7 +195,7 @@ local function registerPlannedProps(snapshot)
             spawnDataToParse = data
             return services_vehicles.onVehicleSpawn(item.ownerID, vid, "{}")
         end
-        local nativeRock2 = nativeRockSpawn(item.ownerID, vid, "rocks_2")
+        local nativeProp = nativePlannedSpawn(item, vid)
         if not testedSpawnCap then
             testedSpawnCap = true
             local function checkCap(label, data)
@@ -197,11 +203,11 @@ local function registerPlannedProps(snapshot)
                     and item.networkVID == nil and owner.vehicles[vid] == nil)
             end
             checkCap("empty native parts with no config name follow vehicleCap", nativeRockSpawn(item.ownerID, vid))
-            checkCap("disabled rocks_7 follows vehicleCap", nativeRockSpawn(item.ownerID, vid, "rocks_7"))
+            checkCap("rejected rocks_5 follows vehicleCap", nativeRockSpawn(item.ownerID, vid, "rocks_5"))
             checkCap("default rocks_1 follows vehicleCap", nativeRockSpawn(item.ownerID, vid, "rocks_1"))
             checkCap("non-string rocks part follows vehicleCap", nativeRockSpawn(item.ownerID, vid, 2))
 
-            local conflict = nativeRockSpawn(item.ownerID, vid, "rocks_7")
+            local conflict = nativeRockSpawn(item.ownerID, vid, "rocks_5")
             conflict.configName = "rock2"
             checkCap("conflict between explicit name and catalog part follows vehicleCap", conflict)
             conflict.vcf.parts.rocks = "rocks_2"
@@ -224,9 +230,9 @@ local function registerPlannedProps(snapshot)
                     and owner.vehicles[baselineVID] == baselineRock
                     and item.status == "PLANNED" and item.networkVID == nil)
         end
-        local accepted = spawnWith(nativeRock2)
+        local accepted = spawnWith(nativeProp)
         assert(accepted == nil and tonumber(item.networkVID) == vid and item.status == "REGISTERED",
-            "native rocks_2 without config names passes vehicleCap and registers (owner=" .. tostring(item.ownerID)
+            "native planned prop without config names passes vehicleCap and registers (owner=" .. tostring(item.ownerID)
                 .. ", index=" .. tostring(item.index) .. ", planStatus=" .. tostring(item.status) .. ")")
         if testedSpawnCap and item.index == 1 and not testedVIDOwnershipContracts then
             local otherOwnerSlot, sameOwnerSlot
@@ -245,7 +251,7 @@ local function registerPlannedProps(snapshot)
             testedVIDOwnershipContracts = true
             if otherOwnerSlot then
                 otherOwnerSlot.networkVID, otherOwnerSlot.epoch, otherOwnerSlot.status = vid, snapshot.epoch, "REGISTERING"
-                local crossPayload = nativeRockSpawn(otherOwnerSlot.ownerID, vid, "rocks_2")
+                local crossPayload = nativePlannedSpawn(otherOwnerSlot, vid)
                 spawnDataToParse = crossPayload
                 assert(utils_json.parse("{}") == crossPayload, "cross-owner spawn fixture returns its exact payload")
                 local crossOwner = services_vehicles.onVehicleSpawn(otherOwnerSlot.ownerID, vid, "{}")
@@ -259,13 +265,14 @@ local function registerPlannedProps(snapshot)
             local previousCap = services_groups.data[1].vehicleCap
             services_groups.data[1].vehicleCap = 10
             local freeCap = owner.vehicles:length() < services_groups.data[1].vehicleCap
-            local duplicateVID = spawnWith(nativeRock2)
+            local duplicateVID = spawnWith(nativeProp)
             services_groups.data[1].vehicleCap = previousCap
             sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, "PLANNED"
-            check("exact assigned rock2 config alone receives the planned vehicleCap exception",
+            local selectedPart = services_avalancheCatalog.find(item.model, item.config)
+            check("exact assigned config alone receives the planned vehicleCap exception",
                 item.model == "rocks" and item.config == "rock2"
                     and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model
-                    and owner.vehicles[vid].parts.rocks == "rocks_2")
+                    and owner.vehicles[vid].parts[selectedPart.partSlot] == selectedPart.partName)
             check("same-owner duplicate VID is rejected without losing first registration",
                 freeCap and duplicateVID ~= nil and owner.vehicles[vid] == firstRegistration)
             duplicateVIDReadinessFixture = { ownerID = item.ownerID, slot = sameOwnerSlot,
@@ -351,8 +358,47 @@ assert(initialState.poolSize == 4 and initialState.difficulty == "medium"
     "new lobby starts with the owner-approved four-prop pool")
 assert(initialState.difficulties.medium.poolSize == 8 and initialState.difficulties.hard.poolSize == 12
     and initialState.difficulties.extreme == nil, "only game-checkable difficulty targets are published")
-assert(services_avalancheCatalog.isAllowed("rocks", "rock2"), "current prop config remains allowed")
-assert(not services_avalancheCatalog.isAllowed("rocks", "rock7"), "experimental prop fails closed")
+for _, candidate in ipairs({ { "rocks", "rock2", "rocks", "rocks_2" },
+    { "rocks", "rock7", "rocks", "rocks_7" },
+    { "steel_coil", "2ton_brass", "steel_coil_type", "steel_coil_brass" },
+    { "steel_coil", "2ton_alu", "steel_coil_type", "steel_coil_aluminium" } }) do
+    local model, config, slot, part = (table.unpack or unpack)(candidate)
+    assert(services_avalancheCatalog.isAllowed(model, config), model .. "/" .. config .. " is allowed")
+    local resolved, exact = services_avalancheGrid.resolvePropConfig(model, {
+        vcf = { model = model, mainPartName = model, parts = { [slot] = part } },
+    })
+    assert(resolved == config and exact, model .. "/" .. config .. " resolves by part")
+end
+for _, candidate in ipairs({ { "rocks", "rock5" }, { "tirestacks", "4tires" },
+    { "tirestacks", "6tires" }, { "rocks", "unknown" } }) do
+    assert(not services_avalancheCatalog.isAllowed(candidate[1], candidate[2]),
+        candidate[1] .. "/" .. candidate[2] .. " fails closed")
+end
+local wrongMainPartConfig, wrongMainPartExact = services_avalancheGrid.resolvePropConfig("tirestacks", {
+    vcf = { model = "tirestacks", mainPartName = "unexpected_part", parts = { tirestack_type = "tirestack_02a" } },
+})
+assert(wrongMainPartConfig == nil and not wrongMainPartExact, "resolvePropConfig rejects unexpected mainPartName")
+for _, candidate in ipairs({ { "4tires", "tirestack_02a" }, { "6tires", "tirestack_01a" } }) do
+    local config, exact = services_avalancheGrid.resolvePropConfig("tirestacks", {
+        vcf = { model = "tirestacks", mainPartName = "tirestack",
+            parts = { tirestack_type = candidate[2] } },
+    })
+    assert(config == candidate[1] and exact, "tirestack alias resolves " .. candidate[1])
+end
+local noMainPartConfig, noMainPartExact = services_avalancheGrid.resolvePropConfig("rocks", {
+    vcf = { model = "rocks", parts = { rocks = "rocks_7" } },
+})
+assert(noMainPartConfig == "rock7" and noMainPartExact, "missing mainPartName resolves by parts")
+for _, candidate in ipairs({
+    { "tirestacks", "4tires", "tirestacks", "tirestack_type", "tirestack_02a" },
+    { "steel_coil", "rock2", "steel_coil", "steel_coil_type", "steel_coil_brass" },
+}) do
+    local config, exact = services_avalancheGrid.resolvePropConfig(candidate[1], {
+        configName = candidate[2], vcf = { model = candidate[1], mainPartName = candidate[3],
+            parts = { [candidate[4]] = candidate[5] } },
+    })
+    assert(config == nil and not exact, "configName/mainPartName mismatch fails closed")
+end
 local sessionId = state().sessionId
 handlers.avalancheJoin(context(2), sessionId)
 handlers.avalancheJoin(context(3), sessionId)
@@ -717,7 +763,7 @@ for _, item in ipairs(state(1).poolPlan or {}) do
 end
 check("native rejection regression begins with two planned slots", plannedForOwner >= 2)
 local nativeSpawnLogStart = #infoLogs
-local firstRejectedPayload = nativeRockSpawn(1, 104, "rocks_7")
+local firstRejectedPayload = nativeRockSpawn(1, 104, "rocks_5")
 local diagnosticFilename = ("x"):rep(100)
 firstRejectedPayload.vcf.partConfigFilename = diagnosticFilename
 firstRejectedPayload.vcf.parts.additional = "unlogged_part"
@@ -743,7 +789,7 @@ check("two distinct cap-rejected native VIDs keep their own bounded payload diag
         and firstNativeLog and firstNativeLog:find("vid=104", 1, true)
         and firstNativeLog:find("configName=nil", 1, true)
         and firstNativeLog:find("vcfModel=rocks", 1, true)
-        and firstNativeLog:find("partsRocks=rocks_7", 1, true)
+        and firstNativeLog:find("partsRocks=rocks_5", 1, true)
         and firstNativeLog:find("partsCount=2", 1, true)
         and firstNativeLog:find("vcfPartConfigFilename=" .. diagnosticFilename:sub(1, 80) .. " ", 1, true)
         and firstNativeLog:find("slot=unknown", 1, true)
@@ -766,8 +812,25 @@ check("native rejection diagnostics do not leak other configs or planned slot id
         and not firstNativeLog:find("rock8", 1, true) and not firstNativeLog:find("rock9", 1, true)
         and not firstNativeLog:find("slot=1", 1, true) and not firstNativeLog:find("slot=2", 1, true)
         and secondNativeLog and not secondNativeLog:find("rock2", 1, true)
-        and not secondNativeLog:find("rock7", 1, true)
+        and not secondNativeLog:find("rock5", 1, true)
         and not secondNativeLog:find("slot=1", 1, true) and not secondNativeLog:find("slot=2", 1, true))
+local beforeSteelRejectLogs = #infoLogs
+spawnDataToParse = { jbm = "steel_coil", configName = "2ton_alu", vid = 106, pid = 1,
+    vcf = { model = "steel_coil", mainPartName = "steel_coil",
+        parts = { steel_coil_type = "steel_coil_brass" }, paints = {} } }
+local steelRejected = services_vehicles.onVehicleSpawn(1, 106, "{}")
+local steelDiagnostic
+for index = beforeSteelRejectLogs + 1, #infoLogs do
+    if infoLogs[index]:find("event=native_spawn", 1, true) then steelDiagnostic = infoLogs[index] end
+end
+check("vehicleCap rejection of steel_coil logs its selected part",
+    steelRejected ~= nil and steelDiagnostic
+        and steelDiagnostic:find("partsSteelCoilType=steel_coil_brass", 1, true))
+local beforeForeignRejectLogs = #infoLogs
+spawnDataToParse = { jbm = "pickup", vid = 107, pid = 1,
+    vcf = { model = "pickup", mainPartName = "pickup", parts = {}, paints = {} } }
+check("foreign vehicleCap rejection does not log an Avalanche prop",
+    services_vehicles.onVehicleSpawn(1, 107, "{}") ~= nil and #infoLogs == beforeForeignRejectLogs)
 local timeoutTask = #scheduled
 finishCountdown(timeoutTask)
 check("pending registration times out distinctly with its last known cause",
