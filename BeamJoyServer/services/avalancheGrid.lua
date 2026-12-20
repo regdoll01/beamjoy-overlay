@@ -4,7 +4,7 @@ local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "b
 local propCatalog = services_avalancheCatalog
 -- Plans use enabled catalog entries and are bounded and preflighted against
 -- BeamMP MaxCars; the existing narrow activity vehicleCap exception remains unchanged.
-local MAX_PROP_POOL_SIZE = 12
+local MAX_PROP_POOL_SIZE = propCatalog.poolSizeMax
 local MAX_NATIVE_SPAWN_DIAGNOSTICS = 24
 local function isCatalogModel(model)
     for _, entry in ipairs(propCatalog and propCatalog.entries or {}) do
@@ -218,6 +218,10 @@ local function snapshot(session, errorCode, playerID)
         propCatalog = propCatalog and propCatalog.entries or {},
         propProfiles = propCatalog and propCatalog.profiles or {},
         difficulties = propCatalog and propCatalog.difficulties or {},
+        poolSizeMin = propCatalog and propCatalog.poolSizeMin,
+        poolSizeMax = propCatalog and propCatalog.poolSizeMax,
+        intervalMin = propCatalog and propCatalog.intervalMin,
+        intervalMax = propCatalog and propCatalog.intervalMax,
         propsReady = session and session.propsReady == true or false,
         cleanupPending = cleanupPending,
         awaitingCleanup = playerCleanup[playerID] ~= nil,
@@ -545,11 +549,8 @@ local function nativeVehicleCount(player)
 end
 
 local function buildPoolPlan(session, participants)
-    local enabled = {}
-    for _, entry in ipairs(propCatalog and propCatalog.entries or {}) do
-        if entry.enabled == true then enabled[#enabled + 1] = entry end
-    end
-    if #enabled == 0 or #participants == 0 then return nil, nil, "prop_catalog_unavailable" end
+    local enabled, catalogError = propCatalog.getAllowedPropsForDifficulty(session.difficulty, session.trackId)
+    if not enabled or #participants == 0 then return nil, nil, catalogError or "prop_catalog_unavailable" end
     local maxCars = tonumber(services_core.data and services_core.data.MaxCars)
     if not maxCars or maxCars < 0 then return nil, nil, "native_capacity_unavailable" end
     local capacities, assigned = {}, {}
@@ -1005,8 +1006,12 @@ function M.avalancheStart(ctxt, sessionId)
         return sendTo(ctxt.senderID, planError or "prop_catalog_unavailable")
     end
     session.poolPlan, session.propOwners, session.propReadyOwners, session.poolAssignments = plan, owners, {}, {}
-    logPropFailure("pool_plan_produced", session, session.propOwnerID,
-        "poolSize=" .. tostring(session.poolSize) .. " poolPlanSummary=" .. poolPlanSummary(plan))
+    if type(LogInfo) == "function" then
+        pcall(LogInfo, "Avalanche prop code=pool_plan_produced session=" .. tostring(session.id)
+            .. " round=" .. tostring(session.round) .. " track=" .. tostring(session.trackId)
+            .. " owner=" .. tostring(session.propOwnerID) .. " poolSize=" .. tostring(session.poolSize)
+            .. " poolPlanSummary=" .. poolPlanSummary(plan))
+    end
     session.poolReleaseOwners = {}
     for _, ownerID in ipairs(owners) do
         session.propReadyOwners[ownerID] = false

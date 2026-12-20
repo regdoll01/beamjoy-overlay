@@ -6,17 +6,20 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         // server updates. A map() call in the template creates a new array on every
         // digest, so Angular repeatedly updates/rebuilds the select while opening it.
         this.trackOptions = [];
-        this.difficultyOptions = ["easy", "medium", "hard"].map((value) => ({
-            value,
-            label: $filter("translate")(`beamjoy.window.main.tabs.avalanche.difficulty.${value}`),
-        }));
+        this.difficultyOptions = [];
         const off = $rootScope.$on("BJAvalancheState", (_, state) => {
             this.state = state || { active: false };
             this.trackOptions = this.tracks().map((track) => ({ value: track.id, label: track.id }));
+            const difficulties = this.state.difficulties || {};
+            this.difficultyOptions = Object.keys(difficulties).sort((a, b) =>
+                difficulties[a].poolSize - difficulties[b].poolSize || a.localeCompare(b)).map((value) => ({
+                value, label: $filter("translate")(`beamjoy.window.main.tabs.avalanche.difficulty.${value}`),
+            }));
             if (this.state.trackId) this.selectedTrack = this.state.trackId;
             this.difficulty = this.state.difficulty || "medium";
-            this.poolSize = Number(this.state.poolSize || 8);
-            this.releaseInterval = Number(this.state.releaseInterval || 3);
+            const preset = (this.state.difficulties || {})[this.difficulty] || {};
+            this.poolSize = Number(this.state.poolSize ?? preset.poolSize ?? 8);
+            this.releaseInterval = Number(this.state.releaseInterval ?? preset.intervalSeconds ?? 3);
             if (this.tracks().length && !this.tracks().some((track) => track.id === this.trackId)) {
                 this.trackId = this.tracks()[0].id;
             }
@@ -40,8 +43,8 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         };
         this.setDifficulty = (value) => {
             this.difficulty = value;
-            const presets = { easy: [4, 5], medium: [8, 3], hard: [12, 1.5] };
-            if (presets[value]) [this.poolSize, this.releaseInterval] = presets[value];
+            const preset = (this.state.difficulties || {})[value];
+            if (preset) [this.poolSize, this.releaseInterval] = [preset.poolSize, preset.intervalSeconds];
         };
         this.savePool = () => beamjoyStore.send("BJAvalancheSetPool", [this.state.sessionId, {
             difficulty: this.difficulty, poolSize: Number(this.poolSize), releaseInterval: Number(this.releaseInterval),

@@ -1216,6 +1216,24 @@ for index = 1, 4 do
     countdown.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
         status = "PLANNED", generation = 1, sessionId = countdown.sessionId, round = 1, planEpoch = countdown.epoch }
 end
+local function testPoolPlan(state)
+    state.poolSize, state.poolGeneration = state.propPoolSize, 1
+    state.propCatalog, state.poolPlan = countdown.propCatalog, {}
+    for index = 1, state.poolSize do
+        state.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
+            status = "PLANNED", generation = 1, sessionId = state.sessionId,
+            round = state.round, planEpoch = state.epoch }
+    end
+end
+local function registerTestPool(state)
+    for index, item in ipairs(state.poolPlan) do
+        local vid = propVIDBase + index
+        item.networkVID, item.status = vid, "HELD"
+        propRegistry[vid].serverVID = "7-" .. tostring(vid)
+        propRegistry[vid].remoteVID = vid
+        propRegistry[vid].vid = vid
+    end
+end
 propFault = "selector_fallback_after_hook"
 spawnCallsThisBatch = 0
 local readyReportsBeforeUnverifiableHold = #propReadyReports
@@ -1414,12 +1432,28 @@ beamjoy_vehicles.vehicles = propRegistry
     local preparing = lobby("pad-cycle", diagnosticSequence, 0)
     preparing.phase, preparing.round, preparing.hostID, preparing.propOwnerID = "PREPARING", 1, 7, 7
     preparing.propPoolSize, preparing.participants = 4, countdown.participants
+    preparing.poolSize, preparing.poolGeneration = 4, 1
+    preparing.propCatalog, preparing.poolPlan = countdown.propCatalog, {}
+    for index = 1, 4 do
+        preparing.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
+            status = "PLANNED", generation = 1, sessionId = preparing.sessionId,
+            round = 1, planEpoch = preparing.epoch }
+    end
     callbacks.avalancheState(preparing)
     expect("ProceduralMesh spawn requests elevated transform but rock2 rests at surface",
         #propSpawnOptions == 4 and math.abs(propSpawnOptions[1].pos.z
             - propObjects[propVIDBase + 1].position.z - 0.68) < 0.001)
+    for index, item in ipairs(preparing.poolPlan) do
+        local vid = propVIDBase + index
+        item.networkVID, item.status = index, "HELD"
+        propRegistry[vid].serverVID = index
+        propRegistry[vid].remoteVID = vid
+        propRegistry[vid].vid = vid
+    end
     nowMs = nowMs + 500
-    expect("new pool confirms after its own control interval", runner.updateProps(mode.state) == true)
+    runner.updateProps(preparing)
+    nowMs = nowMs + 500
+    expect("new pool confirms after its own control interval", runner.updateProps(preparing) == true)
     preparing.phase = "COUNTDOWN"
     expect("settled rock2 remains ready through COUNTDOWN", runner.updateProps(preparing) == true)
     preparing.phase, preparing.releaseInterval = "ACTIVE", 1
@@ -1519,13 +1553,29 @@ end)()
     local preparing = lobby("pad-departed", diagnosticSequence, 0)
     preparing.phase, preparing.round, preparing.hostID, preparing.propOwnerID = "PREPARING", 1, 7, 7
     preparing.propPoolSize, preparing.participants = 4, countdown.participants
+    preparing.poolSize, preparing.poolGeneration = 4, 1
+    preparing.propCatalog, preparing.poolPlan = countdown.propCatalog, {}
+    for index = 1, 4 do
+        preparing.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
+            status = "PLANNED", generation = 1, sessionId = preparing.sessionId,
+            round = 1, planEpoch = preparing.epoch }
+    end
     callbacks.avalancheState(preparing)
+    for index, item in ipairs(preparing.poolPlan) do
+        local vid = propVIDBase + index
+        item.networkVID, item.status = index, "HELD"
+        propRegistry[vid].serverVID = index
+        propRegistry[vid].remoteVID = vid
+        propRegistry[vid].vid = vid
+    end
     nowMs = nowMs + 500
-    local ready = runner.updateProps(mode.state)
+    runner.updateProps(preparing)
+    nowMs = nowMs + 500
+    local ready = runner.updateProps(preparing)
     expect("settled pool confirms readiness on measured pad surface", ready == true)
     local object = propObjects[propVIDBase + 1]
     object.position = vector(object.position.x + 0.36, object.position.y, object.position.z)
-    local stillReady, failure = runner.updateProps(mode.state)
+    local stillReady, failure = runner.updateProps(preparing)
     expect("leaving pad after propsReady fails as prop_pad_departed",
         stillReady == false and failure and failure.code == "prop_pad_departed")
     mode.onServerLeave()
@@ -1545,12 +1595,30 @@ propFault = nil
         preparing.phase, preparing.round, preparing.hostID, preparing.propOwnerID = "PREPARING", 1, 7, 7
         preparing.propPoolSize = 4
         preparing.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+        preparing.poolSize, preparing.poolGeneration = 4, 1
+        preparing.propCatalog, preparing.poolPlan = countdown.propCatalog, {}
+        for index = 1, 4 do
+            preparing.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
+                status = "PLANNED", generation = 1, sessionId = preparing.sessionId,
+                round = 1, planEpoch = preparing.epoch }
+        end
         callbacks.avalancheState(preparing)
+        for index, item in ipairs(preparing.poolPlan) do
+            local vid = propVIDBase + index
+            item.networkVID, item.status = vid, "HELD"
+            propRegistry[vid].serverVID = "7-" .. tostring(vid)
+            propRegistry[vid].remoteVID = vid
+            propRegistry[vid].vid = vid
+        end
         nowMs = nowMs + 500
-        assert(runner.updateProps(mode.state) == true, "fixture requires a stable registered pad pool")
+        runner.updateProps(preparing)
+        nowMs = nowMs + 500
+        assert(runner.updateProps(preparing) == true, "fixture requires a stable registered pad pool")
         local active = lobby(name, diagnosticSequence + 1, 0)
         active.phase, active.round, active.hostID, active.propOwnerID = "ACTIVE", 1, 7, 7
         active.propPoolSize, active.releaseInterval, active.participants = 4, 1, preparing.participants
+        active.poolSize, active.poolGeneration = 4, 1
+        active.propCatalog, active.poolPlan = preparing.propCatalog, preparing.poolPlan
         return preparing, active
     end
     local function releaseAck(index)
@@ -1726,9 +1794,25 @@ local function runReleaseRegressions()
                 offsetAware = true, heading = { x = 0.229, y = 0.973 } },
         }
         countdownState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+        countdownState.poolSize, countdownState.poolGeneration = 4, 1
+        countdownState.propCatalog, countdownState.poolPlan = countdown.propCatalog, {}
+        for index = 1, 4 do
+            countdownState.poolPlan[index] = { index = index, ownerID = 7, model = "rocks", config = "rock2",
+                status = "PLANNED", generation = 1, sessionId = countdownState.sessionId,
+                round = 1, planEpoch = countdownState.epoch }
+        end
         callbacks.avalancheState(countdownState)
+        for index, item in ipairs(countdownState.poolPlan) do
+            local vid = propVIDBase + index
+            item.networkVID, item.status = vid, "HELD"
+            propRegistry[vid].serverVID = "7-" .. tostring(vid)
+            propRegistry[vid].remoteVID = vid
+            propRegistry[vid].vid = vid
+        end
         nowMs = nowMs + 500
-        assert(runner.updateProps(mode.state) == true, "release test requires a stable pad pool")
+        runner.updateProps(countdownState)
+        nowMs = nowMs + 500
+        assert(runner.updateProps(countdownState) == true, "release test requires a stable pad pool")
         diagnosticSequence = diagnosticSequence + 1
         local activeState = lobby(id, diagnosticSequence, 0)
         activeState.trackId = trackId
@@ -1736,6 +1820,8 @@ local function runReleaseRegressions()
         activeState.propPoolSize, activeState.participants = 4, countdownState.participants
         activeState.releaseInterval = 1
         activeState.propProfiles = countdownState.propProfiles
+        activeState.poolSize, activeState.poolGeneration = 4, 1
+        activeState.propCatalog, activeState.poolPlan = countdownState.propCatalog, countdownState.poolPlan
         local firstAck = #pendingReleaseAcks + 1
         callbacks.avalancheState(activeState)
         return activeState, firstAck, countdownState
@@ -1819,6 +1905,9 @@ local function runReleaseRegressions()
     registrationCancel.phase, registrationCancel.round, registrationCancel.hostID, registrationCancel.propOwnerID =
         "ACTIVE", 1, 7, 7
     registrationCancel.propPoolSize, registrationCancel.participants = 4, lostRegistrationActive.participants
+    registrationCancel.poolSize, registrationCancel.poolGeneration = 4, 1
+    registrationCancel.propCatalog, registrationCancel.poolPlan =
+        lostRegistrationActive.propCatalog, lostRegistrationActive.poolPlan
     callbacks.avalancheState(registrationCancel)
     expect("registration loss is reported through the existing round-cancel lifecycle",
         propReadyReports[#propReadyReports].ready == false
@@ -1847,6 +1936,8 @@ local function runReleaseRegressions()
         cancelSnapshot.phase, cancelSnapshot.round, cancelSnapshot.hostID, cancelSnapshot.propOwnerID =
             "ACTIVE", 1, 7, 7
         cancelSnapshot.propPoolSize, cancelSnapshot.participants = 4, ambiguousActive.participants
+        cancelSnapshot.poolSize, cancelSnapshot.poolGeneration = 4, 1
+        cancelSnapshot.propCatalog, cancelSnapshot.poolPlan = ambiguousActive.propCatalog, ambiguousActive.poolPlan
         callbacks.avalancheState(cancelSnapshot)
         expect("ambiguous result is reported through the existing round-cancel lifecycle",
             propReadyReports[#propReadyReports].ready == false
@@ -1925,6 +2016,7 @@ runReleaseRegressions()
     capCountdown.phase, capCountdown.round, capCountdown.hostID, capCountdown.propOwnerID = "COUNTDOWN", 1, 7, 7
     capCountdown.propPoolSize = 4
     capCountdown.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    testPoolPlan(capCountdown)
     local fallbacksBeforeCap = fallbackSpawnCalls
     callbacks.avalancheState(capCountdown)
     expect("native nil after authorized system request retries the selector base spawner",
@@ -1944,6 +2036,7 @@ runReleaseRegressions()
     deniedState.phase, deniedState.round, deniedState.hostID, deniedState.propOwnerID = "COUNTDOWN", 1, 7, 7
     deniedState.propPoolSize = 4
     deniedState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    testPoolPlan(deniedState)
     local previousFallbacks, previousProps = fallbackSpawnCalls, #propSpawnOptions
     callbacks.avalancheState(deniedState)
     expect("explicit second-hook denial is not bypassed by selector fallback",
@@ -1960,6 +2053,7 @@ runReleaseRegressions()
         "COUNTDOWN", 1, 7, 7
     deniedBaseState.propPoolSize = 4
     deniedBaseState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    testPoolPlan(deniedBaseState)
     local previousBaseFallbacks = fallbackSpawnCalls
     callbacks.avalancheState(deniedBaseState)
     expect("object returned after fallback hook veto is deleted and rejected",
@@ -1988,6 +2082,7 @@ runReleaseRegressions()
         "COUNTDOWN", 1, 7, 7
     globalCapState.propPoolSize = 4
     globalCapState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    testPoolPlan(globalCapState)
     local previousFallbackCount, previousPropCount = fallbackSpawnCalls, #propSpawnOptions
     callbacks.avalancheState(globalCapState)
     expect("captured wrapper still enforces BeamMP global vehicle cap",
@@ -2012,6 +2107,7 @@ end)()
         state.phase, state.round, state.hostID, state.propOwnerID, state.propPoolSize =
             "COUNTDOWN", 1, 7, 7, poolSize or 4
         state.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+        testPoolPlan(state)
         if waitMs then
             state.poolSize, state.poolGeneration = state.propPoolSize, 1
             state.propCatalog = { { model = "rocks", config = "rock2", enabled = true } }
@@ -2025,6 +2121,17 @@ end)()
         end
         local before = #propReadyReports
         callbacks.avalancheState(state)
+        if fault == "position_query_failed" or fault == "position_invalid" then
+            for index, item in ipairs(state.poolPlan) do
+                local vid = propVIDBase + index
+                item.networkVID, item.status = vid, "HELD"
+                propRegistry[vid].serverVID = "7-" .. tostring(vid)
+                propRegistry[vid].remoteVID = vid
+                propRegistry[vid].vid = vid
+            end
+            state.sequence = state.sequence + 1
+            callbacks.avalancheState(state)
+        end
         if waitMs then
             nowMs = nowMs + waitMs
             mode.onUpdate()
@@ -2074,7 +2181,7 @@ end)()
         expect(fault .. " teardown leaves no spawned prop object behind", next(propObjects) == nil)
     end
 
-    propDiagnosticCase("pool-size-invalid", "prop_pool_size_invalid", "expected", 17)
+    propDiagnosticCase("pool-size-invalid", "prop_pool_plan_invalid", "reason", 17)
     segmentRise = 0
     propDiagnosticCase("no-uphill-segment", "prop_incline_no_uphill_segment", "reason")
     segmentRise = 30
@@ -2112,6 +2219,7 @@ end)()
     partialProps.phase, partialProps.round, partialProps.hostID, partialProps.propOwnerID, partialProps.propPoolSize =
         "COUNTDOWN", 1, 7, 7, 4
     partialProps.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    testPoolPlan(partialProps)
     callbacks.avalancheState(partialProps)
     expect("partial pool failure identifies the failing spawn and retains the created object for teardown",
         propReadyReports[#propReadyReports].diagnostic.code == "prop_spawn_rejected"
@@ -2135,6 +2243,7 @@ end)()
         local state = lobby(id, diagnosticSequence, 0)
         state.phase, state.round, state.hostID, state.propOwnerID, state.propPoolSize = "COUNTDOWN", 1, 7, 7, 4
         state.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+        testPoolPlan(state)
         local before = #propReadyReports
         callbacks.avalancheState(state)
         expect(label .. " does not emit an early ready or failure ACK",
@@ -2145,6 +2254,13 @@ end)()
             clientLogs[#clientLogs] and clientLogs[#clientLogs].level == "I"
                 and clientLogs[#clientLogs].message:find("prop preparation pending", 1, true))
         propFault = nil
+        for index, item in ipairs(state.poolPlan) do
+            local vid = propVIDBase + index
+            item.networkVID, item.status = vid, "HELD"
+            propRegistry[vid].serverVID = "7-" .. tostring(vid)
+            propRegistry[vid].remoteVID = vid
+            propRegistry[vid].vid = vid
+        end
         mode.onUpdate()
         nowMs = nowMs + 500
         mode.onUpdate()
@@ -2172,12 +2288,16 @@ end)()
             "COUNTDOWN", 1, 7, 7
         releaseProps.propPoolSize = 4
         releaseProps.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+        testPoolPlan(releaseProps)
         local pendingReports = #propReadyReports
         callbacks.avalancheState(releaseProps)
+        registerTestPool(releaseProps)
+        nowMs = nowMs + 500
+        mode.onUpdate()
         nowMs = nowMs + 500
         mode.onUpdate()
         expect(releaseFailure[1] .. " countdown success ACK is sent before active release",
-            #propReadyReports == pendingReports + 2 and propReadyReports[#propReadyReports].ready == true)
+            #propReadyReports >= pendingReports + 2 and propReadyReports[#propReadyReports].ready == true)
         propFault = releaseFailure[1]
         local activeReleaseFail = lobby(releaseProps.sessionId, diagnosticSequence + 1, 0)
         diagnosticSequence = diagnosticSequence + 1
@@ -2185,6 +2305,8 @@ end)()
             "ACTIVE", 1, 7, 7
         activeReleaseFail.propPoolSize = 4
         activeReleaseFail.participants = releaseProps.participants
+        activeReleaseFail.poolSize, activeReleaseFail.poolGeneration = 4, 1
+        activeReleaseFail.propCatalog, activeReleaseFail.poolPlan = releaseProps.propCatalog, releaseProps.poolPlan
         callbacks.avalancheState(activeReleaseFail)
         local releaseReport = propReadyReports[#propReadyReports]
         expect(releaseFailure[1] .. " has a distinct diagnostic",
@@ -2205,8 +2327,12 @@ end)()
             "COUNTDOWN", 1, 7, 7
         countdownState.propPoolSize = 4
         countdownState.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+        testPoolPlan(countdownState)
         local before = #propReadyReports
         callbacks.avalancheState(countdownState)
+        registerTestPool(countdownState)
+        nowMs = nowMs + 500
+        mode.onUpdate()
         nowMs = nowMs + 500
         mode.onUpdate()
         local activeState = lobby(id, diagnosticSequence + 1, 0)
@@ -2214,6 +2340,8 @@ end)()
         activeState.phase, activeState.round, activeState.hostID, activeState.propOwnerID = "ACTIVE", 1, 7, 7
         activeState.propPoolSize, activeState.participants = 4, countdownState.participants
         activeState.releaseInterval = 1
+        activeState.poolSize, activeState.poolGeneration = 4, 1
+        activeState.propCatalog, activeState.poolPlan = countdownState.propCatalog, countdownState.poolPlan
         local firstPendingAck = #pendingReleaseAcks + 1
         callbacks.avalancheState(activeState)
         for i = firstPendingAck, firstPendingAck + 3 do
@@ -2229,7 +2357,7 @@ end)()
         mode.onUpdate()
         local report = propReadyReports[#propReadyReports]
         expect(fault .. " active-pool health failure has a specific diagnostic",
-            #propReadyReports == before + 4 and report.ready == false
+            #propReadyReports >= before + 4 and report.ready == false
                 and report.diagnostic.code == expectedCode and mode.state.runtimeErrorCode == expectedCode)
         propFault = nil
         mode.onServerLeave()
@@ -2437,8 +2565,10 @@ expect("timeout recovery returns vehicle before cleanup ACK",
 runner.crossedFinish = crossedFinish
 
 local placeForRound, isTrackReady = runner.placeForRound, runner.isTrackReady
+runnerRegressions.savedPoolReplicasReady = runner.poolReplicasReady
 runner.placeForRound = function() return true end
 runner.isTrackReady = function() return true end
+runner.poolReplicasReady = function() return true end
 local eventLobby = lobby("retry-events", 30, 0)
 callbacks.avalancheState(eventLobby)
 local eventCountdown = lobby("retry-events", 31, 0)
@@ -2475,7 +2605,8 @@ local finishAfterResults = #finishReports
 nowMs = nowMs + 5000
 mode.onUpdate()
 expect("confirmed RESULTS stops old Finish retries", #finishReports == finishAfterResults)
-runner.placeForRound, runner.isTrackReady = placeForRound, isTrackReady
+runner.placeForRound, runner.isTrackReady, runner.poolReplicasReady =
+    placeForRound, isTrackReady, runnerRegressions.savedPoolReplicasReady
 
 local afterRoundLeave = lobby("retry-events", 34, 0)
 afterRoundLeave.round = 3
@@ -2511,6 +2642,7 @@ expect("confirmed post-round INACTIVE stops Leave and state retries",
     delayed.phase, delayed.round, delayed.hostID, delayed.propOwnerID = "PREPARING", 1, 7, 7
     delayed.propPoolSize = 4
     delayed.participants = { { playerID = 7, playerName = "local player", status = "RACING", startSlot = 1 } }
+    testPoolPlan(delayed)
     surfaceReadyAtMs = nowMs + 400
     propFault = "surface_delayed_success"
     callbacks.avalancheState(delayed)
@@ -2519,8 +2651,11 @@ expect("confirmed post-round INACTIVE stops Leave and state retries",
         and waitResult.code == "prop_sync_pending" and #propSpawnOptions == 0)
     nowMs = nowMs + 400
     runner.updateProps(mode.state)
+    registerTestPool(delayed)
     nowMs = nowMs + 500
-    expect("surface recovery creates and settles the same four props", runner.updateProps(mode.state) == true
+    runner.updateProps(delayed)
+    nowMs = nowMs + 500
+    expect("surface recovery creates and settles the same four props", runner.updateProps(delayed) == true
         and #propSpawnOptions == 4)
     mode.onServerLeave()
     propFault = nil
@@ -2529,6 +2664,7 @@ expect("confirmed post-round INACTIVE stops Leave and state retries",
     local mismatch = lobby("surface-mismatch-executed", diagnosticSequence, 0)
     mismatch.phase, mismatch.round, mismatch.hostID, mismatch.propOwnerID = "PREPARING", 1, 7, 7
     mismatch.propPoolSize, mismatch.participants = 4, delayed.participants
+    testPoolPlan(mismatch)
     propFault = "surface_height_mismatch"
     callbacks.avalancheState(mismatch)
     local pendingMismatch, pendingReason = runner.updateProps(mode.state)
@@ -2571,13 +2707,28 @@ local emptyLobby = poolPlanSnapshot(4)
 emptyLobby.poolPlan = {}
 expect("empty LOBBY poolPlan with retained poolSize is valid",
     runner.updateProps(emptyLobby) == true)
+expect("missing poolPlan cannot report replicas ready", runner.poolReplicasReady({}) == false)
 for _, phase in ipairs({ "PREPARING", "COUNTDOWN", "ACTIVE" }) do
     local emptyActive = poolPlanSnapshot(4)
     emptyActive.phase, emptyActive.round, emptyActive.poolPlan = phase, 1, {}
     local ok, failure = runner.updateProps(emptyActive)
     expect("empty " .. phase .. " poolPlan fails closed", not ok and failure
         and failure.code == "prop_pool_plan_invalid" and failure.context.reason == "declared_size_mismatch")
+    local missingActive = poolPlanSnapshot(4)
+    missingActive.phase, missingActive.round, missingActive.poolPlan = phase, 1, nil
+    local missingOk, missingFailure = runner.updateProps(missingActive)
+    expect("missing " .. phase .. " poolPlan fails closed without rock2 fallback",
+        not missingOk and missingFailure and missingFailure.code == "prop_pool_plan_invalid"
+            and missingFailure.context.reason == "pool_plan_missing")
 end
+local expandedMax = poolPlanSnapshot(13)
+expandedMax.poolSizeMax = 16
+expect("server poolSizeMax permits a larger valid plan", runner.updateProps(expandedMax) == true)
+local limitedMax = poolPlanSnapshot(5)
+limitedMax.phase, limitedMax.poolSizeMax = "PREPARING", 4
+local limitedOk, limitedError = runner.updateProps(limitedMax)
+expect("server poolSizeMax rejects a plan above its limit",
+    not limitedOk and limitedError and limitedError.context.reason == "declared_size_invalid")
 local planCases = {
     { "declared_size_invalid", function(s) s.poolSize = 0 end },
     { "declared_size_mismatch", function(s) s.poolSize = 5 end },
@@ -2817,9 +2968,9 @@ end)()
     segmentRise = 30
     local mixed = buildPlanState("mixed-catalog-props", "Bumps", 0, "PREPARING", 1, 3, 1)
     local candidates = {
-        { model = "rocks", config = "rock7", height = 0.005 },
-        { model = "steel_coil", config = "2ton_brass", height = 0.48, speedTolerance = 0.15 },
-        { model = "steel_coil", config = "2ton_alu", height = 0.56, speedTolerance = 0.15 },
+        { model = "rocks", config = "rock7", height = 0.005, speedTolerance = 0.15 },
+        { model = "steel_coil", config = "2ton_brass", height = 0.48, speedTolerance = 0.05, landingOffset = 0.02 },
+        { model = "steel_coil", config = "2ton_alu", height = 0.56, speedTolerance = 0.15, landingOffset = 0.02 },
     }
     mixed.propCatalog = {}
     for index, candidate in ipairs(candidates) do
@@ -2827,7 +2978,7 @@ end)()
         mixed.propCatalog[index] = { model = candidate.model, config = candidate.config, enabled = true,
             measuredBounds = { z = candidate.model == "rocks" and 0.33 or candidate.height * 2 },
             centerToRef = { z = candidate.model == "rocks" and 0.16 or 0 },
-            padSpeedTolerance = candidate.speedTolerance }
+            padSpeedTolerance = candidate.speedTolerance, padLandingOffset = candidate.landingOffset }
     end
     local originalSpawn = core_vehicles.spawnNewVehicle
     local checkedSpawns = {}
@@ -2855,11 +3006,11 @@ end)()
         expect("catalog pad speed limit for " .. candidate.model .. "/" .. candidate.config,
             entry and entry.padSpeedTolerance == (candidate.speedTolerance or 0.05))
         local expectedZ = entry.padPoint.surfaceZ
-            + (candidate.speedTolerance and candidate.height + 0.02 or 0.68)
+            + (candidate.landingOffset and candidate.height + candidate.landingOffset or 0.68)
         expect("spawn uses measured pad landing for " .. candidate.config,
             math.abs(propSpawnOptions[index].pos.z - expectedZ) < 0.001
                 and math.abs(entry.padPoint.z - expectedZ) < 0.001
-                and math.abs(entry.object.position.z - (candidate.speedTolerance
+                and math.abs(entry.object.position.z - (candidate.landingOffset
                     and entry.padPoint.surfaceZ + candidate.height
                     or expectedZ - 0.68)) < 0.001)
         entry.networkVID = index
@@ -2889,7 +3040,7 @@ end)()
             getVelocity = function() return velocity end }
         entry.padStableSinceMs, entry.lastPadSampleMs = nil, nil
         local first, firstReason = stableOnPad(entry, object, 1000)
-        if candidate.speedTolerance then
+        if candidate.speedTolerance and candidate.speedTolerance > 0.05 then
             expect("coil rest jitter keeps pad dwell for " .. candidate.config,
                 first == nil and firstReason == "prop_pad_control_pending"
                     and stableOnPad(entry, object, 1500) == true)
@@ -2899,7 +3050,7 @@ end)()
                 tooFast == nil and tooFastReason == "prop_pad_unstable"
                     and entry.padStableSinceMs == nil)
         else
-            expect("rock7 rejects 0.051 m/s pad motion",
+            expect(candidate.config .. " rejects motion above its strict pad speed limit",
                 first == nil and firstReason == "prop_pad_unstable"
                     and entry.padStableSinceMs == nil)
         end

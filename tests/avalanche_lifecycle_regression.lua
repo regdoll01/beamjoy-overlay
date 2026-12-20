@@ -270,8 +270,7 @@ local function registerPlannedProps(snapshot)
             sameOwnerSlot.networkVID, sameOwnerSlot.epoch, sameOwnerSlot.status = nil, nil, "PLANNED"
             local selectedPart = services_avalancheCatalog.find(item.model, item.config)
             check("exact assigned config alone receives the planned vehicleCap exception",
-                item.model == "rocks" and item.config == "rock2"
-                    and owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model
+                owner.vehicles[vid] ~= nil and owner.vehicles[vid].jbeam == item.model
                     and owner.vehicles[vid].parts[selectedPart.partSlot] == selectedPart.partName)
             check("same-owner duplicate VID is rejected without losing first registration",
                 freeCap and duplicateVID ~= nil and owner.vehicles[vid] == firstRegistration)
@@ -307,7 +306,14 @@ local function beginRound(id, sessionId, readyIDs)
     check("host starts preparation", snapshot.phase == "PREPARING")
     check("server plan carries each pool slot and multiple owners",
         #snapshot.poolPlan == snapshot.poolSize and #snapshot.propOwners > 0)
-    local producerPlanLog = errorLogs[#errorLogs]
+    if snapshot.trackId == "Bumps" then
+        local verified = true
+        for _, item in ipairs(snapshot.poolPlan) do
+            if item.model == "rocks" and item.config == "rock2" then verified = false end
+        end
+        check("Bumps plan excludes unverified rock2", verified)
+    end
+    local producerPlanLog = infoLogs[#infoLogs]
     local planLogged = producerPlanLog and producerPlanLog:find("code=pool_plan_produced", 1, true)
         and producerPlanLog:find("poolSize=" .. tostring(snapshot.poolSize), 1, true)
     for index, item in ipairs(snapshot.poolPlan) do
@@ -315,7 +321,9 @@ local function beginRound(id, sessionId, readyIDs)
             "owner=" .. tostring(item.ownerID), "model=" .. tostring(item.model),
             "config=" .. tostring(item.config) }, ","), 1, true) ~= nil
     end
-    check("server logs producer plan fields needed to compare client validation", planLogged == true)
+    local lastError = errorLogs[#errorLogs]
+    check("server logs producer plan through LogInfo with fields needed for client validation",
+        planLogged == true and (not lastError or not lastError:find("code=pool_plan_produced", 1, true)))
     registerPlannedProps(snapshot)
     snapshot = state(id)
     local allReady = readyIDs
@@ -358,6 +366,26 @@ assert(initialState.poolSize == 4 and initialState.difficulty == "medium"
     "new lobby starts with the owner-approved four-prop pool")
 assert(initialState.difficulties.medium.poolSize == 8 and initialState.difficulties.hard.poolSize == 12
     and initialState.difficulties.extreme == nil, "only game-checkable difficulty targets are published")
+check("snapshot publishes catalog pool and interval bounds",
+    initialState.poolSizeMin == services_avalancheCatalog.poolSizeMin
+        and initialState.poolSizeMax == services_avalancheCatalog.poolSizeMax
+        and initialState.intervalMin == services_avalancheCatalog.intervalMin
+        and initialState.intervalMax == services_avalancheCatalog.intervalMax)
+for _, difficulty in ipairs({ "easy", "medium", "hard" }) do
+    for _, track in ipairs({ "Bumps", "Straight Up" }) do
+        local props = assert(services_avalancheCatalog.getAllowedPropsForDifficulty(difficulty, track))
+        local expected = { "rocks/rock7", "steel_coil/2ton_brass" }
+        if difficulty ~= "easy" then expected[#expected + 1] = "steel_coil/2ton_alu" end
+        if difficulty == "hard" and track == "Straight Up" then expected[#expected + 1] = "rocks/rock2" end
+        check("difficulty props are deterministic on " .. track .. " for " .. difficulty, #props == #expected
+            and (function()
+                for i, entry in ipairs(props) do
+                    if entry.model .. "/" .. entry.config ~= expected[i] then return false end
+                end
+                return true
+            end)())
+    end
+end
 for _, candidate in ipairs({ { "rocks", "rock2", "rocks", "rocks_2" },
     { "rocks", "rock7", "rocks", "rocks_7" },
     { "steel_coil", "2ton_brass", "steel_coil_type", "steel_coil_brass" },
@@ -898,7 +926,7 @@ check("duplicate stale deletion cannot advance or rebind a vacant slot",
     state(1).poolGeneration == vacancyGeneration and state(1).poolPlan[1].networkVID == nil)
 
 local replacementVID = nextTestVID + 100
-local replacementData = nativeRockSpawn(ownerID, replacementVID, "rocks_2")
+local replacementData = nativePlannedSpawn(replacementSlot, replacementVID)
 spawnDataToParse = replacementData
 local wrongOwnerVID = replacementVID + 1
 replacementData.vid, replacementData.pid = wrongOwnerVID, 2
@@ -989,8 +1017,8 @@ end
 check("multi-owner pool assigns slots to a non-host owner", nonHostOwner == 3)
 local nonHostLogStart = #infoLogs
 spawnDataToParse = {
-    jbm = "rocks", configName = "rock7",
-    vcf = { model = "rocks", mainPartName = "rocks", configName = "rock7", parts = {}, paints = {} },
+    jbm = "rocks", configName = "rock2",
+    vcf = { model = "rocks", mainPartName = "rocks", configName = "rock2", parts = {}, paints = {} },
     vid = replacementVID + 4, pid = 3,
 }
 local nonHostRejected = services_vehicles.onVehicleSpawn(3, replacementVID + 4, "{}")

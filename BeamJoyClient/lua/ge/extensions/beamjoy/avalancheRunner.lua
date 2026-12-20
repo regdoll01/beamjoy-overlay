@@ -6,7 +6,7 @@ local placement
 -- https://github.com/SaltySnail/BeamMP-Avalanche/tree/b9b61ec2f624ae19a9d7e4eac651bdd0b701c1ed
 -- (Client/lua/ge/extensions/Avalanche.lua: reset whitelist + recovery.loadHome trigger).
 -- Upstream contains no automatic prop spawn scheduler; this bounded pool is the approved adaptation.
-local PROP_MODEL, PROP_CONFIG, MAX_PROP_POOL_SIZE = "rocks", "rock2", 12
+local DEFAULT_PROP_POOL_SIZE_MAX = 12 -- before the first server snapshot
 local PROP_DELETE_TIMEOUT_MS, PROP_DELETE_POLL_MS = 5000, 100
 local PROP_HEALTH_INTERVAL_MS = 500
 local PROP_STUCK_SPEED_MPS, PROP_STUCK_DURATION_MS = 0.3, 8000
@@ -316,6 +316,24 @@ end
 local function boundedPadSpeedTolerance(value)
     if not finiteNumber(value) then return PAD_SPEED_TOLERANCE end
     return math.max(PAD_SPEED_TOLERANCE, math.min(value, 0.2))
+end
+
+local function boundedPadLandingOffset(value)
+    if not finiteNumber(value) then return nil end
+    return math.max(0, math.min(value, 0.25))
+end
+
+local function poolSizeMax(state)
+    local value = state and tonumber(state.poolSizeMax)
+    if finiteNumber(value) and value >= 1 and value % 1 == 0 then return value end
+    return DEFAULT_PROP_POOL_SIZE_MAX
+end
+
+local function isCatalogModel(state, model)
+    for _, entry in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
+        if type(entry) == "table" and entry.enabled == true and entry.model == model then return true end
+    end
+    return false
 end
 
 local function stableOnPad(entry, object, now)
@@ -941,7 +959,8 @@ local function ownPlayerID(state)
     end
 end
 
-local function inclineSpawnPoints(route, profile, poolSize)
+local function inclineSpawnPoints(route, profile, poolSize, maxPoolSize)
+    maxPoolSize = maxPoolSize or DEFAULT_PROP_POOL_SIZE_MAX
     if type(route) ~= "table" or type(route.samples) ~= "table" or type(route.forward) ~= "table"
         or type(route.start) ~= "table" then return nil, "route_data_invalid" end
     local best, bestZ
@@ -960,7 +979,7 @@ local function inclineSpawnPoints(route, profile, poolSize)
     local progressSamples = type(profile) == "table" and type(profile.spawnProgress) == "table"
         and profile.spawnProgress or nil
     local pointCount = poolSize
-    if not finiteNumber(pointCount) or pointCount < 1 or pointCount > MAX_PROP_POOL_SIZE then
+    if not finiteNumber(pointCount) or pointCount < 1 or pointCount > maxPoolSize then
         return nil, "route_profile_invalid"
     end
     for i = 1, pointCount do
@@ -1339,11 +1358,12 @@ local function createPadMesh(padSpec)
     return obj
 end
 
-local function reservePadPoints(route, offsetX, poolSize, padSpec)
+local function reservePadPoints(route, offsetX, poolSize, padSpec, maxPoolSize)
+    maxPoolSize = maxPoolSize or DEFAULT_PROP_POOL_SIZE_MAX
     if type(route) ~= "table" or type(route.samples) ~= "table" or #route.samples < 2
         or type(route.start) ~= "table" or type(route.forward) ~= "table"
         or (offsetX ~= 0 and offsetX ~= 2600) or not finiteNumber(poolSize)
-        or poolSize < 1 or poolSize > MAX_PROP_POOL_SIZE or poolSize % 1 ~= 0 then
+        or poolSize < 1 or poolSize > maxPoolSize or poolSize % 1 ~= 0 then
         return nil, "pad_route_invalid"
     end
     local spec, specErr = padSpec, nil
@@ -1410,6 +1430,7 @@ local function updatePropsImpl(state)
     if ownerValue == nil then ownerValue = state.hostID end -- compatibility with pre-pool snapshots
     local ownerID, localID = tonumber(ownerValue), ownPlayerID(state)
     local plan = type(state.poolPlan) == "table" and state.poolPlan or nil
+    local maxPoolSize = poolSizeMax(state)
     local assignedPlan = {}
     local planInvalid = false
     if plan then
@@ -1428,7 +1449,7 @@ local function updatePropsImpl(state)
             or state.phase == "COUNTDOWN" or state.phase == "ACTIVE")
         if #plan == 0 and not activePoolPhase then
             old.poolPlanDiagnostic = nil
-        elseif activePoolPhase and (not finiteNumber(declared) or declared < 1 or declared > MAX_PROP_POOL_SIZE) then
+        elseif activePoolPhase and (not finiteNumber(declared) or declared < 1 or declared > maxPoolSize) then
             planInvalid, planReason = true, "declared_size_invalid"
         elseif activePoolPhase and #plan ~= declared then
             planInvalid, planReason = true, "declared_size_mismatch"
@@ -1438,7 +1459,7 @@ local function updatePropsImpl(state)
             local reason
             if type(item) ~= "table" then
                 reason = "entry_invalid"
-            elseif not index or index < 1 or index > MAX_PROP_POOL_SIZE or index % 1 ~= 0 then
+            elseif not index or index < 1 or index > maxPoolSize or index % 1 ~= 0 then
                 reason = "index_invalid"
             elseif seen[index] then
                 reason = "index_duplicate"
@@ -1470,7 +1491,7 @@ local function updatePropsImpl(state)
                 return tostring(value):gsub("[%c;|,]", "_"):sub(1, 48)
             end
             local entries = {}
-            for i = 1, MAX_PROP_POOL_SIZE do
+            for i = 1, maxPoolSize do
                 local item = plan[i]
                 if item == nil then
                     entries[#entries + 1] = tostring(i) .. "=<missing>"
@@ -1502,9 +1523,10 @@ local function updatePropsImpl(state)
         else
             old.poolPlanDiagnostic = nil
         end
-    elseif ownerID ~= nil and localID ~= nil and ownerID == localID then
-        local count = tonumber(state.poolSize) or 4
-        for i = 1, count do assignedPlan[i] = { index = i, model = PROP_MODEL, config = PROP_CONFIG } end
+    elseif state.active == true and (state.phase == "PREPARING" or state.phase == "COUNTDOWN"
+        or state.phase == "ACTIVE") then
+        planInvalid = true
+        old.poolPlanDiagnostic = { reason = "pool_plan_missing" }
     end
     local isOwner = localID ~= nil and #assignedPlan > 0
     if planInvalid then
@@ -1545,9 +1567,9 @@ local function updatePropsImpl(state)
         return false, diagnostic("prop_sync_pending", { reason = "retired_prop_cleanup_pending" })
     end
     local declaredPoolSize = tonumber(state.propPoolSize)
-    if not finiteNumber(declaredPoolSize) or declaredPoolSize < 1 or declaredPoolSize > MAX_PROP_POOL_SIZE
+    if not finiteNumber(declaredPoolSize) or declaredPoolSize < 1 or declaredPoolSize > maxPoolSize
         or expectedPoolSize < 1 then
-        propFailure(old, "prop_pool_size_invalid", { expected = MAX_PROP_POOL_SIZE, actual = declaredPoolSize })
+        propFailure(old, "prop_pool_size_invalid", { expected = maxPoolSize, actual = declaredPoolSize })
         cleanupProps()
         return false, old.propFailure
     end
@@ -1570,7 +1592,7 @@ local function updatePropsImpl(state)
         cleanupProps()
         return false, old.propFailure
     end
-    local allPoints, inclineError = inclineSpawnPoints(old.route, old.propProfile, declaredPoolSize)
+    local allPoints, inclineError = inclineSpawnPoints(old.route, old.propProfile, declaredPoolSize, maxPoolSize)
     local points
     if allPoints then
         points = {}
@@ -1597,7 +1619,7 @@ local function updatePropsImpl(state)
     if #missingSlots > 0 and not old.propsFailed then
         local allPads, padError = old.reservedPads, nil
         if type(allPads) ~= "table" or #allPads ~= declaredPoolSize then
-            allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize, old.padSpec)
+            allPads, padError = reservePadPoints(old.route, old.offsetX, declaredPoolSize, old.padSpec, maxPoolSize)
         end
         if not allPads then
             local now = GetCurrentTimeMillis()
@@ -1624,7 +1646,7 @@ local function updatePropsImpl(state)
         end
         old.spawningProps = true
         local playerVehicleOk, playerVehicle = pcall(function() return be:getPlayerVehicle(0) end)
-        local playerVehicleIsProp = playerVehicle and playerVehicle.jbeam == PROP_MODEL
+        local playerVehicleIsProp = playerVehicle and isCatalogModel(state, playerVehicle.jbeam)
         if playerVehicleOk and playerVehicle and type(playerVehicle.getID) == "function" then
             local identityOk, identity = pcall(function()
                 return beamjoy_vehicles.getVehicle(playerVehicle:getID(), true)
@@ -1695,6 +1717,7 @@ local function updatePropsImpl(state)
             local model, config = item.model, item.config
             local referenceHeight = 0
             local speedTolerance = PAD_SPEED_TOLERANCE
+            local landingOffset
             for _, candidate in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
                 if candidate.model == model and candidate.config == config then
                     if type(candidate.measuredBounds) == "table" and type(candidate.centerToRef) == "table"
@@ -1702,13 +1725,14 @@ local function updatePropsImpl(state)
                         referenceHeight = candidate.measuredBounds.z * 0.5 - candidate.centerToRef.z
                     end
                     speedTolerance = boundedPadSpeedTolerance(candidate.padSpeedTolerance)
+                    landingOffset = boundedPadLandingOffset(candidate.padLandingOffset)
                     break
                 end
             end
             local padTarget = { x = pads[i].x, y = pads[i].y,
                 z = pads[i].z, surfaceZ = pads[i].surfaceZ }
-            if speedTolerance > PAD_SPEED_TOLERANCE and referenceHeight > 0 then
-                padTarget.z = padTarget.surfaceZ + referenceHeight + 0.02
+            if landingOffset ~= nil and padTarget.surfaceZ ~= nil and referenceHeight > 0 then
+                padTarget.z = padTarget.surfaceZ + referenceHeight + landingOffset
             end
             local transformOk, opt = pcall(function()
                 local direction = propDirection(old)
@@ -2272,7 +2296,7 @@ function M.placeForRound(state)
     end
     local own = beamjoy_vehicles.getCurrentOwn()
     if not own or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING or
-        own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then
+        own.type == beamjoy_vehicles.TYPES.PROP then
         return false, status("vehicle_unavailable")
     end
     local route = current.route
@@ -2443,7 +2467,7 @@ end
 function M.crossedFinish()
     if not current or not current.route or not current.ready then return false end
     local own = beamjoy_vehicles.getCurrentOwn()
-    if not own or not own.veh or own.type == beamjoy_vehicles.TYPES.PROP or own.veh.jbeam == PROP_MODEL then return false end
+    if not own or not own.veh or own.type == beamjoy_vehicles.TYPES.PROP then return false end
     local ok, pos = pcall(function() return own.veh:getPosition() end)
     if not ok or not pos then return false end
     pos = vec3(pos)
@@ -2524,7 +2548,6 @@ function M.isPoolReleased(state)
 end
 function M.poolReplicasReady(state)
     if type(state) ~= "table" then return false end
-    if state.poolPlan == nil then return true end -- legacy snapshots predate the server pool plan
     if type(state.poolPlan) ~= "table" or #state.poolPlan == 0 then return false end
     local vehicles = beamjoy_vehicles and beamjoy_vehicles.vehicles
     if type(vehicles) ~= "table" then return false end
