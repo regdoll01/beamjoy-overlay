@@ -234,6 +234,7 @@ local function pushHud(session)
     local score = session.score or {}
     beamjoy_communications_ui.send("BJFootballHud", {
         active = true,
+        sessionId = session.id,
         state = session.state,
         arenaName = session.arenaName or (session.arena and session.arena.name),
         team = participant.team,
