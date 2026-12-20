@@ -42,7 +42,7 @@ local M = {
     dependencies = { "utils_async", "utils_sha", "utils_json", "utils_toml",
         "dao_main", "dao_core", "dao_config", "dao_groups", "dao_players",
         "dao_permissions", "dao_groups", "dao_environment", "dao_activity", "dao_bundled",
-        "dao_maps", "dao_vehiclePresets", "dao_vehicleBuilds", "dao_vehicleBuildPhotos", "dao_footballGoals", "dao_escortLeaderboard",
+        "dao_maps", "dao_vehiclePresets", "dao_vehicleBuilds", "dao_vehicleBuildPhotos", "dao_footballGoals", "dao_escortLeaderboard", "dao_avalancheLeaderboard",
         "services_core", "services_lang", "services_config", "services_groups",
         "services_players", "services_vehicles", "services_chat", "services_cache",
         "services_permissions", "services_traffic", "services_consoleCommands",
@@ -55,6 +55,7 @@ local M = {
         "services_football", "services_avalancheCatalog", "services_avalanche",
         "services_footballGoals",
         "services_escortLeaderboard",
+        "services_avalancheLeaderboard",
         "services_footballGrid",
         "services_freeroamChallenges",
         "services_freeroamData",
@@ -216,6 +217,9 @@ local function loadHooks()
                 if data.handler == "onPlayerAuth" and services_escortLeaderboard then
                     services_escortLeaderboard.captureAuth(...)
                 end
+                if data.handler == "onPlayerAuth" and services_avalancheLeaderboard then
+                    services_avalancheLeaderboard.captureAuth(...)
+                end
                 return extensions.hookWithReturn(data.handler, ...)
             else
                 -- Preserve an authenticated Football match identity before its disconnect hook
@@ -227,6 +231,10 @@ local function loadHooks()
                 if data.handler == "onPlayerDisconnect" and services_escortLeaderboard and
                     services_escortLeaderboard.captureDisconnect then
                     services_escortLeaderboard.captureDisconnect(...)
+                end
+                if data.handler == "onPlayerDisconnect" and services_avalancheLeaderboard and
+                    services_avalancheLeaderboard.captureDisconnect then
+                    services_avalancheLeaderboard.captureDisconnect(...)
                 end
                 extensions.hook(data.handler, ...)
             end

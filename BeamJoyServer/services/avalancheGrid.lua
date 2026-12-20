@@ -1371,6 +1371,14 @@ function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     session.winner = { playerID = participant.playerID, playerName = participant.playerName }
     session.winnerTimeMs = math.floor(elapsedMs)
     setPhase(session, "RESULTS")
+    if services_avalancheLeaderboard then
+        local ok, recorded = pcall(services_avalancheLeaderboard.recordFinishedRound,
+            session.id, session.round, session.trackId, session.difficulty, session.startedAt,
+            participant.playerID, participant.playerName, session.winnerTimeMs, os.time())
+        if not ok and type(LogError) == "function" then
+            pcall(LogError, "Avalanche leaderboard: " .. tostring(recorded))
+        end
+    end
     session.returnReady = {}
     session.resultsDisplayEndsAt = os.time() + RESULTS_DISPLAY_SECONDS
     session.returnDeadlineAt = session.resultsDisplayEndsAt + RESULTS_RETURN_TIMEOUT_SECONDS
