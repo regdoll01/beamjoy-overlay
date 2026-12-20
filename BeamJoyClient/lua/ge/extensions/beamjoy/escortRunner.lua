@@ -615,7 +615,8 @@ local function pushHud()
     if session.state == "FINISHED" then
         -- show the round result in the HUD (winner + machine-readable reason)
         return beamjoy_communications_ui.send("BJEscortHud", {
-            active = true, winner = session.winner, winReason = session.winReason,
+              active = true, state = "FINISHED", id = session.id,
+              winner = session.winner, winReason = session.winReason,
         })
     end
     if session.state == "LOBBY" or session.state == "COUNTDOWN" then
@@ -686,6 +687,7 @@ local function pushHud()
         role = participant and (participant.isCargo and "cargo" or participant.team) or nil,
         team = participant and participant.team or nil,
         isCargo = participant and participant.isCargo or false,
+          eliminated = participant and participant.eliminated == true or false,
         cargoName = cargo and cargo.playerName or nil,
         cargoDisplayName = cargo and cargo.displayName or nil,
         -- spectator HUD banner ("watching <cargo>") : the UI derives the same value from
