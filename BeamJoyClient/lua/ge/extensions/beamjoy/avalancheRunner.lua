@@ -1,6 +1,8 @@
 local M = {}
 local current
 local placement
+
+-- ==== Constants & mutable runtime state ====
 -- Adapted from BeamJoy footballRunner's network-PROP lifecycle (BeamMP wraps
 -- core_vehicles.spawnNewVehicle). Avalanche reset semantics originate in
 -- https://github.com/SaltySnail/BeamMP-Avalanche/tree/b9b61ec2f624ae19a9d7e4eac651bdd0b701c1ed
@@ -36,6 +38,7 @@ local PAD_GRID_COLS, PAD_GRID_ROWS = 4, 3
 local PAD_MATERIAL_NAME = "bj_avalanche_reserve_pad"
 local PAD_TRIGGER_MARGIN = 1.0
 
+-- ==== Validation, catalog lookup & bounded diagnostics ====
 local function diagnosticKey(...)
     local encoded = {}
     for index = 1, select("#", ...) do
@@ -164,6 +167,8 @@ end
 local function usableVehicleID(value)
     return finiteNumber(value) and value >= 0 and value % 1 == 0
 end
+
+-- ==== Prop identity, registry safety & cleanup ====
 local function registryServerKey(registry, expectedOwnerID)
     if type(registry) ~= "table" or expectedOwnerID == nil then return nil end
     if registry.ownerID ~= nil and tonumber(registry.ownerID) ~= tonumber(expectedOwnerID) then return nil end
@@ -338,11 +343,16 @@ local function isPoolPhase(state)
     return state.active == true and (isPreparationPhase(state) or state.phase == "ACTIVE")
 end
 
-local function isCatalogModel(state, model)
+local function findCatalogEntry(state, model, config, enabledOnly)
     for _, entry in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
-        if type(entry) == "table" and entry.enabled == true and entry.model == model then return true end
+        if type(entry) == "table" and entry.model == model
+            and (config == nil or entry.config == config)
+            and (not enabledOnly or entry.enabled == true) then return entry end
     end
-    return false
+end
+
+local function isCatalogModel(state, model)
+    return findCatalogEntry(state, model, nil, true) ~= nil
 end
 
 local function stableOnPad(entry, object, now)
@@ -394,6 +404,7 @@ local function resetDiagnostic(entry)
     return context
 end
 
+-- ==== Spawn authorization & pool reconciliation ====
 -- Reconcile the authoritative local slice of the server plan with exact owned
 -- objects. This is the gate shared by preparation, release, reset and health
 -- processing; a GE VID or a matching count alone never satisfies a slot.
@@ -512,6 +523,7 @@ frozenVelocity = function(object)
     end
 end
 
+-- ==== Transform, release impulse & cycle reset ====
 local function propDirection(record)
     local heading = record.propProfile and record.propProfile.heading
     local x, y
@@ -609,18 +621,25 @@ local function applyPropReleaseImpulse(record, entry, profileOverride)
     return true
 end
 
+local function matchesPropAttempt(record, entry, attempt, round, epoch, cycle, numericAttemptFields)
+    if not attempt then return false end
+    local attemptRound = numericAttemptFields and tonumber(attempt.round) or attempt.round
+    local attemptEpoch = numericAttemptFields and tonumber(attempt.epoch) or attempt.epoch
+    local attemptCycle = numericAttemptFields and tonumber(attempt.cycle) or attempt.cycle
+    return attempt.sessionId == record.sessionId
+        and attempt.round == record.propsRound and attempt.epoch == record.propsEpoch
+        and tonumber(round) == attemptRound and tonumber(epoch) == attemptEpoch
+        and tonumber(cycle) == attemptCycle and attempt.cycle == (entry.cycle or 1)
+        and attempt.vid == entry.vid and attempt.object == entry.object
+end
+
 function M.onPropReleaseAck(vehicleId, token, round, epoch, cycle)
     local record = current
     if not record or not usableVehicleID(vehicleId) or not usableVehicleID(token) then return false end
     for _, entry in ipairs(record.props or {}) do
         if entry.vid == vehicleId and entry.releaseToken == token then
             local attempt = entry.releaseAttempt
-            if not attempt or attempt.sessionId ~= record.sessionId or attempt.round ~= record.propsRound
-                or attempt.epoch ~= record.propsEpoch
-                or tonumber(round) ~= tonumber(attempt.round) or tonumber(epoch) ~= tonumber(attempt.epoch)
-                or tonumber(cycle) ~= tonumber(attempt.cycle)
-                or attempt.cycle ~= (entry.cycle or 1)
-                or attempt.vid ~= entry.vid or attempt.object ~= entry.object then
+            if not matchesPropAttempt(record, entry, attempt, round, epoch, cycle, true) then
                 entry.releaseAckRejected = true
                 return false
             end
@@ -713,11 +732,8 @@ function M.onPropCycleResetAck(vehicleId, token, round, epoch, cycle)
     for _, entry in ipairs(record.props or {}) do
         if entry.vid == tonumber(vehicleId) and entry.resetAttempt and entry.resetAttempt.token == tonumber(token) then
             local attempt = entry.resetAttempt
-            if entry.status ~= "RESETTING" or attempt.sessionId ~= record.sessionId
-                or attempt.round ~= record.propsRound or attempt.epoch ~= record.propsEpoch
-                or attempt.cycle ~= (entry.cycle or 1) or tonumber(round) ~= attempt.round
-                or tonumber(epoch) ~= attempt.epoch or tonumber(cycle) ~= attempt.cycle
-                or attempt.vid ~= entry.vid or attempt.object ~= entry.object then return false end
+            if entry.status ~= "RESETTING"
+                or not matchesPropAttempt(record, entry, attempt, round, epoch, cycle) then return false end
             local object, registry, identity = registeredProp(entry)
             if object ~= entry.object or not registry or identity == "pending"
                 or registry.isLocal ~= true or registry.type ~= beamjoy_vehicles.TYPES.PROP
@@ -875,6 +891,7 @@ cleanupProps = function()
     old.padWaitStartedAt = nil
 end
 
+-- ==== Spawn authorization ====
 local function spawnProp(model, opt)
     if current then current.spawningModel, current.spawningConfig = model, opt.config end
     local vehicles = beamjoy_vehicles
@@ -968,6 +985,7 @@ local function ownPlayerID(state)
     end
 end
 
+-- ==== Arena bounds, route spline, reset triggers & reserve pads ====
 local function inclineSpawnPoints(route, profile, poolSize, maxPoolSize)
     maxPoolSize = maxPoolSize or DEFAULT_PROP_POOL_SIZE_MAX
     if type(route) ~= "table" or type(route.samples) ~= "table" or type(route.forward) ~= "table"
@@ -1423,6 +1441,7 @@ local function reservePadPoints(route, offsetX, poolSize, padSpec, maxPoolSize)
     return row
 end
 
+-- ==== Pool runtime update loop ====
 local function updatePropsImpl(state)
     local old = current
     if not old then return false, status("track_unavailable") end
@@ -1727,16 +1746,14 @@ local function updatePropsImpl(state)
             local referenceHeight = 0
             local speedTolerance = PAD_SPEED_TOLERANCE
             local landingOffset
-            for _, candidate in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
-                if candidate.model == model and candidate.config == config then
-                    if type(candidate.measuredBounds) == "table" and type(candidate.centerToRef) == "table"
-                        and finiteNumber(candidate.measuredBounds.z) and finiteNumber(candidate.centerToRef.z) then
-                        referenceHeight = candidate.measuredBounds.z * 0.5 - candidate.centerToRef.z
-                    end
-                    speedTolerance = boundedPadSpeedTolerance(candidate.padSpeedTolerance)
-                    landingOffset = boundedPadLandingOffset(candidate.padLandingOffset)
-                    break
+            local candidate = findCatalogEntry(state, model, config)
+            if candidate then
+                if type(candidate.measuredBounds) == "table" and type(candidate.centerToRef) == "table"
+                    and finiteNumber(candidate.measuredBounds.z) and finiteNumber(candidate.centerToRef.z) then
+                    referenceHeight = candidate.measuredBounds.z * 0.5 - candidate.centerToRef.z
                 end
+                speedTolerance = boundedPadSpeedTolerance(candidate.padSpeedTolerance)
+                landingOffset = boundedPadLandingOffset(candidate.padLandingOffset)
             end
             local padTarget = { x = pads[i].x, y = pads[i].y,
                 z = pads[i].z, surfaceZ = pads[i].surfaceZ }
@@ -2127,6 +2144,7 @@ local function updatePropsImpl(state)
     return old.propsReady == true, old.propsReady and nil or status("prop_sync_pending")
 end
 
+-- ==== Route spline and vehicle placement ====
 local function buildLinearRoute(trackData)
     if type(trackData) ~= "table" or type(trackData.length) ~= "number" or trackData.length <= 0
         or type(trackData.subTrackPositions) ~= "table" or type(trackData.subPieces) ~= "table"
@@ -2241,6 +2259,7 @@ local function applyLayout(route, layout)
     return true
 end
 
+-- ==== Vehicle placement, finish detection & lifecycle API ====
 local function ownPlayerName()
     local ok, name = pcall(function() return MPConfig.getNickname() end)
     return ok and type(name) == "string" and name or nil
@@ -2581,6 +2600,7 @@ function M.getActiveOwnedProp(state, vehicleId)
     end
 end
 
+-- ==== Prefab loading & track readiness ====
 local function prefabTriggersMatch(id, offsetX)
     local expected = resetTriggers[id]
     if not expected then return false end
