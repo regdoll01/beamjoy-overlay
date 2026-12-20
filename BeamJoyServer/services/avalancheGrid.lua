@@ -29,6 +29,7 @@ local RESULTS_RETURN_TIMEOUT_SECONDS = 20
 local drainingSlots = {}
 local resetRound
 local allPoolOwnersReady
+local buildPoolAvailability
 
 -- ==== Normalization, validation & diagnostics ====
 local function boundedDiagnosticValue(value, limit)
@@ -257,6 +258,7 @@ local function buildSessionSnapshot(session, errorCode, playerID)
         poolSize = session and session.poolSize or nil,
         difficulty = session and session.difficulty or nil,
         releaseInterval = session and session.releaseInterval or nil,
+        poolAvailability = session and buildPoolAvailability and buildPoolAvailability(session, participants) or nil,
         propReadyOwners = session and session.propReadyOwners or {},
         poolReleaseOwners = session and session.poolReleaseOwners or {},
         startBarrier = session and session.startBarrier or nil,
@@ -348,8 +350,8 @@ local function participantCount(session)
     return count
 end
 
--- ==== Prop catalog, capacity, plan building & native registration ====
--- The native payload may identify the config through the selected JBeam part alone.
+-- ==== Prop config resolution & spawn diagnostics ====
+--- The native payload may identify the config through the selected JBeam part alone.
 function M.resolvePropConfig(jbeam, vehData)
     if type(vehData) ~= "table" or type(vehData.vcf) ~= "table" or not propCatalog then return nil, false end
     local vcf = vehData.vcf
@@ -601,17 +603,71 @@ local function nativeVehicleCount(player)
     return count
 end
 
-local function buildPoolPlan(session, participants)
-    local enabled, catalogError = propCatalog.getAllowedPropsForDifficulty(session.difficulty, session.trackId)
-    if not enabled or #participants == 0 then return nil, nil, catalogError or "prop_catalog_unavailable" end
+local function participantFreeCapacities(participants)
     local maxCars = tonumber(services_core.data and services_core.data.MaxCars)
     if not maxCars or maxCars < 0 then return nil, nil, "native_capacity_unavailable" end
-    local capacities, assigned = {}, {}
+    local capacities, totalFree = {}, 0
     for _, participant in ipairs(participants) do
         local player = services_players.players:find(function(row)
             return tonumber(row.playerID) == tonumber(participant.playerID)
         end)
-        capacities[participant.playerID] = math.max(0, math.floor(maxCars - nativeVehicleCount(player)))
+        local free = math.max(0, math.floor(maxCars - nativeVehicleCount(player)))
+        capacities[participant.playerID] = free
+        totalFree = totalFree + free
+    end
+    return capacities, totalFree
+end
+
+local function evaluatePoolAvailability(poolSize, allowed, catalogError, totalFree, capacityError, hasParticipants)
+    if not allowed or not hasParticipants then
+        return false, catalogError or "prop_catalog_unavailable"
+    end
+    if capacityError then return false, capacityError end
+    local required = tonumber(poolSize)
+    if not required or required < 1 then return false, "invalid_pool_settings" end
+    if totalFree == nil or totalFree < required then return false, "native_vehicle_capacity" end
+    return true, nil
+end
+
+buildPoolAvailability = function(session, participants)
+    if not session or not propCatalog then return nil end
+    local rows = participants or participantRows(session)
+    local hasParticipants = #rows > 0
+    local _, totalFree, capacityError
+    if hasParticipants then
+        _, totalFree, capacityError = participantFreeCapacities(rows)
+    end
+    local currentAllowed, currentCatalogError = propCatalog.getAllowedPropsForDifficulty(
+        session.difficulty, session.trackId)
+    local currentAvailable, currentReason = evaluatePoolAvailability(
+        session.poolSize, currentAllowed, currentCatalogError, totalFree, capacityError, hasParticipants)
+    local byDifficulty = {}
+    for difficulty, preset in pairs(propCatalog.difficulties or {}) do
+        local allowed, catalogError = propCatalog.getAllowedPropsForDifficulty(difficulty, session.trackId)
+        local available, reason = evaluatePoolAvailability(
+            preset.poolSize, allowed, catalogError, totalFree, capacityError, hasParticipants)
+        byDifficulty[difficulty] = {
+            available = available,
+            reason = reason,
+            poolSize = preset.poolSize,
+            propCount = allowed and #allowed or 0,
+        }
+    end
+    return {
+        freeCapacity = totalFree,
+        currentPoolAvailable = currentAvailable,
+        currentPoolReason = currentReason,
+        byDifficulty = byDifficulty,
+    }
+end
+
+local function buildPoolPlan(session, participants)
+    local enabled, catalogError = propCatalog.getAllowedPropsForDifficulty(session.difficulty, session.trackId)
+    if not enabled or #participants == 0 then return nil, nil, catalogError or "prop_catalog_unavailable" end
+    local capacities, _, capacityError = participantFreeCapacities(participants)
+    if not capacities then return nil, nil, capacityError end
+    local assigned = {}
+    for _, participant in ipairs(participants) do
         assigned[participant.playerID] = 0
     end
     local plan, owners = {}, {}

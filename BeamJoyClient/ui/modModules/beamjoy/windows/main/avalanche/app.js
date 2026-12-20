@@ -11,10 +11,17 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             this.state = state || { active: false };
             this.trackOptions = this.tracks().map((track) => ({ value: track.id, label: track.id }));
             const difficulties = this.state.difficulties || {};
+            const availability = this.state.poolAvailability && this.state.poolAvailability.byDifficulty || {};
+            const unavailableTag = $filter("translate")("beamjoy.window.main.tabs.avalanche.unavailableTag");
             this.difficultyOptions = Object.keys(difficulties).sort((a, b) =>
-                difficulties[a].poolSize - difficulties[b].poolSize || a.localeCompare(b)).map((value) => ({
-                value, label: $filter("translate")(`beamjoy.window.main.tabs.avalanche.difficulty.${value}`),
-            }));
+                difficulties[a].poolSize - difficulties[b].poolSize || a.localeCompare(b)).map((value) => {
+                const baseLabel = $filter("translate")(`beamjoy.window.main.tabs.avalanche.difficulty.${value}`);
+                const entry = availability[value];
+                return {
+                    value,
+                    label: entry && entry.available === false ? `${baseLabel} (${unavailableTag})` : baseLabel,
+                };
+            });
             if (this.state.trackId) this.selectedTrack = this.state.trackId;
             this.difficulty = this.state.difficulty || "medium";
             const preset = (this.state.difficulties || {})[this.difficulty] || {};
@@ -58,6 +65,23 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             return Math.max(0, Number(this.state.countdownEndsAt) - Number(this.state.serverTime || 0));
         };
         this.preparation = () => this.state.startBarrier || { ready: 0, expected: 0 };
+        this.poolAvailability = () => this.state.poolAvailability || null;
+        this.freeCapacity = () => {
+            const pa = this.poolAvailability();
+            return pa && pa.freeCapacity !== null && pa.freeCapacity !== undefined ? pa.freeCapacity : null;
+        };
+        this.currentPoolUnavailable = () => {
+            const pa = this.poolAvailability();
+            return !!pa && pa.currentPoolAvailable === false && !!pa.currentPoolReason;
+        };
+        this.selectedDifficultyAvailability = () => {
+            const pa = this.poolAvailability();
+            return pa && pa.byDifficulty ? (pa.byDifficulty[this.difficulty] || null) : null;
+        };
+        this.selectedDifficultyUnavailable = () => {
+            const info = this.selectedDifficultyAvailability();
+            return !!info && info.available === false && !!info.reason;
+        };
         this.preparedProps = () => (this.state.poolPlan || []).filter((item) =>
             item.status === "HELD" || item.status === "RELEASE_COMMAND_APPLIED").length;
         this.$onInit = () => beamjoyStore.send("BJAvalancheStateRequest");
