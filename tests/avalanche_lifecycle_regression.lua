@@ -1261,4 +1261,161 @@ do
             and snap.poolAvailability.currentPoolReason == "native_capacity_unavailable")
 end
 services_core.data.MaxCars = savedMaxCars
+
+-- Issue #53: bounded progress validation, deterministic rank/ties, return counts, first-finish rule.
+do
+    local function findParticipant(snap, id)
+        for _, p in ipairs(snap and snap.participants or {}) do
+            if p.playerID == id then return p end
+        end
+    end
+
+    handlers.avalancheLeave(context(1), matrixSession, membershipGeneration(1))
+    if state(1).cleanupTicket then confirmCleanup(1) end
+    settleProps()
+    mockTime = mockTime + 10
+    handlers.avalancheCreate(context(1), "Bumps")
+    local hudSession = state(1).sessionId
+    check("hud progress test session created", type(hudSession) == "string")
+
+    -- Reject progress outside ACTIVE phase (LOBBY).
+    check("progress rejected in LOBBY",
+        handlers.avalancheProgress(context(1), hudSession, 0, 0.2, 400) == false)
+
+    -- Solo start to test missing data vs single ranked participant.
+    local soloTask = beginRound(1, hudSession, { 1 })
+    local prepSnap = state(1)
+    check("progress rejected in PREPARING/COUNTDOWN",
+        handlers.avalancheProgress(context(1), hudSession, prepSnap.round, 0.1, 450) == false)
+    finishCountdown(soloTask)
+    local activeSnap = state(1)
+    check("solo ACTIVE starts with nil rank and rankedCount=0",
+        activeSnap.phase == "ACTIVE" and activeSnap.rankedCount == 0
+            and findParticipant(activeSnap, 1).rank == nil)
+
+    local savedMillis = GetCurrentTimeMillis
+    local mockMs = 10000
+    GetCurrentTimeMillis = function() return mockMs end
+
+    -- Validation edge cases.
+    check("progress rejected for wrong sessionId",
+        handlers.avalancheProgress(context(1), "other-session", activeSnap.round, 0.3, 300) == false)
+    check("progress rejected for stale round",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round + 1, 0.3, 300) == false)
+    check("progress rejected for non-participant",
+        handlers.avalancheProgress(context(2), hudSession, activeSnap.round, 0.3, 300) == false)
+    check("progress rejected for NaN progress",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0 / 0, 300) == false)
+    check("progress rejected for +inf progress",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, math.huge, 300) == false)
+    check("progress rejected for negative progress",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, -0.01, 300) == false)
+    check("progress rejected for progress > 1",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 1.01, 0) == false)
+    check("progress rejected for negative distance",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.2, -1) == false)
+    check("progress rejected for inf distance",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.2, math.huge) == false)
+    check("progress rejected for absurd distance",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.2, 200000) == false)
+
+    -- Valid solo progress + sub-second rate limit (220 ms) + per-second cap (4/s).
+    check("solo valid progress accepted",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.25, 375) == true)
+    do
+        local snap = state(1)
+        local me = findParticipant(snap, 1)
+        check("solo rank is 1 without tie",
+            snap.rankedCount == 1 and me.rank == 1 and me.tied == false
+                and me.progress == 0.25 and me.distanceToFinish == 375)
+    end
+    mockMs = mockMs + 100
+    check("progress rate-limited inside 220 ms",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.3, 350) == false)
+    mockMs = mockMs + 150
+    check("progress accepted at 250 ms",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.3, 350) == true)
+    mockMs = mockMs + 250
+    check("progress 3rd in same second accepted",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.35, 325) == true)
+    mockMs = mockMs + 250
+    check("progress 4th in same second accepted",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.4, 300) == true)
+    mockMs = mockMs + 250
+    check("progress 5th in same integer second rejected",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.45, 275) == false)
+    mockTime = mockTime + 1
+    mockMs = mockMs + 250
+    check("progress accepted in next second",
+        handlers.avalancheProgress(context(1), hudSession, activeSnap.round, 0.45, 275) == true)
+
+    -- Finish solo round, return, confirm cleanup, test 3-player ranks/ties & first-finish rule.
+    handlers.avalancheFinish(context(1), hudSession, activeSnap.round, 15000)
+    do
+        local res = state(1)
+        check("RESULTS exposes returnReadyCount=0 and returnTotalCount=1",
+            res.phase == "RESULTS" and res.returnReadyCount == 0 and res.returnTotalCount == 1)
+    end
+    handlers.avalancheReturnReady(context(1), hudSession, activeSnap.round)
+    check("RESULTS returnReadyCount increments after player ACK",
+        state(1).returnReadyCount == 1 and state(1).returnTotalCount == 1)
+    mockTime = mockTime + 6
+    runTask("avalanche-results-" .. hudSession .. "-" .. activeSnap.round)
+    confirmCleanup(1)
+    settleProps()
+
+    handlers.avalancheJoin(context(2), hudSession)
+    if state(2).cleanupTicket then confirmCleanup(2) end
+    handlers.avalancheJoin(context(3), hudSession)
+    if state(3).cleanupTicket then confirmCleanup(3) end
+    local multiTask = beginRound(1, hudSession, { 1, 2, 3 })
+    finishCountdown(multiTask)
+    local multiRound = state(1).round
+    mockTime = mockTime + 2
+    mockMs = mockMs + 500
+    check("multiplayer p1 progress 0.50",
+        handlers.avalancheProgress(context(1), hudSession, multiRound, 0.50, 250) == true)
+    check("multiplayer p2 progress 0.50 (tie)",
+        handlers.avalancheProgress(context(2), hudSession, multiRound, 0.50, 250) == true)
+    do
+        local snap = state(1)
+        local p1, p2, p3 = findParticipant(snap, 1), findParticipant(snap, 2), findParticipant(snap, 3)
+        check("tie assigns rank=1 tied=true to p1/p2 and nil to unranked p3",
+            snap.rankedCount == 2 and p1.rank == 1 and p1.tied == true
+                and p2.rank == 1 and p2.tied == true and p3.rank == nil)
+    end
+    check("multiplayer p3 progress 0.20",
+        handlers.avalancheProgress(context(3), hudSession, multiRound, 0.20, 400) == true)
+    do
+        local snap = state(1)
+        local p1, p2, p3 = findParticipant(snap, 1), findParticipant(snap, 2), findParticipant(snap, 3)
+        check("competition ranking assigns 1, 1, 3 on tie",
+            snap.rankedCount == 3 and p1.rank == 1 and p1.tied == true
+                and p2.rank == 1 and p2.tied == true and p3.rank == 3 and p3.tied == false)
+    end
+    mockTime = mockTime + 1
+    mockMs = mockMs + 500
+    check("multiplayer p2 overtakes to 0.80",
+        handlers.avalancheProgress(context(2), hudSession, multiRound, 0.80, 100) == true)
+    do
+        local snap = state(1)
+        local p1, p2, p3 = findParticipant(snap, 1), findParticipant(snap, 2), findParticipant(snap, 3)
+        check("overtake updates ranks to 1, 2, 3 without tie",
+            p2.rank == 1 and p2.tied == false and p1.rank == 2 and p1.tied == false
+                and p3.rank == 3 and p3.tied == false)
+    end
+    -- First-finish rule preserved: p3 (rank 3, progress 0.20) crossing finish first still wins.
+    handlers.avalancheFinish(context(3), hudSession, multiRound, 12345)
+    do
+        local res = state(1)
+        check("first-finish rule preserved regardless of progress rank",
+            res.phase == "RESULTS" and res.winner and res.winner.playerID == 3
+                and res.winnerTimeMs == 12345 and res.returnTotalCount == 3)
+    end
+    -- Cleanup progress state on next round reset.
+    mockTime = mockTime + 30
+    runTask("avalanche-return-timeout-" .. hudSession .. "-" .. multiRound)
+    GetCurrentTimeMillis = savedMillis
+end
+
 print("All Avalanche lifecycle regression checks passed.")

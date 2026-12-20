@@ -2508,6 +2508,30 @@ function M.crossedFinish()
         and lateral <= route.finishWidth / 2 + 2
         and math.abs(pos.z - route.finish.z) <= (route.finishHeight or 25)
 end
+function M.getProgressSnapshot()
+    if not current or not current.route or not current.ready then return nil end
+    local own = beamjoy_vehicles.getCurrentOwn()
+    if not own or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING
+        or own.type == beamjoy_vehicles.TYPES.PROP then return nil end
+    local ok, pos = pcall(function() return own.veh:getPosition() end)
+    if not ok or not pos then return nil end
+    local route = current.route
+    local finishLine = route.finishProgress or route.length
+    if not finiteNumber(finishLine) or finishLine <= 0
+        or type(route.start) ~= "table" or type(route.forward) ~= "table"
+        or not finiteNumber(route.start.x) or not finiteNumber(route.start.y)
+        or not finiteNumber(route.forward.x) or not finiteNumber(route.forward.y) then
+        return nil
+    end
+    local px, py = tonumber(pos.x), tonumber(pos.y)
+    if not finiteNumber(px) or not finiteNumber(py) then return nil end
+    local raw = (px - route.start.x) * route.forward.x + (py - route.start.y) * route.forward.y
+    if not finiteNumber(raw) then return nil end
+    return {
+        progress = math.max(0, math.min(1, raw / finishLine)),
+        distanceToFinish = math.max(0, finishLine - raw),
+    }
+end
 function M.stop()
     activeDiagnosticScopeKey = nil
     clearPendingSince()

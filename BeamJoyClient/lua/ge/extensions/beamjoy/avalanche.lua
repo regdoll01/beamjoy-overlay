@@ -41,6 +41,10 @@ local lastStateRequestAtMs
 local STATE_WATCHDOG_INTERVAL_MS = 5000
 local pendingLeaveSessionId, pendingLeaveGeneration, pendingLeaveRetryAtMs
 local EVENT_RETRY_INTERVAL_MS = 1000
+local PROGRESS_SEND_INTERVAL_MS = 350
+local PROGRESS_MIN_DELTA = 0.005
+local PROGRESS_MIN_DISTANCE_DELTA = 0.5
+local lastProgressSentAtMs, lastSentProgress, lastSentDistance
 
 local function requestStateIfStale(now)
     local state = M.state
@@ -325,9 +329,11 @@ local function onState(state)
         roundStartedAtMs, finishReported, startReadyReported = nil, false, false
         finishElapsedMs, finishRetryAtMs, startReadyRetryAtMs = nil, nil, nil
         returnReadyReportedAtMs, cleanupReadyReportedAtMs = nil, nil
+        lastProgressSentAtMs, lastSentProgress, lastSentDistance = nil, nil, nil
     end
     if previousState.phase ~= state.phase then
         returnReadyReportedAtMs, cleanupReadyReportedAtMs = nil, nil
+        lastProgressSentAtMs, lastSentProgress, lastSentDistance = nil, nil, nil
     end
     if state.phase == "ACTIVE" and not roundStartedAtMs then roundStartedAtMs = GetCurrentTimeMillis() end
     -- Route and teardown state are derived locally.
@@ -395,6 +401,29 @@ function M.onUpdate()
         finishElapsedMs = roundStartedAtMs and math.max(0, GetCurrentTimeMillis() - roundStartedAtMs) or 0
         beamjoy_communications.send("avalancheFinish", M.state.sessionId, M.state.round, finishElapsedMs)
         finishRetryAtMs = now and now + EVENT_RETRY_INTERVAL_MS or nil
+        return
+    end
+    if now and type(runner.getProgressSnapshot) == "function"
+        and (not lastProgressSentAtMs or now - lastProgressSentAtMs >= PROGRESS_SEND_INTERVAL_MS) then
+        local sample = runner.getProgressSnapshot()
+        if type(sample) == "table" and type(sample.progress) == "number"
+            and type(sample.distanceToFinish) == "number" then
+            local changed = lastSentProgress == nil
+                or math.abs(sample.progress - lastSentProgress) >= PROGRESS_MIN_DELTA
+                or math.abs(sample.distanceToFinish - (lastSentDistance or 0)) >= PROGRESS_MIN_DISTANCE_DELTA
+            if changed then
+                lastProgressSentAtMs = now
+                lastSentProgress = sample.progress
+                lastSentDistance = sample.distanceToFinish
+                M.state.localProgress = {
+                    progress = sample.progress,
+                    distanceToFinish = sample.distanceToFinish,
+                }
+                beamjoy_communications.send("avalancheProgress", M.state.sessionId, M.state.round,
+                    sample.progress, sample.distanceToFinish)
+                push()
+            end
+        end
     end
 end
 
@@ -510,6 +539,7 @@ function M.onClientEndMission()
     loadRequested, returnError, trackError, roundError = false, nil, nil, nil
     lastSnapshotAtMs, lastStateRequestAtMs = nil, nil
     pendingLeaveSessionId, pendingLeaveGeneration, pendingLeaveRetryAtMs = nil, nil, nil
+    lastProgressSentAtMs, lastSentProgress, lastSentDistance = nil, nil, nil
     M.state = { active = false }
     advanceLifecycle()
     notifyState()
