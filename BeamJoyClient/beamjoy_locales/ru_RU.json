@@ -2861,6 +2861,8 @@
     "beamjoy.window.escortHud.timeLeft": "Осталось времени",
     "beamjoy.window.escortHud.elapsed": "Прошло",
     "beamjoy.window.escortHud.title": "Эскорт",
+    "beamjoy.window.escortHud.eliminated": "Вы выбыли — наблюдение",
+    "beamjoy.window.escortHud.reasonUnknown": "Раунд завершён",
     "beamjoy.window.main.now.kind.escort": "Эскорт",
     "beamjoy.window.main.tabs.escort.editArena.tooltip": "Редактировать арену «Эскорт» для этой карты",
     "beamjoy.window.main.tabs.escort.join": "Войти",

@@ -6,13 +6,14 @@
         background: rgba(8,12,20,.82); color: white; text-align: center;
         font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
         text-shadow: 1px 2px 3px rgba(0,0,0,.75); pointer-events: none;
+        overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
     }
     #beamjoy-escort-hud .hud-header {
         display: flex; justify-content: space-between; align-items: baseline; gap: .75em;
         margin-bottom: .25em; opacity: .85; font-size: .75em; font-weight: bold;
         text-transform: uppercase; letter-spacing: .08em;
     }
-    #beamjoy-escort-hud .hud-header span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #beamjoy-escort-hud .hud-header span { min-width: 0; overflow-wrap: anywhere; }
     #beamjoy-escort-hud .hud-state { font-size: .78em; opacity: .85; }
     #beamjoy-escort-hud .hud-countdown {
         display: flex; align-items: center; justify-content: center; gap: .55em;
@@ -69,7 +70,6 @@
         color: #ff5252;
         text-align: center;
         margin-top: 0.2em;
-        animation: beamjoy-escort-blink 1.2s infinite;
     }
 
     #beamjoy-escort-hud .hud-result {
@@ -82,13 +82,26 @@
         opacity: 0.75;
     }
 
-    @keyframes beamjoy-escort-blink {
-        0%, 100% { opacity: 1; }
-        50% { opacity: 0.35; }
-    }
+    #beamjoy-escort-hud .phase-a { animation: escort-phase-in-a 200ms ease-out; }
+    #beamjoy-escort-hud .phase-b { animation: escort-phase-in-b 200ms ease-out; }
+    #beamjoy-escort-hud .pulse-a { animation: escort-countdown-pulse-a 420ms ease-out; }
+    #beamjoy-escort-hud .pulse-b { animation: escort-countdown-pulse-b 420ms ease-out; }
+    #beamjoy-escort-hud .result-a { animation: escort-result-pop-a 300ms ease-out; }
+    #beamjoy-escort-hud .result-b { animation: escort-result-pop-b 300ms ease-out; }
+    @keyframes escort-phase-in-a { from { opacity: .4; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes escort-phase-in-b { from { opacity: .4; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes escort-countdown-pulse-a { from { transform: scale(1.25); } to { transform: scale(1); } }
+    @keyframes escort-countdown-pulse-b { from { transform: scale(1.25); } to { transform: scale(1); } }
+    @keyframes escort-result-pop-a { from { opacity: .3; transform: scale(.94); } to { opacity: 1; transform: scale(1); } }
+    @keyframes escort-result-pop-b { from { opacity: .3; transform: scale(.94); } to { opacity: 1; transform: scale(1); } }
     @media (max-width: 600px) {
         #beamjoy-escort-hud { top: 68px; padding: .45em .65em; }
         #beamjoy-escort-hud .hud-timer { font-size: 1.35em; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        #beamjoy-escort-hud .phase-a, #beamjoy-escort-hud .phase-b,
+        #beamjoy-escort-hud .pulse-a, #beamjoy-escort-hud .pulse-b,
+        #beamjoy-escort-hud .result-a, #beamjoy-escort-hud .result-b { animation: none; }
     }
 </style>
 
@@ -99,28 +112,31 @@
             {{('beamjoy.window.escortHud.role.' + $ctrl.role) | translate}}
         </span>
     </div>
-    <div class="hud-state" ng-if="$ctrl.state && $ctrl.state !== 'COUNTDOWN'">
+    <div class="hud-state" ng-class="$ctrl.phaseAnimToken % 2 ? 'phase-a' : 'phase-b'" ng-if="$ctrl.state && $ctrl.state !== 'COUNTDOWN'">
         {{('beamjoy.window.main.tabs.escort.states.' + $ctrl.state) | translate}}
         <span ng-if="$ctrl.state === 'LOBBY'">· {{$ctrl.readyCount}}/{{$ctrl.participantCount}}</span>
     </div>
-    <div class="hud-countdown" role="timer" ng-if="$ctrl.state === 'COUNTDOWN'">
+    <div class="hud-countdown" ng-class="$ctrl.phaseAnimToken % 2 ? 'phase-a' : 'phase-b'" role="timer" ng-if="$ctrl.state === 'COUNTDOWN'">
         <span>{{'beamjoy.window.main.tabs.escort.states.COUNTDOWN' | translate}}</span>
-        <strong ng-if="$ctrl.countdownSecondsLeft != null">{{$ctrl.countdownSecondsLeft}}</strong>
+        <strong ng-if="$ctrl.countdownSecondsLeft != null" ng-class="$ctrl.countdownPulseToken % 2 ? 'pulse-a' : 'pulse-b'">{{$ctrl.countdownSecondsLeft}}</strong>
     </div>
 
-    <div class="hud-spectating" ng-if="$ctrl.spectatingCargoName">
+    <div class="hud-spectating" ng-if="$ctrl.state === 'ESCORT' && !$ctrl.role">
         {{'beamjoy.window.escortHud.spectating' | translate}} {{$ctrl.spectatingCargoName}}
+    </div>
+    <div class="hud-alert" ng-if="$ctrl.state === 'ESCORT' && $ctrl.eliminated">
+        {{'beamjoy.window.escortHud.eliminated' | translate}}
     </div>
 
     <!-- Round result : winner + reason, mirrors the Activities tab wording -->
-    <div class="hud-result" ng-if="$ctrl.winner">
+    <div class="hud-result" ng-class="$ctrl.resultPopToken % 2 ? 'result-a' : 'result-b'" ng-if="$ctrl.state === 'FINISHED' && $ctrl.winner">
         <b>{{('beamjoy.window.main.tabs.escort.winner.' + $ctrl.winner) | translate}}</b>
         <span ng-if="$ctrl.winReason">
-            — {{('beamjoy.window.main.tabs.escort.reason.' + $ctrl.winReason) | translate}}
+            — {{$ctrl.winReasonKey ? ($ctrl.winReasonKey | translate) : ('beamjoy.window.escortHud.reasonUnknown' | translate)}}
         </span>
     </div>
 
-    <div class="hud-timer" role="timer" ng-if="$ctrl.roundSecondsLeft != null">
+    <div class="hud-timer" role="timer" ng-if="$ctrl.state === 'ESCORT' && $ctrl.roundSecondsLeft != null">
         {{'beamjoy.window.escortHud.timeLeft' | translate}} {{$ctrl.formatTime($ctrl.roundSecondsLeft * 1000)}}
     </div>
     <div class="hud-timer" role="timer" ng-if="$ctrl.state === 'ESCORT' && $ctrl.roundSecondsLeft == null">
@@ -128,28 +144,28 @@
     </div>
 
     <!-- CARGO only : speed (red if below min) -->
-    <div class="hud-row" ng-class="{warning: $ctrl.cargoSpeedLow}" ng-if="$ctrl.isCargo">
+    <div class="hud-row" ng-class="{warning: $ctrl.cargoSpeedLow}" ng-if="$ctrl.state === 'ESCORT' && $ctrl.isCargo && !$ctrl.eliminated">
         <span>{{'beamjoy.window.escortHud.speed' | translate}}</span>
         <span>{{$ctrl.cargoSpeedKmh | number:0}} km/h (min {{$ctrl.cargoMinSpeed}})</span>
     </div>
-    <div class="hud-alert" ng-if="$ctrl.isCargo && $ctrl.cargoSpeedLow">
+    <div class="hud-alert" ng-if="$ctrl.state === 'ESCORT' && $ctrl.isCargo && !$ctrl.eliminated && $ctrl.cargoSpeedLow">
         {{'beamjoy.window.escortHud.speedLow' | translate}}
     </div>
 
     <!-- INTERCEPTION only : distance from you to the cargo -->
-    <div class="hud-row" ng-if="$ctrl.role === 'interception' && $ctrl.myDistToCargo != null">
+    <div class="hud-row" ng-if="$ctrl.state === 'ESCORT' && $ctrl.role === 'interception' && !$ctrl.eliminated && $ctrl.myDistToCargo != null">
         <span>{{'beamjoy.window.escortHud.distToCargo' | translate}}</span>
         <span>{{$ctrl.myDistToCargo | number:0}} m</span>
     </div>
 
     <!-- OVERTIME countdown, shown to everyone while armed -->
-    <div class="hud-row overtime" ng-if="$ctrl.overtimeSecondsLeft != null">
+    <div class="hud-row overtime" ng-if="$ctrl.state === 'ESCORT' && $ctrl.overtimeSecondsLeft != null">
         <span>{{'beamjoy.window.escortHud.overtime' | translate}}</span>
         <span>{{$ctrl.formatTime($ctrl.overtimeSecondsLeft * 1000)}}</span>
     </div>
 
     <!-- Non-cargo participants : who's carrying the flag -->
-    <div class="hud-row" ng-if="!$ctrl.isCargo && $ctrl.cargoDisplayName">
+    <div class="hud-row" ng-if="$ctrl.state === 'ESCORT' && !$ctrl.isCargo && $ctrl.cargoDisplayName">
         <span>{{'beamjoy.window.escortHud.cargo' | translate}}</span>
         <span>{{$ctrl.cargoDisplayName}}</span>
     </div>

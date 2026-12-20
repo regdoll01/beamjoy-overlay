@@ -2861,6 +2861,8 @@
     "beamjoy.window.escortHud.timeLeft": "Time left",
     "beamjoy.window.escortHud.elapsed": "Elapsed",
     "beamjoy.window.escortHud.title": "Escort",
+    "beamjoy.window.escortHud.eliminated": "Eliminated — spectating",
+    "beamjoy.window.escortHud.reasonUnknown": "Round finished",
     "beamjoy.window.main.now.kind.escort": "Escort",
     "beamjoy.window.main.tabs.escort.editArena.tooltip": "Edit the Escort arena for this map",
     "beamjoy.window.main.tabs.escort.join": "Join",
