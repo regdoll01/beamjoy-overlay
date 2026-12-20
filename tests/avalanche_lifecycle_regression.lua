@@ -1086,4 +1086,179 @@ check("non-host pool owner spawn rejection is logged via poolAssignments",
     nonHostRejected ~= nil and nonHostSpawnLog ~= nil
         and nonHostSpawnLog:find("owner=3", 1, true) ~= nil
         and nonHostSpawnLog:find("vid=" .. tostring(replacementVID + 4), 1, true) ~= nil)
+
+-- Issue #51: poolAvailability matrix (1-5 participants x track x difficulty x MaxCars),
+-- lobby metadata, recalculation on track/pool/join/leave/disconnect, and start re-check.
+for _, id in ipairs({ 1, 2, 3, 4 }) do
+    local s = state(id)
+    if s and s.sessionId then
+        handlers.avalancheLeave(context(id), s.sessionId, membershipGeneration(id))
+        confirmCleanup(id)
+    end
+end
+settleProps()
+
+local player5 = {
+    playerID = 5,
+    playerName = "Player 5",
+    group = "default",
+    vehicles = setmetatable({ [105] = { vehicleID = 105, jbeam = "pickup" } }, vehicleMapMeta),
+}
+players[#players + 1] = player5
+services_players.players[player5.playerName] = player5
+
+local savedMaxCars = services_core.data.MaxCars
+local expectedPropCounts = {
+    Bumps = { easy = 2, medium = 3, hard = 3 },
+    ["Straight Up"] = { easy = 2, medium = 3, hard = 4 },
+}
+local difficulties = services_avalancheCatalog.difficulties
+
+local function findLobby(sessionId)
+    local payload = lastMessage("avalancheLobbies", communications_tx.ALL_PLAYERS)
+        or lastMessage("avalancheLobbies")
+    for _, lobby in ipairs(payload and payload.lobbies or {}) do
+        if lobby.sessionId == sessionId then return lobby end
+    end
+end
+
+local function assertPoolAvailability(snap, label, trackId, count, maxCars, expectedDiff, expectedSize)
+    local pa = snap.poolAvailability
+    local expectedFree = maxCars and (count * math.max(0, math.floor(maxCars - 1))) or nil
+    local expectedReason = maxCars == nil and "native_capacity_unavailable" or "native_vehicle_capacity"
+    local expectedCurrentOk = expectedFree ~= nil and expectedFree >= expectedSize
+    check(label .. " has poolAvailability without silent shrink",
+        type(pa) == "table" and snap.difficulty == expectedDiff and snap.poolSize == expectedSize)
+    check(label .. " freeCapacity matches", pa.freeCapacity == expectedFree)
+    local expectedCurrentReason = nil
+    if not expectedCurrentOk then expectedCurrentReason = expectedReason end
+    check(label .. " currentPoolAvailable matches",
+        pa.currentPoolAvailable == expectedCurrentOk
+            and pa.currentPoolReason == expectedCurrentReason)
+    for _, diff in ipairs({ "easy", "medium", "hard" }) do
+        local preset = difficulties[diff]
+        local entry = pa.byDifficulty and pa.byDifficulty[diff]
+        local ok = expectedFree ~= nil and expectedFree >= preset.poolSize
+        local expectedDiffReason = nil
+        if not ok then expectedDiffReason = expectedReason end
+        check(label .. " byDifficulty." .. diff,
+            type(entry) == "table"
+                and entry.available == ok
+                and entry.reason == expectedDiffReason
+                and entry.poolSize == preset.poolSize
+                and entry.propCount == expectedPropCounts[trackId][diff])
+    end
+end
+
+services_core.data.MaxCars = 20
+handlers.avalancheCreate(context(1), "Bumps")
+local matrixSession = state(1).sessionId
+check("new lobby publishes difficulty, poolSize, releaseInterval",
+    (function()
+        local lobby = findLobby(matrixSession)
+        return lobby ~= nil and lobby.difficulty == "medium"
+            and lobby.poolSize == 4 and lobby.releaseInterval == 3
+    end)())
+
+for count = 1, 5 do
+    if count > 1 then
+        handlers.avalancheJoin(context(count), matrixSession)
+        check("join " .. count .. " updates participant count",
+            #state(1).participants == count)
+    end
+    for _, trackId in ipairs({ "Bumps", "Straight Up" }) do
+        for _, maxCars in ipairs({ 20, 3 }) do
+            services_core.data.MaxCars = maxCars
+            handlers.avalancheSetTrack(context(1), matrixSession, trackId)
+            for _, diff in ipairs({ "easy", "medium", "hard" }) do
+                local preset = difficulties[diff]
+                handlers.avalancheSetPool(context(1), matrixSession, { difficulty = diff })
+                local snap = state(1)
+                local label = string.format("matrix n=%d track=%s maxCars=%d diff=%s",
+                    count, trackId, maxCars, diff)
+                assertPoolAvailability(snap, label, trackId, count, maxCars, diff, preset.poolSize)
+                local lobby = findLobby(matrixSession)
+                check(label .. " lobby reflects pool metadata",
+                    lobby ~= nil and lobby.trackId == trackId
+                        and lobby.difficulty == diff
+                        and lobby.poolSize == preset.poolSize
+                        and lobby.releaseInterval == preset.intervalSeconds)
+            end
+        end
+    end
+end
+
+-- Custom poolSize distinct from preset.poolSize checks currentPoolAvailable vs byDifficulty.
+services_core.data.MaxCars = 3
+handlers.avalancheSetTrack(context(1), matrixSession, "Bumps")
+handlers.avalancheSetPool(context(1), matrixSession, { difficulty = "easy", poolSize = 11, releaseInterval = 5 })
+do
+    local snap = state(1)
+    local pa = snap.poolAvailability
+    check("custom poolSize=11 with 5 participants (free=10) rejects current pool without shrinking",
+        snap.difficulty == "easy" and snap.poolSize == 11
+            and pa.freeCapacity == 10
+            and pa.currentPoolAvailable == false
+            and pa.currentPoolReason == "native_vehicle_capacity"
+            and pa.byDifficulty.easy.available == true
+            and pa.byDifficulty.medium.available == true
+            and pa.byDifficulty.hard.available == false)
+end
+
+-- Leave / join / disconnect recalculate poolAvailability immediately.
+handlers.avalancheSetPool(context(1), matrixSession, { difficulty = "easy" })
+for _, id in ipairs({ 5, 4, 3 }) do
+    handlers.avalancheLeave(context(id), matrixSession, membershipGeneration(id))
+    confirmCleanup(id)
+end
+do
+    local snap = state(1)
+    assertPoolAvailability(snap, "after leaves n=2 maxCars=3", "Bumps", 2, 3, "easy", 4)
+end
+handlers.avalancheLeave(context(2), matrixSession, membershipGeneration(2))
+confirmCleanup(2)
+do
+    local snap = state(1)
+    assertPoolAvailability(snap, "after leave n=1 maxCars=3", "Bumps", 1, 3, "easy", 4)
+end
+handlers.avalancheJoin(context(3), matrixSession)
+do
+    local snap = state(1)
+    assertPoolAvailability(snap, "after rejoin n=2 maxCars=3", "Bumps", 2, 3, "easy", 4)
+end
+grid.onPlayerDisconnect(3)
+do
+    local snap = state(1)
+    assertPoolAvailability(snap, "after disconnect n=1 maxCars=3", "Bumps", 1, 3, "easy", 4)
+end
+
+-- Re-check before avalancheStart when MaxCars drops after lobby setup.
+services_core.data.MaxCars = 20
+handlers.avalancheSetPool(context(1), matrixSession, { difficulty = "hard" })
+check("hard preset is initially available at MaxCars=20",
+    state(1).poolAvailability.currentPoolAvailable == true)
+services_core.data.MaxCars = 3
+handlers.avalancheStart(context(1), matrixSession)
+do
+    local snap = state(1)
+    check("avalancheStart rejects when MaxCars dropped without shrinking poolSize",
+        snap.phase == "LOBBY" and snap.errorCode == "native_vehicle_capacity"
+            and snap.poolSize == 12 and snap.difficulty == "hard"
+            and snap.poolAvailability.freeCapacity == 2
+            and snap.poolAvailability.currentPoolAvailable == false
+            and snap.poolAvailability.currentPoolReason == "native_vehicle_capacity")
+end
+
+-- Missing MaxCars reports native_capacity_unavailable.
+services_core.data.MaxCars = nil
+handlers.avalancheStart(context(1), matrixSession)
+do
+    local snap = state(1)
+    check("avalancheStart rejects when MaxCars is unavailable",
+        snap.phase == "LOBBY" and snap.errorCode == "native_capacity_unavailable"
+            and snap.poolSize == 12 and snap.poolAvailability.freeCapacity == nil
+            and snap.poolAvailability.currentPoolAvailable == false
+            and snap.poolAvailability.currentPoolReason == "native_capacity_unavailable")
+end
+services_core.data.MaxCars = savedMaxCars
 print("All Avalanche lifecycle regression checks passed.")

@@ -33,6 +33,10 @@
     <p class="avalanche-error note" ng-if="$ctrl.state.runtimeErrorCode || $ctrl.state.errorCode">
         {{('beamjoy.window.main.tabs.avalanche.errors.' + ($ctrl.state.runtimeErrorCode || $ctrl.state.errorCode)) | translate}}
     </p>
+    <p class="avalanche-error note" ng-if="$ctrl.state.phase === 'LOBBY' && $ctrl.currentPoolUnavailable()">
+        {{'beamjoy.window.main.tabs.avalanche.poolUnavailable' | translate}}:
+        {{('beamjoy.window.main.tabs.avalanche.errors.' + $ctrl.state.poolAvailability.currentPoolReason) | translate}}
+    </p>
 
     <div class="chips">
         <span class="bjr-chip">{{'beamjoy.window.main.tabs.avalanche.round' | translate}} {{$ctrl.state.round || 1}}</span>
@@ -69,6 +73,13 @@
                 {{'beamjoy.window.main.tabs.avalanche.applyPool' | translate}}
             </button>
         </div>
+        <p class="bjr-muted" ng-if="$ctrl.freeCapacity() !== null" style="margin: 0.25em 0 0">
+            {{'beamjoy.window.main.tabs.avalanche.freeCapacity' | translate}}: {{$ctrl.freeCapacity()}}
+        </p>
+        <p class="avalanche-error note" ng-if="$ctrl.selectedDifficultyUnavailable()" style="margin: 0.25em 0 0">
+            {{'beamjoy.window.main.tabs.avalanche.difficultyUnavailable' | translate}}:
+            {{('beamjoy.window.main.tabs.avalanche.errors.' + $ctrl.selectedDifficultyAvailability().reason) | translate}}
+        </p>
     </div>
 
     <ol class="slots" ng-if="$ctrl.state.participants.length">
@@ -112,7 +123,11 @@
         <div class="top">
             <span class="info">
                 <span class="name">{{lobby.trackId}} · {{lobby.hostName}}</span>
-                <span class="bjr-muted">{{lobby.map}} · {{lobby.count}} / {{lobby.capacity}}</span>
+                <span class="bjr-muted">
+                    {{lobby.map}} · {{lobby.count}} / {{lobby.capacity}}
+                    <span ng-if="lobby.difficulty"> · {{('beamjoy.window.main.tabs.avalanche.difficulty.' + lobby.difficulty) | translate}}</span>
+                    <span ng-if="lobby.poolSize"> · {{'beamjoy.window.main.tabs.avalanche.poolShort' | translate}}: {{lobby.poolSize}}</span>
+                </span>
             </span>
             <button type="button" class="bjr-btn info" ng-click="$ctrl.join(lobby.sessionId)"
                 ng-disabled="lobby.count >= lobby.capacity || lobby.map !== $ctrl.state.clientMap">

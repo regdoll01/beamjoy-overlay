@@ -346,7 +346,7 @@ end
 local function findCatalogEntry(state, model, config, enabledOnly)
     for _, entry in ipairs(type(state.propCatalog) == "table" and state.propCatalog or {}) do
         if type(entry) == "table" and entry.model == model
-            and (config == nil or entry.config == config)
+            and ((config == nil and enabledOnly == true) or entry.config == config)
             and (not enabledOnly or entry.enabled == true) then return entry end
     end
 end
@@ -623,9 +623,14 @@ end
 
 local function matchesPropAttempt(record, entry, attempt, round, epoch, cycle, numericAttemptFields)
     if not attempt then return false end
-    local attemptRound = numericAttemptFields and tonumber(attempt.round) or attempt.round
-    local attemptEpoch = numericAttemptFields and tonumber(attempt.epoch) or attempt.epoch
-    local attemptCycle = numericAttemptFields and tonumber(attempt.cycle) or attempt.cycle
+    local attemptRound = attempt.round
+    local attemptEpoch = attempt.epoch
+    local attemptCycle = attempt.cycle
+    if numericAttemptFields then
+        attemptRound = tonumber(attemptRound)
+        attemptEpoch = tonumber(attemptEpoch)
+        attemptCycle = tonumber(attemptCycle)
+    end
     return attempt.sessionId == record.sessionId
         and attempt.round == record.propsRound and attempt.epoch == record.propsEpoch
         and tonumber(round) == attemptRound and tonumber(epoch) == attemptEpoch
