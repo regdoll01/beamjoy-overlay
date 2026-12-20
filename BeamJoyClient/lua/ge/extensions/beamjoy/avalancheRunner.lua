@@ -164,6 +164,9 @@ end
 local function finiteNumber(value)
     return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
+local function boundedReleaseSpeed(value)
+    return finiteNumber(value) and value > 0 and value <= 100 and value or nil
+end
 local function usableVehicleID(value)
     return finiteNumber(value) and value >= 0 and value % 1 == 0
 end
@@ -264,6 +267,18 @@ local function propEntryAlive(entry)
     return object, registry
 end
 
+local function clearPropGhostProtection(vid)
+    if type(async) == "table" and type(async.removeTask) == "function" then
+        async.removeTask("ghostRespawnProtect-" .. vid)
+        async.removeTask("ghostRespawnProtectForce-" .. vid)
+    end
+    if beamjoy_vehicles and type(beamjoy_vehicles.setGhostReason) == "function" then
+        for _, reason in ipairs({ "respawn", "zone", "nonRacer", "collisionsDisabled" }) do
+            beamjoy_vehicles.setGhostReason(vid, reason, false, true)
+        end
+    end
+end
+
 local function registeredProp(entry)
     local object, registry, failure = propEntryAlive(entry)
     if not object then return nil, nil, failure end
@@ -302,7 +317,10 @@ local function registeredProp(entry)
         if entry.registered then return nil, nil, "prop_registration_lost" end
         return nil, nil, "prop_registration_identity_mismatch"
     end
-    entry.registered = true
+    if not entry.registered then
+        entry.registered = true
+        clearPropGhostProtection(entry.vid)
+    end
     return object, registry
 end
 
@@ -566,7 +584,8 @@ end
 
 local function applyPropReleaseImpulse(record, entry, profileOverride)
     local profile = profileOverride or record.propProfile
-    local speed = type(profile) == "table" and profile.releaseSpeed or nil
+    local overrideSpeed = boundedReleaseSpeed(entry.releaseSpeed)
+    local speed = overrideSpeed or (type(profile) == "table" and profile.releaseSpeed or nil)
     if not finiteNumber(speed) or speed <= 0 or speed > 100 then
         return true -- Missing or unknown route profiles keep the normal gravity-only release.
     end
@@ -605,9 +624,21 @@ local function applyPropReleaseImpulse(record, entry, profileOverride)
         or registry.veh ~= entry.object then
         return false, "prop_registration_locality_invalid"
     end
-    local velocity = type(profile.releaseVelocity) == "table" and profile.releaseVelocity or nil
+    local velocity = type(profile) == "table" and type(profile.releaseVelocity) == "table"
+        and profile.releaseVelocity or nil
     local vx, vy, vz
-    if velocity and finiteNumber(velocity.x) and finiteNumber(velocity.y) and finiteNumber(velocity.z) then
+    if overrideSpeed then
+        local dx, dy, dz
+        if velocity and finiteNumber(velocity.x) and finiteNumber(velocity.y) and finiteNumber(velocity.z)
+            and velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z > 0 then
+            dx, dy, dz = velocity.x, velocity.y, velocity.z
+        else
+            dx, dy, dz = -record.route.forward.x, -record.route.forward.y, 0
+        end
+        local length = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if not finiteNumber(length) or length == 0 then return false, "prop_impulse_direction_invalid" end
+        vx, vy, vz = dx / length * speed, dy / length * speed, dz / length * speed
+    elseif velocity and finiteNumber(velocity.x) and finiteNumber(velocity.y) and finiteNumber(velocity.z) then
         vx, vy, vz = velocity.x, velocity.y, velocity.z
     else
         vx, vy, vz = -record.route.forward.x * speed, -record.route.forward.y * speed, 0
@@ -980,6 +1011,18 @@ end
 function M.isSpawningProp(model, config)
     return current ~= nil and current.spawningProps == true
         and model == current.spawningModel and config == current.spawningConfig
+end
+
+function M.isOwnedProp(vid, model)
+    if not current then return false end
+    if current.spawningProps == true and (model == nil or current.spawningModel == model) then
+        return true
+    end
+    local numericVid = tonumber(vid)
+    for _, entry in ipairs(current.props or {}) do
+        if entry.vid == numericVid then return true end
+    end
+    return false
 end
 
 local function ownPlayerID(state)
@@ -1752,6 +1795,9 @@ local function updatePropsImpl(state)
             local speedTolerance = PAD_SPEED_TOLERANCE
             local landingOffset
             local candidate = findCatalogEntry(state, model, config)
+            local releaseSpeed = candidate and boundedReleaseSpeed(
+                type(candidate.releaseSpeedByTrack) == "table"
+                    and candidate.releaseSpeedByTrack[old.trackId] or candidate.releaseSpeed)
             if candidate then
                 if type(candidate.measuredBounds) == "table" and type(candidate.centerToRef) == "table"
                     and finiteNumber(candidate.measuredBounds.z) and finiteNumber(candidate.centerToRef.z) then
@@ -1803,6 +1849,7 @@ local function updatePropsImpl(state)
                 padReferenceHeight = referenceHeight,
                 padSpeedTolerance = speedTolerance,
                 padPoint = padTarget,
+                releaseSpeed = releaseSpeed,
                 spawnPoint = { x = point.x, y = point.y, z = surface + (point.height or 1) } }
             old.props[#old.props + 1] = entry
             end
