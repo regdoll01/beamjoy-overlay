@@ -36,10 +36,6 @@
 ---     restrictions.lua / inputs.lua / vehicles.lua.
 ---   * onBJScenarioChanged is still what re-runs restrictions.lua's update() (see its
 ---     M.onBJScenarioChanged = update), so the 1.10.7 "recompute restrictions" pattern is kept.
----   * every uiBroadcast call goes through beamjoy_lang.translate(key, englishFallback) : 2.0's
----     uiBroadcast always translates with the key as its own fallback, and the escort locale keys
----     are not ported yet (client locales are a separate stage) — the fallback keeps the HUD
----     readable until then.
 ---   * escortNametagColor lives here rather than in nametags.lua (2.0 reads
 ---     beamjoy_derbyRunner.derbyNametagColor from nametags.lua the same way).
 
@@ -115,18 +111,6 @@ local M = {
     ---@type table[] last-known open-joinable lobby list, for the remount-gap request-replay
     openSessions = {},
 }
-
---- 2.0's uiBroadcast translates its message key itself, with the key as the fallback ; passing an
---- English fallback as `default` keeps the on-screen text readable until the escort locale keys
---- land (client locales are a separate stage).
----@param key string
----@param fallback string
----@param params table?
----@param color string?
----@param durationSecs number?
-local function broadcast(key, fallback, params, color, durationSecs)
-    beamjoy_communications_ui.uiBroadcast(beamjoy_lang.translate(key, fallback), params, color, durationSecs)
-end
 
 ---@return BJEscortParticipant?
 local function getSelfParticipant()
@@ -978,17 +962,6 @@ local function onSessionUpdate(session)
         M.cargoFinishReported = false
         M.respawnLockedUntilMs = nil
         camera.blockCameras(table.unpack(escortBlockedCameras()))
-        broadcast("beamjoy.escort.started", "Escort started", nil, "green", 3)
-        -- role broadcast
-        if participant.isCargo then
-            broadcast("beamjoy.escort.cargoRole",
-                "You are the cargo. Keep above {minSpeed} km/h", { minSpeed = tostring(session.settings.minSpeed) },
-                "orange", 6)
-        elseif participant.team == "delivery" then
-            broadcast("beamjoy.escort.deliveryRole", "You are a delivery escort. Protect the cargo", nil, "blue", 5)
-        elseif participant.team == "interception" then
-            broadcast("beamjoy.escort.interceptionRole", "You are interception. Stop the cargo", nil, "red", 5)
-        end
     end
 
     if session.state == "ESCORT" and beamjoy_vehicles.getCurrentOwn() then
@@ -1337,7 +1310,6 @@ local function onCargoDetonated(cargoPlayerID)
         end)
         myVeh.veh:queueLuaCommand("fire.explodeVehicle()")
     end
-    broadcast("beamjoy.escort.cargoDetonated", "The cargo detonated", nil, "red", 4)
 end
 
 local function onCargoDetonatedEvent(cargoPlayerID)
