@@ -250,6 +250,13 @@ local function findUpvalue(fn, target, seen)
 end
 local pendingDiagnostic = findUpvalue(runner.updateProps, "diagnostic")
 assert(type(pendingDiagnostic) == "function", "runner diagnostic helper must remain reachable for its regression")
+do
+    local boundedPadLandingOffset = findUpvalue(runner.updateProps, "boundedPadLandingOffset")
+    assert(type(boundedPadLandingOffset) == "function")
+    expect("landing offset clamps negative and oversized values and rejects non-finite values",
+        boundedPadLandingOffset(-0.1) == 0 and boundedPadLandingOffset(0.5) == 0.25
+            and boundedPadLandingOffset(0 / 0) == nil and boundedPadLandingOffset(math.huge) == nil)
+end
 ;(function()
     local reservePadPoints = findUpvalue(runner.updateProps, "reservePadPoints")
     assert(type(reservePadPoints) == "function")
@@ -530,6 +537,74 @@ callbacks.avalancheState(lobby("c", 17, 2600))
 expect("untranslated builder fails closed before spawning a prefab",
     mode.state.runtimeErrorCode == "unsupported_track_geometry" and not activePrefab and not builderOrigin)
 
+do
+    local report = findUpvalue(mode.onUpdate, "updatePropsAndReport")
+    assert(type(report) == "function")
+    local previousState, previousUpdate, previousReady = mode.state, runner.updateProps, runner.isTrackReady
+    mode.state = { active = true, sessionId = "pending-pad-throttle", round = 1, epoch = 1,
+        poolGeneration = 1, phase = "PREPARING", trackId = "Bumps",
+        participants = { { playerID = 7, playerName = "local player" } },
+        poolPlan = { { ownerID = 7, status = "REGISTERED" } } }
+    runner.isTrackReady = function() return true end
+    local pending = { reason = "prop_pad_unstable", stage = "cycle_reset", cycle = 2,
+        vid = 42, index = 1 }
+    runner.updateProps = function()
+        return false, { code = "prop_sync_pending", context = pending }
+    end
+    local beforeLogs, beforeReports = #clientLogs, #propReadyReports
+    local function counts()
+        local logs, reports = 0, 0
+        for i = beforeLogs + 1, #clientLogs do
+            if clientLogs[i].message:find("prop preparation pending", 1, true) then logs = logs + 1 end
+        end
+        for i = beforeReports + 1, #propReadyReports do
+            if propReadyReports[i].ready == "pending" then reports = reports + 1 end
+        end
+        return logs, reports
+    end
+    nowMs = nowMs + 10
+    report()
+    pending = { reason = "prop_pad_control_pending", stage = "pad_dwell", cycle = 3,
+        vid = 42, index = 1 }
+    report()
+    local oneLog, oneReport = counts()
+    expect("changing transient reason and stage on one slot cannot bypass its window",
+        oneLog == 1 and oneReport == 1)
+    pending = { reason = "prop_pad_unstable", stage = "cycle_reset", cycle = 2,
+        vid = 43, index = 2 }
+    report()
+    local twoLogs, twoReports = counts()
+    expect("another VID and slot has an independent first diagnostic",
+        twoLogs == 2 and twoReports == 2)
+    for i = 1, 20 do
+        nowMs = nowMs + 50
+        pending = { reason = i % 2 == 0 and "prop_pad_unstable" or "prop_pad_control_pending",
+            stage = i % 2 == 0 and "cycle_reset" or "pad_dwell", cycle = i,
+            vid = i % 2 == 0 and 42 or 43, index = i % 2 == 0 and 1 or 2 }
+        report()
+    end
+    local throttledLogs, throttledReports = counts()
+    expect("alternating pads and reasons cannot reset either 2000 ms window",
+        throttledLogs == 2 and throttledReports == 2)
+    nowMs = nowMs + 1000
+    pending = { reason = "prop_pad_unstable", stage = "cycle_reset", cycle = 5,
+        vid = 42, index = 1 }
+    report()
+    local repeatedLogs, repeatedReports = counts()
+    expect("one repeated pending diagnostic passes after 2000 ms",
+        repeatedLogs == 3 and repeatedReports == 3)
+    report()
+    local suppressedLogs, suppressedReports = counts()
+    expect("immediate retry after the repeat is suppressed", suppressedLogs == 3 and suppressedReports == 3)
+    runner.updateProps = function()
+        return false, { code = "prop_cycle_reset_timeout", context = { reason = "reset_ack_timeout" } }
+    end
+    report()
+    expect("terminal cycle reset timeout logs immediately",
+        clientLogs[#clientLogs].level == "E"
+            and clientLogs[#clientLogs].message:find("prop_cycle_reset_timeout", 1, true) ~= nil)
+    mode.state, runner.updateProps, runner.isTrackReady = previousState, previousUpdate, previousReady
+end
 mode.onServerLeave()
 movesBuilder = true
 callbacks.avalancheState(lobby("d", 1, 0))
@@ -2724,6 +2799,13 @@ end
 local expandedMax = poolPlanSnapshot(13)
 expandedMax.poolSizeMax = 16
 expect("server poolSizeMax permits a larger valid plan", runner.updateProps(expandedMax) == true)
+for _, invalidMax in ipairs({ 0, -1, 4.5, 0 / 0, math.huge, -math.huge }) do
+    local invalidLimit = poolPlanSnapshot(4)
+    invalidLimit.poolSizeMax = invalidMax
+    local valid, failure = runner.updateProps(invalidLimit)
+    expect("invalid explicit poolSizeMax fails closed: " .. tostring(invalidMax),
+        valid == false and failure and failure.code == "prop_pool_plan_invalid")
+end
 local limitedMax = poolPlanSnapshot(5)
 limitedMax.phase, limitedMax.poolSizeMax = "PREPARING", 4
 local limitedOk, limitedError = runner.updateProps(limitedMax)
@@ -3146,6 +3228,7 @@ end)()
                 local lat = math.abs(opt.pos.x - (200 + arena.offsetX))
                 if lat < minLateral then minLateral = lat end
             end
+            -- Clearance is a lower bound: sampled terrain and slot spacing may place pads farther away.
             expect("pad slots keep >= 20 m clearance beyond track width at offsetX=" .. arena.offsetX
                 .. " poolSize=" .. poolSize, minLateral >= segmentWidth * 0.5 + 20)
             local activeSt = buildPlanState("dense-" .. arena.offsetX, arena.trackId, arena.offsetX,

@@ -93,12 +93,13 @@ function M.isAllowed(model, config)
 end
 
 function M.getAllowedPropsForDifficulty(difficulty, trackId)
+    if type(trackId) ~= "string" or trackId == "" then return nil, "prop_catalog_unavailable" end
     local preset = M.difficulties[difficulty]
     local allowed = {}
     for _, prop in ipairs(preset and preset.props or {}) do
         local entry = M.find(prop.model, prop.config)
         if entry and entry.enabled == true
-            and (trackId == nil or entry.verifiedTracks and entry.verifiedTracks[trackId] == true) then
+            and entry.verifiedTracks and entry.verifiedTracks[trackId] == true then
             allowed[#allowed + 1] = entry
         end
     end
