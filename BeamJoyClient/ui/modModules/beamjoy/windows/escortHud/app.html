@@ -2,84 +2,156 @@
     #beamjoy-escort-hud {
         position: fixed; top: clamp(68px, 8vh, 100px); left: 50%; transform: translateX(-50%);
         z-index: 4; width: min(390px, calc(100vw - 32px)); min-width: 0; box-sizing: border-box;
-        padding: 0.55em 1em; border: 1px solid rgba(255,255,255,.18); border-radius: .55em;
-        background: rgba(8,12,20,.82); color: white; text-align: center;
+        padding: 0.55em 1em; border: 1px solid rgba(255,255,255,.18);
+        border-top: 3px solid rgba(255,255,255,.35); border-radius: .55em;
+        background: rgba(8,12,20,.84); color: white; text-align: center;
         font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
         text-shadow: 1px 2px 3px rgba(0,0,0,.75); pointer-events: none;
         overflow-wrap: anywhere; font-variant-numeric: tabular-nums;
+        transition: border-top-color 220ms ease, background-color 220ms ease;
     }
+    #beamjoy-escort-hud.tone-cargo { border-top-color: #ffa726; }
+    #beamjoy-escort-hud.tone-delivery { border-top-color: #64b5f6; }
+    #beamjoy-escort-hud.tone-interception { border-top-color: #ff5252; }
+    #beamjoy-escort-hud.tone-overtime { border-top-color: #ffb74d; animation: escort-overtime-glow 1.1s ease-in-out infinite; }
+    #beamjoy-escort-hud.tone-warning { border-top-color: #ff5252; background: rgba(34,10,12,.88); animation: escort-warning-pulse 850ms ease-in-out infinite; }
+    #beamjoy-escort-hud.tone-victory { border-top-color: #66bb6a; }
+    #beamjoy-escort-hud.tone-defeat { border-top-color: #ef5350; }
+    #beamjoy-escort-hud.tone-neutral { border-top-color: rgba(255,255,255,.38); }
+
     #beamjoy-escort-hud .hud-header {
-        display: flex; justify-content: space-between; align-items: baseline; gap: .75em;
-        margin-bottom: .25em; opacity: .85; font-size: .75em; font-weight: bold;
+        display: flex; justify-content: space-between; align-items: center; gap: .75em;
+        margin-bottom: .28em; font-size: .74em; font-weight: bold;
         text-transform: uppercase; letter-spacing: .08em;
     }
-    #beamjoy-escort-hud .hud-header span { min-width: 0; overflow-wrap: anywhere; }
-    #beamjoy-escort-hud .hud-state { font-size: .78em; opacity: .85; }
+    #beamjoy-escort-hud .hud-title { min-width: 0; opacity: .82; overflow-wrap: anywhere; }
+    #beamjoy-escort-hud .hud-role-badge {
+        flex-shrink: 0; padding: .12em .55em; border-radius: 999px;
+        font-size: .92em; letter-spacing: .06em; line-height: 1.3;
+        background: rgba(255,255,255,.12); color: #fff; text-shadow: none;
+        transition: background-color 200ms ease, color 200ms ease;
+    }
+    #beamjoy-escort-hud .hud-role-badge.cargo { background: rgba(255,167,38,.22); color: #ffcc80; border: 1px solid rgba(255,167,38,.55); }
+    #beamjoy-escort-hud .hud-role-badge.delivery { background: rgba(100,181,246,.22); color: #bbdefb; border: 1px solid rgba(100,181,246,.55); }
+    #beamjoy-escort-hud .hud-role-badge.interception { background: rgba(255,82,82,.22); color: #ffcdd2; border: 1px solid rgba(255,82,82,.55); }
+    #beamjoy-escort-hud .hud-role-badge.spectator { background: rgba(255,213,79,.16); color: #ffe082; border: 1px solid rgba(255,213,79,.4); }
+    #beamjoy-escort-hud .hud-role-badge.eliminated { opacity: .65; text-decoration: line-through; }
+
+    #beamjoy-escort-hud .hud-state { font-size: .78em; opacity: .86; }
     #beamjoy-escort-hud .hud-countdown {
         display: flex; align-items: center; justify-content: center; gap: .55em;
-        margin-top: .25em; color: #ffe082; font-size: .9em;
+        margin-top: .15em; color: #ffe082; font-size: .9em;
     }
     #beamjoy-escort-hud .hud-countdown strong {
-        min-width: 1.1em; font-size: 2.4em; line-height: 1;
+        min-width: 1.1em; font-size: 2.35em; line-height: 1;
         font-variant-numeric: tabular-nums;
-    }
-
-    #beamjoy-escort-hud .hud-role.cargo { color: #ffa726; }
-    #beamjoy-escort-hud .hud-role.delivery { color: #64b5f6; }
-    #beamjoy-escort-hud .hud-role.interception { color: #ff5252; }
-
-    #beamjoy-escort-hud .hud-spectating {
-        font-size: 0.78em;
-        font-style: italic;
-        opacity: 0.8;
-        margin-bottom: 0.25em;
-        color: #ffd54f;
     }
 
     #beamjoy-escort-hud .hud-timer {
         font-variant-numeric: tabular-nums;
-        font-weight: bold;
-        font-size: 1.55em;
-        line-height: 1.1;
-        margin-bottom: 0.2em;
+        font-weight: 800;
+        font-size: 1.5em;
+        line-height: 1.15;
+        margin: 0.08em 0 0.2em;
+    }
+
+    #beamjoy-escort-hud .hud-hint {
+        margin: 0.22em 0 0.16em;
+        padding: 0.24em 0.55em;
+        border-radius: 0.35em;
+        font-size: 0.82em;
+        font-weight: 600;
+        line-height: 1.25;
+        background: rgba(255,255,255,.07);
+        color: rgba(255,255,255,.94);
+    }
+    #beamjoy-escort-hud .hud-hint.cargo { background: rgba(255,167,38,.14); color: #ffe0b2; }
+    #beamjoy-escort-hud .hud-hint.delivery { background: rgba(100,181,246,.14); color: #e3f2fd; }
+    #beamjoy-escort-hud .hud-hint.interception { background: rgba(255,82,82,.14); color: #ffebee; }
+    #beamjoy-escort-hud .hud-hint.spectator { background: rgba(255,213,79,.12); color: #fff3cd; }
+    #beamjoy-escort-hud .hud-hint.overtime { background: rgba(255,183,77,.2); color: #ffe082; font-weight: 700; }
+    #beamjoy-escort-hud .hud-hint.danger { background: rgba(255,82,82,.26); color: #ffd6d6; font-weight: 700; }
+
+    #beamjoy-escort-hud .hud-alert {
+        margin: 0.24em 0 0.14em;
+        padding: 0.28em 0.6em;
+        border-radius: 0.35em;
+        background: rgba(255,82,82,.28);
+        border: 1px solid rgba(255,82,82,.65);
+        font-weight: 800;
+        font-size: 0.86em;
+        letter-spacing: 0.03em;
+        color: #ffebee;
+        text-align: center;
+    }
+
+    #beamjoy-escort-hud .hud-speed-block {
+        margin-top: 0.26em;
+    }
+    #beamjoy-escort-hud .hud-speed-bar {
+        position: relative;
+        height: 0.42em;
+        margin-top: 0.18em;
+        border-radius: 999px;
+        background: rgba(255,255,255,.16);
+        overflow: hidden;
+    }
+    #beamjoy-escort-hud .hud-speed-bar-fill {
+        height: 100%;
+        border-radius: 999px;
+        transition: width 160ms linear, background-color 180ms ease;
+    }
+    #beamjoy-escort-hud .hud-speed-bar-fill.ok { background: #66bb6a; }
+    #beamjoy-escort-hud .hud-speed-bar-fill.caution { background: #ffb74d; }
+    #beamjoy-escort-hud .hud-speed-bar-fill.low { background: #ff5252; }
+    #beamjoy-escort-hud .hud-speed-bar-min {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        left: 50%;
+        width: 2px;
+        margin-left: -1px;
+        background: rgba(255,255,255,.8);
     }
 
     #beamjoy-escort-hud .hud-row {
         display: flex;
         justify-content: space-between;
-        font-size: 0.82em;
-        opacity: 0.85;
-        margin-bottom: 0.1em;
+        align-items: baseline;
+        gap: 0.6em;
+        font-size: 0.8em;
+        opacity: 0.88;
+        margin-top: 0.16em;
         font-variant-numeric: tabular-nums;
     }
+    #beamjoy-escort-hud .hud-row span:first-child { opacity: 0.82; text-align: left; min-width: 0; }
+    #beamjoy-escort-hud .hud-row span:last-child { font-weight: 700; text-align: right; flex-shrink: 0; }
+    #beamjoy-escort-hud .hud-row.warning { color: #ff8a80; font-weight: bold; opacity: 1; }
+    #beamjoy-escort-hud .hud-row.overtime { color: #ffb74d; font-weight: bold; opacity: 1; }
 
-    #beamjoy-escort-hud .hud-row.warning {
-        color: #ff5252;
-        font-weight: bold;
-        opacity: 1;
+    #beamjoy-escort-hud .hud-outcome {
+        display: inline-block;
+        margin: 0.16em auto 0.12em;
+        padding: 0.16em 0.72em;
+        border-radius: 999px;
+        font-size: 0.86em;
+        font-weight: 800;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        text-shadow: none;
     }
-
-    #beamjoy-escort-hud .hud-row.overtime {
-        color: #ffb74d;
-        font-weight: bold;
-        opacity: 1;
-    }
-
-    #beamjoy-escort-hud .hud-alert {
-        font-weight: bold;
-        color: #ff5252;
-        text-align: center;
-        margin-top: 0.2em;
-    }
+    #beamjoy-escort-hud .hud-outcome.victory { background: rgba(102,187,106,.24); color: #b9f6ca; border: 1px solid rgba(102,187,106,.6); }
+    #beamjoy-escort-hud .hud-outcome.defeat { background: rgba(239,83,80,.24); color: #ffcdd2; border: 1px solid rgba(239,83,80,.6); }
 
     #beamjoy-escort-hud .hud-result {
-        font-size: 0.85em;
-        margin-bottom: 0.2em;
+        font-size: 0.92em;
+        font-weight: 700;
+        margin: 0.1em 0 0.12em;
         text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
     }
-
-    #beamjoy-escort-hud .hud-result span {
-        opacity: 0.75;
+    #beamjoy-escort-hud .hud-reason {
+        font-size: 0.8em;
+        opacity: 0.85;
     }
 
     #beamjoy-escort-hud .phase-a { animation: escort-phase-in-a 200ms ease-out; }
@@ -88,54 +160,68 @@
     #beamjoy-escort-hud .pulse-b { animation: escort-countdown-pulse-b 420ms ease-out; }
     #beamjoy-escort-hud .result-a { animation: escort-result-pop-a 300ms ease-out; }
     #beamjoy-escort-hud .result-b { animation: escort-result-pop-b 300ms ease-out; }
+    #beamjoy-escort-hud .hint-a { animation: escort-hint-in-a 200ms ease-out; }
+    #beamjoy-escort-hud .hint-b { animation: escort-hint-in-b 200ms ease-out; }
     @keyframes escort-phase-in-a { from { opacity: .4; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
     @keyframes escort-phase-in-b { from { opacity: .4; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
     @keyframes escort-countdown-pulse-a { from { transform: scale(1.25); } to { transform: scale(1); } }
     @keyframes escort-countdown-pulse-b { from { transform: scale(1.25); } to { transform: scale(1); } }
     @keyframes escort-result-pop-a { from { opacity: .3; transform: scale(.94); } to { opacity: 1; transform: scale(1); } }
     @keyframes escort-result-pop-b { from { opacity: .3; transform: scale(.94); } to { opacity: 1; transform: scale(1); } }
+    @keyframes escort-hint-in-a { from { opacity: .45; } to { opacity: 1; } }
+    @keyframes escort-hint-in-b { from { opacity: .45; } to { opacity: 1; } }
+    @keyframes escort-warning-pulse {
+        0%, 100% { border-top-color: #ff5252; }
+        50% { border-top-color: #ff9e80; }
+    }
+    @keyframes escort-overtime-glow {
+        0%, 100% { border-top-color: #ffb74d; }
+        50% { border-top-color: #ffe082; }
+    }
     @media (max-width: 600px) {
         #beamjoy-escort-hud { top: 68px; padding: .45em .65em; }
-        #beamjoy-escort-hud .hud-timer { font-size: 1.35em; }
+        #beamjoy-escort-hud .hud-timer { font-size: 1.3em; }
+        #beamjoy-escort-hud .hud-countdown strong { font-size: 2em; }
     }
     @media (prefers-reduced-motion: reduce) {
+        #beamjoy-escort-hud,
+        #beamjoy-escort-hud .hud-role-badge,
+        #beamjoy-escort-hud .hud-speed-bar-fill { transition: none; }
+        #beamjoy-escort-hud,
         #beamjoy-escort-hud .phase-a, #beamjoy-escort-hud .phase-b,
         #beamjoy-escort-hud .pulse-a, #beamjoy-escort-hud .pulse-b,
-        #beamjoy-escort-hud .result-a, #beamjoy-escort-hud .result-b { animation: none; }
+        #beamjoy-escort-hud .result-a, #beamjoy-escort-hud .result-b,
+        #beamjoy-escort-hud .hint-a, #beamjoy-escort-hud .hint-b { animation: none !important; }
     }
 </style>
 
-<div id="beamjoy-escort-hud" ng-if="$ctrl.active">
+<div id="beamjoy-escort-hud" ng-if="$ctrl.active" ng-class="$ctrl.cardTone">
     <div class="hud-header">
-        <span>{{'beamjoy.window.escortHud.title' | translate}}</span>
-        <span class="hud-role" ng-class="$ctrl.role" ng-if="$ctrl.role">
+        <span class="hud-title">{{'beamjoy.window.escortHud.title' | translate}}</span>
+        <span class="hud-role-badge" ng-class="[$ctrl.role, {eliminated: $ctrl.eliminated}]" ng-if="$ctrl.role">
             {{('beamjoy.window.escortHud.role.' + $ctrl.role) | translate}}
         </span>
+        <span class="hud-role-badge spectator" ng-if="!$ctrl.role && ($ctrl.state === 'COUNTDOWN' || $ctrl.state === 'ESCORT')">
+            {{'beamjoy.window.escortHud.spectating' | translate}}
+        </span>
     </div>
+
     <div class="hud-state" ng-class="$ctrl.phaseAnimToken % 2 ? 'phase-a' : 'phase-b'" ng-if="$ctrl.state && $ctrl.state !== 'COUNTDOWN'">
         {{('beamjoy.window.main.tabs.escort.states.' + $ctrl.state) | translate}}
         <span ng-if="$ctrl.state === 'LOBBY'">· {{$ctrl.readyCount}}/{{$ctrl.participantCount}}</span>
     </div>
+
     <div class="hud-countdown" ng-class="$ctrl.phaseAnimToken % 2 ? 'phase-a' : 'phase-b'" role="timer" ng-if="$ctrl.state === 'COUNTDOWN'">
         <span>{{'beamjoy.window.main.tabs.escort.states.COUNTDOWN' | translate}}</span>
         <strong ng-if="$ctrl.countdownSecondsLeft != null" ng-class="$ctrl.countdownPulseToken % 2 ? 'pulse-a' : 'pulse-b'">{{$ctrl.countdownSecondsLeft}}</strong>
     </div>
 
-    <div class="hud-spectating" ng-if="$ctrl.state === 'ESCORT' && !$ctrl.role">
-        {{'beamjoy.window.escortHud.spectating' | translate}} {{$ctrl.spectatingCargoName}}
-    </div>
-    <div class="hud-alert" ng-if="$ctrl.state === 'ESCORT' && $ctrl.eliminated">
-        {{'beamjoy.window.escortHud.eliminated' | translate}}
+    <!-- Cargo detonated alert replacing the legacy center-screen broadcast -->
+    <div class="hud-alert" ng-if="$ctrl.state === 'ESCORT' && $ctrl.cargoDetonated">
+        {{'beamjoy.window.escortHud.cargoDetonated' | translate}}
     </div>
 
-    <!-- Round result : winner + reason, mirrors the Activities tab wording -->
-    <div class="hud-result" ng-class="$ctrl.resultPopToken % 2 ? 'result-a' : 'result-b'" ng-if="$ctrl.state === 'FINISHED' && $ctrl.winner">
-        <b>{{('beamjoy.window.main.tabs.escort.winner.' + $ctrl.winner) | translate}}</b>
-        <span ng-if="$ctrl.winReason">
-            — {{$ctrl.winReasonKey ? ($ctrl.winReasonKey | translate) : ('beamjoy.window.escortHud.reasonUnknown' | translate)}}
-        </span>
-    </div>
-
+    <!-- Main round clock -->
     <div class="hud-timer" role="timer" ng-if="$ctrl.state === 'ESCORT' && $ctrl.roundSecondsLeft != null">
         {{'beamjoy.window.escortHud.timeLeft' | translate}} {{$ctrl.formatTime($ctrl.roundSecondsLeft * 1000)}}
     </div>
@@ -143,30 +229,51 @@
         {{'beamjoy.window.escortHud.elapsed' | translate}} {{$ctrl.formatTime($ctrl.escortElapsedMs)}}
     </div>
 
-    <!-- CARGO only : speed (red if below min) -->
-    <div class="hud-row" ng-class="{warning: $ctrl.cargoSpeedLow}" ng-if="$ctrl.state === 'ESCORT' && $ctrl.isCargo && !$ctrl.eliminated">
-        <span>{{'beamjoy.window.escortHud.speed' | translate}}</span>
-        <span>{{$ctrl.cargoSpeedKmh | number:0}} km/h (min {{$ctrl.cargoMinSpeed}})</span>
+    <!-- Dynamic role & objective line -->
+    <div class="hud-hint" ng-if="$ctrl.hintKey"
+         ng-class="[$ctrl.hintTone, $ctrl.hintAnimToken % 2 ? 'hint-a' : 'hint-b']">
+        {{$ctrl.hintKey | translate:$ctrl.hintParams}}
     </div>
-    <div class="hud-alert" ng-if="$ctrl.state === 'ESCORT' && $ctrl.isCargo && !$ctrl.eliminated && $ctrl.cargoSpeedLow">
-        {{'beamjoy.window.escortHud.speedLow' | translate}}
+
+    <!-- Round result : personal outcome + winner + reason -->
+    <div ng-if="$ctrl.state === 'FINISHED'" ng-class="$ctrl.resultPopToken % 2 ? 'result-a' : 'result-b'">
+        <div class="hud-outcome" ng-class="$ctrl.outcome" ng-if="$ctrl.outcome">
+            {{('beamjoy.window.escortHud.outcome.' + $ctrl.outcome) | translate}}
+        </div>
+        <div class="hud-result" ng-if="$ctrl.winner">
+            {{('beamjoy.window.main.tabs.escort.winner.' + $ctrl.winner) | translate}}
+        </div>
+        <div class="hud-reason" ng-if="$ctrl.winReason">
+            {{$ctrl.winReasonKey ? ($ctrl.winReasonKey | translate) : ('beamjoy.window.escortHud.reasonUnknown' | translate)}}
+        </div>
+    </div>
+
+    <!-- CARGO only : speed readout + threshold progress bar -->
+    <div class="hud-speed-block" ng-if="$ctrl.state === 'ESCORT' && $ctrl.isCargo && !$ctrl.eliminated && !$ctrl.cargoDetonated">
+        <div class="hud-row" ng-class="{warning: $ctrl.cargoSpeedLow}">
+            <span>{{'beamjoy.window.escortHud.speed' | translate}}</span>
+            <span>
+                {{$ctrl.cargoSpeedKmh | number:0}} {{'beamjoy.window.escortHud.kmh' | translate}}
+                <span ng-if="$ctrl.cargoMinSpeed != null">
+                    ({{'beamjoy.window.escortHud.minSpeedLabel' | translate:{minSpeed: $ctrl.cargoMinSpeed} }})
+                </span>
+            </span>
+        </div>
+        <div class="hud-speed-bar" ng-if="$ctrl.speedBarPercent !== null">
+            <div class="hud-speed-bar-fill" ng-class="$ctrl.speedBarState" ng-style="$ctrl.speedBarStyle"></div>
+            <div class="hud-speed-bar-min"></div>
+        </div>
     </div>
 
     <!-- INTERCEPTION only : distance from you to the cargo -->
     <div class="hud-row" ng-if="$ctrl.state === 'ESCORT' && $ctrl.role === 'interception' && !$ctrl.eliminated && $ctrl.myDistToCargo != null">
         <span>{{'beamjoy.window.escortHud.distToCargo' | translate}}</span>
-        <span>{{$ctrl.myDistToCargo | number:0}} m</span>
+        <span>{{$ctrl.myDistToCargo | number:0}} {{'beamjoy.window.escortHud.metersShort' | translate}}</span>
     </div>
 
     <!-- OVERTIME countdown, shown to everyone while armed -->
     <div class="hud-row overtime" ng-if="$ctrl.state === 'ESCORT' && $ctrl.overtimeSecondsLeft != null">
         <span>{{'beamjoy.window.escortHud.overtime' | translate}}</span>
         <span>{{$ctrl.formatTime($ctrl.overtimeSecondsLeft * 1000)}}</span>
-    </div>
-
-    <!-- Non-cargo participants : who's carrying the flag -->
-    <div class="hud-row" ng-if="$ctrl.state === 'ESCORT' && !$ctrl.isCargo && $ctrl.cargoDisplayName">
-        <span>{{'beamjoy.window.escortHud.cargo' | translate}}</span>
-        <span>{{$ctrl.cargoDisplayName}}</span>
     </div>
 </div>
