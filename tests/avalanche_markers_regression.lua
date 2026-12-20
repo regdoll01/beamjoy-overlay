@@ -1,6 +1,6 @@
--- Regression tests for BeamJoyClient avalancheMarkers.lua visual finish arch.
--- Strictly enforces the BeamNG 0.40 non-collidable TSStatic contract (no ProceduralMesh,
--- no leaked custom Material objects).
+-- Regression tests for BeamJoyClient avalancheMarkers.lua visual finish gantry.
+-- Enforces real opaque global BeamNG 0.40 TSStatic assets (no track_editor_marker,
+-- no ProceduralMesh, no leaked custom Material objects), exact clearances, and fail-safe cleanup.
 local failures = 0
 local checks = 0
 
@@ -16,6 +16,14 @@ local function approx(a, b, eps)
     return math.abs(a - b) <= (eps or 1e-3)
 end
 
+local ALLOWED_SHAPES = {
+    ["art/shapes/race/rally/rally_assets/s_trusssystem_01.dae"] = true,
+    ["art/shapes/race/rally/rally_assets/s_trusssystem_03.dae"] = true,
+    ["art/shapes/race/sign_finish.dae"] = true,
+    ["art/shapes/race/rally/rally_assets/s_rally_signboard_finish.dae"] = true,
+    ["art/shapes/race/s_concrete_race_barrier.dae"] = true,
+}
+
 -- Minimal BeamNG scene mocks
 local sceneByName = {}
 local createdObjects = {}
@@ -25,6 +33,10 @@ local failAfterN = nil
 local createdCountByClass = {}
 local failRegisterClass = nil
 local failSetFieldKey = nil
+local failSetPosRotAfterN = nil
+local setPosRotCalls = 0
+local failSetPositionClass = nil
+local failSetPositionReturnsFalse = false
 
 vec3 = function(x, y, z)
     return { x = x, y = y, z = z }
@@ -92,9 +104,17 @@ createObject = function(className)
         return true
     end
     function obj:setPosition(pos)
+        if failSetPositionClass == self._class then
+            if failSetPositionReturnsFalse then return false end
+            error("mock setPosition failure for " .. tostring(self._class))
+        end
         self._pos = pos
     end
     function obj:setPosRot(x, y, z, qx, qy, qz, qw)
+        setPosRotCalls = setPosRotCalls + 1
+        if failSetPosRotAfterN ~= nil and setPosRotCalls >= failSetPosRotAfterN then
+            error("mock setPosRot failure")
+        end
         self._pos = { x = x, y = y, z = z }
         self._rot = { x = qx, y = qy, z = qz, w = qw }
     end
@@ -128,23 +148,44 @@ local function resetMocks()
     createdCountByClass = {}
     failRegisterClass = nil
     failSetFieldKey = nil
+    failSetPosRotAfterN = nil
+    setPosRotCalls = 0
+    failSetPositionClass = nil
+    failSetPositionReturnsFalse = false
 end
 
-local function assertStrictNonCollidable(label)
+local function quatRotateVec(q, vx, vy, vz)
+    local qx, qy, qz, qw = q.x, q.y, q.z, q.w
+    local tx = 2 * (qy * vz - qz * vy)
+    local ty = 2 * (qz * vx - qx * vz)
+    local tz = 2 * (qx * vy - qy * vx)
+    return vx + qw * tx + (qy * tz - qz * ty),
+        vy + qw * ty + (qz * tx - qx * tz),
+        vz + qw * tz + (qx * ty - qy * tx)
+end
+
+local function assertStrictOpaqueGantry(label)
     expect(label .. " creates 0 ProceduralMesh", #liveSceneObjects("ProceduralMesh") == 0)
     expect(label .. " creates 0 custom Material", #liveSceneObjects("Material") == 0)
     local statics = liveSceneObjects("TSStatic")
     expect(label .. " creates TSStatic parts", #statics > 0)
+    local seenShapes = {}
     for _, obj in ipairs(statics) do
-        expect(label .. " TSStatic shapeName",
-            obj._fields.shapeName == "art/shapes/interface/track_editor_marker.dae")
+        local shape = obj._fields.shapeName
+        expect(label .. " TSStatic uses allowed opaque global shape",
+            ALLOWED_SHAPES[shape] == true, shape)
+        expect(label .. " TSStatic never uses track_editor_marker",
+            shape ~= "art/shapes/interface/track_editor_marker.dae", shape)
+        seenShapes[shape] = true
         expect(label .. " TSStatic collisionType None", obj._fields.collisionType == "None")
         expect(label .. " TSStatic decalType None", obj._fields.decalType == "None")
         expect(label .. " TSStatic canSave false", obj.canSave == false)
-        expect(label .. " TSStatic useInstanceRenderData", obj.useInstanceRenderData == true)
-        expect(label .. " TSStatic instanceColor set", type(obj._fields.instanceColor) == "string")
+        expect(label .. " TSStatic no instanceColor override", obj._fields.instanceColor == nil)
         expect(label .. " TSStatic scale valid",
             obj.scale ~= nil and obj.scale.x > 0 and obj.scale.y > 0 and obj.scale.z > 0)
+    end
+    for shape in pairs(ALLOWED_SHAPES) do
+        expect(label .. " uses " .. shape, seenShapes[shape] == true)
     end
     for _, l in ipairs(liveSceneObjects("PointLight")) do
         expect(label .. " PointLight canSave false", l.canSave == false)
@@ -152,7 +193,34 @@ local function assertStrictNonCollidable(label)
     end
 end
 
+local function assertGroundPartsOutsideLane(label, finishWidth)
+    local parts = markers_ref.buildArchParts(finishWidth)
+    local halfWidth = finishWidth * 0.5
+    for _, part in ipairs(parts) do
+        local isOverhead = part.tag:match("^beam_") or part.tag:match("^sign_bay_")
+        if not isOverhead then
+            local innerAbsV
+            if part.shape == "art/shapes/race/rally/rally_assets/s_trusssystem_01.dae"
+                or part.shape == "art/shapes/race/rally/rally_assets/s_trusssystem_03.dae" then
+                innerAbsV = math.abs(part.v) - 0.2 * part.sx
+            elseif part.shape == "art/shapes/race/s_concrete_race_barrier.dae" then
+                -- rotated 90 deg so local Y (half-thickness 0.377 m) spans across track right
+                innerAbsV = math.abs(part.v) - 0.377 * part.sy
+            elseif part.shape == "art/shapes/race/sign_finish.dae" then
+                innerAbsV = math.abs(part.v) - 0.30 * part.sx
+            elseif part.shape == "art/shapes/race/rally/rally_assets/s_rally_signboard_finish.dae" then
+                innerAbsV = math.abs(part.v) - 0.312 * part.sx
+            else
+                innerAbsV = math.abs(part.v)
+            end
+            expect(label .. " ground part " .. part.tag .. " outside lane",
+                innerAbsV > halfWidth + 0.25, string.format("inner=%.3f half=%.3f", innerAbsV, halfWidth))
+        end
+    end
+end
+
 local markers = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/avalancheMarkers.lua")
+markers_ref = markers
 markers.onInit()
 
 -- 1. Bumps (straight north, offsetX = 0)
@@ -172,15 +240,15 @@ do
     }
     markers.onBJAvalancheState(state)
     expect("Bumps visible", markers.visible == true)
-    assertStrictNonCollidable("Bumps")
+    assertStrictOpaqueGantry("Bumps")
+    assertGroundPartsOutsideLane("Bumps", 20)
     expect("Bumps spawns 2 beacon lights", #liveSceneObjects("PointLight") == 2)
     expect("Bumps never reloads collision", reloadCollisionCalls == 0)
 
     local info = markers.lastBuildInfo
     expect("Bumps banner clearance >= 5.5m", info.bannerClearance >= 5.5, info.bannerClearance)
     expect("Bumps clear span > finishWidth", info.clearSpan > 20, info.clearSpan)
-    expect("Bumps ground lift avoids z-fighting", info.groundLift >= 0.03 and info.groundLift <= 0.05, info.groundLift)
-    expect("Bumps checker has 2 rows", info.checkerRows == 2)
+    expect("Bumps overhead sign count >= 8", info.overheadSignCount >= 8, info.overheadSignCount)
     expect("Bumps yaw is 0 for north heading", approx(info.yaw, 0))
 
     -- Left/right lights align perpendicular to forward (0,1) -> along X axis
@@ -216,12 +284,13 @@ do
     expect("Leave leaves 0 live objects of any class", #liveSceneObjects(nil) == 0)
 end
 
--- 2. Straight Up (rotated matrix!)
+-- 2. Straight Up (rotated matrix + horizontal beam & barrier orientation checks!)
 do
     resetMocks()
     local fx, fy = -0.228, -0.974
     local flen = math.sqrt(fx * fx + fy * fy)
     local nfx, nfy = fx / flen, fy / flen
+    local rx, ry = nfy, -nfx
     markers.onBJAvalancheState({
         sessionId = "sess-straight",
         offsetX = 0,
@@ -235,15 +304,28 @@ do
         },
     })
     expect("Straight Up visible", markers.visible == true)
-    assertStrictNonCollidable("Straight Up")
+    assertStrictOpaqueGantry("Straight Up")
+    assertGroundPartsOutsideLane("Straight Up", 12)
+    assertGroundPartsOutsideLane("Straight Up narrow", 20)
+    assertGroundPartsOutsideLane("Straight Up wide", 28)
 
-    -- Check rotated quaternion maps local +Y (0,1) onto normalized forward (nfx, nfy)
-    local sample = liveSceneObjects("TSStatic")[1]
-    local qz, qw = sample._rot.z, sample._rot.w
-    local rotY_x = -2 * qz * qw
-    local rotY_y = 1 - 2 * qz * qz
-    expect("Straight Up quaternion aligns +Y to forward",
-        approx(rotY_x, nfx, 1e-3) and approx(rotY_y, nfy, 1e-3))
+    local tower = sceneByName[markers.activeNamePrefix .. "_pl_t1"]
+    expect("Straight Up tower exists", tower ~= nil)
+    local yx, yy, yz = quatRotateVec(tower._rot, 0, 1, 0)
+    expect("Straight Up tower +Y aligns to forward",
+        approx(yx, nfx, 1e-3) and approx(yy, nfy, 1e-3) and approx(yz, 0, 1e-3))
+
+    local beam = sceneByName[markers.activeNamePrefix .. "_beam_lo_0"]
+    expect("Straight Up lower beam exists", beam ~= nil)
+    local bzx, bzy, bzz = quatRotateVec(beam._rot, 0, 0, 1)
+    expect("Straight Up horizontal truss +Z aligns to track right",
+        approx(bzx, rx, 1e-3) and approx(bzy, ry, 1e-3) and approx(bzz, 0, 1e-3))
+
+    local barrier = sceneByName[markers.activeNamePrefix .. "_bar_l_1"]
+    expect("Straight Up barrier exists", barrier ~= nil)
+    local brx, bry, brz = quatRotateVec(barrier._rot, 1, 0, 0)
+    expect("Straight Up barrier +X aligns along track forward",
+        approx(brx, nfx, 1e-3) and approx(bry, nfy, 1e-3) and approx(brz, 0, 1e-3))
 
     local lights = liveSceneObjects("PointLight")
     local dx = lights[2]._pos.x - lights[1]._pos.x
@@ -278,7 +360,7 @@ do
     expect("Partial TSStatic failure leaks 0 objects", #liveSceneObjects(nil) == 0)
 end
 
--- 4. Fail-safe: PointLight failure still shows non-collidable TSStatic arch
+-- 4. Fail-safe: PointLight failure still shows non-collidable TSStatic gantry
 do
     resetMocks()
     failCreateClass = "PointLight"
@@ -291,7 +373,7 @@ do
             finishWidth = 18,
         },
     })
-    expect("PointLight failure still shows arch",
+    expect("PointLight failure still shows gantry",
         markers.visible == true and #liveSceneObjects("TSStatic") > 0 and #liveSceneObjects("PointLight") == 0)
     markers.onExtensionUnloaded()
     expect("ExtensionUnloaded leaves 0 live objects",
@@ -336,7 +418,106 @@ do
     expect("setField failure leaves 0 live objects", #liveSceneObjects(nil) == 0)
 end
 
--- 7. Edge-case: invalid route (finishWidth = 0) after valid route clears previous arch
+-- 7. Edge-case: registerObject failure deletes the unregistered TSStatic and cleans up
+do
+    resetMocks()
+    failRegisterClass = "TSStatic"
+    local ok = pcall(markers.onBJAvalancheState, {
+        sessionId = "sess-reg-fail",
+        offsetX = 0,
+        runtimeRoute = {
+            finish = { x = 0, y = 0, z = 0 },
+            forward = { x = 0, y = 1 },
+            finishWidth = 20,
+        },
+    })
+    expect("registerObject failure is fail-safe", ok == true)
+    expect("registerObject failure leaves invisible", markers.visible == false)
+    expect("registerObject failure deleted unregistered object", createdObjects[1]._deleted == true)
+    expect("registerObject failure leaves 0 live objects", #liveSceneObjects(nil) == 0)
+end
+
+-- 8. Edge-case: setPosRot failure mid-build deletes ALL created objects
+do
+    resetMocks()
+    failSetPosRotAfterN = 4
+    local ok = pcall(markers.onBJAvalancheState, {
+        sessionId = "sess-posrot-fail",
+        offsetX = 0,
+        runtimeRoute = {
+            finish = { x = 0, y = 0, z = 0 },
+            forward = { x = 0, y = 1 },
+            finishWidth = 20,
+        },
+    })
+    expect("setPosRot failure is fail-safe", ok == true)
+    expect("setPosRot failure leaves invisible", markers.visible == false)
+    expect("setPosRot failure leaves 0 live objects", #liveSceneObjects(nil) == 0)
+end
+
+-- 9. Edge-case: PointLight registerObject failure deletes unregistered lights even when simObjectExists is false
+do
+    resetMocks()
+    failRegisterClass = "PointLight"
+    local ok = pcall(markers.onBJAvalancheState, {
+        sessionId = "sess-light-reg-fail",
+        offsetX = 0,
+        runtimeRoute = {
+            finish = { x = 0, y = 0, z = 0 },
+            forward = { x = 0, y = 1 },
+            finishWidth = 20,
+        },
+    })
+    expect("PointLight registerObject failure is fail-safe", ok == true)
+    expect("PointLight registerObject failure still shows gantry",
+        markers.visible == true and #liveSceneObjects("TSStatic") > 0 and #liveSceneObjects("PointLight") == 0)
+    local createdLights = 0
+    local deletedLights = 0
+    for _, obj in ipairs(createdObjects) do
+        if obj._class == "PointLight" then
+            createdLights = createdLights + 1
+            if obj._deleted == true then deletedLights = deletedLights + 1 end
+        end
+    end
+    expect("PointLight registerObject failure attempted 2 lights", createdLights == 2, createdLights)
+    expect("PointLight registerObject failure deleted both unregistered lights",
+        deletedLights == 2, deletedLights)
+    markers.clear()
+    expect("PointLight registerObject cleanup leaves 0 live objects", #liveSceneObjects(nil) == 0)
+end
+
+-- 10. Edge-case: PointLight setPosition throw/false deletes registered lights (no mispositioned lights)
+do
+    for _, returnsFalse in ipairs({ false, true }) do
+        resetMocks()
+        failSetPositionClass = "PointLight"
+        failSetPositionReturnsFalse = returnsFalse
+        local tag = returnsFalse and "false" or "throw"
+        local ok = pcall(markers.onBJAvalancheState, {
+            sessionId = "sess-light-pos-" .. tag,
+            offsetX = 0,
+            runtimeRoute = {
+                finish = { x = 0, y = 0, z = 0 },
+                forward = { x = 0, y = 1 },
+                finishWidth = 20,
+            },
+        })
+        expect("PointLight setPosition " .. tag .. " is fail-safe", ok == true)
+        expect("PointLight setPosition " .. tag .. " still shows gantry",
+            markers.visible == true and #liveSceneObjects("TSStatic") > 0 and #liveSceneObjects("PointLight") == 0)
+        local deletedLights = 0
+        for _, obj in ipairs(createdObjects) do
+            if obj._class == "PointLight" and obj._deleted == true then
+                deletedLights = deletedLights + 1
+            end
+        end
+        expect("PointLight setPosition " .. tag .. " deleted both registered lights",
+            deletedLights == 2, deletedLights)
+        markers.clear()
+    end
+end
+
+-- 11. Edge-case: invalid route (finishWidth = 0) after valid route clears previous gantry
 do
     resetMocks()
     markers.onBJAvalancheState({
@@ -358,7 +539,7 @@ do
             finishWidth = 0,
         },
     })
-    expect("finishWidth=0 hides previous arch",
+    expect("finishWidth=0 hides previous gantry",
         markers.visible == false and #liveSceneObjects(nil) == 0)
 end
 
