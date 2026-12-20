@@ -39,14 +39,14 @@ M.entries = {
         estimatedBounds = { x = 0.96, y = 0.762, z = nil },
         measuredBounds = { x = 0.38, y = 0.96, z = 0.96 }, centerToRef = { x = 0, y = 0, z = 0 },
         nodeCount = 75, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
-        padSpeedTolerance = 0.15,
+        padLandingOffset = 0.02, padSpeedTolerance = 0.15,
         status = "verified", enabled = true },
     { model = "steel_coil", config = "2ton_alu", category = "steel_coil", massKg = 2000,
         mainPartName = "steel_coil", partSlot = "steel_coil_type", partName = "steel_coil_aluminium",
         estimatedBounds = { x = 1.12, y = 0.889, z = nil },
         measuredBounds = { x = 0.88, y = 1.12, z = 1.12 }, centerToRef = { x = 0, y = 0, z = 0 },
         nodeCount = 75, clusterCount = 1, verifiedTracks = { Bumps = true, ["Straight Up"] = true },
-        padSpeedTolerance = 0.15,
+        padLandingOffset = 0.02, padSpeedTolerance = 0.15,
         -- Narrow live margins: Bumps ceiling 0.540 m; Straight Up lateral about 0.035 m.
         status = "verified", enabled = true },
 }
@@ -67,12 +67,16 @@ M.profiles = {
     },
 }
 
--- Presets share the enabled catalog pool. Larger pools are code-ready but not
--- evidence that the current BeamMP MaxCars budget will accept every size on a live server.
+-- Presets select catalog entries in order; track verification is checked below.
 M.difficulties = {
-    easy = { poolSize = 4, intervalMin = 4, intervalMax = 6, intervalSeconds = 5 },
-    medium = { poolSize = 8, intervalMin = 2, intervalMax = 4, intervalSeconds = 3 },
-    hard = { poolSize = 12, intervalMin = 1, intervalMax = 2, intervalSeconds = 1.5 },
+    easy = { poolSize = 4, intervalMin = 4, intervalMax = 6, intervalSeconds = 5,
+        props = { { model = "rocks", config = "rock7" }, { model = "steel_coil", config = "2ton_brass" } } },
+    medium = { poolSize = 8, intervalMin = 2, intervalMax = 4, intervalSeconds = 3,
+        props = { { model = "rocks", config = "rock7" }, { model = "steel_coil", config = "2ton_brass" },
+            { model = "steel_coil", config = "2ton_alu" } } },
+    hard = { poolSize = 12, intervalMin = 1, intervalMax = 2, intervalSeconds = 1.5,
+        props = { { model = "rocks", config = "rock7" }, { model = "steel_coil", config = "2ton_brass" },
+            { model = "steel_coil", config = "2ton_alu" }, { model = "rocks", config = "rock2" } } },
 }
 M.poolSizeMin, M.poolSizeMax = 1, 12
 M.intervalMin, M.intervalMax = 1, 30
@@ -86,6 +90,20 @@ end
 function M.isAllowed(model, config)
     local entry = M.find(model, config)
     return entry ~= nil and entry.enabled == true
+end
+
+function M.getAllowedPropsForDifficulty(difficulty, trackId)
+    local preset = M.difficulties[difficulty]
+    local allowed = {}
+    for _, prop in ipairs(preset and preset.props or {}) do
+        local entry = M.find(prop.model, prop.config)
+        if entry and entry.enabled == true
+            and (trackId == nil or entry.verifiedTracks and entry.verifiedTracks[trackId] == true) then
+            allowed[#allowed + 1] = entry
+        end
+    end
+    if #allowed == 0 then return nil, "prop_catalog_unavailable" end
+    return allowed
 end
 
 function M.clampPoolSize(value)
