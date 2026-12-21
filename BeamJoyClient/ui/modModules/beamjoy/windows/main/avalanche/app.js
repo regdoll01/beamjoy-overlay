@@ -27,6 +27,8 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             const preset = (this.state.difficulties || {})[this.difficulty] || {};
             this.poolSize = Number(this.state.poolSize ?? preset.poolSize ?? 8);
             this.releaseInterval = Number(this.state.releaseInterval ?? preset.intervalSeconds ?? 3);
+            this.roundDurationSec = Number(this.state.roundDurationSec ?? 180);
+            this.propGhostSec = Number(this.state.propGhostSec ?? 3);
             this.syncCreate();
         });
         this.self = () => beamjoyStore.players.self || null;
@@ -45,6 +47,8 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         this.createDifficulty = null;
         this.createPoolSize = null;
         this.createInterval = null;
+        this.createRoundDurationSec = null;
+        this.createPropGhostSec = null;
         const toNumber = (value) => (value === null || value === undefined || value === "" ? NaN : Number(value));
         this.difficultyList = () => {
             const presets = this.state.difficulties || {};
@@ -53,6 +57,8 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         };
         this.createPreset = () => (this.state.difficulties || {})[this.createDifficulty] || null;
         this.poolSizeBounds = () => ({ min: Number(this.state.poolSizeMin), max: Number(this.state.poolSizeMax) });
+        this.roundDurationBounds = () => ({ min: Number(this.state.roundDurationMin), max: Number(this.state.roundDurationMax) });
+        this.propGhostBounds = () => ({ min: Number(this.state.propGhostMin), max: Number(this.state.propGhostMax) });
         // Interval is bounded by the catalog and by the selected preset, as the server validates both.
         this.intervalBounds = () => {
             const preset = this.createPreset() || {};
@@ -93,10 +99,16 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             if (!this.createProps().length) return "prop_catalog_unavailable";
             const size = toNumber(this.createPoolSize);
             const interval = toNumber(this.createInterval);
+            const duration = toNumber(this.createRoundDurationSec);
+            const ghost = toNumber(this.createPropGhostSec);
             const sb = this.poolSizeBounds();
             const ib = this.intervalBounds();
+            const db = this.roundDurationBounds();
+            const gb = this.propGhostBounds();
             if (!Number.isInteger(size) || size < sb.min || size > sb.max
-                || !(interval >= ib.min && interval <= ib.max)) return "invalid_pool_settings";
+                || !(interval >= ib.min && interval <= ib.max)
+                || !Number.isInteger(duration) || duration < db.min || duration > db.max
+                || !Number.isInteger(ghost * 2) || ghost < gb.min || ghost > gb.max) return "invalid_pool_settings";
             const info = this.state.createAvailability;
             if (!info) return null;
             if (info.reason) return info.reason;
@@ -136,6 +148,8 @@ angular.module("beamjoy").component("bjMainAvalanche", {
                     this.createInterval = null;
                 }
             }
+            if (this.createRoundDurationSec === null) this.createRoundDurationSec = Number(this.state.roundDurationSec ?? 180);
+            if (this.createPropGhostSec === null) this.createPropGhostSec = Number(this.state.propGhostSec ?? 3);
         };
         this.create = () => {
             if (!this.canCreate()) return;
@@ -143,6 +157,8 @@ angular.module("beamjoy").component("bjMainAvalanche", {
                 difficulty: this.createDifficulty,
                 poolSize: Number(this.createPoolSize),
                 releaseInterval: Number(this.createInterval),
+                roundDurationSec: Number(this.createRoundDurationSec),
+                propGhostSec: Number(this.createPropGhostSec),
             }]);
         };
         this.selectTrack = (value) => {
@@ -156,6 +172,7 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         };
         this.savePool = () => beamjoyStore.send("BJAvalancheSetPool", [this.state.sessionId, {
             difficulty: this.difficulty, poolSize: Number(this.poolSize), releaseInterval: Number(this.releaseInterval),
+            roundDurationSec: Number(this.roundDurationSec), propGhostSec: Number(this.propGhostSec),
         }]);
         this.join = (id) => beamjoyStore.send("BJAvalancheJoin", [id]);
         this.start = () => beamjoyStore.send("BJAvalancheStart", [this.state.sessionId]);

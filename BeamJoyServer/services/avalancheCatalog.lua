@@ -82,6 +82,8 @@ M.difficulties = {
 }
 M.poolSizeMin, M.poolSizeMax = 1, 12
 M.intervalMin, M.intervalMax = 1, 30
+M.roundDurationMin, M.roundDurationMax, M.roundDurationDefault = 30, 900, 180
+M.propGhostMin, M.propGhostMax, M.propGhostDefault = 0, 10, 3
 
 function M.find(model, config)
     for _, entry in ipairs(M.entries) do
@@ -120,6 +122,20 @@ function M.clampInterval(value)
     value = tonumber(value)
     if not value or value ~= value or value == math.huge or value == -math.huge then return nil end
     if value < M.intervalMin or value > M.intervalMax then return nil end
+    return value
+end
+
+function M.clampRoundDuration(value)
+    value = tonumber(value)
+    if not value or value ~= value or value == math.huge or value == -math.huge
+        or value < M.roundDurationMin or value > M.roundDurationMax or value % 1 ~= 0 then return nil end
+    return value
+end
+
+function M.clampPropGhost(value)
+    value = tonumber(value)
+    if not value or value ~= value or value == math.huge or value == -math.huge
+        or value < M.propGhostMin or value > M.propGhostMax or value * 2 % 1 ~= 0 then return nil end
     return value
 end
 

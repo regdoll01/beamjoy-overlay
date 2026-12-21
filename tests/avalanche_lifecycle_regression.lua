@@ -1278,7 +1278,9 @@ do
     check("idle snapshot exposes catalog presets and bounds",
         snap.difficulties.easy and snap.difficulties.medium and snap.difficulties.hard
             and snap.difficulties.extreme == nil and snap.poolSizeMin == 1 and snap.poolSizeMax == 12
-            and snap.intervalMin == 1 and snap.intervalMax == 30)
+            and snap.intervalMin == 1 and snap.intervalMax == 30
+            and snap.roundDurationMin == 30 and snap.roundDurationMax == 900
+            and snap.propGhostMin == 0 and snap.propGhostMax == 10)
     check("idle snapshot exposes the future host's free native capacity",
         snap.createAvailability and snap.createAvailability.freeCapacity == 19
             and snap.createAvailability.reason == nil)
@@ -1300,6 +1302,17 @@ do
     rejects("create rejects interval outside the preset range", "Bumps",
         { difficulty = "hard", releaseInterval = 5 }, "invalid_pool_settings")
     rejects("create rejects non-table options", "Bumps", "hard", "invalid_pool_settings")
+    rejects("create rejects short round", "Bumps", { roundDurationSec = 29 }, "invalid_pool_settings")
+    rejects("create rejects long round", "Bumps", { roundDurationSec = 901 }, "invalid_pool_settings")
+    rejects("create rejects fractional round", "Bumps", { roundDurationSec = 30.5 }, "invalid_pool_settings")
+    rejects("create rejects long ghost protection", "Bumps", { propGhostSec = 11 }, "invalid_pool_settings")
+    rejects("create rejects fractional ghost step", "Bumps", { propGhostSec = 1.25 }, "invalid_pool_settings")
+    for _, value in ipairs({ -1, 0 / 0, math.huge }) do
+        rejects("create rejects invalid duration " .. tostring(value), "Bumps",
+            { roundDurationSec = value }, "invalid_pool_settings")
+        rejects("create rejects invalid ghost " .. tostring(value), "Bumps",
+            { propGhostSec = value }, "invalid_pool_settings")
+    end
     rejects("create keeps rejecting an invalid track with options", "Nowhere",
         { difficulty = "easy" }, "invalid_track_id")
     services_core.data.MaxCars = 3
@@ -1310,11 +1323,35 @@ do
         { difficulty = "easy" }, "native_capacity_unavailable")
     services_core.data.MaxCars = 20
 
-    handlers.avalancheCreate(context(2), "Bumps", { difficulty = "hard", poolSize = 7, releaseInterval = 1.5 })
+    handlers.avalancheCreate(context(2), "Bumps", { difficulty = "hard", poolSize = 7,
+        releaseInterval = 1.5, roundDurationSec = 60, propGhostSec = 0 })
     local lobby = state(2)
     check("create with options applies difficulty, poolSize and interval",
         lobby.phase == "LOBBY" and lobby.difficulty == "hard" and lobby.poolSize == 7
-            and lobby.releaseInterval == 1.5 and lobby.poolAvailability.currentPoolAvailable == true)
+            and lobby.releaseInterval == 1.5 and lobby.roundDurationSec == 60
+            and lobby.propGhostSec == 0 and lobby.poolAvailability.currentPoolAvailable == true)
+    handlers.avalancheSetPool(context(2), lobby.sessionId, { difficulty = "hard", poolSize = 7,
+        releaseInterval = 1.5, roundDurationSec = 29 })
+    check("lobby rejects invalid duration", state(2).errorCode == "invalid_pool_settings"
+        and state(2).roundDurationSec == 60)
+    handlers.avalancheSetPool(context(2), lobby.sessionId, { difficulty = "hard", poolSize = 7,
+        releaseInterval = 1.5, propGhostSec = 1.25 })
+    check("lobby rejects invalid ghost step", state(2).errorCode == "invalid_pool_settings"
+        and state(2).propGhostSec == 0)
+    for _, value in ipairs({ -1, 0 / 0, math.huge }) do
+        handlers.avalancheSetPool(context(2), lobby.sessionId, { difficulty = "hard", poolSize = 7,
+            releaseInterval = 1.5, roundDurationSec = value })
+        check("lobby rejects invalid duration " .. tostring(value),
+            state(2).errorCode == "invalid_pool_settings" and state(2).roundDurationSec == 60)
+        handlers.avalancheSetPool(context(2), lobby.sessionId, { difficulty = "hard", poolSize = 7,
+            releaseInterval = 1.5, propGhostSec = value })
+        check("lobby rejects invalid ghost " .. tostring(value),
+            state(2).errorCode == "invalid_pool_settings" and state(2).propGhostSec == 0)
+    end
+    handlers.avalancheSetPool(context(2), lobby.sessionId, { difficulty = "hard", poolSize = 7,
+        releaseInterval = 1.5 })
+    check("legacy lobby update preserves duration and ghost settings",
+        state(2).roundDurationSec == 60 and state(2).propGhostSec == 0)
     handlers.avalancheStart(context(2), lobby.sessionId)
     local preparing = state(2)
     check("created pool settings drive the server plan",
@@ -1326,7 +1363,8 @@ do
 
     handlers.avalancheCreate(context(2), "Straight Up", {})
     check("empty options use the medium preset defaults",
-        state(2).difficulty == "medium" and state(2).poolSize == 8 and state(2).releaseInterval == 3)
+        state(2).difficulty == "medium" and state(2).poolSize == 8 and state(2).releaseInterval == 3
+            and state(2).roundDurationSec == 180 and state(2).propGhostSec == 3)
     handlers.avalancheLeave(context(2), state(2).sessionId, membershipGeneration(2))
     if state(2).cleanupTicket then confirmCleanup(2) end
     settleProps()
@@ -1335,7 +1373,8 @@ do
     handlers.avalancheCreate(context(2), "Bumps")
     check("create without options keeps the legacy defaults",
         state(2).phase == "LOBBY" and state(2).difficulty == "medium"
-            and state(2).poolSize == 4 and state(2).releaseInterval == 3)
+            and state(2).poolSize == 4 and state(2).releaseInterval == 3
+            and state(2).roundDurationSec == 180 and state(2).propGhostSec == 3)
     handlers.avalancheLeave(context(2), state(2).sessionId, membershipGeneration(2))
     if state(2).cleanupTicket then confirmCleanup(2) end
     settleProps()
@@ -1497,6 +1536,59 @@ do
     mockTime = mockTime + 30
     runTask("avalanche-return-timeout-" .. hudSession .. "-" .. multiRound)
     GetCurrentTimeMillis = savedMillis
+end
+
+-- An ACTIVE round expires on the server, including when a finish packet arrives at the deadline.
+do
+    local records = 0
+    services_avalancheLeaderboard = { recordFinishedRound = function() records = records + 1 end }
+    for id = 1, 3 do
+        if state(id).cleanupTicket then confirmCleanup(id) end
+    end
+    settleProps()
+    mockTime = mockTime + 10
+    handlers.avalancheCreate(context(1), "Bumps", { difficulty = "easy", poolSize = 4,
+        releaseInterval = 5, roundDurationSec = 30, propGhostSec = 3 })
+    local sessionId = state(1).sessionId
+    local round = startRound(1, sessionId)
+    local active = state(1)
+    check("ACTIVE publishes round deadline", active.roundEndsAt == active.startedAt + 30
+        and active.roundDurationSec == 30)
+    mockTime = active.roundEndsAt
+    handlers.avalancheFinish(context(1), sessionId, round, 1000)
+    local results = state(1)
+    check("finish at deadline becomes DNF without leaderboard record",
+        results.phase == "RESULTS" and results.statusReason == "round_timeout"
+        and results.participants[1].status == "DNF" and results.winner == nil and records == 0)
+    runTask("avalanche-round-timeout-" .. sessionId .. "-" .. round .. "-" .. active.epoch)
+    check("stale timeout does not change RESULTS", state(1).phase == "RESULTS" and records == 0)
+    handlers.avalancheReturnReady(context(1), sessionId, round)
+    mockTime = mockTime + 6
+    runTask("avalanche-results-" .. sessionId .. "-" .. round)
+    if state(1).cleanupTicket then confirmCleanup(1) end
+    settleProps()
+    mockTime = mockTime + 10
+    local nextRound = startRound(1, sessionId)
+    local nextActive = state(1)
+    mockTime = nextActive.roundEndsAt
+    runTask("avalanche-round-timeout-" .. sessionId .. "-" .. nextRound .. "-" .. nextActive.epoch)
+    local timedOut = state(1)
+    check("scheduled timeout ends unfinished round without leaderboard record",
+        timedOut.phase == "RESULTS" and timedOut.statusReason == "round_timeout"
+            and timedOut.participants[1].status == "DNF" and timedOut.winner == nil and records == 0)
+    handlers.avalancheReturnReady(context(1), sessionId, nextRound)
+    mockTime = mockTime + 6
+    runTask("avalanche-results-" .. sessionId .. "-" .. nextRound)
+    if state(1).cleanupTicket then confirmCleanup(1) end
+    settleProps()
+    mockTime = mockTime + 10
+    local finalRound = startRound(1, sessionId)
+    local finalActive = state(1)
+    mockTime = finalActive.startedAt + 5
+    handlers.avalancheFinish(context(1), sessionId, finalRound, 5000)
+    check("finish before deadline records leaderboard result",
+        state(1).phase == "RESULTS" and state(1).winner.playerID == 1
+            and state(1).participants[1].status == "FINISHED" and records == 1)
 end
 
 print("All Avalanche lifecycle regression checks passed.")

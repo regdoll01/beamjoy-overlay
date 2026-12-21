@@ -41,6 +41,8 @@ const snapshot = (extra = {}) => ({
             props: [{ model: "rocks", config: "rock7" }, { model: "steel_coil", config: "2ton_brass" }] },
     },
     poolSizeMin: 1, poolSizeMax: 12, intervalMin: 1, intervalMax: 30,
+    roundDurationSec: 180, roundDurationMin: 30, roundDurationMax: 900,
+    propGhostSec: 3, propGhostMin: 0, propGhostMax: 10,
     createAvailability: { freeCapacity: 10 },
     ...extra,
 });
@@ -58,6 +60,10 @@ check("difficulty list comes from the snapshot, easy -> medium -> hard",
 check("medium preset auto-fills size and interval",
     controller.createDifficulty === "medium" && controller.createPoolSize === 8 && controller.createInterval === 3);
 check("bounds come from the snapshot", controller.poolSizeBounds().min === 1 && controller.poolSizeBounds().max === 12);
+check("round and ghost defaults and bounds come from the snapshot",
+    controller.createRoundDurationSec === 180 && controller.createPropGhostSec === 3
+    && controller.roundDurationBounds().min === 30 && controller.roundDurationBounds().max === 900
+    && controller.propGhostBounds().min === 0 && controller.propGhostBounds().max === 10);
 check("interval slider is limited by the selected preset",
     controller.intervalBounds().min === 2 && controller.intervalBounds().max === 4);
 check("track card prop count reflects the verified pool", controller.trackPropCount({ id: "Bumps" }) === 2
@@ -80,6 +86,12 @@ controller.createPoolSize = 10;
 controller.createInterval = 5;
 check("interval above the preset bound is invalid", controller.createProblem() === "invalid_pool_settings");
 controller.createInterval = 1.5;
+controller.createRoundDurationSec = 29;
+check("round below server bound blocks create", controller.createProblem() === "invalid_pool_settings");
+controller.createRoundDurationSec = 60;
+controller.createPropGhostSec = 1.25;
+check("fractional ghost step blocks create", controller.createProblem() === "invalid_pool_settings");
+controller.createPropGhostSec = 0;
 controller.openCreate("Barren");
 check("track without verified props blocks create", controller.createProblem() === "prop_catalog_unavailable");
 controller.openCreate("Bumps");
@@ -94,7 +106,8 @@ check("refresh keeps the selected track and difficulty", controller.createTrackI
 controller.create();
 check("BJAvalancheCreate sends track and options", sends.length === 1 && sends[0].name === "BJAvalancheCreate"
     && sends[0].args[0] === "Bumps" && sends[0].args[1].difficulty === "hard"
-    && sends[0].args[1].poolSize === 10 && sends[0].args[1].releaseInterval === 1.5);
+    && sends[0].args[1].poolSize === 10 && sends[0].args[1].releaseInterval === 1.5
+    && sends[0].args[1].roundDurationSec === 60 && sends[0].args[1].propGhostSec === 0);
 controller.createPoolSize = 99;
 controller.create();
 check("invalid form sends nothing", sends.length === 1);
@@ -124,9 +137,16 @@ check("create form uses shared bj-slider for pool size and interval",
     /<bj-slider ng-model="\$ctrl\.createPoolSize"/.test(html) && /<bj-slider ng-model="\$ctrl\.createInterval"/.test(html)
     && !html.includes('type="range"') && !/ng-model="\$ctrl\.create(PoolSize|Interval)"[^>]*>\s*<\/?input/.test(html)
     && !/<input[^>]*ng-model="\$ctrl\.create(PoolSize|Interval)"/.test(html));
+check("round and ghost settings use shared sliders on create and in lobby",
+    ["createRoundDurationSec", "createPropGhostSec", "roundDurationSec", "propGhostSec"]
+        .every((name) => html.includes(`<bj-slider ng-model="$ctrl.${name}"`)));
 const sliderTags = [...html.matchAll(/<bj-slider\b[\s\S]*?>/g)].map((m) => m[0]);
 const poolSlider = sliderTags.find((tag) => tag.includes('ng-model="$ctrl.createPoolSize"')) || "";
 const intervalSlider = sliderTags.find((tag) => tag.includes('ng-model="$ctrl.createInterval"')) || "";
+const durationSlider = sliderTags.find((tag) => tag.includes('ng-model="$ctrl.createRoundDurationSec"')) || "";
+const ghostSlider = sliderTags.find((tag) => tag.includes('ng-model="$ctrl.createPropGhostSec"')) || "";
+const lobbyDurationSlider = sliderTags.find((tag) => tag.includes('ng-model="$ctrl.roundDurationSec"')) || "";
+const lobbyGhostSlider = sliderTags.find((tag) => tag.includes('ng-model="$ctrl.propGhostSec"')) || "";
 check("bj-slider <? bindings use bare Angular expressions without {{...}}",
     poolSlider.includes('min="$ctrl.poolSizeBounds().min"')
     && poolSlider.includes('max="$ctrl.poolSizeBounds().max"')
@@ -135,7 +155,20 @@ check("bj-slider <? bindings use bare Angular expressions without {{...}}",
     && intervalSlider.includes('max="$ctrl.intervalBounds().max"')
     && intervalSlider.includes('hard-max="$ctrl.intervalBounds().max"')
     && !/\{\{|\}\}/.test(poolSlider)
-    && !/\{\{|\}\}/.test(intervalSlider));
+    && !/\{\{|\}\}/.test(intervalSlider)
+    && durationSlider.includes('min="$ctrl.roundDurationBounds().min"')
+    && durationSlider.includes('max="$ctrl.roundDurationBounds().max"')
+    && durationSlider.includes('hard-max="$ctrl.roundDurationBounds().max"')
+    && ghostSlider.includes('min="$ctrl.propGhostBounds().min"')
+    && ghostSlider.includes('max="$ctrl.propGhostBounds().max"')
+    && ghostSlider.includes('hard-max="$ctrl.propGhostBounds().max"')
+    && lobbyDurationSlider.includes('min="$ctrl.roundDurationBounds().min"')
+    && lobbyDurationSlider.includes('max="$ctrl.roundDurationBounds().max"')
+    && lobbyDurationSlider.includes('hard-max="$ctrl.roundDurationBounds().max"')
+    && lobbyGhostSlider.includes('min="$ctrl.propGhostBounds().min"')
+    && lobbyGhostSlider.includes('max="$ctrl.propGhostBounds().max"')
+    && lobbyGhostSlider.includes('hard-max="$ctrl.propGhostBounds().max"')
+    && !/\{\{|\}\}/.test(durationSlider + ghostSlider + lobbyDurationSlider + lobbyGhostSlider));
 // Previous round cleanup still pending on the server: Create must be disabled and guarded.
 handlers.BJAvalancheState({}, snapshot({ awaitingCleanup: true, cleanupTicket: "t1" }));
 check("awaitingCleanup disables create and reports the server reason",
@@ -170,7 +203,19 @@ check("LOBBY state keeps host editing helpers intact",
     typeof controller.setDifficulty === "function" && typeof controller.savePool === "function"
     && controller.selectedTrack === "Bumps" && controller.difficulty === "medium"
     && controller.poolSize === 8 && controller.releaseInterval === 3 && !controller.canCreate());
+controller.roundDurationSec = 90;
+controller.propGhostSec = 0.5;
+controller.savePool();
+const savedPool = sends[sends.length - 1];
+check("savePool sends duration and ghost settings", savedPool.name === "BJAvalancheSetPool"
+    && savedPool.args[0] === "s1" && savedPool.args[1].roundDurationSec === 90
+    && savedPool.args[1].propGhostSec === 0.5);
 handlers.BJAvalancheState({}, snapshot());
+controller.createRoundDurationSec = null;
+controller.createPropGhostSec = null;
+handlers.BJAvalancheState({}, snapshot({ roundDurationSec: undefined, propGhostSec: undefined }));
+check("legacy snapshot keeps finite create defaults",
+    controller.createRoundDurationSec === 180 && controller.createPropGhostSec === 3);
 controller.openCreate("Bumps");
 handlers.BJAvalancheState({}, snapshot({ availableTracks: [{ id: "Straight Up", maxParticipants: 4 }] }));
 check("vanished track closes the form", controller.createTrackId === null);

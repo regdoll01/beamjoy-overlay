@@ -279,6 +279,33 @@ local function clearPropGhostProtection(vid)
     end
 end
 
+local function stopAvalanchePropGhost(entry)
+    if not entry or not usableVehicleID(entry.vid) then return end
+    if type(async) == "table" and type(async.removeTask) == "function" then
+        async.removeTask("avalanchePropGhost-" .. entry.vid)
+    end
+    if beamjoy_vehicles and type(beamjoy_vehicles.setGhostReason) == "function" then
+        beamjoy_vehicles.setGhostReason(entry.vid, "avalancheProp", false, true)
+    end
+end
+
+local function startAvalanchePropGhost(entry, seconds)
+    if not finiteNumber(seconds) or seconds <= 0
+        or type(async) ~= "table" or type(async.delayTask) ~= "function"
+        or not beamjoy_vehicles or type(beamjoy_vehicles.setGhostReason) ~= "function" then
+        stopAvalanchePropGhost(entry)
+        return
+    end
+    if type(async.removeTask) == "function" then
+        async.removeTask("avalanchePropGhost-" .. entry.vid)
+    end
+    beamjoy_vehicles.setGhostReason(entry.vid, "avalancheProp", true)
+    async.delayTask(function()
+        local ok, live = pcall(function() return be:getObjectByID(entry.vid) end)
+        if ok and live == entry.object then stopAvalanchePropGhost(entry) end
+    end, seconds * 1000, "avalanchePropGhost-" .. entry.vid)
+end
+
 local function registeredProp(entry)
     local object, registry, failure = propEntryAlive(entry)
     if not object then return nil, nil, failure end
@@ -320,6 +347,7 @@ local function registeredProp(entry)
     if not entry.registered then
         entry.registered = true
         clearPropGhostProtection(entry.vid)
+        startAvalanchePropGhost(entry, current and current.propGhostSec or 3)
     end
     return object, registry
 end
@@ -711,6 +739,7 @@ function M.onPropReleaseAck(vehicleId, token, round, epoch, cycle)
             end
             entry.releaseComplete = true
             entry.status = "RELEASED"
+            startAvalanchePropGhost(entry, record.propGhostSec or 3)
             return true
         end
     end
@@ -785,6 +814,7 @@ function M.onPropCycleResetAck(vehicleId, token, round, epoch, cycle)
                 return false
             end
             entry.resetAck = true
+            startAvalanchePropGhost(entry, record.propGhostSec or 3)
             return true
         end
     end
@@ -918,6 +948,7 @@ cleanupProps = function()
     old.retiredProps = old.retiredProps or {}
     local deadline = GetCurrentTimeMillis() + PROP_DELETE_TIMEOUT_MS
     for _, entry in ipairs(old.props) do
+        stopAvalanchePropGhost(entry)
         old.retiredProps[entry] = deadline
     end
     old.props = {}
@@ -1502,6 +1533,7 @@ local function updatePropsImpl(state)
     if type(state.propProfiles) == "table" and type(state.propProfiles[state.trackId]) == "table" then
         old.propProfile = state.propProfiles[state.trackId]
     end
+    old.propGhostSec = tonumber(state.propGhostSec) or 3
     local ownerValue = state.propOwnerID
     if ownerValue == nil then ownerValue = state.hostID end -- compatibility with pre-pool snapshots
     local ownerID, localID = tonumber(ownerValue), ownPlayerID(state)
@@ -2699,6 +2731,7 @@ function M.apply(state)
         if type(state.propProfiles) == "table" and type(state.propProfiles[state.trackId]) == "table" then
             current.propProfile = state.propProfiles[state.trackId]
         end
+        current.propGhostSec = tonumber(state.propGhostSec) or 3
         return true
     end
     local offsetX = state.offsetX
@@ -2739,7 +2772,8 @@ function M.apply(state)
     local profile = type(state.propProfiles) == "table" and state.propProfiles[id] or nil
     local record = { trackId = id, sessionId = session, trackName = trackName, builder = builder,
         offsetX = offsetX, round = state.round, epoch = state.epoch,
-        propsEpoch = tonumber(state.epoch) or tonumber(state.round) or 0, propProfile = profile }
+        propsEpoch = tonumber(state.epoch) or tonumber(state.round) or 0, propProfile = profile,
+        propGhostSec = tonumber(state.propGhostSec) or 3 }
     current = record
     local loaded, result = pcall(builder.load, trackData, true, nil, nil, true, false)
     if not loaded or result == false then return false, status("track_load_failed") end

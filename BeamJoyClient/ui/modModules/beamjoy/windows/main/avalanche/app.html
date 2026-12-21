@@ -77,6 +77,12 @@
             <label class="name">{{'beamjoy.window.main.tabs.avalanche.releaseInterval' | translate}}
                 <input type="number" min="{{$ctrl.state.intervalMin || 1}}" max="{{$ctrl.state.intervalMax || 30}}" step="0.5" ng-model="$ctrl.releaseInterval">
             </label>
+            <span class="name">{{'beamjoy.window.main.tabs.avalanche.roundDurationSec' | translate}}</span>
+            <bj-slider ng-model="$ctrl.roundDurationSec" min="$ctrl.roundDurationBounds().min"
+                max="$ctrl.roundDurationBounds().max" hard-max="$ctrl.roundDurationBounds().max" step="1"></bj-slider>
+            <span class="name">{{'beamjoy.window.main.tabs.avalanche.propGhostSec' | translate}}</span>
+            <bj-slider ng-model="$ctrl.propGhostSec" min="$ctrl.propGhostBounds().min"
+                max="$ctrl.propGhostBounds().max" hard-max="$ctrl.propGhostBounds().max" step="0.5"></bj-slider>
             <button type="button" class="bjr-btn" ng-click="$ctrl.savePool()">
                 {{'beamjoy.window.main.tabs.avalanche.applyPool' | translate}}
             </button>
@@ -102,6 +108,7 @@
             <span class="bjr-chip" ng-if="player.status === 'FINISHED'">
                 {{'beamjoy.window.main.tabs.avalanche.finished' | translate}}
             </span>
+            <span class="bjr-chip" ng-if="player.status === 'DNF'">DNF</span>
         </li>
     </ol>
 
@@ -184,6 +191,16 @@
                 <span class="name">{{'beamjoy.window.main.tabs.avalanche.releaseInterval' | translate}}</span>
                 <bj-slider ng-model="$ctrl.createInterval" min="$ctrl.intervalBounds().min"
                     max="$ctrl.intervalBounds().max" hard-max="$ctrl.intervalBounds().max" step="0.5"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.roundDurationSec' | translate}}</span>
+                <bj-slider ng-model="$ctrl.createRoundDurationSec" min="$ctrl.roundDurationBounds().min"
+                    max="$ctrl.roundDurationBounds().max" hard-max="$ctrl.roundDurationBounds().max" step="1"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.propGhostSec' | translate}}</span>
+                <bj-slider ng-model="$ctrl.createPropGhostSec" min="$ctrl.propGhostBounds().min"
+                    max="$ctrl.propGhostBounds().max" hard-max="$ctrl.propGhostBounds().max" step="0.5"></bj-slider>
             </div>
 
             <div class="avalanche-pool-preview">

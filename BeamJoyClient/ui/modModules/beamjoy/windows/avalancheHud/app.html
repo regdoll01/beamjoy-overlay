@@ -253,7 +253,7 @@
             {{'beamjoy.window.avalancheHud.go' | translate}}
         </div>
         <div class="avalanche-hud-hero">
-            <span class="avalanche-hud-clock" role="timer">{{$ctrl.formatTime($ctrl.elapsedSeconds)}}</span>
+            <span class="avalanche-hud-clock" role="timer">{{$ctrl.formatTime($ctrl.remainingSeconds !== null ? $ctrl.remainingSeconds : $ctrl.elapsedSeconds)}}</span>
             <span class="avalanche-hud-rank">
                 {{$ctrl.rankLabel()}}
                 <small ng-if="$ctrl.rank !== null && $ctrl.participantTotalCount > 0">/{{$ctrl.participantTotalCount}}</small>
@@ -284,6 +284,9 @@
 
     <div class="avalanche-hud-phase" ng-if="$ctrl.phase === 'RESULTS'">
         <div class="avalanche-hud-state">{{'beamjoy.window.main.tabs.avalanche.phase.RESULTS' | translate}}</div>
+        <div class="avalanche-hud-note" ng-if="$ctrl.reasonCode === 'round_timeout'">
+            {{'beamjoy.window.avalancheHud.reason.round_timeout' | translate}}
+        </div>
         <div class="avalanche-hud-winner">
             {{'beamjoy.window.avalancheHud.winner' | translate}}: {{$ctrl.winnerName || '—'}}
         </div>
