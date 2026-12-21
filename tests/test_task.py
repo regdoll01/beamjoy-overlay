@@ -33,7 +33,7 @@ class TaskGuardsTests(unittest.TestCase):
 
     def test_sanitize_home_paths(self) -> None:
         unix_sample = "err /" + "home/alice/repo/a.py"
-        win_sample = "err C:\\" + "Users\\aleks\\Dev\\a.py"
+        win_sample = "err C:\\" + "Users\\alice\\Dev\\a.py"
         self.assertEqual(task.sanitize_home_paths(unix_sample), "err ~/repo/a.py")
         self.assertEqual(task.sanitize_home_paths(win_sample), "err ~/Dev\\a.py")
 
