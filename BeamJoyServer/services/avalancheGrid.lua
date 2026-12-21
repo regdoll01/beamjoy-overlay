@@ -31,6 +31,7 @@ local PROGRESS_MAX_PER_SECOND = 4
 local PROGRESS_MAX_DISTANCE = 100000
 local drainingSlots = {}
 local resetRound
+local finishTimedOutRound
 local allPoolOwnersReady
 local buildPoolAvailability
 local buildCreateAvailability
@@ -48,6 +49,7 @@ local function setPhase(session, phase, reason)
     end
     session.phase = phase
     if phase ~= "COUNTDOWN" then session.countdownEndsAt = nil end
+    if phase ~= "ACTIVE" then session.roundEndsAt = nil end
     session.statusReason = reason and boundedDiagnosticValue(reason, 160) or nil
 end
 
@@ -346,6 +348,13 @@ local function buildSessionSnapshot(session, errorCode, playerID)
         poolSize = session and session.poolSize or nil,
         difficulty = session and session.difficulty or nil,
         releaseInterval = session and session.releaseInterval or nil,
+        roundDurationSec = session and session.roundDurationSec or propCatalog.roundDurationDefault,
+        propGhostSec = session and session.propGhostSec or propCatalog.propGhostDefault,
+        roundDurationMin = propCatalog.roundDurationMin,
+        roundDurationMax = propCatalog.roundDurationMax,
+        propGhostMin = propCatalog.propGhostMin,
+        propGhostMax = propCatalog.propGhostMax,
+        roundEndsAt = session and session.roundEndsAt or nil,
         poolAvailability = session and buildPoolAvailability and buildPoolAvailability(session, participants) or nil,
         -- Idle viewers only: native vehicle slots the future host would have for the pool.
         createAvailability = not session and playerID and buildCreateAvailability
@@ -401,6 +410,7 @@ local function publishLobbies(target)
                 count = #participants, capacity = trackCapacity(session.trackId),
                 difficulty = session.difficulty, poolSize = session.poolSize,
                 releaseInterval = session.releaseInterval,
+                roundDurationSec = session.roundDurationSec, propGhostSec = session.propGhostSec,
             }
         end
     end
@@ -663,6 +673,10 @@ function M.avalancheSetPool(ctxt, sessionId, options)
     end
     local size = propCatalog and propCatalog.clampPoolSize(options.poolSize)
     local interval = propCatalog and propCatalog.clampInterval(options.releaseInterval)
+    local duration = session.roundDurationSec
+    local ghost = session.propGhostSec
+    if options.roundDurationSec ~= nil then duration = propCatalog.clampRoundDuration(options.roundDurationSec) end
+    if options.propGhostSec ~= nil then ghost = propCatalog.clampPropGhost(options.propGhostSec) end
     if options.poolSize ~= nil and not size or options.releaseInterval ~= nil and not interval then
         return sendTo(ctxt.senderID, "invalid_pool_settings")
     end
@@ -673,9 +687,11 @@ function M.avalancheSetPool(ctxt, sessionId, options)
             return sendTo(ctxt.senderID, "invalid_pool_settings")
         end
     end
-    if not size or not interval then return sendTo(ctxt.senderID, "invalid_pool_settings") end
+    if not size or not interval or not duration or ghost == nil then
+        return sendTo(ctxt.senderID, "invalid_pool_settings") end
     if preset then session.difficulty = difficulty end
     session.poolSize, session.releaseInterval = size, interval
+    session.roundDurationSec, session.propGhostSec = duration, ghost
     broadcast(session)
 end
 
@@ -1049,7 +1065,12 @@ local function validateCreateOptions(ctxt, trackId, opts)
     local size, interval = preset.poolSize, preset.intervalSeconds
     if opts.poolSize ~= nil then size = propCatalog.clampPoolSize(opts.poolSize) end
     if opts.releaseInterval ~= nil then interval = propCatalog.clampInterval(opts.releaseInterval) end
-    if not size or not interval or interval < preset.intervalMin or interval > preset.intervalMax then
+    local duration = propCatalog.roundDurationDefault
+    local ghost = propCatalog.propGhostDefault
+    if opts.roundDurationSec ~= nil then duration = propCatalog.clampRoundDuration(opts.roundDurationSec) end
+    if opts.propGhostSec ~= nil then ghost = propCatalog.clampPropGhost(opts.propGhostSec) end
+    if not size or not interval or not duration or ghost == nil
+        or interval < preset.intervalMin or interval > preset.intervalMax then
         return nil, "invalid_pool_settings"
     end
     local allowed, catalogError = propCatalog.getAllowedPropsForDifficulty(difficulty, trackId)
@@ -1057,7 +1078,8 @@ local function validateCreateOptions(ctxt, trackId, opts)
     local _, totalFree, capacityError = participantFreeCapacities({ { playerID = ctxt.senderID } })
     if capacityError then return nil, capacityError end
     if totalFree == nil or totalFree < size then return nil, "native_vehicle_capacity" end
-    return { difficulty = difficulty, poolSize = size, releaseInterval = interval }
+    return { difficulty = difficulty, poolSize = size, releaseInterval = interval,
+        roundDurationSec = duration, propGhostSec = ghost }
 end
 
 function M.avalancheCreate(ctxt, trackId, opts)
@@ -1087,6 +1109,8 @@ function M.avalancheCreate(ctxt, trackId, opts)
         difficulty = chosen.difficulty or "medium",
         poolSize = chosen.poolSize or 4,
         releaseInterval = chosen.releaseInterval or 3,
+        roundDurationSec = chosen.roundDurationSec or propCatalog.roundDurationDefault,
+        propGhostSec = chosen.propGhostSec == nil and propCatalog.propGhostDefault or chosen.propGhostSec,
         createdAt = ctxt.time,
         participants = {},
         cleanupPending = {},
@@ -1181,12 +1205,17 @@ local function scheduleCountdown(session)
         end
         setPhase(session, "ACTIVE")
         session.startedAt = session.phaseStartedAt
+        session.roundEndsAt = session.startedAt + session.roundDurationSec
         for _, item in ipairs(session.poolPlan or {}) do
             item.releaseAt = session.startedAt + ((item.index - 1) * session.releaseInterval)
             item.status = "RELEASE_SCHEDULED"
         end
         session.startBarrier.state = "RELEASED"
         broadcast(session)
+        utils_async.delayTask(function()
+            if sessions[sessionId] == session and session.round == round and session.epoch == epoch
+                and session.phase == "ACTIVE" then finishTimedOutRound(session) end
+        end, session.roundDurationSec, "avalanche-round-timeout-" .. sessionId .. "-" .. round .. "-" .. epoch)
     end, settings.countdownSeconds, "avalanche-countdown-" .. sessionId .. "-" .. round .. "-" .. generation)
     return true
 end
@@ -1392,12 +1421,35 @@ local function finishReturnedSession(sessionId, round)
     publishLobbies()
 end
 
+finishTimedOutRound = function(session)
+    local sessionId, round = session.id, session.round
+    for _, participant in pairs(session.participants) do
+        if participant.status == "RACING" then participant.status = "DNF" end
+    end
+    session.winner, session.winnerTimeMs = nil, nil
+    setPhase(session, "RESULTS", "round_timeout")
+    session.returnReady = {}
+    session.resultsDisplayEndsAt = os.time() + RESULTS_DISPLAY_SECONDS
+    session.returnDeadlineAt = session.resultsDisplayEndsAt + RESULTS_RETURN_TIMEOUT_SECONDS
+    beginPropDrain(session)
+    broadcast(session)
+    utils_async.delayTask(function() finishReturnedSession(sessionId, round) end,
+        RESULTS_DISPLAY_SECONDS, "avalanche-results-" .. sessionId .. "-" .. round)
+    utils_async.delayTask(function() finishReturnedSession(sessionId, round) end,
+        RESULTS_DISPLAY_SECONDS + RESULTS_RETURN_TIMEOUT_SECONDS,
+        "avalanche-return-timeout-" .. sessionId .. "-" .. round)
+end
+
 function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     local session = sessions[sessionId]
     if not ctxt or not ctxt.sender or not session or session.id ~= sessionId
         or session.phase ~= "ACTIVE" or round ~= session.round then return end
     local participant = session.participants[ctxt.senderID]
     if not participant or participant.status ~= "RACING" then return end
+    if session.roundEndsAt and os.time() >= session.roundEndsAt then
+        finishTimedOutRound(session)
+        return
+    end
     elapsedMs = tonumber(elapsedMs)
     if not elapsedMs or elapsedMs ~= elapsedMs or elapsedMs < 0 or elapsedMs > 3600000 then return end
     participant.status = "FINISHED"

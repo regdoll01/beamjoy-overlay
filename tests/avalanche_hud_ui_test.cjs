@@ -175,6 +175,8 @@ check("COUNTDOWN -> ACTIVE shows GO banner and leaves missing rank/progress as n
     ctrl.phase === "ACTIVE" && ctrl.goVisible === true &&
     ctrl.rank === null && ctrl.rankLabel() === "—" &&
     ctrl.progressPercent() === null && ctrl.distanceLabel() === null);
+check("legacy ACTIVE snapshot without deadline keeps elapsed-time fallback",
+    ctrl.remainingSeconds === null && ctrl.elapsedSeconds === 0);
 
 tickTimers(1500);
 check("GO banner hides automatically after duration and elapsed advances",
@@ -189,6 +191,7 @@ emit("BJAvalancheState", {
     difficulty: "hard",
     phaseStartedAt: baseSec + 14,
     serverTime: baseSec + 18,
+    roundEndsAt: baseSec + 78,
     rankedCount: 2,
     participantTotalCount: 2,
     localProgress: { progress: 0.4, distanceToFinish: 300 },
@@ -200,6 +203,9 @@ emit("BJAvalancheState", {
 check("ACTIVE displays authoritative rank/tie and local progress/distance",
     ctrl.rank === 1 && ctrl.rankTied === true && ctrl.rankLabel() === "#1" &&
     ctrl.progressPercent() === 40 && ctrl.distanceLabel() === 300);
+check("ACTIVE derives remaining time from server deadline", ctrl.remainingSeconds === 60
+    && ctrl.formatTime(ctrl.remainingSeconds) === "1:00"
+    && html.includes("$ctrl.remainingSeconds !== null ? $ctrl.remainingSeconds : $ctrl.elapsedSeconds"));
 
 emit("BJAvalancheState", {
     snapshotVersion: 1,
@@ -210,6 +216,7 @@ emit("BJAvalancheState", {
     difficulty: "hard",
     phaseStartedAt: baseSec + 14,
     serverTime: baseSec + 19,
+    roundEndsAt: baseSec + 78,
     rankedCount: 2,
     participantTotalCount: 2,
     localProgress: { progress: 0.5, distanceToFinish: 250 },
@@ -221,6 +228,9 @@ emit("BJAvalancheState", {
 tickTimers(100);
 check("ACTIVE interpolates displayProgress smoothly toward target",
     ctrl.displayProgress > 0.4 && ctrl.displayProgress < 0.5);
+tickTimers(60000);
+check("ACTIVE remaining time is clamped at zero after deadline",
+    ctrl.remainingSeconds === 0 && ctrl.formatTime(ctrl.remainingSeconds) === "0:00");
 
 // RESULTS shows winner, time, return counts and stops timer.
 emit("BJAvalancheState", {
@@ -244,6 +254,14 @@ check("RESULTS shows winner, time, returnState and cancels interval",
     Math.abs(ctrl.winnerTimeSeconds - 12.45) < 0.001 &&
     ctrl.returnReadyCount === 1 && ctrl.returnTotalCount === 2 &&
     activeTimers.size === 0);
+emit("BJAvalancheState", {
+    sessionId: "s1", round: 1, phase: "RESULTS", statusReason: "round_timeout",
+    participants: [{ playerID: 1, playerName: "Driver One", status: "DNF" }],
+});
+check("RESULTS translates round timeout and shows its note",
+    ctrl.reasonKey === "beamjoy.window.avalancheHud.reason.round_timeout"
+    && ctrl.winnerName === null && html.includes("$ctrl.reasonCode === 'round_timeout'")
+    && typeof en[ctrl.reasonKey] === "string" && typeof ru[ctrl.reasonKey] === "string");
 
 // BJUnload hides HUD cleanly and ignores late BJAvalancheState snapshots until re-init.
 emit("BJUnload");

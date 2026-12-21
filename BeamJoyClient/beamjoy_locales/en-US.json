@@ -1386,6 +1386,8 @@
     "beamjoy.window.main.tabs.avalanche.difficulty.extreme": "Extreme",
     "beamjoy.window.main.tabs.avalanche.poolSize": "Pool size",
     "beamjoy.window.main.tabs.avalanche.releaseInterval": "Release interval (seconds)",
+    "beamjoy.window.main.tabs.avalanche.roundDurationSec": "Round duration (seconds)",
+    "beamjoy.window.main.tabs.avalanche.propGhostSec": "Obstacle ghost time (seconds; 0 = off)",
     "beamjoy.window.main.tabs.avalanche.applyPool": "Apply pool settings",
     "beamjoy.window.main.tabs.avalanche.poolShort": "Pool",
     "beamjoy.window.main.tabs.avalanche.freeCapacity": "Free vehicle slots",
@@ -3141,5 +3143,6 @@
     "beamjoy.window.avalancheHud.reason.native_capacity_unavailable": "Vehicle limit unavailable",
     "beamjoy.window.avalancheHud.reason.prop_catalog_unavailable": "Prop catalog unavailable",
     "beamjoy.window.avalancheHud.reason.prop_baseline_unavailable": "Vehicle check failed",
-    "beamjoy.window.avalancheHud.reason.invalid_pool_settings": "Invalid pool settings"
+    "beamjoy.window.avalancheHud.reason.invalid_pool_settings": "Invalid pool settings",
+    "beamjoy.window.avalancheHud.reason.round_timeout": "Round time expired (DNF)"
 }

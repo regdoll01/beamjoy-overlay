@@ -25,6 +25,7 @@ angular.module("beamjoy").component("bjAvalancheHud", {
             "prop_catalog_unavailable",
             "prop_baseline_unavailable",
             "invalid_pool_settings",
+            "round_timeout",
         ]);
 
         const finiteNumber = (v) => {
@@ -44,6 +45,7 @@ angular.module("beamjoy").component("bjAvalancheHud", {
         let lastPhase = null;
         let clockOffsetSec = 0;
         let countdownEndsAt = null;
+        let roundEndsAt = null;
         let phaseStartedAt = null;
         let goUntilMs = 0;
         let tickPromise = null;
@@ -64,6 +66,7 @@ angular.module("beamjoy").component("bjAvalancheHud", {
             this.countdownPulse = false;
             this.goVisible = false;
             this.elapsedSeconds = null;
+            this.remainingSeconds = null;
             this.rank = null;
             this.rankTied = false;
             this.rankedCount = 0;
@@ -76,6 +79,7 @@ angular.module("beamjoy").component("bjAvalancheHud", {
             this.returnTotalCount = 0;
             this.cleanupPending = false;
             countdownEndsAt = null;
+            roundEndsAt = null;
             phaseStartedAt = null;
             goUntilMs = 0;
         };
@@ -107,12 +111,15 @@ angular.module("beamjoy").component("bjAvalancheHud", {
                 }
                 this.goVisible = false;
                 this.elapsedSeconds = null;
+                this.remainingSeconds = null;
             } else if (this.phase === "ACTIVE") {
                 this.countdownSecondsLeft = null;
                 this.goVisible = goUntilMs > Date.now();
                 this.elapsedSeconds = phaseStartedAt !== null
                     ? Math.max(0, Math.floor(nowSec - phaseStartedAt))
                     : null;
+                this.remainingSeconds = roundEndsAt !== null
+                    ? Math.max(0, Math.ceil(roundEndsAt - nowSec)) : null;
                 if (this.targetProgress === null) {
                     this.displayProgress = null;
                 } else if (this.displayProgress === null || Math.abs(this.targetProgress - this.displayProgress) > 0.35) {
@@ -124,6 +131,7 @@ angular.module("beamjoy").component("bjAvalancheHud", {
                 this.countdownSecondsLeft = null;
                 this.goVisible = false;
                 this.elapsedSeconds = null;
+                this.remainingSeconds = null;
                 stopTimer();
             }
         };
@@ -198,6 +206,7 @@ angular.module("beamjoy").component("bjAvalancheHud", {
                 clockOffsetSec = srvTime - (Date.now() / 1000);
             }
             countdownEndsAt = snapshot.phase === "COUNTDOWN" ? finiteNumber(snapshot.countdownEndsAt) : null;
+            roundEndsAt = snapshot.phase === "ACTIVE" ? finiteNumber(snapshot.roundEndsAt) : null;
             phaseStartedAt = finiteNumber(snapshot.phaseStartedAt);
 
             this.visible = true;

@@ -1544,6 +1544,14 @@ beamjoy_vehicles.vehicles = propRegistry
     runner.updateProps(preparing)
     nowMs = nowMs + 500
     expect("new pool confirms after its own control interval", runner.updateProps(preparing) == true)
+    local ghostCalls, removedGhostTasks, ghostDelays = {}, {}, {}
+    beamjoy_vehicles.setGhostReason = function(vid, reason, enabled)
+        ghostCalls[#ghostCalls + 1] = { vid = vid, reason = reason, enabled = enabled }
+    end
+    async = {
+        removeTask = function(name) removedGhostTasks[#removedGhostTasks + 1] = name end,
+        delayTask = function(_, delay, name) ghostDelays[#ghostDelays + 1] = { delay = delay, name = name } end,
+    }
     preparing.phase = "COUNTDOWN"
     expect("settled rock2 remains ready through COUNTDOWN", runner.updateProps(preparing) == true)
     preparing.phase, preparing.releaseInterval = "ACTIVE", 1
@@ -1552,6 +1560,10 @@ beamjoy_vehicles.vehicles = propRegistry
     first.object.veThawed = true
     expect("exact release applies one impulse", runner.onPropReleaseAck(first.vid, first.token,
         first.round, first.epoch, first.cycle) and #releaseImpulses == 1)
+    expect("release ACK renews ghost without toggling it off",
+        #ghostCalls == 1 and ghostCalls[1].vid == first.vid
+            and ghostCalls[1].reason == "avalancheProp" and ghostCalls[1].enabled == true
+            and ghostDelays[1].delay == 3000)
     first.object.position = vector(1000, 1000, 500)
     expect("duplicate release cannot repeat impulse", runner.onPropReleaseAck(first.vid, first.token,
         first.round, first.epoch, first.cycle) and #releaseImpulses == 1)
@@ -1597,6 +1609,10 @@ beamjoy_vehicles.vehicles = propRegistry
         and #vehicleMoves == movesBeforeRetry)
     expect("exact reset ACK is accepted", runner.onPropCycleResetAck(reset.vid,
         reset.token, reset.round, reset.epoch, reset.cycle))
+    expect("cycle reset ACK renews ghost without toggling it off",
+        #ghostCalls == 2 and ghostCalls[2].vid == first.vid
+            and ghostCalls[2].reason == "avalancheProp" and ghostCalls[2].enabled == true
+            and ghostDelays[2].delay == 3000)
     runner.updateProps(preparing)
     nowMs = nowMs + 500
     runner.updateProps(preparing)
@@ -1633,6 +1649,10 @@ beamjoy_vehicles.vehicles = propRegistry
     local owned, identityError = runner.updateProps(preparing)
     expect("lost local identity cancels the pool", owned == false and identityError
         and identityError.code == "prop_registry_not_local" and #releaseImpulses == 2)
+    expect("cleanupProps removes Avalanche ghost tasks and reasons",
+        #removedGhostTasks >= 4 and ghostCalls[#ghostCalls].reason == "avalancheProp"
+            and ghostCalls[#ghostCalls].enabled == false)
+    beamjoy_vehicles.setGhostReason, async = nil, nil
     propRegistry[first.vid].isLocal = true
     mode.onServerLeave()
 end)()
@@ -3147,21 +3167,56 @@ end)()
         propRegistry[entry.vid].vid = entry.vid
         if index == 1 then
             local registeredProp = findUpvalue(runner.updateProps, "registeredProp")
-            local ghostCalls, removedTasks = {}, {}
+            local ghostCalls, removedTasks, ghostTimer = {}, {}, nil
             beamjoy_vehicles.setGhostReason = function(vid, reason, state, force)
                 ghostCalls[#ghostCalls + 1] = { vid, reason, state, force }
             end
-            async = { removeTask = function(name) removedTasks[#removedTasks + 1] = name end }
+            async = {
+                removeTask = function(name) removedTasks[#removedTasks + 1] = name end,
+                delayTask = function(callback, delay, name)
+                    ghostTimer = { callback = callback, delay = delay, name = name }
+                end,
+            }
             entry.registered = false
             registeredProp(entry)
             registeredProp(entry)
-            expect("registration clears four ghost reasons and two respawn tasks exactly once",
-                #ghostCalls == 4 and #removedTasks == 2
+            local startGhost = findUpvalue(registeredProp, "startAvalanchePropGhost")
+            expect("registration replaces generic ghost with a three-second Avalanche reason once",
+                #ghostCalls == 5 and #removedTasks == 3
                     and removedTasks[1] == "ghostRespawnProtect-" .. entry.vid
                     and removedTasks[2] == "ghostRespawnProtectForce-" .. entry.vid
+                    and removedTasks[3] == "avalanchePropGhost-" .. entry.vid
                     and ghostCalls[1][2] == "respawn" and ghostCalls[2][2] == "zone"
                     and ghostCalls[3][2] == "nonRacer" and ghostCalls[4][2] == "collisionsDisabled"
-                    and ghostCalls[4][3] == false and ghostCalls[4][4] == true)
+                    and ghostCalls[4][3] == false and ghostCalls[4][4] == true
+                    and ghostCalls[5][2] == "avalancheProp" and ghostCalls[5][3] == true
+                    and ghostTimer and ghostTimer.delay == 3000
+                    and ghostTimer.name == "avalanchePropGhost-" .. entry.vid)
+            local beforeRenewal = #ghostCalls
+            startGhost(entry, 3)
+            expect("renewing Avalanche ghost does not toggle it off in the same frame",
+                #ghostCalls == beforeRenewal + 1 and ghostCalls[#ghostCalls][3] == true)
+            startGhost(entry, 0)
+            expect("zero-second ghost removes the timer and reason",
+                ghostCalls[#ghostCalls][3] == false
+                    and removedTasks[#removedTasks] == "avalanchePropGhost-" .. entry.vid)
+            startGhost(entry, 3)
+            async = nil
+            startGhost(entry, 3)
+            expect("missing timer API cannot leave an indefinite ghost",
+                ghostCalls[#ghostCalls][3] == false)
+            async = { removeTask = function(name) removedTasks[#removedTasks + 1] = name end }
+            startGhost(entry, 3)
+            expect("missing delayTask cannot leave an indefinite ghost",
+                ghostCalls[#ghostCalls][3] == false)
+            async = { removeTask = function(name) removedTasks[#removedTasks + 1] = name end,
+                delayTask = function(callback, delay, name)
+                    ghostTimer = { callback = callback, delay = delay, name = name }
+                end }
+            startGhost(entry, 3)
+            ghostTimer.callback()
+            expect("Avalanche ghost timer clears its own reason",
+                ghostCalls[#ghostCalls][2] == "avalancheProp" and ghostCalls[#ghostCalls][3] == false)
             beamjoy_vehicles.setGhostReason, async = nil, nil
         end
         entry.cycle, entry.resetDeadlineAtMs = 2, nowMs + 5000
