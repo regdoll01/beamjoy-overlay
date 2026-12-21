@@ -3002,6 +3002,8 @@
     "beamjoy.window.main.tabs.football.settings.freeze": "Kickoff freeze",
     "beamjoy.window.main.tabs.football.settings.respawnFreeze": "Respawn freeze",
     "beamjoy.window.main.tabs.football.settings.joinInProgress": "Allow joining in progress",
+    "beamjoy.window.main.tabs.football.settings.goalCollision": "Solid goals (collision)",
+    "beamjoy.window.main.tabs.football.settings.goalCollisionHint": "Vehicles and the ball collide with the goal frame, nets and barriers. Off by default.",
     "beamjoy.window.footballHud.title": "FOOTBALL",
     "beamjoy.window.footballHud.state.LOBBY": "Waiting for players",
     "beamjoy.window.footballHud.state.COUNTDOWN": "Match starts in",

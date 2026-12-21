@@ -3002,6 +3002,8 @@
     "beamjoy.window.main.tabs.football.settings.freeze": "Заморозка на старте",
     "beamjoy.window.main.tabs.football.settings.respawnFreeze": "Заморозка после восстановления",
     "beamjoy.window.main.tabs.football.settings.joinInProgress": "Разрешить вход в открытый матч",
+    "beamjoy.window.main.tabs.football.settings.goalCollision": "Твёрдые ворота (коллизия)",
+    "beamjoy.window.main.tabs.football.settings.goalCollisionHint": "Машины и мяч сталкиваются с каркасом ворот, сеткой и барьерами. По умолчанию выключено.",
     "beamjoy.window.footballHud.title": "ФУТБОЛ",
     "beamjoy.window.footballHud.state.LOBBY": "Ожидание игроков",
     "beamjoy.window.footballHud.state.COUNTDOWN": "До начала матча",
