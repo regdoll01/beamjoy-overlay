@@ -207,6 +207,7 @@ angular.module("beamjoy").component("bjMainFootball", {
                 kickoffFreezeSec: d.kickoffFreezeSec ?? 2,
                 respawnFreezeSec: d.respawnFreezeSec ?? 2,
                 allowJoinInProgress: d.allowJoinInProgress === true,
+                goalCollision: d.goalCollision === true,
                 gridReadyTimeout: d.gridReadyTimeout ?? 15,
                 gridTimeout: d.gridTimeout ?? 120,
             };

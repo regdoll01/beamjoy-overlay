@@ -50,5 +50,21 @@ check("config keeps the ball spawn point editor", /key: "ballSpawn"/.test(cfgJs)
 check("config keeps goal and boundary editors", /key: "goal1"/.test(cfgJs) && /activeSection === 'boundary'/.test(cfg));
 check("config JS no longer sends ball setters", !/SetBallModel|SetBallConfig/.test(cfgJs));
 
+const actJs = read("ui/modModules/beamjoy/windows/main/football/app.js");
+check("create-match options expose goalCollision toggle next to joinInProgress",
+    /startOptions\.allowJoinInProgress[\s\S]{0,300}bj-toggle ng-model="\$ctrl\.startOptions\.goalCollision"/.test(act));
+check("goalCollision default comes from arena defaults and stays false", /goalCollision: d\.goalCollision === true/.test(actJs));
+check("goalCollision label and hint exist in EN and RU", ["goalCollision", "goalCollisionHint"].every((k) =>
+    !!en[`beamjoy.window.main.tabs.football.settings.${k}`] && !!ru[`beamjoy.window.main.tabs.football.settings.${k}`]));
+check("goalCollision RU label is translated", /[А-Яа-я]/.test(ru["beamjoy.window.main.tabs.football.settings.goalCollision"]));
+check("arena editor places goalCollision beside joinInProgress",
+    /meta\.defaults\.allowJoinInProgress[\s\S]{0,400}meta\.defaults\.goalCollision/.test(cfg));
+check("arena editor sends goalCollision toggle changes",
+    /\$watch\(\(\) => this\.meta\.defaults && this\.meta\.defaults\.goalCollision[\s\S]*this\.send\("BJEditorFootballArenaSetDefaults", this\.meta\.defaults\)/.test(cfgJs));
+check("arena goalCollision label exists in EN and RU", !!en["beamjoy.window.config.tabs.footballArena.defaults.goalCollision"]
+    && !!ru["beamjoy.window.config.tabs.footballArena.defaults.goalCollision"]);
+check("arena editor defaults normalize goalCollision", /goalCollision = raw\.goalCollision == true/.test(
+    read("lua/ge/extensions/beamjoy/ui/footballEditor.lua")));
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

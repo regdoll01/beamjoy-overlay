@@ -69,13 +69,68 @@ local TEAM_COLORS = {
     [1] = { r = 0x42 / 255, g = 0xa5 / 255, b = 0xf5 / 255 },
     [2] = { r = 0xef / 255, g = 0x53 / 255, b = 0x50 / 255 },
 }
-local GOAL_TEAM_SHAPES = {
-    [1] = "/art/shapes/beamjoy/footballGoalBlue.dae",
-    [2] = "/art/shapes/beamjoy/footballGoalRed.dae",
+-- Global opaque PBR assets from art_shapes.zip (exact proven assets from avalancheMarkers.lua;
+-- all Z_UP, meter=1, zero translucent/alphaTest, zero ProceduralMesh, zero custom Material objects).
+local GOAL_SHAPE_TRUSS = "art/shapes/race/rally/rally_assets/s_trusssystem_01.dae"
+local GOAL_SHAPE_TRUSS_SHORT = "art/shapes/race/rally/rally_assets/s_trusssystem_03.dae"
+local GOAL_SHAPE_BARRIER_RACE = "art/shapes/race/s_concrete_race_barrier.dae"
+-- Netting : spectator fence panel (Z_UP, centred pivot, 3.96 m along local Y, 1.28 m along Z,
+-- thin along X, alpha-tested net material, NO Colmesh node -> visible final mesh collision.
+local GOAL_SHAPE_NET = "art/shapes/race/rally/rally_assets/s_spectator_grid_center.dae"
+-- Team colour canopies : rally gazebo covers (Z_UP, meter=1, ~3.2 m square at z 1.94..3.44,
+-- vertex-coloured fabric : blastr = bright blue, rotopad = red). Decorative only : never collidable.
+local GOAL_SHAPE_CANOPY = {
+    [1] = "art/shapes/race/rally/rally_assets/s_rally_gazebo_mod_cover_blastr_3x3.dae",
+    [2] = "art/shapes/race/rally/rally_assets/s_rally_gazebo_mod_cover_rotopad_3x3.dae",
 }
-local GOAL_MATERIALS_FILE = "/art/shapes/beamjoy/football_goal.materials.json"
-local GOAL_MATERIALS_LOADED = false
-local GOAL_MATERIALS_ATTEMPTED = false
+
+local GOAL_USED_SHAPES = {
+    GOAL_SHAPE_TRUSS,
+    GOAL_SHAPE_TRUSS_SHORT,
+    GOAL_SHAPE_BARRIER_RACE,
+    GOAL_SHAPE_NET,
+    GOAL_SHAPE_CANOPY[1],
+    GOAL_SHAPE_CANOPY[2],
+}
+
+-- collisionType used for each solid shape when goalCollision is on (from the DAE node list :
+-- only the concrete barrier ships a Colmesh node). Shapes absent here (canopies) never collide.
+local GOAL_SHAPE_COLLISION = {
+    [GOAL_SHAPE_TRUSS] = "Visible Mesh Final",
+    [GOAL_SHAPE_TRUSS_SHORT] = "Visible Mesh Final",
+    [GOAL_SHAPE_NET] = "Visible Mesh Final",
+    [GOAL_SHAPE_BARRIER_RACE] = "Collision Mesh",
+}
+
+local GOAL_NET_LEN = 3.96 -- local Y extent of the net panel
+local GOAL_NET_HEIGHT = 1.28 -- local Z extent (z -0.11 .. 1.17)
+local GOAL_NET_BASE = 0.11 -- panel mesh starts 0.11 m below its origin
+local GOAL_NET_ROW_OVERLAP = 0.12 -- hide the open seam between adjacent horizontal rows
+local GOAL_CANOPY_SIZE = 3.2
+local GOAL_CANOPY_BOTTOM = 1.94
+
+-- Mesh metric constants (from DAE geometry inspection in avalancheMarkers.lua).
+local GOAL_TRUSS_SIDE = 0.40
+local GOAL_TRUSS_LONG_LEN = 2.20
+local GOAL_TRUSS_SHORT_LEN = 0.90
+local GOAL_BARRIER_HALF_LEN = 3.07 * 0.5
+
+-- Goal cage engineering dimensions (meters relative to goal surface base).
+local GOAL_TRUSS_SCALE = 1.0
+local GOAL_POST_SIZE = GOAL_TRUSS_SIDE * GOAL_TRUSS_SCALE -- 0.40 m square
+local GOAL_BEAM_TARGET_SEG_LEN = 2.60
+local GOAL_BARRIER_GAP = 0.25 -- clear gap outside each front post outer face
+local GOAL_BEACON_OFFSET_Z = GOAL_POST_SIZE + 0.35
+local GOAL_BEACON_COLORS = {
+    [1] = "0.2 0.55 1 1",
+    [2] = "1 0.28 0.2 1",
+}
+local INV_SQRT2 = math.sqrt(0.5)
+
+local goalCageObjects = {}
+local goalCageSignature = nil
+local goalCageCollision = false
+local lastGoalCageInfo = nil
 local function blockMatchCameras()
     camera.blockCameras(camera.CAMERAS.BIG_MAP, camera.CAMERAS.FREE,
         camera.CAMERAS.CINEMATIC, camera.CAMERAS.STEADYCAM)
@@ -849,174 +904,510 @@ local function spawnCountdownVehicle(session, participant, previousOwn, restore,
     end)
 end
 
-local function ensureGoalMaterials()
-    if GOAL_MATERIALS_LOADED then return true end
-
-    local hasBlue = scenetree.findObject("bjFootballGoalBlue") ~= nil
-    local hasRed = scenetree.findObject("bjFootballGoalRed") ~= nil
-    if not (hasBlue and hasRed) and not GOAL_MATERIALS_ATTEMPTED then
-        GOAL_MATERIALS_ATTEMPTED = true
-        local ok, err = pcall(loadJsonMaterialsFile, GOAL_MATERIALS_FILE)
-        if not ok then
-            LogWarn("beamjoy_football: team goal materials could not be loaded: " .. tostring(err))
-        end
-        hasBlue = scenetree.findObject("bjFootballGoalBlue") ~= nil
-        hasRed = scenetree.findObject("bjFootballGoalRed") ~= nil
-    end
-
-    GOAL_MATERIALS_LOADED = hasBlue and hasRed
-    if not GOAL_MATERIALS_LOADED and GOAL_MATERIALS_ATTEMPTED then
-        LogWarn("beamjoy_football: team goal materials are unavailable; goal frames may use fallback material")
-    end
-    return GOAL_MATERIALS_LOADED
+local function goalFiniteNumber(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
 
-local function goalFrameProps(goals)
-    local props = {}
-    ensureGoalMaterials()
-    local worldUp = vec3(0, 0, 1)
-    local netShape = "art/shapes/common/BSP_box.dae"
-    local netThickness = 0.06
+local function goalObjectAlive(obj)
+    if not obj then return false end
+    if type(simObjectExists) == "function" then
+        local ok, exists = pcall(simObjectExists, obj)
+        return ok and exists == true
+    end
+    return true
+end
 
-    local function add(shape, pos, dir, stretch)
-        props[#props + 1] = {
-            kind = "static",
+local function deleteGoalSceneObject(obj)
+    if not obj then return end
+    pcall(function()
+        if goalObjectAlive(obj) and type(obj.delete) == "function" then
+            obj:delete()
+        end
+    end)
+end
+
+local function reloadGoalCollision()
+    if be and type(be.reloadCollision) == "function" then
+        pcall(function() be:reloadCollision() end)
+    end
+end
+
+--- Deletes every goal cage object. Reloads the collision world once, only when the cleared cages
+--- had collision enabled (so no invisible wall lingers). `skipReload` lets a rebuild fold that
+--- reload into its own single call. Returns whether the cleared cages had collision.
+local function hideGoalCages(skipReload)
+    for i = #goalCageObjects, 1, -1 do
+        deleteGoalSceneObject(goalCageObjects[i])
+        goalCageObjects[i] = nil
+    end
+    local hadCollision = goalCageCollision == true
+    goalCageCollision = false
+    goalCageSignature = nil
+    lastGoalCageInfo = nil
+    if hadCollision and not skipReload then reloadGoalCollision() end
+    return hadCollision
+end
+
+local function sanitizeGoalToken(value, fallback)
+    local s = value ~= nil and tostring(value) or ""
+    s = s:gsub("[^%w_]", "_")
+    if s == "" then return fallback end
+    return s:sub(1, 32)
+end
+
+local function attachGoalObjectToMissionGroup(obj)
+    if scenetree and type(scenetree.findObject) == "function" then
+        local ok, missionGroup = pcall(scenetree.findObject, "MissionGroup")
+        if ok and missionGroup and type(missionGroup.addObject) == "function" then
+            pcall(function() missionGroup:addObject(obj) end)
+        end
+    end
+end
+
+--- Torque3D TSStatic:setPosRot applies the conjugate (-qx, -qy, -qz, qw) of a standard
+--- right-handed quaternion (verified live in BeamNG 0.40 across North/Straight Up/East/South,
+--- exact same convention as avalancheMarkers.lua).
+--- q_yaw = (0, 0, sz, cz) rotates local +Y onto outward (fx, fy) and local +X onto right (fy, -fx).
+local function goalPartQuat(rotKind, sz, cz)
+    if rotKind == "beam_right" then
+        -- conj(q_yaw * q_y(+90deg)): maps local +Z onto goal right (+v).
+        return sz * INV_SQRT2, -cz * INV_SQRT2, -sz * INV_SQRT2, cz * INV_SQRT2
+    elseif rotKind == "beam_back" then
+        -- conj(q_yaw * q_x(+90deg)): maps local +Z onto goal inward (-u = -outward).
+        return -cz * INV_SQRT2, -sz * INV_SQRT2, -sz * INV_SQRT2, cz * INV_SQRT2
+    elseif rotKind == "along_track_inward" then
+        -- Rear net: local +X points back/outward; local -X points into the goal.
+        return 0, 0, (cz - sz) * INV_SQRT2, (cz + sz) * INV_SQRT2
+    elseif rotKind == "yaw_inward" then
+        -- Left net: local +X points left/outward; local -X points right/inside.
+        return 0, 0, -cz, -sz
+    elseif rotKind == "roof_outward" then
+        -- Roof net: local +X points up/outward; local -X points down/inside.
+        return -sz * INV_SQRT2, cz * INV_SQRT2, -sz * INV_SQRT2, cz * INV_SQRT2
+    end
+    return 0, 0, -sz, cz
+end
+
+local function sampleGoalSurfaceZ(x, y, z)
+    if not be or type(be.getSurfaceHeightBelow) ~= "function" then return nil end
+    local ok, groundZ = pcall(function()
+        return be:getSurfaceHeightBelow(vec3(x, y, z + 10))
+    end)
+    if ok and goalFiniteNumber(groundZ) then return groundZ end
+    return nil
+end
+
+local function createGoalStaticPart(name, shapeName, x, y, z, qx, qy, qz, qw, sx, sy, sz, collisionType)
+    if type(createObject) ~= "function" then return nil, "createObject_unavailable" end
+    local ok, obj = pcall(createObject, "TSStatic")
+    if not ok or not obj then return nil, "tsstatic_create_failed" end
+    local setupOk, setupErr = pcall(function()
+        obj.canSave = false
+        obj.scale = vec3(sx, sy, sz)
+        if type(obj.setField) == "function" then
+            obj:setField("shapeName", 0, shapeName)
+            obj:setField("collisionType", 0, collisionType or "None")
+            obj:setField("decalType", 0, "None")
+        end
+        return true
+    end)
+    if not setupOk then
+        pcall(function()
+            if type(obj.delete) == "function" then obj:delete() end
+        end)
+        return nil, "tsstatic_setup_failed: " .. tostring(setupErr)
+    end
+    local regOk, regRes = pcall(function() return obj:registerObject(name) end)
+    if not regOk or regRes == false or not goalObjectAlive(obj) then
+        pcall(function()
+            if type(obj.delete) == "function" then obj:delete() end
+        end)
+        return nil, "tsstatic_register_failed"
+    end
+    local placed, placeRes = pcall(function()
+        if type(obj.setPosRot) == "function" then
+            return obj:setPosRot(x, y, z, qx, qy, qz, qw)
+        elseif type(obj.setPosition) == "function" then
+            return obj:setPosition(vec3(x, y, z))
+        end
+        return true
+    end)
+    if not placed or placeRes == false then
+        deleteGoalSceneObject(obj)
+        return nil, "tsstatic_place_failed"
+    end
+    attachGoalObjectToMissionGroup(obj)
+    return obj
+end
+
+local function createGoalBeaconLight(name, team, x, y, z)
+    if type(createObject) ~= "function" then return nil end
+    local ok, light = pcall(createObject, "PointLight")
+    if not ok or not light then return nil end
+    local setupOk = pcall(function()
+        light.canSave = false
+        if type(light.setField) ~= "function" then return end
+        local color = GOAL_BEACON_COLORS[team] or GOAL_BEACON_COLORS[1]
+        light:setField("color", 0, color)
+        light:setField("radius", 0, "14")
+        light:setField("brightness", 0, "2.2")
+        light:setField("castShadows", 0, "false")
+    end)
+    if not setupOk then
+        -- not registered yet : delete the raw object directly
+        pcall(function() if type(light.delete) == "function" then light:delete() end end)
+        return nil
+    end
+    local regOk, regRes = pcall(function() return light:registerObject(name) end)
+    if not regOk or regRes == false or not goalObjectAlive(light) then
+        pcall(function()
+            if type(light.delete) == "function" then light:delete() end
+        end)
+        return nil
+    end
+    local placed, placeRes = pcall(function()
+        if type(light.setPosition) == "function" then
+            return light:setPosition(vec3(x, y, z))
+        elseif type(light.setPosRot) == "function" then
+            return light:setPosRot(x, y, z, 0, 0, 0, 1)
+        end
+        return true
+    end)
+    if not placed or placeRes == false then
+        deleteGoalSceneObject(light)
+        return nil
+    end
+    attachGoalObjectToMissionGroup(light)
+    return light
+end
+
+--- Computes the declarative list of opaque steel truss TSStatic descriptors for one goal cage.
+--- Local frame: u along outward (fx, fy), v along right (fy, -fx), w along world +Z above baseZ.
+--- Front posts sit strictly outside [-width/2, +width/2] and crossbars rest flush on top of
+--- the posts (w >= height), keeping the playable goal opening 100% visually unobstructed.
+local function buildGoalCageParts(goal, team, postGroundOffsets)
+    local parts = {}
+    local function addPart(tag, shape, u, v, w, sx, sy, sz, rotKind)
+        parts[#parts + 1] = {
+            tag = tag,
             shape = shape,
-            pos = { x = pos.x, y = pos.y, z = pos.z },
-            dir = { x = dir.x, y = dir.y, z = dir.z },
-            up = { x = 0, y = 0, z = 1 },
-            stretch = stretch,
-            solid = false,
+            u = u,
+            v = v,
+            w = w,
+            sx = sx,
+            sy = sy,
+            sz = sz,
+            rot = rotKind or "yaw",
+            collision = GOAL_SHAPE_COLLISION[shape],
         }
     end
 
-    -- BSP_box and the custom goal beam meshes have their origin on the bottom face. Long runs are
-    -- split because BeamJoy intentionally caps a single prop's stretch at 20 metres.
-    local function addVertical(shape, base, dir, height, crossX, crossY)
-        local segments = math.max(1, math.ceil(height / 18))
-        local segmentHeight = height / segments
-        for i = 0, segments - 1 do
-            add(shape, base + worldUp * (i * segmentHeight), dir,
-                { x = crossX, y = crossY, z = segmentHeight + 0.015 })
+    local width = math.max(0.1, tonumber(goal and goal.width) or 8)
+    local height = math.max(0.1, tonumber(goal and goal.height) or 3)
+    local depth = math.max(0.5, tonumber(goal and goal.depth) or 2)
+    local halfWidth = width * 0.5
+    local postCenter = halfWidth + GOAL_POST_SIZE * 0.5
+    local outerEdge = halfWidth + GOAL_POST_SIZE
+    local topBeamCenterW = height + GOAL_POST_SIZE * 0.5
+    local bottomRailCenterW = GOAL_POST_SIZE * 0.5
+
+    local function addVerticalPost(tagPrefix, u, v, startW, endW)
+        local cursor = startW
+        local idx = 1
+        local longStep = GOAL_TRUSS_LONG_LEN * GOAL_TRUSS_SCALE
+        local shortMax = GOAL_TRUSS_SHORT_LEN * GOAL_TRUSS_SCALE * 1.35
+        while cursor < endW - 1e-3 do
+            local remaining = endW - cursor
+            if remaining > longStep + 1e-3 then
+                local step = remaining - longStep < 0.35 and remaining * 0.5 or longStep
+                addPart(tagPrefix .. "_t" .. idx, GOAL_SHAPE_TRUSS, u, v, cursor,
+                    GOAL_TRUSS_SCALE, GOAL_TRUSS_SCALE, step / GOAL_TRUSS_LONG_LEN, "yaw")
+                cursor = cursor + step
+            elseif remaining <= shortMax then
+                addPart(tagPrefix .. "_t" .. idx, GOAL_SHAPE_TRUSS_SHORT, u, v, cursor,
+                    GOAL_TRUSS_SCALE, GOAL_TRUSS_SCALE, remaining / GOAL_TRUSS_SHORT_LEN, "yaw")
+                cursor = endW
+            else
+                addPart(tagPrefix .. "_t" .. idx, GOAL_SHAPE_TRUSS, u, v, cursor,
+                    GOAL_TRUSS_SCALE, GOAL_TRUSS_SCALE, remaining / GOAL_TRUSS_LONG_LEN, "yaw")
+                cursor = endW
+            end
+            idx = idx + 1
         end
     end
 
-    -- `start` is the first end of a horizontal run and `pos.z` is its bottom face.
-    local function addSpan(shape, start, dir, length, thickness)
-        if length <= 0 then return end
-        local segments = math.max(1, math.ceil(length / 18))
-        local segmentLength = length / segments
-        for i = 0, segments - 1 do
-            add(shape, start + dir * ((i + 0.5) * segmentLength), dir,
-                { x = thickness, y = segmentLength + 0.015, z = thickness })
+    local function addBeamRight(tagPrefix, u, vStart, span, centerW)
+        if span <= 0.05 then return end
+        local segCount = math.max(1, math.ceil(span / GOAL_BEAM_TARGET_SEG_LEN))
+        local segLen = span / segCount
+        local segScaleZ = segLen / GOAL_TRUSS_LONG_LEN
+        for i = 0, segCount - 1 do
+            addPart(tagPrefix .. "_" .. i, GOAL_SHAPE_TRUSS, u, vStart + i * segLen, centerW,
+                GOAL_TRUSS_SCALE, GOAL_TRUSS_SCALE, segScaleZ, "beam_right")
         end
     end
 
-    local function gridDivisions(span, spacing, maximum)
-        return math.max(1, math.min(maximum, math.ceil(span / spacing)))
+    local function addBeamBack(tagPrefix, uStart, v, span, centerW)
+        if span <= 0.05 then return end
+        local segCount = math.max(1, math.ceil(span / GOAL_BEAM_TARGET_SEG_LEN))
+        local segLen = span / segCount
+        local segScaleZ = segLen / GOAL_TRUSS_LONG_LEN
+        for i = 0, segCount - 1 do
+            addPart(tagPrefix .. "_" .. i, GOAL_SHAPE_TRUSS, uStart - i * segLen, v, centerW,
+                GOAL_TRUSS_SCALE, GOAL_TRUSS_SCALE, segScaleZ, "beam_back")
+        end
     end
 
-    for team, goal in ipairs(goals or {}) do
-        if goal and goal.pos and goal.dir then
-            local center = vec3(goal.pos.x, goal.pos.y, goal.pos.z)
-            local outward = vec3(goal.dir.x, goal.dir.y, 0)
-            if outward:length() > 1e-4 then
-                outward = outward:normalized()
-                local right = outward:cross(worldUp):normalized()
-                local width = math.max(0.1, tonumber(goal.width) or 8)
-                local height = math.max(0.1, tonumber(goal.height) or 3)
-                local depth = math.max(0.5, tonumber(goal.depth) or 2)
-                local frameShape = GOAL_TEAM_SHAPES[team] or GOAL_TEAM_SHAPES[1]
-                -- Goal points are ground-level. Preserve any intentional lift in the saved centre,
-                -- then follow the local terrain at each upright and ground rail. Keep the top plane
-                -- fixed to the centre base so uneven ground cannot stretch the whole frame upward.
-                -- This is visual placement only; goalCrossed and scoring/attribution stay untouched.
-                local centerGroundZ = be:getSurfaceHeightBelow(center + worldUp * 10)
-                local centerBaseZ = type(centerGroundZ) == "number"
-                    and math.max(center.z, centerGroundZ) or center.z
-                local base = vec3(center.x, center.y, centerBaseZ)
-                local lift = type(centerGroundZ) == "number" and (centerBaseZ - centerGroundZ) or 0
-                local function groundBaseAt(point)
-                    local groundZ = be:getSurfaceHeightBelow(point + worldUp * 10)
-                    return vec3(point.x, point.y,
-                        type(groundZ) == "number" and (groundZ + lift) or base.z)
-                end
-                local function addGroundSpan(start, dir, length, thickness)
-                    local segments = math.max(1, math.ceil(length / 1))
-                    local segmentLength = length / segments
-                    for i = 0, segments - 1 do
-                        local midpoint = start + dir * ((i + 0.5) * segmentLength)
-                        local segmentBase = groundBaseAt(midpoint) - dir * (segmentLength / 2)
-                        addSpan(frameShape, segmentBase, dir, segmentLength, thickness)
-                    end
-                end
-                local back = base - outward * depth
-                local post = math.min(0.18, math.max(0.12, height * 0.045))
-                local topZ = base.z + height
-                local function addGroundPost(point, bottomOffset, topClearance, shape, crossX, crossY)
-                    local start = groundBaseAt(point) + worldUp * bottomOffset
-                    local postHeight = topZ - topClearance - start.z
-                    if postHeight > 0.1 then
-                        addVertical(shape, start, outward, postHeight, crossX, crossY)
-                    end
-                end
+    local offsets = type(postGroundOffsets) == "table" and postGroundOffsets or {}
+    local function postStartW(key)
+        local w = tonumber(offsets[key])
+        -- Both signs are kept : a negative delta lowers the post into a dip, a positive one
+        -- starts it higher on a rise so it never sinks into the ground (kept below the top).
+        if w and goalFiniteNumber(w) then return math.min(w, height - 0.1) end
+        return 0
+    end
+    local function barrierStartW(key)
+        local w = tonumber(offsets[key])
+        return w and goalFiniteNumber(w) and w or 0
+    end
 
-                local frontLeft = base - right * (width / 2)
-                local frontRight = base + right * (width / 2)
-                local backLeft = back - right * (width / 2)
-                local backRight = back + right * (width / 2)
+    -- 1. Front left/right vertical posts (outside goal.width) + overhead front crossbar.
+    addVerticalPost("fl", 0, -postCenter, postStartW("fl"), height)
+    addVerticalPost("fr", 0, postCenter, postStartW("fr"), height)
+    addBeamRight("beam_front_top", 0, -outerEdge, outerEdge * 2, topBeamCenterW)
 
-                -- The open front: two straight uprights and a single, joined crossbar.
-                addGroundPost(frontLeft, 0, post, frameShape, post, post)
-                addGroundPost(frontRight, 0, post, frameShape, post, post)
-                addSpan(frameShape, base - right * (width / 2 + post / 2) + worldUp * (height - post),
-                    right, width + post, post)
+    -- 2. Back depth frame: 2 back corner posts + rear top/bottom bars + side top/bottom bars.
+    addVerticalPost("bl", -depth, -postCenter, postStartW("bl"), height)
+    addVerticalPost("br", -depth, postCenter, postStartW("br"), height)
+    addBeamRight("beam_back_top", -depth, -outerEdge, outerEdge * 2, topBeamCenterW)
+    addBeamRight("beam_back_bot", -depth, -halfWidth, width, bottomRailCenterW)
 
-                -- A proper box-shaped goal body: rear frame plus the top and ground-level side rails.
-                addGroundPost(backLeft, 0, post, frameShape, post, post)
-                addGroundPost(backRight, 0, post, frameShape, post, post)
-                addGroundSpan(back - right * (width / 2), right, width, post)
-                addSpan(frameShape, back - right * (width / 2) + worldUp * (height - post),
-                    right, width, post)
-                for _, side in ipairs({ -1, 1 }) do
-                    local edge = side * width / 2
-                    addGroundSpan(back + right * edge, outward, depth, post)
-                    addSpan(frameShape, back + right * edge + worldUp * (height - post),
-                        outward, depth, post)
-                end
+    local sideSpan = depth - GOAL_POST_SIZE
+    local sideStartU = -GOAL_POST_SIZE * 0.5
+    addBeamBack("beam_side_top_l", sideStartU, -postCenter, sideSpan, topBeamCenterW)
+    addBeamBack("beam_side_top_r", sideStartU, postCenter, sideSpan, topBeamCenterW)
+    addBeamBack("beam_side_bot_l", sideStartU, -postCenter, sideSpan, bottomRailCenterW)
+    addBeamBack("beam_side_bot_r", sideStartU, postCenter, sideSpan, bottomRailCenterW)
 
-                -- Fine, white net bars sit inside the coloured frame on the back and both side faces.
-                local columns = gridDivisions(width, 1.1, 32)
-                local rows = gridDivisions(height, 0.65, 20)
-                for i = 1, columns - 1 do
-                    local x = -width / 2 + width * i / columns
-                    addGroundPost(back + right * x, netThickness, netThickness,
-                        netShape, netThickness, netThickness)
-                end
-                for i = 1, rows - 1 do
-                    local z = height * i / rows - netThickness / 2
-                    addSpan(netShape, back - right * (width / 2) + worldUp * z,
-                        right, width, netThickness)
-                end
+    -- 3. Grounded concrete barriers flanking the outside of each front post (clear of opening).
+    local barrierOffsetV = outerEdge + GOAL_BARRIER_GAP + GOAL_BARRIER_HALF_LEN
+    addPart("bar_l", GOAL_SHAPE_BARRIER_RACE, 0, -barrierOffsetV, barrierStartW("bar_l"),
+        1.0, 1.0, 1.0, "yaw")
+    addPart("bar_r", GOAL_SHAPE_BARRIER_RACE, 0, barrierOffsetV, barrierStartW("bar_r"),
+        1.0, 1.0, 1.0, "yaw")
 
-                local depthRows = gridDivisions(depth, 0.8, 20)
-                for _, side in ipairs({ -1, 1 }) do
-                    local edge = side * width / 2
-                    for i = 1, depthRows - 1 do
-                        local fraction = i / depthRows
-                        addGroundPost(back + outward * (depth * fraction) + right * edge,
-                            netThickness, netThickness, netShape, netThickness, netThickness)
-                    end
-                    for i = 1, rows - 1 do
-                        local z = height * i / rows - netThickness / 2
-                        addSpan(netShape, back + right * edge + worldUp * z,
-                            outward, depth, netThickness)
+    -- 4. Netting on the rear wall, both side walls and the roof. The front (u = 0) stays open :
+    -- side/roof nets start behind the front posts and every net sits below/inside the crossbars.
+    local netSpanU = depth - GOAL_POST_SIZE * 0.5
+    local netCenterU = -(depth + GOAL_POST_SIZE * 0.5) * 0.5
+    local rows = math.max(1, math.ceil(height / (GOAL_NET_HEIGHT - GOAL_NET_ROW_OVERLAP)))
+    local rowStep = height / rows
+    local rowScale = (rowStep + GOAL_NET_ROW_OVERLAP) / GOAL_NET_HEIGHT
+    local function wallTiles(tagPrefix, count, span, centerU, centerV, rotKind, alongU)
+        local lenScale = span / count / GOAL_NET_LEN
+        for i = 0, count - 1 do
+            local off = (i + 0.5) * (span / count) - span * 0.5
+            for r = 0, rows - 1 do
+                local w0 = r * rowStep
+                addPart(string.format("%s_%d_%d", tagPrefix, i, r), GOAL_SHAPE_NET,
+                    alongU and (centerU + off) or centerU, alongU and centerV or (centerV + off),
+                    w0 + GOAL_NET_BASE * rowScale, 1, lenScale, rowScale, rotKind)
+            end
+        end
+    end
+    -- Each net panel's local -X points inward; local +X points outward.
+    wallTiles("net_rear", math.max(1, math.ceil(width / GOAL_NET_LEN)), width, -depth, 0,
+        "along_track_inward", false)
+    -- side walls span u (inner face of the front/back posts)
+    local sideCount = math.max(1, math.ceil(netSpanU / GOAL_NET_LEN))
+    wallTiles("net_side_l", sideCount, netSpanU, netCenterU, -halfWidth, "yaw_inward", true)
+    wallTiles("net_side_r", sideCount, netSpanU, netCenterU, halfWidth, "yaw", true)
+    -- roof : flat panels (local Z extent lies across v), at mid-height of the top beams
+    local roofU = math.max(1, math.ceil(netSpanU / GOAL_NET_LEN))
+    local roofV = math.min(40, math.max(1, math.floor(width / GOAL_NET_HEIGHT + 0.5)))
+    local roofScaleZ = width / roofV / GOAL_NET_HEIGHT
+    for i = 0, roofU - 1 do
+        local u = netCenterU + (i + 0.5) * (netSpanU / roofU) - netSpanU * 0.5
+        for j = 0, roofV - 1 do
+            -- local Z axis maps to -right after the outward roof rotation; offset the
+            -- origin so the tile remains centred (mesh spans z -0.11 .. 1.17).
+            local v = -halfWidth + (j + 0.5) * (width / roofV)
+            addPart(string.format("net_roof_%d_%d", i, j), GOAL_SHAPE_NET, u,
+                v + (GOAL_NET_HEIGHT * 0.5 - GOAL_NET_BASE) * roofScaleZ,
+                height + GOAL_POST_SIZE * 0.4, 1, netSpanU / roofU / GOAL_NET_LEN, roofScaleZ,
+                "roof_outward")
+        end
+    end
+
+    -- 5. Daylight team marker : a coloured canopy lying on top of the roof (blue team 1,
+    -- red team 2), well above the crossbars and outside the opening.
+    local canopyShape = GOAL_SHAPE_CANOPY[team] or GOAL_SHAPE_CANOPY[1]
+    local outerWidth = width + GOAL_POST_SIZE * 2
+    local canopyCount = math.min(8, math.max(1, math.floor(outerWidth / GOAL_CANOPY_SIZE + 0.5)))
+    local canopyScale = math.max(0.6, math.min(1.6, outerWidth / canopyCount / GOAL_CANOPY_SIZE))
+    for i = 0, canopyCount - 1 do
+        local v = -outerEdge + (i + 0.5) * (outerWidth / canopyCount)
+        addPart("team_canopy_" .. i, canopyShape, -depth * 0.5, v,
+            height + GOAL_POST_SIZE + 0.05 - GOAL_CANOPY_BOTTOM * canopyScale,
+            canopyScale, canopyScale, canopyScale, "yaw")
+    end
+
+    return parts, { -postCenter, postCenter }, height, depth, width, team
+end
+
+local function goalCollisionOf(session)
+    return session and session.settings and session.settings.goalCollision == true
+end
+
+local function makeGoalSignature(session)
+    local parts = { sanitizeGoalToken(session and session.id, "default") }
+    local goals = session and session.arena and session.arena.goals or {}
+    for team = 1, 2 do
+        local g = goals[team]
+        if g and g.pos and g.dir then
+            parts[#parts + 1] = string.format("t%d:%.3f,%.3f,%.3f|%.5f,%.5f|%.3f,%.3f,%.3f",
+                team,
+                tonumber(g.pos.x) or 0, tonumber(g.pos.y) or 0, tonumber(g.pos.z) or 0,
+                tonumber(g.dir.x) or 0, tonumber(g.dir.y) or 0,
+                tonumber(g.width) or 8, tonumber(g.height) or 3, tonumber(g.depth) or 2)
+        end
+    end
+    parts[#parts + 1] = goalCollisionOf(session) and "col1" or "col0"
+    return table.concat(parts, ";")
+end
+
+local function ensureGoalCages(session)
+    local goals = session and session.arena and session.arena.goals
+    if type(goals) ~= "table" or (not goals[1] and not goals[2]) then
+        hideGoalCages()
+        return false
+    end
+
+    local signature = makeGoalSignature(session)
+    if goalCageSignature == signature and #goalCageObjects > 0 and goalObjectAlive(goalCageObjects[1]) then
+        return true
+    end
+
+    local hadCollision = hideGoalCages(true)
+    local goalCollision = goalCollisionOf(session)
+    goalCageCollision = goalCollision
+
+    local builtGoals = {}
+    local sessionToken = sanitizeGoalToken(session.id, "default")
+    local ok, err = pcall(function()
+        for team = 1, 2 do
+            local goal = goals[team]
+            if goal and goal.pos and goal.dir then
+                local cx = tonumber(goal.pos.x)
+                local cy = tonumber(goal.pos.y)
+                local cz = tonumber(goal.pos.z)
+                local fx = tonumber(goal.dir.x)
+                local fy = tonumber(goal.dir.y)
+                if goalFiniteNumber(cx) and goalFiniteNumber(cy) and goalFiniteNumber(cz)
+                    and goalFiniteNumber(fx) and goalFiniteNumber(fy) then
+                    local flen = math.sqrt(fx * fx + fy * fy)
+                    if flen >= 0.001 then
+                        fx, fy = fx / flen, fy / flen
+                        local rx, ry = fy, -fx
+                        local yaw = math.atan2(-fx, fy)
+                        local szYaw, czYaw = math.sin(yaw * 0.5), math.cos(yaw * 0.5)
+
+                        local centerGroundZ = sampleGoalSurfaceZ(cx, cy, cz)
+                        local baseZ = type(centerGroundZ) == "number" and math.max(cz, centerGroundZ) or cz
+                        local lift = type(centerGroundZ) == "number" and (baseZ - centerGroundZ) or 0
+
+                        local width = math.max(0.1, tonumber(goal.width) or 8)
+                        local depth = math.max(0.5, tonumber(goal.depth) or 2)
+                        local halfWidth = width * 0.5
+                        local postCenter = halfWidth + GOAL_POST_SIZE * 0.5
+                        local barrierOffsetV = halfWidth + GOAL_POST_SIZE + GOAL_BARRIER_GAP + GOAL_BARRIER_HALF_LEN
+
+                        local function groundOffset(u, v)
+                            local wx = cx + fx * u + rx * v
+                            local wy = cy + fy * u + ry * v
+                            local gz = sampleGoalSurfaceZ(wx, wy, baseZ)
+                            if type(gz) == "number" then return (gz + lift) - baseZ end
+                            return 0
+                        end
+
+                        local offsets = {
+                            fl = groundOffset(0, -postCenter),
+                            fr = groundOffset(0, postCenter),
+                            bl = groundOffset(-depth, -postCenter),
+                            br = groundOffset(-depth, postCenter),
+                            bar_l = groundOffset(0, -barrierOffsetV),
+                            bar_r = groundOffset(0, barrierOffsetV),
+                        }
+
+                        local prefix = string.format("bj_football_goal_%s_t%d", sessionToken, team)
+                        local parts, pillarCenters, goalH, goalD, goalW = buildGoalCageParts(goal, team, offsets)
+                        for _, part in ipairs(parts) do
+                            local wx = cx + fx * part.u + rx * part.v
+                            local wy = cy + fy * part.u + ry * part.v
+                            local wz = baseZ + part.w
+                            local qx, qy, qz, qw = goalPartQuat(part.rot, szYaw, czYaw)
+                            local obj, partErr = createGoalStaticPart(prefix .. "_" .. part.tag, part.shape,
+                                wx, wy, wz, qx, qy, qz, qw, part.sx, part.sy, part.sz,
+                                goalCollision and part.collision or "None")
+                            if not obj then
+                                error(partErr or "tsstatic_create_failed")
+                            end
+                            goalCageObjects[#goalCageObjects + 1] = obj
+                        end
+
+                        local beaconNames = { prefix .. "_light_l", prefix .. "_light_r" }
+                        for idx, pv in ipairs(pillarCenters) do
+                            local light = createGoalBeaconLight(beaconNames[idx], team,
+                                cx + rx * pv, cy + ry * pv, baseZ + goalH + GOAL_BEACON_OFFSET_Z)
+                            if light then
+                                goalCageObjects[#goalCageObjects + 1] = light
+                            end
+                        end
+
+                        builtGoals[team] = {
+                            prefix = prefix,
+                            team = team,
+                            center = { x = cx, y = cy, z = baseZ },
+                            forward = { x = fx, y = fy },
+                            right = { x = rx, y = ry },
+                            yaw = yaw,
+                            width = goalW,
+                            height = goalH,
+                            depth = goalD,
+                            clearSpan = goalW,
+                            shapes = GOAL_USED_SHAPES,
+                            partCount = #parts,
+                            pillarCenters = pillarCenters,
+                        }
                     end
                 end
             end
         end
+    end)
+
+    if not ok then
+        hideGoalCages(true)
+        if goalCollision or hadCollision then reloadGoalCollision() end
+        LogWarn("beamjoy_football: goal cage build failed: " .. tostring(err))
+        return false
     end
-    return props
+
+    if #goalCageObjects == 0 then
+        hideGoalCages(true)
+        if hadCollision then reloadGoalCollision() end
+        return false
+    end
+
+    -- One collision reload for the whole build (and for removing the previous collidable cages).
+    if goalCollision or hadCollision then reloadGoalCollision() end
+
+    goalCageSignature = signature
+    lastGoalCageInfo = {
+        signature = signature,
+        goals = builtGoals,
+        objectCount = #goalCageObjects,
+    }
+    return true
 end
 
 ---@param session table
@@ -1345,7 +1736,7 @@ end
 local function goalCrossed(prev, cur, goal)
     if not goal or not goal.pos or not goal.dir then return false end
     local center = vec3(goal.pos.x, goal.pos.y, goal.pos.z)
-    -- Goal frames are vertical, so use the same horizontal normal as goalFrameProps even if an
+    -- Goal frames are vertical, so use the same horizontal normal as buildGoalCageParts even if an
     -- arena saved a direction with a small pitch component.
     local dir = vec3(goal.dir.x, goal.dir.y, 0)
     if dir:length() < 1e-4 then return false end
@@ -1367,7 +1758,7 @@ local function goalCrossed(prev, cur, goal)
     right = right:normalized()
     local offset = hit - center
     local lateral = math.abs(offset:dot(right))
-    -- goal.pos is the bottom-centre of the opening (goalFrameProps and the server's bounds
+    -- goal.pos is the bottom-centre of the opening (buildGoalCageParts and the server's bounds
     -- validator both build the frame upward from it). The old |offset.z| test only accepted the
     -- lower half of a goal and accepted points below the ground; keep the same ball-radius
     -- leniency, but measure the opening from its base to base + height.
@@ -1855,6 +2246,7 @@ local function cleanupAll(reason)
     cleanupMatchBalls(reason, nil)
     M.matchBallObjects = {}
     beamjoy_props.hide("footballArena")
+    hideGoalCages()
     releaseFreeze()
     clearRespawnLock()
     clearMatchGhost()
@@ -1937,6 +2329,7 @@ local function onSessionUpdate(session)
     if session.state == "COUNTDOWN" then
         blockMatchCameras()
         startCountdown(session, participant)
+        ensureGoalCages(session)
         if previousState ~= "COUNTDOWN" then
             beamjoy_props.hide("footballArena")
             restoreTeamColor()
@@ -1947,16 +2340,16 @@ local function onSessionUpdate(session)
         restoreMatchCamera()
         flushSpawnQueue()
         restoreSpawnQueue()
-        -- Put the goals first so large user-authored prop lists cannot consume the shared expansion
-        -- budget before the actual goals are added.
-        local arenaProps = goalFrameProps(session.arena and session.arena.goals)
-        for _, prop in ipairs(session.arena and session.arena.props or {}) do
-            arenaProps[#arenaProps + 1] = prop
+        ensureGoalCages(session)
+        local arenaProps = session.arena and session.arena.props or {}
+        if #arenaProps > 0 then
+            beamjoy_props.show("footballArena", arenaProps, {
+                collision = true,
+                signature = "football:" .. tostring(session.id),
+            })
+        else
+            beamjoy_props.hide("footballArena")
         end
-        beamjoy_props.show("footballArena", arenaProps, {
-            collision = true,
-            signature = "football:" .. tostring(session.id),
-        })
         if M.playSessionId ~= session.id then
             M.playSessionId = session.id
             M.placedEpoch = nil
@@ -1977,6 +2370,7 @@ local function onSessionUpdate(session)
         clearRespawnLock()
         clearMatchGhost()
         beamjoy_props.hide("footballArena")
+        hideGoalCages()
         destroyBall("match finished")
         releaseFreeze()
         restoreTeamColor()
@@ -1990,6 +2384,7 @@ local function onSessionUpdate(session)
         clearMatchGhost()
         restoreSpawnQueue()
         beamjoy_props.hide("footballArena")
+        hideGoalCages()
         destroyBall("state " .. tostring(session.state))
         releaseFreeze()
         restoreTeamColor()
@@ -2213,10 +2608,20 @@ local function onServerLeave()
     cleanupAll("server leave")
 end
 
+local function onClientEndMission()
+    hideGoalCages()
+end
+
+local function onExtensionUnloaded()
+    hideGoalCages()
+end
+
 M.onInit = onInit
 M.onUpdate = onUpdate
 M.onSlowUpdate = onSlowUpdate
 M.onServerLeave = onServerLeave
+M.onClientEndMission = onClientEndMission
+M.onExtensionUnloaded = onExtensionUnloaded
 M.onBJRequestRestrictions = onBJRequestRestrictions
 M.onBJRequestCurrentVehicleReset = onBJRequestCurrentVehicleReset
 M.onVehicleResetted = onVehicleResetted
@@ -2232,5 +2637,9 @@ M.restoreTeamColor = restoreTeamColor
 M.cleanupAll = cleanupAll
 M.cleanupMatchBalls = cleanupMatchBalls
 M.trackMatchBall = trackMatchBall
+M.buildGoalCageParts = buildGoalCageParts
+M.ensureGoalCages = ensureGoalCages
+M.clearGoalCages = function() hideGoalCages() end
+M.getGoalCageInfo = function() return lastGoalCageInfo end
 
 return M

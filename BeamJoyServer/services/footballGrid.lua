@@ -238,6 +238,8 @@ local function buildSettings(arena, overrides)
         "kickoffFreezeSec", "respawnFreezeSec", "allowJoinInProgress", "gridReadyTimeout", "gridTimeout" }) do
         if overrides[key] ~= nil then merged[key] = overrides[key] end
     end
+    -- goalCollision accepts only a real boolean override; anything else keeps the arena default.
+    if type(overrides.goalCollision) == "boolean" then merged.goalCollision = overrides.goalCollision end
     local settings = services_football.sanitizeDefaults(merged)
     local presetId
     if overrides.vehiclePresetId ~= nil then
@@ -1002,26 +1004,30 @@ M.conflictsWithArenaBounds = conflictsWithArenaBounds
 ---@param ctxt BJSContext
 ---@param arenaId integer?
 local function footballStart(ctxt, arenaId, overrides)
-    if not ctxt.sender then return end
+    if not ctxt.sender then return nil, "noSender" end
     if findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+        communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "You are already in a football session")
+        return nil, "alreadyInFootball"
     end
     if services_escortGrid and services_escortGrid.findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+        communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "Leave your Escort session before entering Football")
+        return nil, "inEscortSession"
     end
     if services_avalancheGrid and services_avalancheGrid.findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+        communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "Leave your Avalanche session before entering Football")
+        return nil, "inAvalancheSession"
     end
     local arena = services_football.getArena(arenaId)
     if not arena or not arena.enabled or not arena.ballModel or not arena.ballSpawn then return end
     local bounds = arenaReservationBounds(arena)
     if conflictsWithArenaBounds(bounds, arena.id) or (services_avalancheGrid
         and services_avalancheGrid.conflictsWithArenaBounds(bounds)) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+        communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "This football arena overlaps a reserved activity area")
+        return nil, "arenaOverlap"
     end
     local arenaGoals = arena.goals or {}
     if not arenaGoals[1] or not arenaGoals[2] then return end
@@ -1038,8 +1044,9 @@ local function footballStart(ctxt, arenaId, overrides)
         LogWarn(string.format(
             "football: arena %s has no resolvable vehicle preset; refusing to start",
             tostring(arena.id)))
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+        communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
             "This football arena needs a valid vehicle preset before it can start")
+        return nil, "missingVehiclePreset"
     end
 
     leaveFinishedSessions(ctxt.senderID)
@@ -1215,10 +1222,13 @@ local function chatFootball(ctxt, args)
         return reply("chat.command.football.debug.usage", services_chat.COLORS.ERROR)
     end
 
-    local sessionId = footballStart(ctxt, arenaId)
+    local sessionId, failReason = footballStart(ctxt, arenaId)
     local session = sessionId and M.sessions[sessionId]
     if not session then
-        return reply("chat.command.football.debug.startFailed", services_chat.COLORS.ERROR)
+        if not failReason then
+            reply("chat.command.football.debug.startFailed", services_chat.COLORS.ERROR)
+        end
+        return
     end
     if type(session.settings.vehiclePool) ~= "table" or #session.settings.vehiclePool == 0 then
         removeSession(session)
