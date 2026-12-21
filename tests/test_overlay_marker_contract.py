@@ -21,6 +21,8 @@ class OverlayMarkerContractTests(unittest.TestCase):
     def test_builder_writes_canonical_lf_terminated_markers(self):
         builder = (ROOT / "scripts/build_overlay.py").read_text(encoding="utf-8")
         self.assertIn('write_text(overlay_digest + "\\n", encoding="utf-8", newline="\\n")', builder)
+        self.assertIn('write_text(overlay_version + "\\n", encoding="utf-8", newline="\\n")', builder)
+        self.assertEqual((ROOT / "VERSION").read_bytes(), b"0.1.0\n")
 
     def test_common_matrix_has_only_one_positive_encoding(self):
         rows = [line.split("|") for line in (ROOT / "tests/overlay_marker_vectors.tsv").read_text(encoding="utf-8").splitlines()]

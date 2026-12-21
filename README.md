@@ -1,53 +1,19 @@
-<h1 align="center">BEAMJOY OVERLAY</h1>
-<p align="center"><strong>Больше игровых режимов. Один мир BeamMP.</strong></p>
-<p align="center">
-  <img alt="BeamMP" src="https://img.shields.io/badge/Platform-BeamMP-EE6B36?style=flat-square">
-  <img alt="Lua and JavaScript" src="https://img.shields.io/badge/Code-Lua%20%2F%20JS-4356A5?style=flat-square">
-  <a href="LICENSE"><img alt="GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-238636?style=flat-square"></a>
-</p>
-<p align="center"><strong>Русский</strong> · <a href="README.en.md">English</a></p>
-<p align="center">
-  <a href="#игровые-режимы">Режимы</a> ·
-  <a href="#проверка">Проверка</a> ·
-  <a href="docs/README.md">Для разработчиков</a>
-</p>
+# BeamJoy Overlay
 
----
+Игровые режимы для [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) в BeamNG.drive и BeamMP: **Лавина**, **Футбол** и **Эскорт**. Игроки создают лобби и присоединяются к сессиям. Изменения выпуска описаны в [CHANGELOG.md](CHANGELOG.md).
 
-**BeamJoy Overlay** — расширение [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) для BeamNG.drive и BeamMP. Репозиторий хранит только клиентские и серверные изменения overlay (`BeamJoyClient/` и `BeamJoyServer/`), тесты, сборщик и скрипты безопасной установки без копирования полного дерева upstream.
+## Установка v0.1.0
 
-Рабочая ветка — `development`, выпускная — `main`. Правила для агентов — [AGENTS.md](AGENTS.md), живой статус задач — в [GitHub Issues](https://github.com/regdoll01/beamjoy-overlay/issues).
+1. Установите **BeamJoy-Revived v2.0.1** на сервер BeamMP. Оверлей рассчитан именно на эту базовую версию.
+2. На странице [релизов BeamJoy Overlay](https://github.com/regdoll01/beamjoy-overlay/releases) скачайте `BeamJoy-Overlay.zip` выпуска v0.1.0. Распакуйте его в отдельную временную папку.
+3. Остановите сервер. Сохраните резервные копии трёх текущих компонентов из его `Resources`: `Client/BJ.zip`, `Server/BeamJoyServer/` и `Server/BeamJoyServerHooks/`. Держите копии вне папки сервера.
+4. Скопируйте из распакованного архива в `Resources` ровно эти три компонента с заменой: `Client/BJ.zip`, `Server/BeamJoyServer/`, `Server/BeamJoyServerHooks/`.
+5. Запустите сервер и подключитесь клиентом. В `Server.log` и `beamng.log` проверьте строки `BeamJoyServer loaded` и `BeamJoyClient loaded`: в обеих должно быть `overlay v0.1.0` и одинаковые 12 символов идентификатора сборки после версии.
 
-## Игровые режимы
+Если запуск не удался, остановите сервер, верните три компонента из резервной копии на прежние места и запустите его снова. Данные и конфигурацию сервера заменять не нужно.
 
-| Режим | Суть |
-| :--- | :--- |
-| ⚽ **Football** | Автомобильный футбол: забивайте голы, выигрывайте матчи и поднимайтесь в таблице лидеров. |
-| 🚚 **Escort** | Командное сопровождение груза: защищайте его или пытайтесь остановить соперников. |
-| 🏔️ **Avalanche** | Доберитесь до финиша, уклоняясь от падающих препятствий. |
+## Проверка исходников
 
-## Особенности
+Из корня репозитория запустите `python -B scripts/check.py`. Проверка исходников и тестов не заменяет проверку в игре.
 
-- Игроки сами создают лобби и присоединяются к сессиям.
-- Разные режимы для командной игры и соревнований поверх базового BeamJoy-Revived.
-- Воспроизводимая сборка поверх закреплённого архива upstream и безопасная установка с резервной копией и откатом.
-
-## Проверка
-
-Команды офлайн-проверки, проверки установщика на Windows и сценарии игровой приёмки — в [docs/verification.md](docs/verification.md).
-
-## Документация
-
-- [Оглавление документации разработчика](docs/README.md)
-- [Порядок работы: ветки, Issues, PR и `task.py`](docs/workflow.md)
-- [Карта файлов и точек входа](docs/FILE_MAP.md)
-- [Исходная база и совместимость](docs/COMPATIBILITY.md)
-- [Сборка пакета](docs/BUILD.md) и [локальная установка и откат](docs/DEPLOY.md)
-- [Запуск игровой среды и подключение BeamMP/BeamMCP](docs/game-acceptance/launch-and-connect.md)
-
----
-
-<p align="center">
-  Основано на <a href="https://github.com/foodcache3/BeamJoy-Revived">BeamJoy-Revived</a> · <a href="LICENSE">GPL-3.0</a><br>
-  Авторство и исходные лицензии сохранены.
-</p>
+Основано на [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived). Лицензия [GPL-3.0](LICENSE); авторство исходного проекта сохранено.

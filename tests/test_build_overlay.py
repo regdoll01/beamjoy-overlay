@@ -24,6 +24,7 @@ class BuildOverlayTests(unittest.TestCase):
         self.server = self.source / "BeamJoyServer"
         self.hooks = self.source / "BeamJoyServerHooks"
         self.overlay = self.root / "overlay"
+        self._seed(self.overlay / "VERSION", "0.1.0\n")
         self.archive = self.root / "upstream.zip"
         self.output = self.root / "dist"
         self._seed(self.client / "lua/ge/extensions/beamjoy/buildversion", "2785\n")
@@ -52,7 +53,7 @@ class BuildOverlayTests(unittest.TestCase):
         git("init", "-q")
         git("config", "user.name", "Overlay fixture")
         git("config", "user.email", "overlay-fixture@example.invalid")
-        git("add", "BeamJoyClient", "BeamJoyServer")
+        git("add", "BeamJoyClient", "BeamJoyServer", "VERSION")
         git("commit", "-q", "-m", "source fixture")
         self.overlay_commit = git("rev-parse", "HEAD")
         self.overlay_tree = git("rev-parse", "HEAD^{tree}")
@@ -107,6 +108,7 @@ class BuildOverlayTests(unittest.TestCase):
             self.assertNotIn("BeamJoy-Revived-test/Client/BJ.zip", names)
             self.assertNotIn("BeamJoyClient", "\n".join(names))
             server_marker = bundle.read("Server/BeamJoyServer/overlaybuild").decode().strip()
+            self.assertEqual(bundle.read("Server/BeamJoyServer/overlayversion"), b"0.1.0\n")
             with zipfile.ZipFile(bundle.open("Client/BJ.zip")) as client_zip:
                 client_names = set(client_zip.namelist())
                 self.assertIn("lua/ge/extensions/beamjoy/buildversion", client_names)
@@ -116,6 +118,7 @@ class BuildOverlayTests(unittest.TestCase):
                 self.assertIn("art/overlay.bin", client_names)
                 self.assertEqual(client_zip.read("lua/ge/extensions/beamjoy/unchanged.lua"), b"overlay-client\n")
                 client_marker = client_zip.read("lua/ge/extensions/beamjoy/overlaybuild").decode().strip()
+                self.assertEqual(client_zip.read("lua/ge/extensions/beamjoy/overlayversion"), b"0.1.0\n")
             self.assertRegex(server_marker, r"^[0-9a-f]{64}$")
             self.assertEqual(client_marker, server_marker)
             self.assertEqual(bundle.read("Server/BeamJoyServer/keep.lua"), b"keep-upstream\n")
@@ -127,15 +130,16 @@ class BuildOverlayTests(unittest.TestCase):
         self.assertEqual(manifest["overlay_commit"], self.overlay_commit)
         self.assertEqual(manifest["overlay_tree"], self.overlay_tree)
         self.assertEqual(manifest["overlay_content_sha256"], server_marker)
+        self.assertEqual(manifest["overlay_version"], "0.1.0")
         logical_files = []
         with zipfile.ZipFile(package) as bundle:
             for name in bundle.namelist():
                 if name == "Client/BJ.zip":
                     with zipfile.ZipFile(bundle.open(name)) as client_zip:
                         for client_name in client_zip.namelist():
-                            if client_name != "lua/ge/extensions/beamjoy/overlaybuild":
+                            if client_name not in {"lua/ge/extensions/beamjoy/overlaybuild", "lua/ge/extensions/beamjoy/overlayversion"}:
                                 logical_files.append([f"Client/BJ.zip/{client_name}", hashlib.sha256(client_zip.read(client_name)).hexdigest()])
-                elif name == "Server/BeamJoyServer/overlaybuild":
+                elif name in {"Server/BeamJoyServer/overlaybuild", "Server/BeamJoyServer/overlayversion"}:
                     continue
                 else:
                     logical_files.append([name, hashlib.sha256(bundle.read(name)).hexdigest()])
@@ -198,7 +202,7 @@ class BuildOverlayTests(unittest.TestCase):
             self.overlay / "BeamJoyClient", self.overlay / "BeamJoyServer", self.hooks, self.source
         )
         self.assertNotEqual(changed_hook, changed_license)
-        for path in (self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/overlaybuild", self.overlay / "BeamJoyServer/overlaybuild"):
+        for path in (self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/overlaybuild", self.overlay / "BeamJoyServer/overlaybuild", self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/overlayversion", self.overlay / "BeamJoyServer/overlayversion"):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"generated marker content\n")
         self.assertEqual(changed_license, build_overlay.overlay_content_sha256(
@@ -218,6 +222,16 @@ class BuildOverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(build_overlay.BuildError, "does not match the packaged source"):
             build_overlay.verify_git_provenance(self.overlay, commit)
 
+    def test_version_is_strict_and_matches_commit(self):
+        version = self.overlay / "VERSION"
+        for invalid in (b"0.1.0\r\n", b"\xef\xbb\xbf0.1.0\n", b"0.1\n"):
+            version.write_bytes(invalid)
+            with self.assertRaisesRegex(build_overlay.BuildError, "VERSION"):
+                build_overlay.verify_git_provenance(self.overlay, self.overlay_commit)
+        version.write_bytes(b"0.1.1\n")
+        with self.assertRaisesRegex(build_overlay.BuildError, "VERSION does not match"):
+            build_overlay.verify_git_provenance(self.overlay, self.overlay_commit)
+
     def test_git_provenance_and_package_bytes_are_stable_across_autocrlf_checkouts(self):
         text = "lua/ge/extensions/beamjoy/unchanged.lua"
         legacy = "art/legacy.json"
@@ -229,11 +243,11 @@ class BuildOverlayTests(unittest.TestCase):
             return subprocess.check_output(["git", "-C", str(root), *args])
 
         attributes = self.overlay / ".gitattributes"
-        attributes.write_bytes(b"* text=auto\n*.json -text\n*.bin binary\n")
+        attributes.write_bytes(b"* text=auto\nVERSION text eol=lf\n*.json -text\n*.bin binary\n")
         (self.overlay / "BeamJoyClient" / legacy).write_bytes(crlf_bytes)
         (self.overlay / "BeamJoyClient" / asset).write_bytes(binary_bytes)
-        git(self.overlay, "add", ".gitattributes", f"BeamJoyClient/{legacy}", f"BeamJoyClient/{asset}")
-        attributes.write_bytes(b"* text=auto\n*.bin binary\n")
+        git(self.overlay, "add", ".gitattributes", "VERSION", f"BeamJoyClient/{legacy}", f"BeamJoyClient/{asset}")
+        attributes.write_bytes(b"* text=auto\nVERSION text eol=lf\n*.bin binary\n")
         git(self.overlay, "add", ".gitattributes")
         git(self.overlay, "commit", "-qm", "fixture with existing CRLF and binary blobs")
         commit = git(self.overlay, "rev-parse", "HEAD").strip().decode("ascii")

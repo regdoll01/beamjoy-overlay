@@ -574,6 +574,20 @@ try {
     )
     Assert-True ($noConfigExplicitReady.ExitCode -eq 0 -and $noConfigExplicitReady.Json.status -eq 'READY') "Expected READY without config when explicit params provided: $($noConfigExplicitReady.Output)"
 
+    $versionedServerLog = $validServerLog.Replace("overlay $overlayPrefix", "overlay v0.1.0 $overlayPrefix")
+    $versionedBeamNgLog = $validBeamNgLog.Replace("overlay $overlayPrefix", "overlay v0.1.0 $overlayPrefix")
+    Write-Utf8NoBomLf (Join-Path $serverRoot 'Server.log') $versionedServerLog
+    Write-Utf8NoBomLf $beamNgLogPath $versionedBeamNgLog
+    $mock.State.consoleLogText = $versionedBeamNgLog
+    $versionedReady = Invoke-SessionScript $isolatedSessionScript @(
+        '-Mode', 'Verify', '-ServerRoot', $serverRoot, '-ManifestPath', $manifestPath,
+        '-BeamMcpUrl', $mock.Url, '-BeamNgLogPath', $beamNgLogPath, '-Json'
+    )
+    Assert-True ($versionedReady.ExitCode -eq 0 -and $versionedReady.Json.status -eq 'READY') "Versioned overlay log format should pass: $($versionedReady.Output)"
+    Write-Utf8NoBomLf (Join-Path $serverRoot 'Server.log') $validServerLog
+    Write-Utf8NoBomLf $beamNgLogPath $validBeamNgLog
+    $mock.State.consoleLogText = $validBeamNgLog
+
     # Also verify git-common-dir auto-discovery across a temp git repo and worktree.
     $gitMain = Join-Path $testRoot 'git-main'
     $gitWt = Join-Path $testRoot 'git-wt'

@@ -28,6 +28,7 @@ FIXED_ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 CLIENT_MARKER = "BeamJoyClient/lua/ge/extensions/beamjoy/overlaybuild"
 SERVER_MARKER = "BeamJoyServer/overlaybuild"
 OVERLAY_MARKER = "overlaybuild"
+OVERLAY_VERSION = "VERSION"
 LICENSE_NAMES = {"license", "license.md", "license.txt", "copying", "copying.md", "notice", "notice.md", "authors", "credits"}
 
 
@@ -40,7 +41,7 @@ def sha256_bytes(value: bytes) -> str:
 
 
 def overlay_content_sha256(client_root: Path, server_root: Path, hooks_root: Path, source_root: Path) -> str:
-    """Hash every distributable file except the two generated markers."""
+    """Hash every distributable file except generated markers."""
     entries = []
     roots = (
         ("Client/BJ.zip/", client_root),
@@ -50,6 +51,8 @@ def overlay_content_sha256(client_root: Path, server_root: Path, hooks_root: Pat
     generated_markers = {
         "Client/BJ.zip/lua/ge/extensions/beamjoy/overlaybuild",
         "Server/BeamJoyServer/overlaybuild",
+        "Client/BJ.zip/lua/ge/extensions/beamjoy/overlayversion",
+        "Server/BeamJoyServer/overlayversion",
     }
     for package_prefix, root in roots:
         for rel, path in sorted(collect_files(root).items()):
@@ -101,6 +104,10 @@ def capture_verified_overlay(overlay_root: Path, overlay_commit: str) -> tuple[s
         actual.update({f"{component}/{name}": path for name, path in collect_files(overlay_root / component).items()})
     if set(actual) != set(tracked):
         raise BuildError("Overlay Git commit file list does not match the files that would be packaged")
+    committed_version = git("show", f"{overlay_commit}:VERSION", binary=True)
+    if (overlay_root / "VERSION").read_bytes() != committed_version:
+        raise BuildError("Overlay VERSION does not match the packaged source commit")
+    read_overlay_version(overlay_root / "VERSION")
     contents: dict[str, bytes] = {}
     for name, path in actual.items():
         object_id = tracked[name]
@@ -284,6 +291,16 @@ def read_buildversion(path: Path) -> str:
     return value
 
 
+def read_overlay_version(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise BuildError(f"Cannot read overlay VERSION: {path}") from exc
+    if not re.fullmatch(rb"[0-9]+\.[0-9]+\.[0-9]+\n", raw):
+        raise BuildError(f"Invalid overlay VERSION: {path}")
+    return raw[:-1].decode("ascii")
+
+
 def build_package(
     archive_path: Path,
     archive_sha: str,
@@ -299,6 +316,7 @@ def build_package(
     if overlay_tree is not None and overlay_tree != verified_tree:
         raise BuildError("Supplied overlay Git tree does not match the verified commit")
     overlay_tree = verified_tree
+    overlay_version = read_overlay_version(overlay_root / OVERLAY_VERSION)
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="beamjoy-overlay-build-") as temp_name:
         work = Path(temp_name)
@@ -352,6 +370,8 @@ def build_package(
         overlay_digest = overlay_content_sha256(client_root, server_root, hooks_root, source_root)
         (client_root / "lua/ge/extensions/beamjoy/overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
         (server_root / "overlaybuild").write_text(overlay_digest + "\n", encoding="utf-8", newline="\n")
+        (client_root / "lua/ge/extensions/beamjoy/overlayversion").write_text(overlay_version + "\n", encoding="utf-8", newline="\n")
+        (server_root / "overlayversion").write_text(overlay_version + "\n", encoding="utf-8", newline="\n")
 
         overlay_paths_text = "\n".join(path.casefold() for path in overlay_paths)
         for mode in ("football", "escort", "avalanche"):
@@ -406,6 +426,7 @@ def build_package(
             "overlay_commit": overlay_commit,
             **({"overlay_tree": overlay_tree} if overlay_tree else {}),
             "overlay_content_sha256": overlay_digest,
+            "overlay_version": overlay_version,
             "buildversions": {
                 "client": read_buildversion(client_root / "lua/ge/extensions/beamjoy/buildversion"),
                 "server": read_buildversion(server_root / "buildversion"),

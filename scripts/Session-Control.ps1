@@ -585,7 +585,7 @@ function Inspect-ServerLogText([string] $Text, [string] $ExpectedOverlay = $null
         $errors.Add('Server.log latest session reports "BeamJoyServerHooks plugin not found".')
     }
 
-    $loadedMatches = [regex]::Matches($sessionSlice, 'BeamJoyServer loaded \(v([^,]+),\s*build\s+(\d+),\s*overlay\s+([^\)\s]+)\)')
+    $loadedMatches = [regex]::Matches($sessionSlice, 'BeamJoyServer loaded \(v([^,]+),\s*build\s+(\d+),\s*overlay\s+(?:v[0-9]+\.[0-9]+\.[0-9]+\s+)?([^\)\s]+)\)')
     if ($loadedMatches.Count -eq 0) {
         $errors.Add('Latest Server.log session has no "BeamJoyServer loaded (...)" line.')
         return [ordered]@{
@@ -749,7 +749,7 @@ function Inspect-BeamNgLogText([string] $Text, [string] $ExpectedOverlay = $null
         }
     }
 
-    $loadedMatches = [regex]::Matches($Text, 'BeamJoyClient loaded \(v([^,]+),\s*build\s+(\d+),\s*overlay\s+([^\)\s]+)\)')
+    $loadedMatches = [regex]::Matches($Text, 'BeamJoyClient loaded \(v([^,]+),\s*build\s+(\d+),\s*overlay\s+(?:v[0-9]+\.[0-9]+\.[0-9]+\s+)?([^\)\s]+)\)')
     $version = $null
     $build = $null
     $overlayToken = $null
