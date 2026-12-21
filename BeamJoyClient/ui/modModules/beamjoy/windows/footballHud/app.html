@@ -18,6 +18,8 @@
         text-shadow: 1px 2px 3px rgba(0, 0, 0, 0.75);
         pointer-events: none;
     }
+    #beamjoy-football-hud .football-hud-phase-a { animation: football-phase-in-a 200ms ease-out; }
+    #beamjoy-football-hud .football-hud-phase-b { animation: football-phase-in-b 200ms ease-out; }
 
     #beamjoy-football-hud .football-hud-header {
         display: flex;
@@ -53,6 +55,8 @@
         min-width: 0;
         overflow-wrap: anywhere;
     }
+    #beamjoy-football-hud .football-hud-score-pop-a { animation: football-score-pop-a 340ms ease-out; }
+    #beamjoy-football-hud .football-hud-score-pop-b { animation: football-score-pop-b 340ms ease-out; }
 
     @media (max-width: 600px) {
         #beamjoy-football-hud {
@@ -68,7 +72,7 @@
 
     #beamjoy-football-hud .team-blue { color: #42a5f5; }
     #beamjoy-football-hud .team-red { color: #ef5350; }
-    #beamjoy-football-hud .football-hud-state { font-size: 0.8em; opacity: 0.9; }
+    #beamjoy-football-hud .football-hud-state { font-size: 0.8em; opacity: 0.9; overflow-wrap: anywhere; }
     #beamjoy-football-hud .football-hud-countdown {
         display: flex;
         align-items: center;
@@ -77,6 +81,7 @@
         margin-top: 0.25em;
         color: #ffe082;
         font-size: 0.9em;
+        overflow-wrap: anywhere;
     }
     #beamjoy-football-hud .football-hud-countdown strong {
         min-width: 1.1em;
@@ -84,30 +89,50 @@
         line-height: 1;
         font-variant-numeric: tabular-nums;
     }
+    #beamjoy-football-hud .football-hud-countdown-pulse-a { animation: football-countdown-pulse-a 420ms ease-out; }
+    #beamjoy-football-hud .football-hud-countdown-pulse-b { animation: football-countdown-pulse-b 420ms ease-out; }
     #beamjoy-football-hud .football-hud-clock {
         margin-top: 0.1em;
         font-weight: 700;
         font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
     }
     #beamjoy-football-hud .football-hud-note {
         margin-top: 0.2em;
         color: #ffe082;
         font-size: 0.78em;
+        overflow-wrap: anywhere;
     }
     #beamjoy-football-hud .football-hud-goal {
         margin-top: 0.25em;
         font-size: 0.78em;
         color: #b9f6ca;
+        overflow-wrap: anywhere;
+    }
+    #beamjoy-football-hud .football-hud-goal-highlight-a { animation: football-goal-highlight-a 420ms ease-out; }
+    #beamjoy-football-hud .football-hud-goal-highlight-b { animation: football-goal-highlight-b 420ms ease-out; }
+    @keyframes football-phase-in-a { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes football-phase-in-b { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes football-countdown-pulse-a { 50% { transform: scale(1.16); } }
+    @keyframes football-countdown-pulse-b { 50% { transform: scale(1.16); } }
+    @keyframes football-score-pop-a { 50% { transform: scale(1.12); } }
+    @keyframes football-score-pop-b { 50% { transform: scale(1.12); } }
+    @keyframes football-goal-highlight-a { 50% { color: #fff9c4; } }
+    @keyframes football-goal-highlight-b { 50% { color: #fff9c4; } }
+    @media (prefers-reduced-motion: reduce) {
+        #beamjoy-football-hud [class*="football-hud-"] { animation: none !important; }
     }
 </style>
 
 <div id="beamjoy-football-hud" ng-if="$ctrl.data.active">
+    <div ng-class="{'football-hud-phase-a': $ctrl.phaseAnimToken % 2 === 0, 'football-hud-phase-b': $ctrl.phaseAnimToken % 2 === 1}">
     <div class="football-hud-header">
         <span>{{'beamjoy.window.footballHud.title' | translate}}</span>
         <span ng-if="$ctrl.data.arenaName">{{$ctrl.data.arenaName}}</span>
     </div>
 
-    <div class="football-hud-score" ng-if="$ctrl.data.state === 'PLAY' || $ctrl.data.state === 'FINISHED'">
+    <div class="football-hud-score" ng-if="$ctrl.data.state === 'PLAY' || $ctrl.data.state === 'FINISHED'"
+         ng-class="{'football-hud-score-pop-a': $ctrl.scorePopToken > 0 && $ctrl.scorePopToken % 2 === 0, 'football-hud-score-pop-b': $ctrl.scorePopToken % 2 === 1}">
         <span class="team-blue">{{'beamjoy.window.main.tabs.football.team.1' | translate}}
             {{$ctrl.data.score[0] || 0}}</span>
         <span>:</span>
@@ -123,7 +148,7 @@
     </div>
     <div class="football-hud-countdown" role="timer" ng-if="$ctrl.data.state === 'COUNTDOWN'">
         <span>{{'beamjoy.window.footballHud.state.COUNTDOWN' | translate}}</span>
-        <strong>{{$ctrl.data.countdownSecondsLeft || 0}}</strong>
+        <strong ng-class="{'football-hud-countdown-pulse-a': $ctrl.countdownPulseToken > 0 && $ctrl.countdownPulseToken % 2 === 0, 'football-hud-countdown-pulse-b': $ctrl.countdownPulseToken % 2 === 1}">{{$ctrl.data.countdownSecondsLeft || 0}}</strong>
     </div>
 
     <div class="football-hud-clock" ng-if="$ctrl.data.state === 'PLAY' && $ctrl.data.matchSecondsLeft != null">
@@ -152,9 +177,11 @@
         {{'beamjoy.window.footballHud.respawn' | translate}}
         {{$ctrl.data.respawnSecondsLeft}}
     </div>
-    <div class="football-hud-goal" ng-if="$ctrl.data.lastGoal && $ctrl.data.lastGoal.scorerName">
+    <div class="football-hud-goal" ng-if="$ctrl.data.lastGoal && $ctrl.data.lastGoal.scorerName"
+         ng-class="{'football-hud-goal-highlight-a': $ctrl.goalHighlightToken > 0 && $ctrl.goalHighlightToken % 2 === 0, 'football-hud-goal-highlight-b': $ctrl.goalHighlightToken % 2 === 1}">
         {{'beamjoy.window.footballHud.lastGoal' | translate}}
         {{$ctrl.data.lastGoal.scorerName}}
         <span ng-if="$ctrl.data.lastGoal.ownGoal">({{'beamjoy.window.footballHud.ownGoal' | translate}})</span>
+    </div>
     </div>
 </div>

@@ -123,7 +123,7 @@ angular.module("beamjoy").component("bjMainEscort", {
                 this.countdownChoosingOwn = false;
                 return;
             }
-            // the respawn freeze and the winner popup share this event : neither is a start timer
+            // Ignore non-start payloads from older clients; this event drives the lobby timer.
             if (data.mode === "respawn" || data.finished) {
                 this.countdownSeconds = null;
                 this.countdownWaiting = false;

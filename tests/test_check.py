@@ -62,6 +62,14 @@ class CheckSourcesTests(unittest.TestCase):
             self.assertTrue(any("CRLF" in e for e in errors), errors)
             self.assertTrue(any("UTF-8 BOM" in e for e in errors), errors)
 
+    def test_public_tree_without_agent_docs_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("README.md", "README.en.md", "CHANGELOG.md", "VERSION"):
+                self._seed(root, name, (Path(__file__).resolve().parents[1] / name).read_bytes())
+            self._seed(root, "LICENSE", "GPL-3.0\n")
+            self.assertEqual(check.check_sources(root), [])
+
     def test_broken_markdown_link_and_secret_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

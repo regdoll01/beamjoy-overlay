@@ -1,0 +1,15 @@
+canonical-lf|canonical|true
+no-final-lf|no-final-lf|false
+crlf|crlf|false
+leading-space|leading-space|false
+trailing-tab|trailing-tab|false
+unicode-nbsp|nbsp|false
+utf8-bom|utf8-bom|false
+utf16le-bom|utf16le|false
+utf16be-bom|utf16be|false
+utf32le-bom|utf32le|false
+utf32be-bom|utf32be|false
+embedded-nul|nul|false
+uppercase|uppercase|false
+short-id|short|false
+long-id|long|false

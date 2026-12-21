@@ -214,6 +214,12 @@ local function footballMatchActive()
     return type(session) == "table" and (session.state == "COUNTDOWN" or session.state == "PLAY")
 end
 
+local function isAvalancheProp(mpVeh)
+    return mpVeh ~= nil and mpVeh.type == M.TYPES.PROP
+        and beamjoy_avalanche and type(beamjoy_avalanche.isOwnedProp) == "function"
+        and beamjoy_avalanche.isOwnedProp(mpVeh.vid, mpVeh.jbeam) == true
+end
+
 local function onVehicleSpawned(vid)
     registerVehicle(vid, function(mpVeh)
         if mpVeh.isLocal then
@@ -234,7 +240,8 @@ local function onVehicleSpawned(vid)
             if not mpVeh.isAi and self and self.froze then
                 M.setFreeze(vid, false)
             end
-            if not mpVeh.isAi and mpVeh.jbeam ~= M.WALKING and not footballMatchActive() then
+            if not mpVeh.isAi and mpVeh.jbeam ~= M.WALKING and not footballMatchActive()
+                and not isAvalancheProp(mpVeh) then
                 M.applyRespawnProtection(vid)
             end
         end
@@ -490,7 +497,7 @@ local function onServerTick(ctxt)
     ctxt.self.vehicles:map(function(v)
         return M.vehicles[v.vid]
     end):filter(function(v) ---@param v BJVehicle
-        return not v.isAi and v.jbeam ~= M.WALKING
+        return not v.isAi and v.jbeam ~= M.WALKING and not isAvalancheProp(v)
     end):forEach(function(v) ---@param v BJVehicle
         M.setGhostReason(v.vid, "nonRacer", ghostOutside)
         if collisionsMode == "forced" then
@@ -537,7 +544,7 @@ local function onVehicleResetted(vid)
         local session = beamjoy_raceRunner and beamjoy_raceRunner.session
         local racing = session and (session.state == "GRID" or session.state == "COUNTDOWN" or
             session.state == "RACE")
-        if not racing and not footballMatchActive() then
+        if not racing and not footballMatchActive() and not isAvalancheProp(mpVeh) then
             M.applyRespawnProtection(vid)
         end
     end
@@ -646,13 +653,14 @@ end
 ---@param pos vec3
 ---@param dir vec3?
 ---@param up vec3?
----@param options {cling: false?, autoEnterVehicle: true?, safe: false?, noReset: true?}?
+---@param options {cling: false?, autoEnterVehicle: true?, safe: false?, noReset: true?, preserveRefNode: true?}?
 local function setVehiclePositionRotation(veh, pos, dir, up, options)
     options = options or {}
     options.cling = options.cling ~= false -- default true
     options.autoEnterVehicle = options.autoEnterVehicle == true
     options.safe = options.safe ~= false   -- default true
     options.noReset = options.noReset == true
+    local preserveRefNode = options.preserveRefNode == true
 
     if options.cling then
         pos.z = be:getSurfaceHeightBelow(pos + vec3(0, 0, 10))
@@ -671,10 +679,12 @@ local function setVehiclePositionRotation(veh, pos, dir, up, options)
         veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, 0, 0, 0)
     else
         veh:setPosRot(pos.x, pos.y, pos.z, rot.x, rot.y, rot.z, rot.w)
-        local center = rot * veh.initialNodePosBB:getCenter()
-        local refnode = rot * veh:getInitialNodePosition(veh:getRefNodeId())
-        local centerToRefnode = refnode - center
-        pos = pos + centerToRefnode
+        if not preserveRefNode then
+            local center = rot * veh.initialNodePosBB:getCenter()
+            local refnode = rot * veh:getInitialNodePosition(veh:getRefNodeId())
+            local centerToRefnode = refnode - center
+            pos = pos + centerToRefnode
+        end
         if options.safe then
             rot = rot * quat(0, 0, 1, 0)
             spawn.safeTeleport(veh, pos, rot, false)

@@ -42,7 +42,7 @@ local M = {
     dependencies = { "utils_async", "utils_sha", "utils_json", "utils_toml",
         "dao_main", "dao_core", "dao_config", "dao_groups", "dao_players",
         "dao_permissions", "dao_groups", "dao_environment", "dao_activity", "dao_bundled",
-        "dao_maps", "dao_vehiclePresets", "dao_vehicleBuilds", "dao_vehicleBuildPhotos", "dao_footballGoals", "dao_escortLeaderboard",
+        "dao_maps", "dao_vehiclePresets", "dao_vehicleBuilds", "dao_vehicleBuildPhotos", "dao_footballGoals", "dao_escortLeaderboard", "dao_avalancheLeaderboard",
         "services_core", "services_lang", "services_config", "services_groups",
         "services_players", "services_vehicles", "services_chat", "services_cache",
         "services_permissions", "services_traffic", "services_consoleCommands",
@@ -52,9 +52,10 @@ local M = {
         "services_hunter", "services_hunterGrid",
         "services_infected", "services_infectedGrid",
         "services_derby", "services_derbyGrid", "services_escort", "services_escortGrid",
-        "services_football", "services_avalanche",
+        "services_football", "services_avalancheCatalog", "services_avalanche",
         "services_footballGoals",
         "services_escortLeaderboard",
+        "services_avalancheLeaderboard",
         "services_footballGrid",
         "services_freeroamChallenges",
         "services_freeroamData",
@@ -81,6 +82,23 @@ local function loadVersion()
         file:close()
     else
         LogError("version file not found")
+    end
+
+    file = io.open(BJSPluginPath .. "/overlaybuild", "rb")
+    if file then
+        local value = file:read("*a")
+        file:close()
+        M.OVERLAY_BUILD = value and #value == 65 and value:sub(65) == "\n" and
+            value:sub(1, 64):match("^[0-9a-f]+$") and value:sub(1, 64) or nil
+    end
+    if not M.OVERLAY_BUILD then
+        LogWarn("BeamJoyServer overlay build marker missing or invalid; overlay unknown")
+    end
+    file = io.open(BJSPluginPath .. "/overlayversion", "rb")
+    if file then
+        local value = file:read("*a")
+        file:close()
+        M.OVERLAY_VERSION = value and value:match("^([0-9]+%.[0-9]+%.[0-9]+)\n$") or nil
     end
 end
 loadVersion()
@@ -205,6 +223,9 @@ local function loadHooks()
                 if data.handler == "onPlayerAuth" and services_escortLeaderboard then
                     services_escortLeaderboard.captureAuth(...)
                 end
+                if data.handler == "onPlayerAuth" and services_avalancheLeaderboard then
+                    services_avalancheLeaderboard.captureAuth(...)
+                end
                 return extensions.hookWithReturn(data.handler, ...)
             else
                 -- Preserve an authenticated Football match identity before its disconnect hook
@@ -216,6 +237,10 @@ local function loadHooks()
                 if data.handler == "onPlayerDisconnect" and services_escortLeaderboard and
                     services_escortLeaderboard.captureDisconnect then
                     services_escortLeaderboard.captureDisconnect(...)
+                end
+                if data.handler == "onPlayerDisconnect" and services_avalancheLeaderboard and
+                    services_avalancheLeaderboard.captureDisconnect then
+                    services_avalancheLeaderboard.captureDisconnect(...)
                 end
                 extensions.hook(data.handler, ...)
             end
@@ -232,7 +257,8 @@ function _G.onInit() ---@diagnostic disable-line
         LogInfo("BeamJoyServer files changed on disk : restart the server to run them")
         return
     end
-    LogInfo(string.format("Loading BeamJoyServer (v%s, build %d)", M.VERSION, M.BUILD))
+    LogInfo(string.format("Loading BeamJoyServer (v%s, build %d, overlay %s)", M.VERSION, M.BUILD,
+        (M.OVERLAY_VERSION and "v" .. M.OVERLAY_VERSION .. " " or "") .. (M.OVERLAY_BUILD and M.OVERLAY_BUILD:sub(1, 12) or "unknown")))
     drawArt()
     if not CheckServerVersion(3, 9) then
         LogError("BeamJoySandbox requires BeamMP Server v3.9.0+")
@@ -246,7 +272,8 @@ function _G.onInit() ---@diagnostic disable-line
     loadHooks()
     BJSRunning = true
     checkHooksPlugin()
-    LogInfo(string.format("BeamJoyServer loaded (v%s, build %d)", M.VERSION, M.BUILD))
+    LogInfo(string.format("BeamJoyServer loaded (v%s, build %d, overlay %s)", M.VERSION, M.BUILD,
+        (M.OVERLAY_VERSION and "v" .. M.OVERLAY_VERSION .. " " or "") .. (M.OVERLAY_BUILD and M.OVERLAY_BUILD:sub(1, 12) or "unknown")))
 end
 
 BeamJoyServer = M

@@ -51,7 +51,7 @@ TEXT_SUFFIXES = {
     ".cfg",
     ".ini",
 }
-STRICT_LF_NAMES = {".editorconfig", ".gitattributes", ".gitignore", "CLAUDE.md", "AGENTS.md"}
+STRICT_LF_NAMES = {".editorconfig", ".gitattributes", ".gitignore", "CLAUDE.md", "AGENTS.md", "VERSION"}
 HOME_PATH_RE = re.compile(
     r"(?:/" r"home/[^/\s`'\"),:;]+/|/" r"Users/[^/\s`'\"),:;]+/|[A-Za-z]:[/\\]" r"Users[/\\][^/\\\s`'\"),:;]+[/\\])"
 )

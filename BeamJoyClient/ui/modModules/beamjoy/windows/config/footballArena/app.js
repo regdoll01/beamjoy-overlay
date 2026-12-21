@@ -52,6 +52,7 @@ angular.module("beamjoy").component("bjConfigFootballArena", {
         let hasMeta = false;
         let previousEnabled = false;
         let previousAllowJoinInProgress = false;
+        let previousGoalCollision = false;
         const offMeta = $rootScope.$on("BJEditorFootballArenaMetaUpdate", (_, meta) => {
             this.meta = meta || this.meta;
             if (!this.meta.defaults) this.meta.defaults = {};
@@ -59,6 +60,7 @@ angular.module("beamjoy").component("bjConfigFootballArena", {
             if (this.meta.vehiclePresetId === undefined) this.meta.vehiclePresetId = null;
             previousEnabled = this.meta.enabled === true;
             previousAllowJoinInProgress = this.meta.defaults.allowJoinInProgress === true;
+            previousGoalCollision = this.meta.defaults.goalCollision === true;
             hasMeta = true;
         });
         const offDirty = $rootScope.$on("BJEditorDirty", (_, dirty) => { this.dirty = dirty === true; });
@@ -113,6 +115,14 @@ angular.module("beamjoy").component("bjConfigFootballArena", {
             if (value === previousAllowJoinInProgress) return;
             previousAllowJoinInProgress = value;
             this.meta.defaults.allowJoinInProgress = value;
+            this.send("BJEditorFootballArenaSetDefaults", this.meta.defaults);
+        });
+        $scope.$watch(() => this.meta.defaults && this.meta.defaults.goalCollision, (value) => {
+            if (!hasMeta) return;
+            value = value === true;
+            if (value === previousGoalCollision) return;
+            previousGoalCollision = value;
+            this.meta.defaults.goalCollision = value;
             this.send("BJEditorFootballArenaSetDefaults", this.meta.defaults);
         });
         const dirty = () => this.dirty;

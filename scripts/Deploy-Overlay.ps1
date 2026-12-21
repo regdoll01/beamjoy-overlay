@@ -182,22 +182,45 @@ function Get-ZipFileHashes([string] $Path, [bool] $IsPackage) {
     } finally { $zip.Dispose() }
 }
 
-function Get-ZipEntryText([string] $Path, [string] $Name) {
+function Get-ZipEntryBytes([string] $Path, [string] $Name) {
     $zip = [IO.Compression.ZipFile]::OpenRead($Path)
     try {
         $entry = $zip.GetEntry($Name)
         if ($null -eq $entry) { throw "Required ZIP file is missing: $Name" }
         $stream = $entry.Open()
-        $reader = [IO.StreamReader]::new($stream, $true)
-        try { return $reader.ReadToEnd().Trim() }
-        finally { $reader.Dispose(); $stream.Dispose() }
+        $memory = [IO.MemoryStream]::new()
+        try {
+            $stream.CopyTo($memory)
+            return ,$memory.ToArray()
+        } finally { $memory.Dispose(); $stream.Dispose() }
     } finally { $zip.Dispose() }
 }
 
-function Assert-ClientZip([string] $Path, [string] $ExpectedVersion) {
+function Get-ZipEntryText([string] $Path, [string] $Name) {
+    $bytes = Get-ZipEntryBytes $Path $Name
+    try { return [Text.UTF8Encoding]::new($false, $true).GetString($bytes).Trim() }
+    catch { throw "ZIP text entry is not valid UTF-8: $Name" }
+}
+
+function Assert-OverlayMarker([byte[]] $Bytes, [string] $Name) {
+    # Canonical bytes are exactly 64 lowercase ASCII hex digits followed by LF.
+    if ($Bytes.Length -ne 65 -or $Bytes[64] -ne 10) { throw "$Name overlay build marker must be exactly 64 lowercase hex bytes followed by LF." }
+    for ($index = 0; $index -lt 64; $index++) {
+        $value = $Bytes[$index]
+        if (-not (($value -ge 48 -and $value -le 57) -or ($value -ge 97 -and $value -le 102))) {
+            throw "$Name overlay build marker must be exactly 64 lowercase hex bytes followed by LF."
+        }
+    }
+    return [Text.Encoding]::ASCII.GetString($Bytes, 0, 64)
+}
+
+function Assert-ClientZip([string] $Path, [string] $ExpectedVersion, [string] $ExpectedOverlay) {
     $files = Get-ZipFileHashes $Path $false
     if (-not $files.ContainsKey('lua/ge/extensions/beamjoy/buildversion')) { throw 'Client/BJ.zip has an extra directory layer or no BeamJoy buildversion.' }
     if ((Get-ZipEntryText $Path 'lua/ge/extensions/beamjoy/buildversion') -ne $ExpectedVersion) { throw 'Client/BJ.zip buildversion does not match its manifest.' }
+    if (-not $files.ContainsKey('lua/ge/extensions/beamjoy/overlaybuild')) { throw 'Client/BJ.zip has no overlay build marker.' }
+    $clientOverlay = Assert-OverlayMarker (Get-ZipEntryBytes $Path 'lua/ge/extensions/beamjoy/overlaybuild') 'Client'
+    if (-not [string]::Equals($clientOverlay, $ExpectedOverlay, [StringComparison]::Ordinal)) { throw 'Client overlay build marker does not match its manifest.' }
     if (-not @($files.Keys | Where-Object { $_.StartsWith('art/', [StringComparison]::OrdinalIgnoreCase) }).Count) { throw 'Client/BJ.zip has no overlay art assets.' }
     foreach ($mode in @('football', 'escort', 'avalanche')) {
         if (-not @($files.Keys | Where-Object { $_.ToLowerInvariant().Contains($mode) }).Count) { throw "Client/BJ.zip is missing the $mode overlay files." }
@@ -211,9 +234,11 @@ function Assert-Package([string] $PackagePath, [string] $ManifestFile) {
     catch { throw "Could not parse package manifest: $($_.Exception.Message)" }
     if ($manifest.schema_version -ne 1 -or $manifest.compatibility_status -ne 'confirmed') { throw 'Manifest does not certify a compatible upstream base.' }
     if ($manifest.artifact -ne [IO.Path]::GetFileName($PackagePath)) { throw 'Manifest artifact name does not match the package file.' }
-    if ($manifest.overlay_commit -notmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' -or $manifest.upstream.commit -notmatch '^[0-9a-f]{40}$') { throw 'Manifest must pin full upstream and overlay commits.' }
-    if ($manifest.upstream.repository -ne 'foodcache3/BeamJoy-Revived' -or $manifest.upstream.archive_sha256 -notmatch '^[0-9a-f]{64}$') { throw 'Manifest upstream provenance is invalid.' }
+    if ($manifest.overlay_commit -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$' -or $manifest.upstream.commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Manifest must pin full upstream and overlay commits.' }
+    if ($manifest.overlay_tree -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') { throw 'Manifest must include the verified overlay Git tree SHA.' }
+    if ($manifest.upstream.repository -ne 'foodcache3/BeamJoy-Revived' -or $manifest.upstream.archive_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Manifest upstream provenance is invalid.' }
     if ($manifest.buildversions.client -notmatch '^\d+$' -or $manifest.buildversions.server -notmatch '^\d+$') { throw 'Manifest client/server versions are missing or invalid.' }
+    if ($manifest.overlay_content_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Manifest overlay content SHA-256 is missing or invalid.' }
     $packageHash = (Get-FileHash -LiteralPath $PackagePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($packageHash -ne $manifest.package_sha256) { throw 'Package SHA-256 does not match its manifest.' }
     $actual = Get-ZipFileHashes $PackagePath $true
@@ -229,11 +254,24 @@ function Assert-Package([string] $PackagePath, [string] $ManifestFile) {
         } elseif (-not $actual.ContainsKey($required)) { throw "Required package file is missing: $required" }
     }
     if ((Get-ZipEntryText $PackagePath 'Server/BeamJoyServer/buildversion') -ne [string]$manifest.buildversions.server) { throw 'Server buildversion does not match its manifest.' }
-    Assert-ClientZipFromPackage $PackagePath ([string]$manifest.buildversions.client)
+    $serverOverlay = Assert-OverlayMarker (Get-ZipEntryBytes $PackagePath 'Server/BeamJoyServer/overlaybuild') 'Server'
+    if (-not [string]::Equals($serverOverlay, [string]$manifest.overlay_content_sha256, [StringComparison]::Ordinal)) { throw 'Server overlay build marker does not match its manifest.' }
+    Assert-ClientZipFromPackage $PackagePath ([string]$manifest.buildversions.client) ([string]$manifest.overlay_content_sha256)
+    $clientTemp = Join-Path ([IO.Path]::GetTempPath()) ("beamjoy-overlay-marker-" + [guid]::NewGuid().ToString('N') + '.zip')
+    $outer = [IO.Compression.ZipFile]::OpenRead($PackagePath)
+    try {
+        $entry = $outer.GetEntry('Client/BJ.zip')
+        $input = $entry.Open(); $output = [IO.File]::Create($clientTemp)
+        try { $input.CopyTo($output) } finally { $output.Dispose(); $input.Dispose() }
+    } finally { $outer.Dispose() }
+    try {
+        $clientOverlay = Assert-OverlayMarker (Get-ZipEntryBytes $clientTemp 'lua/ge/extensions/beamjoy/overlaybuild') 'Client'
+        if (-not [string]::Equals($clientOverlay, [string]$manifest.overlay_content_sha256, [StringComparison]::Ordinal)) { throw 'Client overlay build marker does not match the server and manifest.' }
+    } finally { Remove-Item -LiteralPath $clientTemp -Force -ErrorAction SilentlyContinue }
     return $manifest
 }
 
-function Assert-ClientZipFromPackage([string] $PackagePath, [string] $ExpectedVersion) {
+function Assert-ClientZipFromPackage([string] $PackagePath, [string] $ExpectedVersion, [string] $ExpectedOverlay) {
     $temp = Join-Path ([IO.Path]::GetTempPath()) ("beamjoy-client-check-" + [guid]::NewGuid().ToString('N') + '.zip')
     $zip = [IO.Compression.ZipFile]::OpenRead($PackagePath)
     try {
@@ -244,7 +282,7 @@ function Assert-ClientZipFromPackage([string] $PackagePath, [string] $ExpectedVe
         try { $input.CopyTo($output) }
         finally { $output.Dispose(); $input.Dispose() }
     } finally { $zip.Dispose() }
-    try { Assert-ClientZip $temp $ExpectedVersion }
+    try { Assert-ClientZip $temp $ExpectedVersion $ExpectedOverlay }
     finally { Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue }
 }
 

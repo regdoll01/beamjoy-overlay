@@ -1,0 +1,44 @@
+<style>
+    bj-avalanche-leaderboard { display:flex; flex:1 1 auto; flex-direction:column; min-width:0; min-height:0; }
+    bj-avalanche-leaderboard .alb-grid { display:grid; grid-template-columns:3em minmax(0,1fr) 5em minmax(7em,9em); align-items:center; column-gap:.7em; }
+    bj-avalanche-leaderboard .alb-sort { border:0; padding:0; color:inherit; background:transparent; font:inherit; cursor:pointer; }
+    bj-avalanche-leaderboard .alb-sort.on { color:#fff; font-weight:700; }
+    bj-avalanche-leaderboard .alb-pager { padding-bottom:0; margin-top:.6em; }
+    bj-avalanche-leaderboard .alb-pager button:disabled { opacity:.4; cursor:default; }
+    @media (max-width:700px) {
+        bj-avalanche-leaderboard .alb-grid { grid-template-columns:2.2em minmax(5em,1fr) 3.5em minmax(5em,7em); column-gap:.35em; }
+        bj-avalanche-leaderboard .alb-grid > * { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+    }
+</style>
+<div class="lbx-bar">
+    <h2 class="lbx-title" style="font-size:1.6em">{{$ctrl.trackId || ('beamjoy.leaderboard.avalanche.title' | translate)}}</h2>
+</div>
+<p class="lbx-muted" ng-if="!$ctrl.board">{{'beamjoy.window.main.tabs.races.leaderboard.loading' | translate}}</p>
+<div class="lbx-empty" ng-if="$ctrl.board && !$ctrl.board.rows.length"><p>{{'beamjoy.leaderboard.avalanche.empty' | translate}}</p></div>
+<div class="dlb-grid lbx-head alb-grid" ng-if="$ctrl.board && $ctrl.board.rows.length">
+    <span style="text-align:center">{{'beamjoy.leaderboard.col.pos' | translate}}</span>
+    <span>{{'beamjoy.leaderboard.col.driver' | translate}}</span>
+    <span class="lbx-r"><button type="button" class="alb-sort" ng-class="{on:$ctrl.sort==='finishes'}" ng-click="$ctrl.setSort('finishes')">{{$ctrl.sortLabel('finishes')}}</button></span>
+    <span class="lbx-r"><button type="button" class="alb-sort" ng-class="{on:$ctrl.sort==='bestTime'}" ng-click="$ctrl.setSort('bestTime')">{{$ctrl.sortLabel('bestTime')}}</button></span>
+</div>
+<div class="lbx-scroll" ng-if="$ctrl.board && $ctrl.board.rows.length">
+    <div class="dlb-grid lbx-row alb-grid" ng-repeat="row in $ctrl.board.rows track by row.rank" ng-class="{me:row.you}">
+        <span class="lbx-pos"><span class="lbx-plate" ng-class="{rec:row.rank===1,me:row.you&&row.rank!==1}"><span>{{row.rank}}</span></span></span>
+        <span class="lbx-name">{{row.name}}</span>
+        <span class="lbx-r">{{row.finishes | number:0}}</span>
+        <span class="lbx-r">{{$ctrl.timeLabel(row.bestTimeMs)}}<small ng-if="!$ctrl.trackId"> · {{row.bestTrackId}}</small></span>
+    </div>
+</div>
+<div class="dlb-grid lbx-row me lbx-pinned alb-grid" ng-if="$ctrl.board && $ctrl.board.mine && ($ctrl.board.mine.rank < (($ctrl.page-1)*$ctrl.board.size+1) || $ctrl.board.mine.rank > $ctrl.page*$ctrl.board.size)">
+    <span class="lbx-pos"><span class="lbx-plate me"><span>{{$ctrl.board.mine.rank}}</span></span></span>
+    <span class="lbx-name">{{$ctrl.board.mine.name}}</span>
+    <span class="lbx-r">{{$ctrl.board.mine.finishes | number:0}}</span>
+    <span class="lbx-r">{{$ctrl.timeLabel($ctrl.board.mine.bestTimeMs)}}<small ng-if="!$ctrl.trackId"> · {{$ctrl.board.mine.bestTrackId}}</small></span>
+</div>
+<div class="lbx-bar alb-pager" ng-if="$ctrl.board && $ctrl.board.pages>1">
+    <span class="lbx-chip">{{$ctrl.page}} / {{$ctrl.board.pages}}</span>
+    <div class="lbx-seg" role="group">
+        <button type="button" ng-click="$ctrl.go($ctrl.page-1)" ng-disabled="$ctrl.page===1" aria-label="{{'beamjoy.leaderboard.avalanche.previous' | translate}}">&larr;</button>
+        <button type="button" ng-click="$ctrl.go($ctrl.page+1)" ng-disabled="$ctrl.page >= $ctrl.board.pages" aria-label="{{'beamjoy.leaderboard.avalanche.next' | translate}}">&rarr;</button>
+    </div>
+</div>

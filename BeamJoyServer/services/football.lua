@@ -73,6 +73,7 @@ local function sanitizeDefaults(raw)
         touchCooldownMs = math.clamp(math.floor(tonumber(raw.touchCooldownMs) or 250), 50, 2000),
         goalDebounceSec = math.clamp(tonumber(raw.goalDebounceSec) or 2, 0.5, 10),
         allowJoinInProgress = raw.allowJoinInProgress == true,
+        goalCollision = raw.goalCollision == true,
         gridReadyTimeout = math.clamp(tonumber(raw.gridReadyTimeout) or 15, 0, 120),
         gridTimeout = math.clamp(tonumber(raw.gridTimeout) or 120, 10, 600),
     }

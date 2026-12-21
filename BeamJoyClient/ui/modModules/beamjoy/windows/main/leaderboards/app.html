@@ -482,6 +482,9 @@
         <button type="button" ng-class="{on: $ctrl.section === 'escort'}" aria-pressed="{{$ctrl.section === 'escort'}}" ng-click="$ctrl.section = 'escort'">
             {{'beamjoy.leaderboard.escort' | translate}}
         </button>
+        <button type="button" ng-class="{on: $ctrl.section === 'avalanche'}" aria-pressed="{{$ctrl.section === 'avalanche'}}" ng-click="$ctrl.section = 'avalanche'">
+            {{'beamjoy.leaderboard.avalanche' | translate}}
+        </button>
         <button type="button" ng-class="{on: $ctrl.section === 'drift'}" aria-pressed="{{$ctrl.section === 'drift'}}" ng-click="$ctrl.setSection('drift')">
             {{'beamjoy.leaderboard.drift' | translate}}
         </button>
@@ -505,6 +508,21 @@
             <span style="min-width: 0"><b>{{race.name}}</b><small>{{$ctrl.raceLine(race)}}</small></span>
             <span class="lbx-plate" ng-if="$ctrl.myRank(race)" ng-class="$ctrl.myRank(race) === 1 ? 'rec' : 'me'"><span>{{$ctrl.myRank(race)}}</span></span>
             <span class="none" ng-if="!$ctrl.myRank(race)">{{'beamjoy.leaderboard.race.noTime' | translate}}</span>
+        </button>
+    </div>
+
+    <div class="lb-colhead" ng-if="$ctrl.section === 'avalanche'">
+        <span>{{'beamjoy.leaderboard.avalanche.track' | translate}}</span>
+    </div>
+    <div class="lbx-scroll" ng-if="$ctrl.section === 'avalanche'">
+        <button type="button" class="lb-pick" ng-class="{on: !$ctrl.avalancheTrackId}"
+            aria-pressed="{{!$ctrl.avalancheTrackId}}" ng-click="$ctrl.avalancheTrackId = ''">
+            <span style="min-width: 0"><b>{{'beamjoy.leaderboard.avalanche.allTracks' | translate}}</b></span>
+        </button>
+        <button type="button" class="lb-pick" ng-repeat="track in $ctrl.avalancheTracks track by track"
+            ng-class="{on: $ctrl.avalancheTrackId === track}" aria-pressed="{{$ctrl.avalancheTrackId === track}}"
+            ng-click="$ctrl.avalancheTrackId = track">
+            <span style="min-width: 0"><b>{{track}}</b></span>
         </button>
     </div>
 
@@ -568,6 +586,9 @@
 
 <main class="lb-main" ng-if="$ctrl.section === 'escort'">
     <bj-escort-leaderboard></bj-escort-leaderboard>
+</main>
+<main class="lb-main" ng-if="$ctrl.section === 'avalanche'">
+    <bj-avalanche-leaderboard track-id="$ctrl.avalancheTrackId" tracks="$ctrl.avalancheTracks"></bj-avalanche-leaderboard>
 </main>
 
 <!-- RACES : the picked race's board -->

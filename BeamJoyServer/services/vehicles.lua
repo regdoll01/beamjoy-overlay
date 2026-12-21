@@ -27,9 +27,9 @@ local function addModeOwnedSpawnDenyPredicate(predicate)
     end
 end
 
-local function isModeOwnedSpawnDenied(player, jbeam, vehData)
+local function isModeOwnedSpawnDenied(player, jbeam, vehData, vehID)
     for _, predicate in ipairs(M.modeOwnedSpawnDenyPredicates) do
-        local ok, denied = pcall(predicate, player, jbeam, vehData)
+        local ok, denied = pcall(predicate, player, jbeam, vehData, vehID)
         if ok and denied == true then return true end
     end
     return false
@@ -122,9 +122,27 @@ local function onVehicleSpawn(playerID, vehID, vehDataStr)
 
     local jbeam = tostring(vehData.jbm or vehData.vcf.model or vehData.vcf.mainPartName)
     if jbeam ~= M.WALKING then
-        if isModeOwnedSpawnDenied(player, jbeam, vehData) then return 1 end
+        if isModeOwnedSpawnDenied(player, jbeam, vehData, vehID) then return 1 end
         local modeOwned = isModeOwnedSpawn(player, jbeam, vehData, vehID)
-        if not addVehicle(player, group, vehID, vehData, jbeam, modeOwned) then return 1 end
+        if not addVehicle(player, group, vehID, vehData, jbeam, modeOwned) then
+            local avalanche = services_avalanche
+            if avalanche and type(avalanche.onNativeVehicleSpawnRejected) == "function" then
+                local currentCount = player.vehicles:filter(function(v) return not v.isAi end):length()
+                avalanche.onNativeVehicleSpawnRejected(playerID, vehID, jbeam, vehData, group, currentCount)
+            end
+            if modeOwned and avalanche and type(avalanche.onNativeVehicleRegistrationFailed) == "function" then
+                avalanche.onNativeVehicleRegistrationFailed(playerID, vehID)
+            end
+            return 1
+        end
+        if modeOwned then
+            local avalanche = services_avalanche
+            if avalanche and type(avalanche.resolvePropConfig) == "function"
+                and type(avalanche.onNativeVehicleRegistered) == "function" then
+                local config = avalanche.resolvePropConfig(jbeam, vehData)
+                avalanche.onNativeVehicleRegistered(playerID, vehID, player.vehicles[vehID], config)
+            end
+        end
     else
         if not services_config.data.AllowWalking then
             return 1
@@ -226,13 +244,13 @@ local function onVehicleDeleted(playerID, vehID)
     local vehicles = player.vehicles
     local registered = vehicles[nativeID]
     if registered then
-        -- Notify the mode while the actual native ID -> server vehicle entry is still present.
-        -- This lets a mode retire round baselines only for a genuine deletion callback.
+        -- Preserve the exact removed registration as evidence, but publish the
+        -- mode vacancy only after the native ID is absent from the server registry.
+        vehicles[nativeID] = nil
         local avalanche = services_avalanche
         if avalanche and type(avalanche.onNativeVehicleDeleted) == "function" then
             avalanche.onNativeVehicleDeleted(playerID, nativeID, registered)
         end
-        vehicles[nativeID] = nil
         communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "updatePlayer",
             playerName, services_players.publicView(player))
     end

@@ -5,11 +5,19 @@
     bj-main-avalanche .avalanche-card { transition: background-color 0.2s ease-in-out; }
     bj-main-avalanche .avalanche-card:hover { background: rgba(0, 0, 0, 0.15); }
     bj-main-avalanche .avalanche-card .top { display: flex; align-items: flex-start; gap: 0.5em; }
-    bj-main-avalanche .avalanche-card .info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.35em; }
+    bj-main-avalanche .avalanche-card .info { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.15em; }
     bj-main-avalanche .avalanche-card .name { font-size: 0.95em; font-weight: 600; }
     bj-main-avalanche .avalanche-roster { margin-top: 0.5em; }
     bj-main-avalanche .avalanche-winner { color: #ffca28; font-weight: 600; }
     bj-main-avalanche .avalanche-error { color: #ffb0a8; }
+    bj-main-avalanche .avalanche-tracks, bj-main-avalanche .avalanche-settings { display: flex; flex-direction: column; gap: 0.4em; }
+    bj-main-avalanche .avalanche-card .info { overflow-wrap: anywhere; }
+    bj-main-avalanche .avalanche-meta { display: flex; flex-wrap: wrap; column-gap: 0.35em; }
+    bj-main-avalanche .avalanche-meta > span { white-space: nowrap; }
+    bj-main-avalanche .avalanche-presets { display: grid; grid-template-columns: repeat(auto-fit, minmax(5em, 1fr)); gap: 0.35em; }
+    bj-main-avalanche .avalanche-presets .bjr-btn.selected { box-shadow: inset 0 0 0 1px #ff9800; }
+    bj-main-avalanche .avalanche-create { width: 100%; }
+    bj-main-avalanche .avalanche-actions { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.35em; }
 </style>
 
 <!-- Active session: reuse the shared native lobby, slot and control styles used by Football/Escort. -->
@@ -19,7 +27,7 @@
         <div>
             <h3 class="bjr-title">{{'beamjoy.window.main.tabs.avalanche.title' | translate}}</h3>
             <span class="bjr-muted">
-                {{$ctrl.state.map}} · {{$ctrl.state.trackId}} · {{$ctrl.state.participants.length}}
+                {{$ctrl.state.trackId}} · {{$ctrl.state.participants.length}}
                 <span ng-if="$ctrl.state.maxParticipants">/ {{$ctrl.state.maxParticipants}}</span>
                 {{'beamjoy.window.main.tabs.avalanche.players' | translate}}
             </span>
@@ -33,9 +41,18 @@
     <p class="avalanche-error note" ng-if="$ctrl.state.runtimeErrorCode || $ctrl.state.errorCode">
         {{('beamjoy.window.main.tabs.avalanche.errors.' + ($ctrl.state.runtimeErrorCode || $ctrl.state.errorCode)) | translate}}
     </p>
+    <p class="avalanche-error note" ng-if="$ctrl.state.phase === 'LOBBY' && $ctrl.currentPoolUnavailable()">
+        {{'beamjoy.window.main.tabs.avalanche.poolUnavailable' | translate}}:
+        {{('beamjoy.window.main.tabs.avalanche.errors.' + $ctrl.state.poolAvailability.currentPoolReason) | translate}}
+    </p>
 
     <div class="chips">
         <span class="bjr-chip">{{'beamjoy.window.main.tabs.avalanche.round' | translate}} {{$ctrl.state.round || 1}}</span>
+        <span class="bjr-chip" ng-if="$ctrl.state.phase === 'PREPARING'">
+            {{'beamjoy.window.main.tabs.avalanche.preparing' | translate}}
+            {{$ctrl.preparedProps()}}/{{$ctrl.state.poolSize || 0}} ·
+            {{$ctrl.preparation().ready || 0}}/{{$ctrl.preparation().expected || 0}}
+        </span>
         <span class="bjr-chip" ng-if="$ctrl.state.winner">
             {{'beamjoy.window.main.tabs.avalanche.winner' | translate}}: {{$ctrl.state.winner.playerName}}
             <span class="bjr-muted">({{$ctrl.state.winnerTimeMs / 1000 | number:1}}s)</span>
@@ -48,6 +65,35 @@
             <bj-select ng-model="$ctrl.selectedTrack" options="$ctrl.trackOptions"
                 ng-change="$ctrl.selectTrack(value)"></bj-select>
         </div>
+        <div class="bjr-field">
+            <span class="name">{{'beamjoy.window.main.tabs.avalanche.difficulty' | translate}}</span>
+            <bj-select ng-model="$ctrl.difficulty" options="$ctrl.difficultyOptions"
+                ng-change="$ctrl.setDifficulty(value)"></bj-select>
+        </div>
+        <div class="bjr-field">
+            <label class="name">{{'beamjoy.window.main.tabs.avalanche.poolSize' | translate}}
+                <input type="number" min="{{$ctrl.state.poolSizeMin || 1}}" max="{{$ctrl.state.poolSizeMax || 12}}" step="1" ng-model="$ctrl.poolSize">
+            </label>
+            <label class="name">{{'beamjoy.window.main.tabs.avalanche.releaseInterval' | translate}}
+                <input type="number" min="{{$ctrl.state.intervalMin || 1}}" max="{{$ctrl.state.intervalMax || 30}}" step="0.5" ng-model="$ctrl.releaseInterval">
+            </label>
+            <span class="name">{{'beamjoy.window.main.tabs.avalanche.roundDurationSec' | translate}}</span>
+            <bj-slider ng-model="$ctrl.roundDurationSec" min="$ctrl.roundDurationBounds().min"
+                max="$ctrl.roundDurationBounds().max" hard-max="$ctrl.roundDurationBounds().max" step="1"></bj-slider>
+            <span class="name">{{'beamjoy.window.main.tabs.avalanche.propGhostSec' | translate}}</span>
+            <bj-slider ng-model="$ctrl.propGhostSec" min="$ctrl.propGhostBounds().min"
+                max="$ctrl.propGhostBounds().max" hard-max="$ctrl.propGhostBounds().max" step="0.5"></bj-slider>
+            <button type="button" class="bjr-btn" ng-click="$ctrl.savePool()">
+                {{'beamjoy.window.main.tabs.avalanche.applyPool' | translate}}
+            </button>
+        </div>
+        <p class="bjr-muted" ng-if="$ctrl.freeCapacity() !== null" style="margin: 0.25em 0 0">
+            {{'beamjoy.window.main.tabs.avalanche.freeCapacity' | translate}}: {{$ctrl.freeCapacity()}}
+        </p>
+        <p class="avalanche-error note" ng-if="$ctrl.selectedDifficultyUnavailable()" style="margin: 0.25em 0 0">
+            {{'beamjoy.window.main.tabs.avalanche.difficultyUnavailable' | translate}}:
+            {{('beamjoy.window.main.tabs.avalanche.errors.' + $ctrl.selectedDifficultyAvailability().reason) | translate}}
+        </p>
     </div>
 
     <ol class="slots" ng-if="$ctrl.state.participants.length">
@@ -62,12 +108,14 @@
             <span class="bjr-chip" ng-if="player.status === 'FINISHED'">
                 {{'beamjoy.window.main.tabs.avalanche.finished' | translate}}
             </span>
+            <span class="bjr-chip" ng-if="player.status === 'DNF'">DNF</span>
         </li>
     </ol>
 
     <div class="controls">
         <button type="button" class="bjr-btn primary" data-pad-a
-            ng-if="$ctrl.me() && $ctrl.isHost() && ($ctrl.state.phase === 'LOBBY' || $ctrl.state.phase === 'RESULTS')"
+            ng-if="$ctrl.me() && $ctrl.isHost() && $ctrl.state.phase === 'LOBBY'"
+            ng-disabled="$ctrl.state.cleanupPending"
             ng-click="$ctrl.start()">{{'beamjoy.window.main.tabs.avalanche.start' | translate}}</button>
         <button type="button" class="bjr-btn danger" data-pad-b ng-if="$ctrl.me()"
             ng-click="$ctrl.leave()">{{'beamjoy.window.main.tabs.avalanche.leave' | translate}}</button>
@@ -90,7 +138,11 @@
         <div class="top">
             <span class="info">
                 <span class="name">{{lobby.trackId}} · {{lobby.hostName}}</span>
-                <span class="bjr-muted">{{lobby.map}} · {{lobby.count}} / {{lobby.capacity}}</span>
+                <span class="bjr-muted">
+                    {{lobby.count}} / {{lobby.capacity}}
+                    <span ng-if="lobby.difficulty"> · {{('beamjoy.window.main.tabs.avalanche.difficulty.' + lobby.difficulty) | translate}}</span>
+                    <span ng-if="lobby.poolSize"> · {{'beamjoy.window.main.tabs.avalanche.poolShort' | translate}}: {{lobby.poolSize}}</span>
+                </span>
             </span>
             <button type="button" class="bjr-btn info" ng-click="$ctrl.join(lobby.sessionId)"
                 ng-disabled="lobby.count >= lobby.capacity || lobby.map !== $ctrl.state.clientMap">
@@ -98,17 +150,85 @@
             </button>
         </div>
     </div>
-    <div class="bjr-card avalanche-card" ng-if="!$ctrl.state.settings || $ctrl.state.settings.enabled">
-        <div class="top">
-            <span class="info">
-                <span class="name">{{'beamjoy.window.main.tabs.avalanche.chooseTrack' | translate}}</span>
-                <span class="bjr-muted">{{$ctrl.state.map || $ctrl.state.currentMap}}</span>
-                <bj-select ng-model="$ctrl.trackId" options="$ctrl.trackOptions"></bj-select>
-            </span>
-            <button type="button" class="bjr-btn primary" data-pad-a ng-click="$ctrl.create()"
-                ng-disabled="!$ctrl.trackOptions.length">
-                {{'beamjoy.window.main.tabs.avalanche.create' | translate}}
-            </button>
+    <p class="avalanche-error note" ng-if="$ctrl.state.awaitingCleanup || $ctrl.state.cleanupPending" style="margin: 0.25em 0 0">
+        {{'beamjoy.window.main.tabs.avalanche.errors.prop_cleanup_pending' | translate}}
+    </p>
+    <!-- Create lobby: track cards, difficulty presets, bounded sliders, pool preview, then one wide action. -->
+    <div class="avalanche-tracks" ng-if="!$ctrl.state.settings || $ctrl.state.settings.enabled">
+        <span class="bjr-muted" style="margin: 0.2em 0 0">{{'beamjoy.window.main.tabs.avalanche.chooseTrack' | translate}}</span>
+        <div class="bjr-card avalanche-card" ng-repeat="track in $ctrl.tracks() track by track.id">
+            <div class="top">
+                <span class="info">
+                    <span class="name">{{track.id}}</span>
+                    <span class="bjr-muted avalanche-meta">
+                        <span ng-if="track.maxParticipants">{{'beamjoy.window.main.tabs.avalanche.maxPlayers' | translate}}: {{track.maxParticipants}} ·</span>
+                        <span>{{'beamjoy.window.main.tabs.avalanche.propKinds' | translate}}: {{$ctrl.trackPropCount(track)}}</span>
+                    </span>
+                </span>
+                <button type="button" class="bjr-btn primary" ng-if="$ctrl.createTrackId === null"
+                    ng-click="$ctrl.openCreate(track.id)" ng-disabled="!$ctrl.canOpenCreate(track)">
+                    {{'beamjoy.window.main.tabs.avalanche.create' | translate}}
+                </button>
+            </div>
+        <div class="avalanche-settings" ng-if="$ctrl.createTrackId === track.id">
+            <div ng-if="$ctrl.difficultyList().length" style="display: contents">
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.difficulty' | translate}}</span>
+                <div class="avalanche-presets">
+                    <button type="button" class="bjr-btn" ng-repeat="difficulty in $ctrl.difficultyList() track by difficulty"
+                        ng-class="{selected: $ctrl.createDifficulty === difficulty}"
+                        ng-click="$ctrl.selectCreateDifficulty(difficulty)">
+                        {{('beamjoy.window.main.tabs.avalanche.difficulty.' + difficulty) | translate}}
+                    </button>
+                </div>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.poolSize' | translate}}</span>
+                <bj-slider ng-model="$ctrl.createPoolSize" min="$ctrl.poolSizeBounds().min"
+                    max="$ctrl.poolSizeBounds().max" hard-max="$ctrl.poolSizeBounds().max" step="1"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.releaseInterval' | translate}}</span>
+                <bj-slider ng-model="$ctrl.createInterval" min="$ctrl.intervalBounds().min"
+                    max="$ctrl.intervalBounds().max" hard-max="$ctrl.intervalBounds().max" step="0.5"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.roundDurationSec' | translate}}</span>
+                <bj-slider ng-model="$ctrl.createRoundDurationSec" min="$ctrl.roundDurationBounds().min"
+                    max="$ctrl.roundDurationBounds().max" hard-max="$ctrl.roundDurationBounds().max" step="1"></bj-slider>
+            </div>
+            <div class="bjr-field">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.propGhostSec' | translate}}</span>
+                <bj-slider ng-model="$ctrl.createPropGhostSec" min="$ctrl.propGhostBounds().min"
+                    max="$ctrl.propGhostBounds().max" hard-max="$ctrl.propGhostBounds().max" step="0.5"></bj-slider>
+            </div>
+
+            <div class="avalanche-pool-preview">
+                <span class="name">{{'beamjoy.window.main.tabs.avalanche.poolPreview' | translate}}</span>
+                <ul class="bjr-muted" style="margin: 0.2em 0 0; padding-left: 1.2em">
+                    <li ng-repeat="prop in $ctrl.createProps() track by (prop.model + '/' + prop.config)">
+                        {{$ctrl.propLabel(prop)}} · {{prop.massKg}} {{'beamjoy.window.main.tabs.avalanche.massUnit' | translate}}
+                    </li>
+                </ul>
+                <p class="bjr-muted" ng-if="$ctrl.createFreeCapacity() !== null" style="margin: 0.25em 0 0">
+                    {{'beamjoy.window.main.tabs.avalanche.freeCapacity' | translate}}: {{$ctrl.createFreeCapacity()}}
+                </p>
+            </div>
+            </div>
+            <p class="avalanche-error note" ng-if="$ctrl.createProblem() && $ctrl.createProblem() !== 'prop_cleanup_pending'" style="margin: 0.25em 0 0">
+                <span ng-if="$ctrl.createProblem() !== 'native_capacity_unavailable'">{{'beamjoy.window.main.tabs.avalanche.poolUnavailable' | translate}}: </span>{{('beamjoy.window.main.tabs.avalanche.errors.' + $ctrl.createProblem()) | translate}}
+            </p>
+            <div class="avalanche-actions">
+                <button type="button" class="bjr-btn ghost" data-pad-b ng-click="$ctrl.cancelCreate()">
+                    {{'beamjoy.common.cancel' | translate}}
+                </button>
+                <button type="button" class="bjr-btn primary avalanche-create" data-pad-a ng-click="$ctrl.create()"
+                    ng-disabled="!$ctrl.canCreate()">
+                    {{'beamjoy.window.main.tabs.avalanche.create' | translate}}
+                </button>
+            </div>
         </div>
+        </div>
+        <p class="bjr-muted" ng-if="!$ctrl.tracks().length">{{'beamjoy.window.main.tabs.avalanche.noTracks' | translate}}</p>
     </div>
 </div>

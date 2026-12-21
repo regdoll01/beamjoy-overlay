@@ -294,6 +294,10 @@ bj-main-football .fball-card .name {
                 <span>{{'beamjoy.window.main.tabs.football.settings.joinInProgress' | translate}}</span>
                 <bj-toggle ng-model="$ctrl.startOptions.allowJoinInProgress"></bj-toggle>
             </div>
+            <div class="bjr-toggle-row" title="{{'beamjoy.window.main.tabs.football.settings.goalCollisionHint' | translate}}">
+                <span>{{'beamjoy.window.main.tabs.football.settings.goalCollision' | translate}}</span>
+                <bj-toggle ng-model="$ctrl.startOptions.goalCollision"></bj-toggle>
+            </div>
             <div class="start-actions">
                 <button type="button" class="bjr-btn ghost" data-pad-b ng-click="$ctrl.cancelStart($event)">{{'beamjoy.common.cancel' | translate}}</button>
                 <button type="button" class="bjr-btn primary" data-pad-x ng-click="$ctrl.confirmStart($event)">{{'beamjoy.window.main.tabs.football.start' | translate}}</button>

@@ -1,11 +1,306 @@
 <style>
-    bj-avalanche-hud { position: fixed; left: 50%; bottom: clamp(72px, 12vh, 150px); transform: translateX(-50%); z-index: 4; width: min(390px, calc(100vw - 32px)); box-sizing: border-box; pointer-events: none; }
-    bj-avalanche-hud .av-hud { min-width: 14em; padding: .55em .9em; border-radius: .35em; background: rgba(14,16,20,.82); color: #f2f2f2; text-align: center; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
-    bj-avalanche-hud .av-title { font-weight: 700; letter-spacing: .08em; }
-    bj-avalanche-hud .av-detail { color: #ffbf9d; font-size: .9em; margin-top: .2em; }
+    #beamjoy-avalanche-hud {
+        position: fixed;
+        top: clamp(68px, 8vh, 100px);
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 4;
+        width: min(390px, calc(100vw - 32px));
+        min-width: 0;
+        box-sizing: border-box;
+        padding: 0.55em 1em;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        border-radius: 0.55em;
+        background: rgba(8, 12, 20, 0.82);
+        color: white;
+        text-align: center;
+        font-family: "Noto Sans", "Noto Sans JP", "Noto Sans KR", "Noto Sans SC", sans-serif;
+        text-shadow: 1px 2px 3px rgba(0, 0, 0, 0.75);
+        pointer-events: none;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.75em;
+        opacity: 0.8;
+        font-size: 0.75em;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-header span:last-child {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-phase {
+        animation: av-phase-in 200ms ease-out;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-state {
+        margin-top: 0.15em;
+        font-size: 0.82em;
+        opacity: 0.9;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 0.6em;
+        margin-top: 0.2em;
+        font-size: 0.8em;
+        font-variant-numeric: tabular-nums;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-row .av-label {
+        min-width: 0;
+        opacity: 0.8;
+        text-align: left;
+        overflow-wrap: anywhere;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-row .av-val {
+        flex-shrink: 0;
+        font-weight: 700;
+        text-align: right;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-countdown {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 0.55em;
+        margin-top: 0.25em;
+        color: #ffe082;
+        font-size: 0.9em;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-countdown strong {
+        display: inline-block;
+        min-width: 1.1em;
+        font-size: 2.4em;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-countdown strong.av-cd-pulse-a {
+        animation: av-countdown-pulse-a 420ms ease-out;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-countdown strong.av-cd-pulse-b {
+        animation: av-countdown-pulse-b 420ms ease-out;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-go {
+        margin: 0.15em 0;
+        color: #b9f6ca;
+        font-size: 1.55em;
+        line-height: 1.1;
+        font-weight: 800;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        animation: av-go-pop 650ms ease-out;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-hero {
+        display: flex;
+        justify-content: center;
+        align-items: baseline;
+        gap: 0.9em;
+        margin: 0.15em 0;
+        font-variant-numeric: tabular-nums;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-clock {
+        font-size: 1.65em;
+        line-height: 1.15;
+        font-weight: 800;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-rank {
+        color: #ffe082;
+        font-size: 1.25em;
+        font-weight: 800;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-rank small {
+        font-size: 0.68em;
+        font-weight: 600;
+        opacity: 0.9;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-progress {
+        height: 0.42em;
+        margin-top: 0.3em;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.16);
+        overflow: hidden;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-progress-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: #42a5f5;
+        transition: width 220ms linear;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-note {
+        margin-top: 0.25em;
+        color: #ffe082;
+        font-size: 0.78em;
+        overflow-wrap: anywhere;
+    }
+
+    #beamjoy-avalanche-hud .avalanche-hud-winner {
+        margin: 0.15em 0;
+        font-size: 1.08em;
+        font-weight: 700;
+        color: #b9f6ca;
+        overflow-wrap: anywhere;
+    }
+
+    @keyframes av-phase-in {
+        from { opacity: 0; transform: translateY(-4px); }
+        to { opacity: 1; transform: translateY(0); }
+    }
+
+    @keyframes av-countdown-pulse-a {
+        0% { transform: scale(1.28); opacity: 0.72; }
+        100% { transform: scale(1); opacity: 1; }
+    }
+
+    @keyframes av-countdown-pulse-b {
+        0% { transform: scale(1.28); opacity: 0.72; }
+        100% { transform: scale(1); opacity: 1; }
+    }
+
+    @keyframes av-go-pop {
+        0% { transform: scale(0.75); opacity: 0; }
+        35% { transform: scale(1.18); opacity: 1; }
+        100% { transform: scale(1); opacity: 1; }
+    }
+
+    @media (max-width: 600px) {
+        #beamjoy-avalanche-hud {
+            top: 68px;
+            padding: 0.45em 0.65em;
+        }
+
+        #beamjoy-avalanche-hud .avalanche-hud-clock {
+            font-size: 1.4em;
+        }
+
+        #beamjoy-avalanche-hud .avalanche-hud-countdown strong {
+            font-size: 2em;
+        }
+
+        #beamjoy-avalanche-hud .avalanche-hud-go {
+            font-size: 1.3em;
+        }
+    }
 </style>
-<div class="av-hud" ng-if="$ctrl.state()">
-    <div class="av-title">{{'beamjoy.window.main.now.kind.avalanche' | translate}} · {{('beamjoy.window.main.tabs.avalanche.phase.' + $ctrl.state().phase) | translate}}</div>
-    <div class="av-detail" ng-if="$ctrl.state().phase === 'RESULTS' && $ctrl.state().winner">{{'beamjoy.window.main.tabs.avalanche.winner' | translate}}: {{$ctrl.state().winner.playerName}}</div>
-    <div class="av-detail" ng-if="$ctrl.state().phase !== 'RESULTS'">{{$ctrl.state().trackId}} · {{($ctrl.state().participants || []).length}} / {{$ctrl.state().maxParticipants || 5}}</div>
+
+<div id="beamjoy-avalanche-hud" ng-if="$ctrl.visible">
+    <div class="avalanche-hud-header">
+        <span>{{'beamjoy.window.avalancheHud.title' | translate}}</span>
+        <span ng-if="$ctrl.trackId">{{$ctrl.trackId}}</span>
+    </div>
+
+    <div class="avalanche-hud-phase" ng-if="$ctrl.phase === 'PREPARING'">
+        <div class="avalanche-hud-state">
+            {{'beamjoy.window.main.tabs.avalanche.phase.PREPARING' | translate}}
+            <span ng-if="$ctrl.difficulty"> · {{('beamjoy.window.main.tabs.avalanche.difficulty.' + $ctrl.difficulty) | translate}}</span>
+        </div>
+        <div class="avalanche-hud-row">
+            <span class="av-label">{{'beamjoy.window.avalancheHud.props' | translate}}</span>
+            <span class="av-val">{{$ctrl.propCounts.ready}}/{{$ctrl.propCounts.registered}}/{{$ctrl.propCounts.planned}}</span>
+        </div>
+        <div class="avalanche-hud-row">
+            <span class="av-label">{{'beamjoy.window.avalancheHud.playersReady' | translate}}</span>
+            <span class="av-val">{{$ctrl.participantReadyCount}}/{{$ctrl.participantTotalCount}}</span>
+        </div>
+        <div class="avalanche-hud-note" ng-if="$ctrl.reasonKey">
+            {{$ctrl.reasonKey | translate}}
+        </div>
+        <div class="avalanche-hud-note" ng-if="!$ctrl.reasonKey && $ctrl.reasonCode">
+            {{$ctrl.reasonCode}}
+        </div>
+        <div class="avalanche-hud-note" ng-if="!$ctrl.reasonKey && !$ctrl.reasonCode">
+            {{'beamjoy.window.avalancheHud.waiting' | translate}}
+        </div>
+    </div>
+
+    <div class="avalanche-hud-phase" ng-if="$ctrl.phase === 'COUNTDOWN'">
+        <div class="avalanche-hud-countdown" role="timer">
+            <span>{{'beamjoy.window.avalancheHud.countdown' | translate}}</span>
+            <strong ng-class="$ctrl.countdownPulse ? 'av-cd-pulse-a' : 'av-cd-pulse-b'">
+                {{$ctrl.countdownSecondsLeft != null ? $ctrl.countdownSecondsLeft : '—'}}
+            </strong>
+        </div>
+        <div class="avalanche-hud-state">
+            <span ng-if="$ctrl.difficulty">{{('beamjoy.window.main.tabs.avalanche.difficulty.' + $ctrl.difficulty) | translate}} · </span>
+            {{$ctrl.participantReadyCount}}/{{$ctrl.participantTotalCount}}
+        </div>
+    </div>
+
+    <div class="avalanche-hud-phase" ng-if="$ctrl.phase === 'ACTIVE'">
+        <div class="avalanche-hud-go" ng-if="$ctrl.goVisible">
+            {{'beamjoy.window.avalancheHud.go' | translate}}
+        </div>
+        <div class="avalanche-hud-hero">
+            <span class="avalanche-hud-clock" role="timer">{{$ctrl.formatTime($ctrl.remainingSeconds !== null ? $ctrl.remainingSeconds : $ctrl.elapsedSeconds)}}</span>
+            <span class="avalanche-hud-rank">
+                {{$ctrl.rankLabel()}}
+                <small ng-if="$ctrl.rank !== null && $ctrl.participantTotalCount > 0">/{{$ctrl.participantTotalCount}}</small>
+                <small ng-if="$ctrl.rankTied"> ({{'beamjoy.window.avalancheHud.tied' | translate}})</small>
+            </span>
+        </div>
+        <div class="avalanche-hud-state" ng-if="$ctrl.difficulty">
+            {{'beamjoy.window.avalancheHud.difficulty' | translate}}: {{('beamjoy.window.main.tabs.avalanche.difficulty.' + $ctrl.difficulty) | translate}}
+        </div>
+        <div class="avalanche-hud-progress" ng-if="$ctrl.progressPercent() !== null">
+            <div class="avalanche-hud-progress-fill" ng-style="$ctrl.progressWidthStyle()"></div>
+        </div>
+        <div class="avalanche-hud-row">
+            <span class="av-label">{{'beamjoy.window.avalancheHud.progress' | translate}}</span>
+            <span class="av-val">
+                <span ng-if="$ctrl.progressPercent() !== null">{{$ctrl.progressPercent()}}%</span>
+                <span ng-if="$ctrl.progressPercent() === null">—</span>
+            </span>
+        </div>
+        <div class="avalanche-hud-row">
+            <span class="av-label">{{'beamjoy.window.avalancheHud.distance' | translate}}</span>
+            <span class="av-val">
+                <span ng-if="$ctrl.distanceLabel() !== null">{{$ctrl.distanceLabel()}} {{'beamjoy.window.avalancheHud.meters' | translate}}</span>
+                <span ng-if="$ctrl.distanceLabel() === null">—</span>
+            </span>
+        </div>
+    </div>
+
+    <div class="avalanche-hud-phase" ng-if="$ctrl.phase === 'RESULTS'">
+        <div class="avalanche-hud-state">{{'beamjoy.window.main.tabs.avalanche.phase.RESULTS' | translate}}</div>
+        <div class="avalanche-hud-note" ng-if="$ctrl.reasonCode === 'round_timeout'">
+            {{'beamjoy.window.avalancheHud.reason.round_timeout' | translate}}
+        </div>
+        <div class="avalanche-hud-winner">
+            {{'beamjoy.window.avalancheHud.winner' | translate}}: {{$ctrl.winnerName || '—'}}
+        </div>
+        <div class="avalanche-hud-row">
+            <span class="av-label">{{'beamjoy.window.avalancheHud.time' | translate}}</span>
+            <span class="av-val">
+                <span ng-if="$ctrl.winnerTimeSeconds !== null">{{$ctrl.winnerTimeSeconds | number:1}} {{'beamjoy.window.avalancheHud.secondsShort' | translate}}</span>
+                <span ng-if="$ctrl.winnerTimeSeconds === null">—</span>
+            </span>
+        </div>
+        <div class="avalanche-hud-row">
+            <span class="av-label">{{'beamjoy.window.avalancheHud.returnState' | translate}}</span>
+            <span class="av-val" ng-if="!$ctrl.cleanupPending">{{$ctrl.returnReadyCount}}/{{$ctrl.returnTotalCount}}</span>
+            <span class="av-val" ng-if="$ctrl.cleanupPending">{{'beamjoy.window.avalancheHud.cleanupPending' | translate}}</span>
+        </div>
+    </div>
 </div>

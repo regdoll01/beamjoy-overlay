@@ -8,6 +8,7 @@
 .editorconfig text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf
+VERSION text eol=lf
 scripts/*.json text eol=lf
 tests/*.lua text eol=lf
 tests/*.html text eol=lf
