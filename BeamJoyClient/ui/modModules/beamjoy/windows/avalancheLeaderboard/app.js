@@ -1,14 +1,20 @@
 // Confirmed Avalanche finishes only. The server owns identity, track and elapsed time.
 angular.module("beamjoy").component("bjAvalancheLeaderboard", {
     templateUrl: "/ui/modModules/beamjoy/windows/avalancheLeaderboard/app.html",
+    bindings: { trackId: "=", tracks: "=" },
     controller: function ($rootScope, $scope, $interval, $filter, beamjoyStore) {
         const translate = $filter("translate");
         this.board = null;
         this.page = 1;
         this.sort = "finishes";
-        this.trackId = "";
-        this.tracks = [];
         this.loading = false;
+        const asRows = (value) => {
+            if (Array.isArray(value)) return value;
+            if (!value || typeof value !== "object") return null;
+            const keys = Object.keys(value).sort((a, b) => Number(a) - Number(b));
+            if (!keys.every((key, index) => key === String(index + 1))) return null;
+            return keys.map((key) => value[key]);
+        };
         let lastAsk = 0;
         let unloaded = false;
         const ask = () => {
@@ -44,13 +50,23 @@ angular.module("beamjoy").component("bjAvalancheLeaderboard", {
         };
         const off = $rootScope.$on("BJAvalancheLeaderboard", (_, data) => {
             if (unloaded || !data || data.page !== this.page || data.sort !== this.sort ||
-                (data.trackId || "") !== this.trackId || !Array.isArray(data.rows)) return;
-            this.board = data;
-            if (Array.isArray(data.availableTracks)) this.tracks = data.availableTracks;
+                (data.trackId || "") !== this.trackId) return;
+            const rows = asRows(data.rows);
+            if (!rows) return;
+            this.board = { ...data, rows };
+            const tracks = asRows(data.availableTracks);
+            if (tracks) this.tracks = tracks;
             this.loading = false;
         });
         const offUnload = $rootScope.$on("BJUnload", () => { unloaded = true; this.loading = false; });
-        this.$onInit = ask;
+        this.$onInit = () => {
+            this.trackId = this.trackId || "";
+            this.tracks = this.tracks || [];
+            ask();
+        };
+        $scope.$watch(() => this.trackId, (trackId, previous) => {
+            if (trackId !== previous) this.setTrack();
+        });
         const refresh = $interval(() => {
             if (this.loading && Date.now() - lastAsk >= 2000) ask();
         }, 2000);

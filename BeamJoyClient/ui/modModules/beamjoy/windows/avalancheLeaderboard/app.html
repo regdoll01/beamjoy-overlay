@@ -11,16 +11,10 @@
     }
 </style>
 <div class="lbx-bar">
-    <h2 class="lbx-title" style="font-size:1.6em">{{'beamjoy.leaderboard.avalanche.title' | translate}}</h2>
-    <label><span>{{'beamjoy.leaderboard.avalanche.track' | translate}}</span>
-        <select ng-model="$ctrl.trackId" ng-change="$ctrl.setTrack()">
-            <option value="">{{'beamjoy.leaderboard.avalanche.allTracks' | translate}}</option>
-            <option ng-repeat="track in $ctrl.tracks track by track" value="{{track}}">{{track}}</option>
-        </select>
-    </label>
+    <h2 class="lbx-title" style="font-size:1.6em">{{$ctrl.trackId || ('beamjoy.leaderboard.avalanche.title' | translate)}}</h2>
 </div>
 <p class="lbx-muted" ng-if="!$ctrl.board">{{'beamjoy.window.main.tabs.races.leaderboard.loading' | translate}}</p>
-<div class="lbx-empty" ng-if="$ctrl.board && !$ctrl.board.players"><p>{{'beamjoy.leaderboard.avalanche.empty' | translate}}</p></div>
+<div class="lbx-empty" ng-if="$ctrl.board && !$ctrl.board.rows.length"><p>{{'beamjoy.leaderboard.avalanche.empty' | translate}}</p></div>
 <div class="dlb-grid lbx-head alb-grid" ng-if="$ctrl.board && $ctrl.board.rows.length">
     <span style="text-align:center">{{'beamjoy.leaderboard.col.pos' | translate}}</span>
     <span>{{'beamjoy.leaderboard.col.driver' | translate}}</span>

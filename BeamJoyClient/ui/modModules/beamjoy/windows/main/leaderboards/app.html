@@ -511,6 +511,21 @@
         </button>
     </div>
 
+    <div class="lb-colhead" ng-if="$ctrl.section === 'avalanche'">
+        <span>{{'beamjoy.leaderboard.avalanche.track' | translate}}</span>
+    </div>
+    <div class="lbx-scroll" ng-if="$ctrl.section === 'avalanche'">
+        <button type="button" class="lb-pick" ng-class="{on: !$ctrl.avalancheTrackId}"
+            aria-pressed="{{!$ctrl.avalancheTrackId}}" ng-click="$ctrl.avalancheTrackId = ''">
+            <span style="min-width: 0"><b>{{'beamjoy.leaderboard.avalanche.allTracks' | translate}}</b></span>
+        </button>
+        <button type="button" class="lb-pick" ng-repeat="track in $ctrl.avalancheTracks track by track"
+            ng-class="{on: $ctrl.avalancheTrackId === track}" aria-pressed="{{$ctrl.avalancheTrackId === track}}"
+            ng-click="$ctrl.avalancheTrackId = track">
+            <span style="min-width: 0"><b>{{track}}</b></span>
+        </button>
+    </div>
+
     <!-- DELIVERIES : the two boards, then your totals across both -->
     <div class="lb-colhead" ng-if="$ctrl.section === 'deliveries'">
         <span>{{'beamjoy.leaderboard.delivery.listHead' | translate}}</span><span>{{'beamjoy.leaderboard.you' | translate}}</span>
@@ -573,7 +588,7 @@
     <bj-escort-leaderboard></bj-escort-leaderboard>
 </main>
 <main class="lb-main" ng-if="$ctrl.section === 'avalanche'">
-    <bj-avalanche-leaderboard></bj-avalanche-leaderboard>
+    <bj-avalanche-leaderboard track-id="$ctrl.avalancheTrackId" tracks="$ctrl.avalancheTracks"></bj-avalanche-leaderboard>
 </main>
 
 <!-- RACES : the picked race's board -->
