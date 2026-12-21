@@ -27,11 +27,8 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             const preset = (this.state.difficulties || {})[this.difficulty] || {};
             this.poolSize = Number(this.state.poolSize ?? preset.poolSize ?? 8);
             this.releaseInterval = Number(this.state.releaseInterval ?? preset.intervalSeconds ?? 3);
-            if (this.tracks().length && !this.tracks().some((track) => track.id === this.trackId)) {
-                this.trackId = this.tracks()[0].id;
-            }
+            this.syncCreate();
         });
-        this.trackId = "Bumps";
         this.self = () => beamjoyStore.players.self || null;
         this.me = () => {
             const player = this.self();
@@ -43,7 +40,97 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             const player = this.self();
             return !!player && String(this.state.hostID) === String(player.playerID);
         };
-        this.create = () => beamjoyStore.send("BJAvalancheCreate", [this.trackId]);
+        // ---- Create-lobby form: every bound and preset comes from the server snapshot. ----
+        this.createTrackId = null;
+        this.createDifficulty = null;
+        this.createPoolSize = null;
+        this.createInterval = null;
+        const toNumber = (value) => (value === null || value === undefined || value === "" ? NaN : Number(value));
+        this.difficultyList = () => {
+            const presets = this.state.difficulties || {};
+            return Object.keys(presets).sort((a, b) =>
+                presets[a].poolSize - presets[b].poolSize || a.localeCompare(b));
+        };
+        this.createPreset = () => (this.state.difficulties || {})[this.createDifficulty] || null;
+        this.poolSizeBounds = () => ({ min: Number(this.state.poolSizeMin), max: Number(this.state.poolSizeMax) });
+        // Interval is bounded by the catalog and by the selected preset, as the server validates both.
+        this.intervalBounds = () => {
+            const preset = this.createPreset() || {};
+            return {
+                min: Math.max(Number(this.state.intervalMin), Number(preset.intervalMin ?? -Infinity)),
+                max: Math.min(Number(this.state.intervalMax), Number(preset.intervalMax ?? Infinity)),
+            };
+        };
+        this.allowedProps = (trackId, difficulty) => {
+            const preset = (this.state.difficulties || {})[difficulty];
+            const entries = Array.isArray(this.state.propCatalog) ? this.state.propCatalog : [];
+            const out = [];
+            for (const prop of (preset && preset.props) || []) {
+                const entry = entries.find((item) => item.model === prop.model && item.config === prop.config);
+                if (entry && entry.enabled === true && entry.verifiedTracks && entry.verifiedTracks[trackId] === true) {
+                    out.push(entry);
+                }
+            }
+            return out;
+        };
+        this.createProps = () => this.allowedProps(this.createTrackId, this.createDifficulty);
+        this.trackPropCount = (track) => this.allowedProps(track.id, this.createDifficulty).length;
+        this.createFreeCapacity = () => {
+            const info = this.state.createAvailability;
+            return info && typeof info.freeCapacity === "number" ? info.freeCapacity : null;
+        };
+        this.createProblem = () => {
+            if (this.state.awaitingCleanup) return "prop_cleanup_pending";
+            if (!this.createTrackId || !this.createPreset()) return "prop_catalog_unavailable";
+            if (!this.createProps().length) return "prop_catalog_unavailable";
+            const size = toNumber(this.createPoolSize);
+            const interval = toNumber(this.createInterval);
+            const sb = this.poolSizeBounds();
+            const ib = this.intervalBounds();
+            if (!Number.isInteger(size) || size < sb.min || size > sb.max
+                || !(interval >= ib.min && interval <= ib.max)) return "invalid_pool_settings";
+            const info = this.state.createAvailability;
+            if (!info) return null;
+            if (info.reason) return info.reason;
+            if (typeof info.freeCapacity !== "number" || info.freeCapacity < size) return "native_vehicle_capacity";
+            return null;
+        };
+        // The server rejects Create with prop_cleanup_pending while this player's previous round is cleaning up.
+        this.canCreate = () => !this.createProblem() && !this.state.cleanupPending && !this.state.awaitingCleanup
+            && (!this.state.settings || this.state.settings.enabled !== false);
+        this.selectCreateTrack = (id) => { this.createTrackId = id; };
+        this.selectCreateDifficulty = (difficulty) => {
+            const preset = (this.state.difficulties || {})[difficulty];
+            if (!preset) return;
+            this.createDifficulty = difficulty;
+            this.createPoolSize = preset.poolSize;
+            this.createInterval = preset.intervalSeconds;
+        };
+        this.syncCreate = () => {
+            const tracks = this.tracks();
+            if (!tracks.some((track) => track.id === this.createTrackId)) {
+                this.createTrackId = tracks.length ? tracks[0].id : null;
+            }
+            const presets = this.state.difficulties || {};
+            if (!presets[this.createDifficulty]) {
+                const list = this.difficultyList();
+                const preferred = presets.medium ? "medium" : list[0];
+                if (preferred) this.selectCreateDifficulty(preferred);
+                else {
+                    this.createDifficulty = null;
+                    this.createPoolSize = null;
+                    this.createInterval = null;
+                }
+            }
+        };
+        this.create = () => {
+            if (!this.canCreate()) return;
+            beamjoyStore.send("BJAvalancheCreate", [this.createTrackId, {
+                difficulty: this.createDifficulty,
+                poolSize: Number(this.createPoolSize),
+                releaseInterval: Number(this.createInterval),
+            }]);
+        };
         this.selectTrack = (value) => {
             if (value !== undefined) this.selectedTrack = value;
             beamjoyStore.send("BJAvalancheSetTrack", [this.state.sessionId, this.selectedTrack]);

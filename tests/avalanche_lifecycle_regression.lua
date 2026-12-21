@@ -1262,6 +1262,87 @@ do
 end
 services_core.data.MaxCars = savedMaxCars
 
+-- Issue #133: create-lobby options are validated on the server and never silently shrunk.
+do
+    local function idle(id)
+        handlers.avalancheStateRequest(context(id))
+        return state(id)
+    end
+    local function rejects(label, trackId, opts, code)
+        handlers.avalancheCreate(context(2), trackId, opts)
+        local snap = state(2)
+        check(label, snap.sessionId == nil and snap.active == false and snap.errorCode == code)
+    end
+    services_core.data.MaxCars = 20
+    local snap = idle(2)
+    check("idle snapshot exposes catalog presets and bounds",
+        snap.difficulties.easy and snap.difficulties.medium and snap.difficulties.hard
+            and snap.difficulties.extreme == nil and snap.poolSizeMin == 1 and snap.poolSizeMax == 12
+            and snap.intervalMin == 1 and snap.intervalMax == 30)
+    check("idle snapshot exposes the future host's free native capacity",
+        snap.createAvailability and snap.createAvailability.freeCapacity == 19
+            and snap.createAvailability.reason == nil)
+    services_core.data.MaxCars = nil
+    check("idle capacity reports unavailable MaxCars",
+        idle(2).createAvailability.reason == "native_capacity_unavailable")
+    services_core.data.MaxCars = 20
+
+    rejects("create rejects unknown difficulty", "Bumps", { difficulty = "extreme" }, "invalid_pool_settings")
+    rejects("create rejects non-string difficulty", "Bumps", { difficulty = 5 }, "invalid_pool_settings")
+    rejects("create rejects poolSize above catalog max", "Bumps",
+        { difficulty = "hard", poolSize = 13 }, "invalid_pool_settings")
+    rejects("create rejects poolSize below catalog min", "Bumps",
+        { difficulty = "easy", poolSize = 0 }, "invalid_pool_settings")
+    rejects("create rejects fractional poolSize", "Bumps",
+        { difficulty = "easy", poolSize = 2.5 }, "invalid_pool_settings")
+    rejects("create rejects interval above catalog max", "Bumps",
+        { difficulty = "medium", releaseInterval = 31 }, "invalid_pool_settings")
+    rejects("create rejects interval outside the preset range", "Bumps",
+        { difficulty = "hard", releaseInterval = 5 }, "invalid_pool_settings")
+    rejects("create rejects non-table options", "Bumps", "hard", "invalid_pool_settings")
+    rejects("create keeps rejecting an invalid track with options", "Nowhere",
+        { difficulty = "easy" }, "invalid_track_id")
+    services_core.data.MaxCars = 3
+    rejects("create rejects poolSize above the host's free native capacity", "Bumps",
+        { difficulty = "easy", poolSize = 3 }, "native_vehicle_capacity")
+    services_core.data.MaxCars = nil
+    rejects("create rejects options when MaxCars is unavailable", "Bumps",
+        { difficulty = "easy" }, "native_capacity_unavailable")
+    services_core.data.MaxCars = 20
+
+    handlers.avalancheCreate(context(2), "Bumps", { difficulty = "hard", poolSize = 7, releaseInterval = 1.5 })
+    local lobby = state(2)
+    check("create with options applies difficulty, poolSize and interval",
+        lobby.phase == "LOBBY" and lobby.difficulty == "hard" and lobby.poolSize == 7
+            and lobby.releaseInterval == 1.5 and lobby.poolAvailability.currentPoolAvailable == true)
+    handlers.avalancheStart(context(2), lobby.sessionId)
+    local preparing = state(2)
+    check("created pool settings drive the server plan",
+        preparing.phase == "PREPARING" and #preparing.poolPlan == 7 and preparing.releaseInterval == 1.5)
+    handlers.avalancheLeave(context(2), lobby.sessionId, membershipGeneration(2))
+    if state(2).cleanupTicket then confirmCleanup(2) end
+    settleProps()
+    mockTime = mockTime + 10
+
+    handlers.avalancheCreate(context(2), "Straight Up", {})
+    check("empty options use the medium preset defaults",
+        state(2).difficulty == "medium" and state(2).poolSize == 8 and state(2).releaseInterval == 3)
+    handlers.avalancheLeave(context(2), state(2).sessionId, membershipGeneration(2))
+    if state(2).cleanupTicket then confirmCleanup(2) end
+    settleProps()
+    mockTime = mockTime + 10
+
+    handlers.avalancheCreate(context(2), "Bumps")
+    check("create without options keeps the legacy defaults",
+        state(2).phase == "LOBBY" and state(2).difficulty == "medium"
+            and state(2).poolSize == 4 and state(2).releaseInterval == 3)
+    handlers.avalancheLeave(context(2), state(2).sessionId, membershipGeneration(2))
+    if state(2).cleanupTicket then confirmCleanup(2) end
+    settleProps()
+    mockTime = mockTime + 10
+    services_core.data.MaxCars = savedMaxCars
+end
+
 -- Issue #53: bounded progress validation, deterministic rank/ties, return counts, first-finish rule.
 do
     local function findParticipant(snap, id)
