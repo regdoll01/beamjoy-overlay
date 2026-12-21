@@ -103,6 +103,7 @@ local function normalizeDefaults(raw)
         touchCooldownMs = math.floor(clamp(raw.touchCooldownMs, 50, 2000, 250)),
         goalDebounceSec = clamp(raw.goalDebounceSec, .5, 10, 2),
         allowJoinInProgress = raw.allowJoinInProgress == true,
+        goalCollision = raw.goalCollision == true,
         gridReadyTimeout = math.floor(clamp(raw.gridReadyTimeout, 0, 120, 15)),
         gridTimeout = math.floor(clamp(raw.gridTimeout, 10, 600, 120)),
     }

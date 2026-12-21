@@ -3081,6 +3081,7 @@
     "beamjoy.window.config.tabs.footballArena.defaults.gridReadyTimeout": "Wait after everyone is ready (seconds)",
     "beamjoy.window.config.tabs.footballArena.defaults.gridTimeout": "Lobby timeout (seconds)",
     "beamjoy.window.config.tabs.footballArena.defaults.joinInProgress": "Allow joining in progress",
+    "beamjoy.window.config.tabs.footballArena.defaults.goalCollision": "Solid goals (collision)",
     "beamjoy.window.config.tabs.footballArena.confirmDiscard": "Discard unsaved football arena changes?",
     "beamjoy.window.avalancheHud.title": "AVALANCHE",
     "beamjoy.window.avalancheHud.props": "Props (ready/reg./plan)",

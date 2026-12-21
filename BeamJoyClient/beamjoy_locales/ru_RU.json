@@ -3076,6 +3076,7 @@
     "beamjoy.window.config.tabs.footballArena.defaults.gridReadyTimeout": "Пауза после общей готовности (с)",
     "beamjoy.window.config.tabs.footballArena.defaults.gridTimeout": "Таймаут лобби (с)",
     "beamjoy.window.config.tabs.footballArena.defaults.joinInProgress": "Разрешить вход в открытый матч",
+    "beamjoy.window.config.tabs.footballArena.defaults.goalCollision": "Твёрдые ворота (коллизия)",
     "beamjoy.window.config.tabs.footballArena.confirmDiscard": "Отказаться от несохранённых изменений?",
     "beamjoy.window.config.tabs.footballArena.width": "Ширина",
     "beamjoy.window.config.tabs.footballArena.height": "Высота",

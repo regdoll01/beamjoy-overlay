@@ -30,9 +30,9 @@ local CANOPY = {
 }
 -- only the barrier ships a Colmesh node; canopies are decorative and never collide
 local COLLISION_BY_SHAPE = {
-    ["art/shapes/race/rally/rally_assets/s_trusssystem_01.dae"] = "Visible Mesh",
-    ["art/shapes/race/rally/rally_assets/s_trusssystem_03.dae"] = "Visible Mesh",
-    ["art/shapes/race/rally/rally_assets/s_spectator_grid_center.dae"] = "Visible Mesh",
+    ["art/shapes/race/rally/rally_assets/s_trusssystem_01.dae"] = "Visible Mesh Final",
+    ["art/shapes/race/rally/rally_assets/s_trusssystem_03.dae"] = "Visible Mesh Final",
+    ["art/shapes/race/rally/rally_assets/s_spectator_grid_center.dae"] = "Visible Mesh Final",
     ["art/shapes/race/s_concrete_race_barrier.dae"] = "Collision Mesh",
 }
 
@@ -542,18 +542,24 @@ do
                 expect(label .. " t" .. team .. " rear/side/roof nets exist",
                     rear and sideL and sideR and roof)
                 if rear and sideL and sideR and roof then
-                    -- panel thin axis (local X) points along outward for the rear wall, right for sides
+                    -- Live raycasts hit from local -X toward +X: all four walls need -X inside.
                     local ax, ay, az = quatRotateVec(rear._rot, 1, 0, 0)
-                    expect(label .. " rear net normal is goal axis",
-                        approx(math.abs(ax * nfx + ay * nfy), 1) and approx(az, 0))
+                    expect(label .. " rear net +X points outward",
+                        approx(ax, -tf * nfx) and approx(ay, -tf * nfy) and approx(az, 0))
                     local bx, by, bz = quatRotateVec(rear._rot, 0, 1, 0)
                     expect(label .. " rear net spans goal width",
                         approx(math.abs(bx * rx + by * ry), 1) and approx(bz, 0))
+                    local lx, ly, lz = quatRotateVec(sideL._rot, 1, 0, 0)
+                    local rxn, ryn, rzn = quatRotateVec(sideR._rot, 1, 0, 0)
+                    expect(label .. " both side nets +X point outward",
+                        approx(lx, -tf * rx) and approx(ly, -tf * ry) and approx(lz, 0)
+                        and approx(rxn, tf * rx) and approx(ryn, tf * ry) and approx(rzn, 0))
                     local sx, sy, sz = quatRotateVec(sideL._rot, 0, 1, 0)
                     expect(label .. " side net spans goal depth",
-                        approx(sx, tf * nfx) and approx(sy, tf * nfy) and approx(sz, 0))
+                        approx(sx, -tf * nfx) and approx(sy, -tf * nfy) and approx(sz, 0))
                     local tx, ty, tz = quatRotateVec(roof._rot, 1, 0, 0)
-                    expect(label .. " roof net thin axis is vertical", approx(math.abs(tz), 1))
+                    expect(label .. " roof net +X points up/outward", approx(tx, 0) and approx(ty, 0)
+                        and approx(tz, 1))
                     local ux, uy, uz = quatRotateVec(roof._rot, 0, 1, 0)
                     expect(label .. " roof net spans depth", approx(ux, tf * nfx) and approx(uy, tf * nfy) and approx(uz, 0))
                 end
@@ -568,10 +574,15 @@ do
                     barrier._fields.collisionType == (collide and "Collision Mesh" or "None"))
                 local net = state.sceneByName[prefix .. "_net_rear_0_0"]
                 expect(label .. " t" .. team .. " net collision",
-                    net._fields.collisionType == (collide and "Visible Mesh" or "None"))
+                    net._fields.collisionType == (collide and "Visible Mesh Final" or "None"))
                 local post = state.sceneByName[prefix .. "_fl_t1"]
                 expect(label .. " t" .. team .. " post collision",
-                    post._fields.collisionType == (collide and "Visible Mesh" or "None"))
+                    post._fields.collisionType == (collide and "Visible Mesh Final" or "None"))
+                local postR = state.sceneByName[prefix .. "_fr_t1"]
+                local crossbar = state.sceneByName[prefix .. "_beam_front_top_0"]
+                expect(label .. " t" .. team .. " right post and crossbar collision",
+                    postR and crossbar and postR._fields.collisionType == (collide and "Visible Mesh Final" or "None")
+                    and crossbar._fields.collisionType == (collide and "Visible Mesh Final" or "None"))
                 for _, light in ipairs({ state.sceneByName[prefix .. "_light_l"] }) do
                     expect(label .. " light has no collisionType", light._fields.collisionType == nil)
                 end
@@ -582,18 +593,30 @@ do
             -- front opening stays free : nets sit behind the front posts / above the crossbars
             local parts = runner.buildGoalCageParts(g1, 1)
             local netCount = 0
+            local rearRows = {}
             for _, part in ipairs(parts) do
                 if part.tag:match("^net_") then
                     netCount = netCount + 1
                     if part.tag:match("^net_rear") then
                         expect(label .. " rear net at back plane", approx(part.u, -c.d))
+                        if part.tag:match("^net_rear_0_") then
+                            rearRows[#rearRows + 1] = part
+                        end
                     elseif part.tag:match("^net_side") then
                         expect(label .. " side net behind front posts",
                             part.u + 0.5 * part.sy * 3.96 <= -0.2 + 1e-3)
+                        expect(label .. " side net reaches rear without overshoot",
+                            part.u - 0.5 * part.sy * 3.96 >= -c.d - 1e-3)
                     else
                         expect(label .. " roof net above opening", part.w >= c.h)
                         expect(label .. " roof net behind front posts",
                             part.u + 0.5 * part.sy * 3.96 <= -0.2 + 1e-3)
+                        expect(label .. " roof net reaches rear without overshoot",
+                            part.u - 0.5 * part.sy * 3.96 >= -c.d - 1e-3)
+                        local roofMinV = part.v - 1.17 * part.sz
+                        local roofMaxV = part.v + 0.11 * part.sz
+                        expect(label .. " roof tile stays within goal width",
+                            roofMinV >= -c.w * 0.5 - 1e-3 and roofMaxV <= c.w * 0.5 + 1e-3)
                     end
                 elseif part.tag:match("^team_canopy") then
                     expect(label .. " canopy bottom above crossbar top",
@@ -601,6 +624,13 @@ do
                 end
             end
             expect(label .. " has netting parts", netCount > 0)
+            table.sort(rearRows, function(a, b) return a.w < b.w end)
+            expect(label .. " has multiple rear net rows", #rearRows >= 2)
+            for row = 1, #rearRows - 1 do
+                local currentTop = rearRows[row].w + 1.17 * rearRows[row].sz
+                local nextBottom = rearRows[row + 1].w - 0.11 * rearRows[row + 1].sz
+                expect(label .. " rear net rows overlap", currentTop > nextBottom + 0.05)
+            end
 
             -- cached COUNTDOWN -> PLAY adds no extra reload; clear reloads once only if solid
             local cached = makeSession("sess-cache-" .. label:gsub("%s", "_"), "PLAY", { g1, g2 })
@@ -707,6 +737,12 @@ do
         expect("uphill post starts higher (not clamped to base)",
             fr ~= nil and fl ~= nil and fr._pos.z > fl._pos.z + 1.0,
             fr and fl and (fr._pos.z .. " vs " .. fl._pos.z))
+        local parts = runner.buildGoalCageParts(uphill[1], 1, { bar_l = 4, bar_r = 4 })
+        for _, part in ipairs(parts) do
+            if part.tag == "bar_l" or part.tag == "bar_r" then
+                expect("uphill " .. part.tag .. " keeps positive ground rise", approx(part.w, 4))
+            end
+        end
     end
 end
 
@@ -729,6 +765,19 @@ do
             for k in pairs(self._map) do out[#out + 1] = k end
             return out
         end
+        function methods.forEach(self, fn)
+            for k, v in pairs(self._map) do fn(v, k) end
+        end
+        function methods.map(self, fn)
+            local out = newTable()
+            for k, v in pairs(self._map) do out[k] = fn(v, k) end
+            return out
+        end
+        function methods.values(self)
+            local out = {}
+            for _, v in pairs(self._map) do out[#out + 1] = v end
+            return out
+        end
         return setmetatable({ _map = {} }, {
             __index = function(self, k) return methods[k] or self._map[k] end,
             __newindex = function(self, k, v) self._map[k] = v end,
@@ -749,6 +798,8 @@ do
             return out
         end
         env.table.clone = env.table.deepcopy
+        env.math = setmetatable({ clamp = function(v, lo, hi) return math.max(lo, math.min(hi, v)) end },
+            { __index = math })
         env.UUID = function() return "sess-1" end
         env.GetCurrentTime = function() return 100 end
         env.LogInfo, env.LogWarn, env.LogError = function() end, function() end, function() end
@@ -770,6 +821,7 @@ do
             COLORS = { ERROR = "error" },
             directSend = function(_, msg) replies[#replies + 1] = msg end,
         }
+        env.services_identity = { getIdentityKey = function() return nil end }
         env.services_lang = { get = function(k) return k end }
         env.services_permissions = { isStaff = function() return true end }
         env.services_crews = { pullIn = function() end }
@@ -804,7 +856,7 @@ do
                         { { pos = { x = -5, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 } } },
                     },
                     vehiclePresetId = 1,
-                    defaults = {},
+                    defaults = opts.arenaDefaults or {},
                 }
             end,
         }
@@ -869,6 +921,15 @@ do
         expect("string override keeps boolean arena default",
             settingsFor({ goalCollision = true }, { goalCollision = "no" }).goalCollision == true)
         expect("goalCollision is always a boolean", type(settingsFor({}, { goalCollision = {} }).goalCollision) == "boolean")
+        local actualGrid = loadGrid({ realSanitize = football.sanitizeDefaults, arenaDefaults = { goalCollision = true } })
+        local sid = actualGrid.footballStart(ctxt, 1)
+        expect("footballStart inherits arena goalCollision", sid ~= nil and actualGrid.sessions[sid].settings.goalCollision == true)
+        local debugGrid, debugStart = loadGrid({ realSanitize = football.sanitizeDefaults,
+            arenaDefaults = { goalCollision = true } })
+        debugStart(ctxt, { "debug", "start", "1" })
+        local debugSession = debugGrid.sessions["sess-1"]
+        expect("solo debug start inherits solid arena goal", debugSession ~= nil
+            and debugSession.settings.goalCollision == true and debugSession.debugSolo == true)
     end
 end
 

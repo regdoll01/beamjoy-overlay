@@ -75,7 +75,7 @@ local GOAL_SHAPE_TRUSS = "art/shapes/race/rally/rally_assets/s_trusssystem_01.da
 local GOAL_SHAPE_TRUSS_SHORT = "art/shapes/race/rally/rally_assets/s_trusssystem_03.dae"
 local GOAL_SHAPE_BARRIER_RACE = "art/shapes/race/s_concrete_race_barrier.dae"
 -- Netting : spectator fence panel (Z_UP, centred pivot, 3.96 m along local Y, 1.28 m along Z,
--- thin along X, alpha-tested net material, NO Colmesh node -> "Visible Mesh" when collision is on).
+-- thin along X, alpha-tested net material, NO Colmesh node -> visible final mesh collision.
 local GOAL_SHAPE_NET = "art/shapes/race/rally/rally_assets/s_spectator_grid_center.dae"
 -- Team colour canopies : rally gazebo covers (Z_UP, meter=1, ~3.2 m square at z 1.94..3.44,
 -- vertex-coloured fabric : blastr = bright blue, rotopad = red). Decorative only : never collidable.
@@ -96,15 +96,16 @@ local GOAL_USED_SHAPES = {
 -- collisionType used for each solid shape when goalCollision is on (from the DAE node list :
 -- only the concrete barrier ships a Colmesh node). Shapes absent here (canopies) never collide.
 local GOAL_SHAPE_COLLISION = {
-    [GOAL_SHAPE_TRUSS] = "Visible Mesh",
-    [GOAL_SHAPE_TRUSS_SHORT] = "Visible Mesh",
-    [GOAL_SHAPE_NET] = "Visible Mesh",
+    [GOAL_SHAPE_TRUSS] = "Visible Mesh Final",
+    [GOAL_SHAPE_TRUSS_SHORT] = "Visible Mesh Final",
+    [GOAL_SHAPE_NET] = "Visible Mesh Final",
     [GOAL_SHAPE_BARRIER_RACE] = "Collision Mesh",
 }
 
 local GOAL_NET_LEN = 3.96 -- local Y extent of the net panel
 local GOAL_NET_HEIGHT = 1.28 -- local Z extent (z -0.11 .. 1.17)
 local GOAL_NET_BASE = 0.11 -- panel mesh starts 0.11 m below its origin
+local GOAL_NET_ROW_OVERLAP = 0.12 -- hide the open seam between adjacent horizontal rows
 local GOAL_CANOPY_SIZE = 3.2
 local GOAL_CANOPY_BOTTOM = 1.94
 
@@ -974,11 +975,14 @@ local function goalPartQuat(rotKind, sz, cz)
     elseif rotKind == "beam_back" then
         -- conj(q_yaw * q_x(+90deg)): maps local +Z onto goal inward (-u = -outward).
         return -cz * INV_SQRT2, -sz * INV_SQRT2, -sz * INV_SQRT2, cz * INV_SQRT2
-    elseif rotKind == "along_track" then
-        -- conj(q_yaw * q_z(+90deg)): maps local +X onto outward (+u).
-        return 0, 0, -(cz + sz) * INV_SQRT2, (cz - sz) * INV_SQRT2
-    elseif rotKind == "roof_flat" then
-        -- conj(q_yaw * q_y(-90deg)): local +Y onto outward (+u), local +X (net thickness) onto world +Z.
+    elseif rotKind == "along_track_inward" then
+        -- Rear net: local +X points back/outward; local -X points into the goal.
+        return 0, 0, (cz - sz) * INV_SQRT2, (cz + sz) * INV_SQRT2
+    elseif rotKind == "yaw_inward" then
+        -- Left net: local +X points left/outward; local -X points right/inside.
+        return 0, 0, -cz, -sz
+    elseif rotKind == "roof_outward" then
+        -- Roof net: local +X points up/outward; local -X points down/inside.
         return -sz * INV_SQRT2, cz * INV_SQRT2, -sz * INV_SQRT2, cz * INV_SQRT2
     end
     return 0, 0, -sz, cz
@@ -1040,20 +1044,19 @@ local function createGoalBeaconLight(name, team, x, y, z)
     if type(createObject) ~= "function" then return nil end
     local ok, light = pcall(createObject, "PointLight")
     if not ok or not light then return nil end
-    light.canSave = false
-    if type(light.setField) == "function" then
+    local setupOk = pcall(function()
+        light.canSave = false
+        if type(light.setField) ~= "function" then return end
         local color = GOAL_BEACON_COLORS[team] or GOAL_BEACON_COLORS[1]
-        local fieldOk = pcall(function()
-            light:setField("color", 0, color)
-            light:setField("radius", 0, "14")
-            light:setField("brightness", 0, "2.2")
-            light:setField("castShadows", 0, "false")
-        end)
-        if not fieldOk then
-            -- not registered yet : delete the raw object directly
-            pcall(light.delete, light)
-            return nil
-        end
+        light:setField("color", 0, color)
+        light:setField("radius", 0, "14")
+        light:setField("brightness", 0, "2.2")
+        light:setField("castShadows", 0, "false")
+    end)
+    if not setupOk then
+        -- not registered yet : delete the raw object directly
+        pcall(function() if type(light.delete) == "function" then light:delete() end end)
+        return nil
     end
     local regOk, regRes = pcall(function() return light:registerObject(name) end)
     if not regOk or regRes == false or not goalObjectAlive(light) then
@@ -1163,6 +1166,10 @@ local function buildGoalCageParts(goal, team, postGroundOffsets)
         if w and goalFiniteNumber(w) then return math.min(w, height - 0.1) end
         return 0
     end
+    local function barrierStartW(key)
+        local w = tonumber(offsets[key])
+        return w and goalFiniteNumber(w) and w or 0
+    end
 
     -- 1. Front left/right vertical posts (outside goal.width) + overhead front crossbar.
     addVerticalPost("fl", 0, -postCenter, postStartW("fl"), height)
@@ -1184,36 +1191,36 @@ local function buildGoalCageParts(goal, team, postGroundOffsets)
 
     -- 3. Grounded concrete barriers flanking the outside of each front post (clear of opening).
     local barrierOffsetV = outerEdge + GOAL_BARRIER_GAP + GOAL_BARRIER_HALF_LEN
-    addPart("bar_l", GOAL_SHAPE_BARRIER_RACE, 0, -barrierOffsetV, postStartW("bar_l"),
+    addPart("bar_l", GOAL_SHAPE_BARRIER_RACE, 0, -barrierOffsetV, barrierStartW("bar_l"),
         1.0, 1.0, 1.0, "yaw")
-    addPart("bar_r", GOAL_SHAPE_BARRIER_RACE, 0, barrierOffsetV, postStartW("bar_r"),
+    addPart("bar_r", GOAL_SHAPE_BARRIER_RACE, 0, barrierOffsetV, barrierStartW("bar_r"),
         1.0, 1.0, 1.0, "yaw")
 
     -- 4. Netting on the rear wall, both side walls and the roof. The front (u = 0) stays open :
     -- side/roof nets start behind the front posts and every net sits below/inside the crossbars.
     local netSpanU = depth - GOAL_POST_SIZE * 0.5
     local netCenterU = -(depth + GOAL_POST_SIZE * 0.5) * 0.5
-    local rows = math.max(1, math.floor(height / GOAL_NET_HEIGHT + 0.5))
-    local rowH = height / rows
-    local rowScale = rowH / GOAL_NET_HEIGHT
+    local rows = math.max(1, math.ceil(height / (GOAL_NET_HEIGHT - GOAL_NET_ROW_OVERLAP)))
+    local rowStep = height / rows
+    local rowScale = (rowStep + GOAL_NET_ROW_OVERLAP) / GOAL_NET_HEIGHT
     local function wallTiles(tagPrefix, count, span, centerU, centerV, rotKind, alongU)
         local lenScale = span / count / GOAL_NET_LEN
         for i = 0, count - 1 do
             local off = (i + 0.5) * (span / count) - span * 0.5
             for r = 0, rows - 1 do
-                local w0 = r * rowH
+                local w0 = r * rowStep
                 addPart(string.format("%s_%d_%d", tagPrefix, i, r), GOAL_SHAPE_NET,
                     alongU and (centerU + off) or centerU, alongU and centerV or (centerV + off),
                     w0 + GOAL_NET_BASE * rowScale, 1, lenScale, rowScale, rotKind)
             end
         end
     end
-    -- rear wall spans v : local +Y maps onto goal -right (symmetric panel, sign irrelevant)
+    -- Each net panel's local -X points inward; local +X points outward.
     wallTiles("net_rear", math.max(1, math.ceil(width / GOAL_NET_LEN)), width, -depth, 0,
-        "along_track", false)
+        "along_track_inward", false)
     -- side walls span u (inner face of the front/back posts)
     local sideCount = math.max(1, math.ceil(netSpanU / GOAL_NET_LEN))
-    wallTiles("net_side_l", sideCount, netSpanU, netCenterU, -halfWidth, "yaw", true)
+    wallTiles("net_side_l", sideCount, netSpanU, netCenterU, -halfWidth, "yaw_inward", true)
     wallTiles("net_side_r", sideCount, netSpanU, netCenterU, halfWidth, "yaw", true)
     -- roof : flat panels (local Z extent lies across v), at mid-height of the top beams
     local roofU = math.max(1, math.ceil(netSpanU / GOAL_NET_LEN))
@@ -1222,13 +1229,13 @@ local function buildGoalCageParts(goal, team, postGroundOffsets)
     for i = 0, roofU - 1 do
         local u = netCenterU + (i + 0.5) * (netSpanU / roofU) - netSpanU * 0.5
         for j = 0, roofV - 1 do
-            -- local Z axis maps to -right after the roof rotation, so the panel origin is the
-            -- +right edge of its tile (mesh spans z -0.11 .. 1.17 of the local frame)
+            -- local Z axis maps to -right after the outward roof rotation; offset the
+            -- origin so the tile remains centred (mesh spans z -0.11 .. 1.17).
             local v = -halfWidth + (j + 0.5) * (width / roofV)
             addPart(string.format("net_roof_%d_%d", i, j), GOAL_SHAPE_NET, u,
                 v + (GOAL_NET_HEIGHT * 0.5 - GOAL_NET_BASE) * roofScaleZ,
                 height + GOAL_POST_SIZE * 0.4, 1, netSpanU / roofU / GOAL_NET_LEN, roofScaleZ,
-                "roof_flat")
+                "roof_outward")
         end
     end
 
