@@ -16,4 +16,8 @@ To roll back, stop the server, restore those three components from the backup to
 
 Run `python -B scripts/check.py` from the repository root. Source checks and tests do not replace in-game verification.
 
+## Contact
+
+Questions, feedback, or inquiries — Discord: `regdoll`.
+
 Based on [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived). Licensed under [GPL-3.0](LICENSE); original authorship is preserved.
