@@ -473,8 +473,12 @@ local function onInit()
         beamjoy_communications_ui.send("BJAvalancheConfigSaved", ok == true)
         if ok then beamjoy_communications.send("avalancheConfigRequest") end
     end)
-    beamjoy_communications_ui.addHandler("BJAvalancheCreate", function(id)
-        beamjoy_communications.send("avalancheCreate", id)
+    beamjoy_communications_ui.addHandler("BJAvalancheCreate", function(id, opts)
+        if type(opts) == "table" then
+            beamjoy_communications.send("avalancheCreate", id, opts)
+        else
+            beamjoy_communications.send("avalancheCreate", id)
+        end
     end)
     beamjoy_communications_ui.addHandler("BJAvalancheJoin", function(id)
         beamjoy_communications.send("avalancheJoin", id)

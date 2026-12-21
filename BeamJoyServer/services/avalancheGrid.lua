@@ -33,6 +33,7 @@ local drainingSlots = {}
 local resetRound
 local allPoolOwnersReady
 local buildPoolAvailability
+local buildCreateAvailability
 
 -- ==== Normalization, validation & diagnostics ====
 local function boundedDiagnosticValue(value, limit)
@@ -346,6 +347,9 @@ local function buildSessionSnapshot(session, errorCode, playerID)
         difficulty = session and session.difficulty or nil,
         releaseInterval = session and session.releaseInterval or nil,
         poolAvailability = session and buildPoolAvailability and buildPoolAvailability(session, participants) or nil,
+        -- Idle viewers only: native vehicle slots the future host would have for the pool.
+        createAvailability = not session and playerID and buildCreateAvailability
+            and buildCreateAvailability(playerID) or nil,
         propReadyOwners = session and session.propReadyOwners or {},
         poolReleaseOwners = session and session.poolReleaseOwners or {},
         startBarrier = session and session.startBarrier or nil,
@@ -748,6 +752,11 @@ buildPoolAvailability = function(session, participants)
     }
 end
 
+buildCreateAvailability = function(playerID)
+    local _, totalFree, capacityError = participantFreeCapacities({ { playerID = playerID } })
+    return { freeCapacity = totalFree, reason = capacityError }
+end
+
 local function buildPoolPlan(session, participants)
     local enabled, catalogError = propCatalog.getAllowedPropsForDifficulty(session.difficulty, session.trackId)
     if not enabled or #participants == 0 then return nil, nil, catalogError or "prop_catalog_unavailable" end
@@ -1029,7 +1038,29 @@ function M.configure(newSettings, catalog, tracks, publish)
     publishLobbies()
 end
 
-function M.avalancheCreate(ctxt, trackId)
+-- Optional host-chosen pool settings for the new lobby. Returns nil + error code when invalid;
+-- nothing is clamped or shrunk silently. A nil `opts` keeps the legacy defaults.
+local function validateCreateOptions(ctxt, trackId, opts)
+    if opts == nil then return {} end
+    if type(opts) ~= "table" or not propCatalog then return nil, "invalid_pool_settings" end
+    local difficulty = opts.difficulty == nil and "medium" or opts.difficulty
+    local preset = type(difficulty) == "string" and propCatalog.difficulties[difficulty] or nil
+    if not preset then return nil, "invalid_pool_settings" end
+    local size, interval = preset.poolSize, preset.intervalSeconds
+    if opts.poolSize ~= nil then size = propCatalog.clampPoolSize(opts.poolSize) end
+    if opts.releaseInterval ~= nil then interval = propCatalog.clampInterval(opts.releaseInterval) end
+    if not size or not interval or interval < preset.intervalMin or interval > preset.intervalMax then
+        return nil, "invalid_pool_settings"
+    end
+    local allowed, catalogError = propCatalog.getAllowedPropsForDifficulty(difficulty, trackId)
+    if not allowed then return nil, catalogError or "prop_catalog_unavailable" end
+    local _, totalFree, capacityError = participantFreeCapacities({ { playerID = ctxt.senderID } })
+    if capacityError then return nil, capacityError end
+    if totalFree == nil or totalFree < size then return nil, "native_vehicle_capacity" end
+    return { difficulty = difficulty, poolSize = size, releaseInterval = interval }
+end
+
+function M.avalancheCreate(ctxt, trackId, opts)
     if not ctxt or not ctxt.sender then return end
     if playerSessions[ctxt.senderID] then return sendTo(ctxt.senderID, "lobby_exists") end
     if playerCleanup[ctxt.senderID] then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
@@ -1040,6 +1071,8 @@ function M.avalancheCreate(ctxt, trackId)
     if not validTrackId(trackId) then return sendTo(ctxt.senderID, "invalid_track_id") end
     local map = tostring(services_core.getCurrentMap() or "")
     if map == "" then return sendTo(ctxt.senderID, "map_unavailable") end
+    local chosen, optionsError = validateCreateOptions(ctxt, trackId, opts)
+    if not chosen then return sendTo(ctxt.senderID, optionsError) end
     local slot = reserveSlot()
     if not slot then return sendTo(ctxt.senderID, "no_spatial_slot") end
     local session = {
@@ -1051,9 +1084,9 @@ function M.avalancheCreate(ctxt, trackId)
         slot = slot,
         -- Start with the owner-approved four-prop pool. Larger sizes remain an
         -- explicit lobby choice and are still checked by the bounded catalog.
-        difficulty = "medium",
-        poolSize = 4,
-        releaseInterval = 3,
+        difficulty = chosen.difficulty or "medium",
+        poolSize = chosen.poolSize or 4,
+        releaseInterval = chosen.releaseInterval or 3,
         createdAt = ctxt.time,
         participants = {},
         cleanupPending = {},
