@@ -125,6 +125,7 @@ angular.module("beamjoy").component("bjEscortHud", {
             active: false, state: null, id: null, role: null, playerTeam: null, isCargo: false,
             eliminated: false, cargoDetonated: false, winCondition: null,
             readyCount: 0, participantCount: 0, countdownSecondsLeft: null,
+            countdownWaiting: false, countdownChoosingOwn: false, respawnSecondsLeft: null,
             escortElapsedMs: null, roundSecondsLeft: null, overtimeSecondsLeft: null,
             cargoName: null, cargoDisplayName: null, spectatingCargoName: null,
             cargoSpeedKmh: null, cargoMinSpeed: null, cargoSpeedLow: false,
@@ -175,6 +176,9 @@ angular.module("beamjoy").component("bjEscortHud", {
             this.readyCount = count(data.readyCount);
             this.participantCount = count(data.participantCount);
             this.countdownSecondsLeft = finiteNumber(data.countdownSecondsLeft);
+            this.countdownWaiting = data.state === "COUNTDOWN" && data.countdownWaiting === true;
+            this.countdownChoosingOwn = data.state === "COUNTDOWN" && data.countdownChoosingOwn === true;
+            this.respawnSecondsLeft = data.state === "ESCORT" ? finiteNumber(data.respawnSecondsLeft) : null;
             this.escortElapsedMs = finiteNumber(data.escortElapsedMs);
             this.roundSecondsLeft = finiteNumber(data.roundSecondsLeft);
             this.overtimeSecondsLeft = overtimeSecondsLeft;
