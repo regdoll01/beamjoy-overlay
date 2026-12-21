@@ -6,6 +6,7 @@ const root = path.resolve(__dirname, "..", "BeamJoyClient");
 const read = (file) => fs.readFileSync(path.join(root, file), "utf8");
 const source = read("ui/modModules/beamjoy/windows/escortHud/app.js");
 const html = read("ui/modModules/beamjoy/windows/escortHud/app.html");
+const beamjoy = read("ui/modModules/beamjoy/beamjoy.js");
 const locale = (lang) => JSON.parse(read("beamjoy_locales/" + lang + ".json")
     .split(/\r?\n/).filter((line) => !/^\s*\/\//.test(line)).join("\n"));
 const en = locale("en-US");
@@ -71,6 +72,12 @@ for (const value of [0, 1, 4, 3]) {
 const stablePulse = ctrl.countdownPulseToken;
 push("COUNTDOWN", { countdownSecondsLeft: 3 });
 check("same countdown does not pulse", ctrl.countdownPulseToken === stablePulse);
+push("COUNTDOWN", { countdownWaiting: true, countdownSecondsLeft: 3 });
+check("waiting snapshot", ctrl.countdownWaiting && !ctrl.countdownChoosingOwn);
+push("COUNTDOWN", { countdownChoosingOwn: true, countdownSecondsLeft: 3 });
+check("vehicle choice snapshot", ctrl.countdownChoosingOwn && !ctrl.countdownWaiting);
+push("COUNTDOWN", { countdownSecondsLeft: 0 });
+check("GO snapshot", ctrl.countdownSecondsLeft === 0 && !ctrl.countdownWaiting && !ctrl.countdownChoosingOwn);
 expectHint("countdown spectator", "beamjoy.window.escortHud.hint.countdown.spectator", "neutral", null);
 check("countdown spectator tone", ctrl.cardTone === "tone-neutral");
 
@@ -104,6 +111,12 @@ check("countdown interception tone", ctrl.cardTone === "tone-interception");
 expectHint("countdown interception", "beamjoy.window.escortHud.hint.countdown.interception", "interception", null);
 
 // ESCORT roles, speed bar, hints
+push("ESCORT", { respawnSecondsLeft: 5 });
+check("respawn snapshot", ctrl.respawnSecondsLeft === 5 && !ctrl.countdownWaiting && !ctrl.countdownChoosingOwn);
+push("ESCORT", { respawnSecondsLeft: 0 });
+check("respawn zero visible", ctrl.respawnSecondsLeft === 0);
+push("ESCORT");
+check("respawn clears", ctrl.respawnSecondsLeft === null);
 for (const role of ["cargo", "delivery", "interception"]) {
     push("ESCORT", { role, cargoSpeedKmh: 45, cargoMinSpeed: 30, roundSecondsLeft: 90 });
     check(role + " role", ctrl.role === role && ctrl.isCargo === (role === "cargo") && ctrl.roundSecondsLeft === 90 &&
@@ -206,7 +219,8 @@ for (const winner of ["delivery", "interception"]) {
     }
 }
 push("FINISHED", { role: "cargo", winner: "delivery", winReason: "delivered" });
-check("cargo victory", ctrl.outcome === "victory" && ctrl.cardTone === "tone-victory");
+check("cargo victory", ctrl.outcome === "victory" && ctrl.cardTone === "tone-victory" &&
+    ctrl.respawnSecondsLeft === null && !ctrl.countdownWaiting && !ctrl.countdownChoosingOwn);
 push("FINISHED", { role: "delivery", winner: "delivery", winReason: "cargoSurvived" });
 check("delivery victory", ctrl.outcome === "victory" && ctrl.cardTone === "tone-victory");
 push("FINISHED", { role: "interception", winner: "delivery", winReason: "delivered" });
@@ -225,7 +239,8 @@ emit("BJEscortHud", { active: false });
 check("inactive clears all", !ctrl.active && ctrl.state === null && ctrl.role === null &&
     ctrl.playerTeam === null && ctrl.winner === null && ctrl.winReason === null && !ctrl.eliminated &&
     !ctrl.cargoDetonated && ctrl.roundSecondsLeft === null && ctrl.outcome === null &&
-    ctrl.hintKey === null && ctrl.speedBarPercent === null && ctrl.cardTone === "tone-neutral");
+    ctrl.hintKey === null && ctrl.speedBarPercent === null && ctrl.cardTone === "tone-neutral" &&
+    ctrl.respawnSecondsLeft === null && !ctrl.countdownWaiting && !ctrl.countdownChoosingOwn);
 
 push("ESCORT", { role: "cargo" });
 emit("BJUnload");
@@ -258,4 +273,23 @@ check("no controller timers", !source.includes("$timeout") && !source.includes("
 const luaRunner = read("lua/ge/extensions/beamjoy/escortRunner.lua");
 check("no legacy uiBroadcast in escortRunner", !luaRunner.includes("uiBroadcast("));
 check("pushHud emits cargoDetonated", luaRunner.includes("cargoDetonated = M.cargoDetonated == true"));
+check("no legacy countdown mount or import", !beamjoy.includes("<bj-escort-countdown>") &&
+    !beamjoy.includes("windows/escortCountdown/app.js"));
+check("HUD remains mounted", beamjoy.includes("<bj-escort-hud></bj-escort-hud>"));
+check("no legacy result event or popup timer", !luaRunner.includes("finished = true") &&
+    !luaRunner.includes("BJEscortFinishedPopupHide"));
+check("lobby countdown event remains", luaRunner.includes("{ active = true, waiting = not choosingOwn, choosingOwn = choosingOwn }") &&
+    luaRunner.includes("{ active = true, seconds = remaining }"));
+check("HUD carries countdown and respawn", luaRunner.includes("countdownWaiting =") &&
+    luaRunner.includes("countdownChoosingOwn =") && luaRunner.includes("respawnSecondsLeft = M.respawnSecondsLeft"));
+for (const key of ["beamjoy.window.escortCountdown.chooseVehicle",
+    "beamjoy.window.escortCountdown.waitingForVehicles", "beamjoy.window.escortCountdown.respawnIn",
+    "beamjoy.race.go"]) {
+    check("HUD uses " + key, html.includes("'" + key + "' | translate"));
+    hasLocale(key);
+}
+check("GO is highlighted", html.includes(".hud-countdown strong.go") &&
+    html.includes("$ctrl.countdownSecondsLeft === 0"));
+check("finished result stays in HUD", html.includes("$ctrl.state === 'FINISHED'") &&
+    html.includes("'beamjoy.window.main.tabs.escort.winner.'"));
 console.log("PASS escort HUD UI (" + checks + " checks)");

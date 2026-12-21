@@ -46,6 +46,13 @@
         min-width: 1.1em; font-size: 2.35em; line-height: 1;
         font-variant-numeric: tabular-nums;
     }
+    #beamjoy-escort-hud .hud-countdown strong.go { color: #66bb6a; }
+    #beamjoy-escort-hud .hud-countdown-message {
+        margin-top: .15em; color: #ffe082; font-size: .86em; font-weight: 700;
+    }
+    #beamjoy-escort-hud .hud-respawn {
+        margin: .2em 0; color: #ffe082; font-size: .88em; font-weight: 700;
+    }
 
     #beamjoy-escort-hud .hud-timer {
         font-variant-numeric: tabular-nums;
@@ -213,12 +220,24 @@
 
     <div class="hud-countdown" ng-class="$ctrl.phaseAnimToken % 2 ? 'phase-a' : 'phase-b'" role="timer" ng-if="$ctrl.state === 'COUNTDOWN'">
         <span>{{'beamjoy.window.main.tabs.escort.states.COUNTDOWN' | translate}}</span>
-        <strong ng-if="$ctrl.countdownSecondsLeft != null" ng-class="$ctrl.countdownPulseToken % 2 ? 'pulse-a' : 'pulse-b'">{{$ctrl.countdownSecondsLeft}}</strong>
+        <strong ng-if="!$ctrl.countdownWaiting && !$ctrl.countdownChoosingOwn && $ctrl.countdownSecondsLeft != null"
+                ng-class="[$ctrl.countdownPulseToken % 2 ? 'pulse-a' : 'pulse-b', {go: $ctrl.countdownSecondsLeft === 0}]">
+            {{$ctrl.countdownSecondsLeft === 0 ? ('beamjoy.race.go' | translate) : $ctrl.countdownSecondsLeft}}
+        </strong>
+    </div>
+    <div class="hud-countdown-message" ng-if="$ctrl.state === 'COUNTDOWN' && $ctrl.countdownChoosingOwn">
+        {{'beamjoy.window.escortCountdown.chooseVehicle' | translate}}
+    </div>
+    <div class="hud-countdown-message" ng-if="$ctrl.state === 'COUNTDOWN' && $ctrl.countdownWaiting && !$ctrl.countdownChoosingOwn">
+        {{'beamjoy.window.escortCountdown.waitingForVehicles' | translate}}
     </div>
 
     <!-- Cargo detonated alert replacing the legacy center-screen broadcast -->
     <div class="hud-alert" ng-if="$ctrl.state === 'ESCORT' && $ctrl.cargoDetonated">
         {{'beamjoy.window.escortHud.cargoDetonated' | translate}}
+    </div>
+    <div class="hud-respawn" ng-if="$ctrl.state === 'ESCORT' && $ctrl.respawnSecondsLeft != null">
+        {{'beamjoy.window.escortCountdown.respawnIn' | translate}} {{$ctrl.respawnSecondsLeft}}
     </div>
 
     <!-- Main round clock -->
