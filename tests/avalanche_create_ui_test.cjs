@@ -21,7 +21,7 @@ const handlers = {}, sends = [];
 const rootScope = { $on: (name, cb) => { handlers[name] = cb; return () => {}; } };
 const controller = {};
 component.controller.call(controller, rootScope, { $on: () => {} }, { players: { self: { playerID: 1 } },
-    send: (name, args) => sends.push({ name, args }) }, () => (key) => key);
+    send: (name, args) => sends.push({ name, args }) }, () => (key) => en[key] || key);
 
 const entry = (model, config, verified) => ({ model, config, enabled: true, massKg: 100, verifiedTracks: verified });
 const snapshot = (extra = {}) => ({
@@ -46,7 +46,13 @@ const snapshot = (extra = {}) => ({
 });
 
 handlers.BJAvalancheState({}, snapshot());
-check("first track is preselected", controller.createTrackId === "Bumps");
+check("create form starts closed", controller.createTrackId === null && !controller.canCreate());
+check("track card opens its own create form", controller.canOpenCreate(controller.tracks()[0]));
+controller.openCreate("Bumps");
+check("click opens Bumps settings", controller.createTrackId === "Bumps");
+controller.cancelCreate();
+check("cancel closes settings", controller.createTrackId === null && !controller.canCreate());
+controller.openCreate("Bumps");
 check("difficulty list comes from the snapshot, easy -> medium -> hard",
     controller.difficultyList().join() === "easy,medium,hard");
 check("medium preset auto-fills size and interval",
@@ -62,7 +68,6 @@ check("easy preset auto-fills", controller.createPoolSize === 4 && controller.cr
     && controller.intervalBounds().min === 4 && controller.intervalBounds().max === 6);
 controller.selectCreateDifficulty("hard");
 check("hard preset auto-fills", controller.createPoolSize === 12 && controller.createInterval === 1.5);
-controller.selectCreateTrack("Bumps");
 check("hard pool preview excludes configs unverified for the track",
     controller.createProps().map((p) => p.config).join() === "rock7");
 check("hard preset is rejected by capacity (12 > 10 free)",
@@ -75,9 +80,9 @@ controller.createPoolSize = 10;
 controller.createInterval = 5;
 check("interval above the preset bound is invalid", controller.createProblem() === "invalid_pool_settings");
 controller.createInterval = 1.5;
-controller.selectCreateTrack("Barren");
+controller.openCreate("Barren");
 check("track without verified props blocks create", controller.createProblem() === "prop_catalog_unavailable");
-controller.selectCreateTrack("Bumps");
+controller.openCreate("Bumps");
 
 handlers.BJAvalancheState({}, snapshot({ createAvailability: { reason: "native_capacity_unavailable" } }));
 check("unavailable MaxCars blocks create and keeps the user's choice",
@@ -96,6 +101,25 @@ check("invalid form sends nothing", sends.length === 1);
 
 check("template uses full-width create button and the preview", html.includes("avalanche-create")
     && html.includes("$ctrl.createProps()") && html.includes("$ctrl.poolSizeBounds()"));
+check("create settings expand inside their track card and cancel closes them",
+    /ng-repeat="track in \$ctrl\.tracks\(\)[\s\S]*?ng-if="\$ctrl\.createTrackId === track\.id"[\s\S]*?ng-click="\$ctrl\.cancelCreate\(\)"/.test(html)
+    && html.includes('ng-click="$ctrl.openCreate(track.id)"')
+    && !html.includes("$ctrl.selectCreateTrack") && !html.includes("avalanche.selected' | translate"));
+check("track metadata keeps each label and number together without a raw map id",
+    html.includes(".avalanche-meta > span { white-space: nowrap; }")
+    && html.includes('class="bjr-muted avalanche-meta"')
+    && !html.includes("$ctrl.state.map || $ctrl.state.currentMap"));
+check("closed cards show a disabled create action during cleanup",
+    html.includes('ng-disabled="!$ctrl.canOpenCreate(track)"')
+    && /ng-if="\$ctrl\.state\.awaitingCleanup \|\| \$ctrl\.state\.cleanupPending"[\s\S]*?<div class="avalanche-tracks"/.test(html));
+check("cleanup and MaxCars errors have no pool prefix",
+    html.includes("$ctrl.createProblem() !== 'prop_cleanup_pending'")
+    && html.includes("$ctrl.createProblem() !== 'native_capacity_unavailable'"));
+check("preview localizes mass and prop names", html.includes("$ctrl.propLabel(prop)")
+    && html.includes("avalanche.massUnit' | translate") && !html.includes("{{prop.massKg}} kg"));
+check("known props are translated and unknown props fall back to model / config",
+    controller.propLabel({ model: "rocks", config: "rock7" }) === "Rocks / Rock 7"
+    && controller.propLabel({ model: "new_model", config: "new_config" }) === "new_model / new_config");
 check("create form uses shared bj-slider for pool size and interval",
     /<bj-slider ng-model="\$ctrl\.createPoolSize"/.test(html) && /<bj-slider ng-model="\$ctrl\.createInterval"/.test(html)
     && !html.includes('type="range"') && !/ng-model="\$ctrl\.create(PoolSize|Interval)"[^>]*>\s*<\/?input/.test(html)
@@ -116,6 +140,7 @@ check("bj-slider <? bindings use bare Angular expressions without {{...}}",
 handlers.BJAvalancheState({}, snapshot({ awaitingCleanup: true, cleanupTicket: "t1" }));
 check("awaitingCleanup disables create and reports the server reason",
     !controller.canCreate() && controller.createProblem() === "prop_cleanup_pending");
+check("awaitingCleanup blocks opening a closed card", !controller.canOpenCreate(controller.tracks()[0]));
 check("template disables the Create button through canCreate", /ng-disabled="!\$ctrl\.canCreate\(\)"/.test(html));
 const beforeBlocked = sends.length;
 controller.create();
@@ -123,8 +148,10 @@ check("awaitingCleanup blocks create()", sends.length === beforeBlocked);
 handlers.BJAvalancheState({}, snapshot({ awaitingCleanup: false, cleanupPending: true }));
 controller.createPoolSize = 10;
 check("cleanupPending alone disables create", !controller.canCreate());
+check("cleanupPending blocks opening a closed card", !controller.canOpenCreate(controller.tracks()[0]));
 handlers.BJAvalancheState({}, snapshot({ awaitingCleanup: false, cleanupPending: false, settings: { enabled: false } }));
 check("disabled avalanche settings blocks create", !controller.canCreate());
+check("disabled avalanche settings block opening a card", !controller.canOpenCreate(controller.tracks()[0]));
 handlers.BJAvalancheState({}, snapshot({ awaitingCleanup: false, cleanupPending: false }));
 controller.createPoolSize = 10;
 check("cleanup finished snapshot re-enables create with the selection kept",
@@ -136,15 +163,17 @@ handlers.BJAvalancheState({}, snapshot({ difficulties: {} }));
 check("empty difficulties clears difficulty selection and blocks create",
     controller.createDifficulty === null && controller.difficultyList().length === 0 && !controller.canCreate());
 handlers.BJAvalancheState({}, snapshot({
-    active: true, phase: "LOBBY", trackId: "Bumps",
+    active: true, phase: "LOBBY", sessionId: "s1", trackId: "Bumps",
     difficulty: "medium", poolSize: 8, releaseInterval: 3,
 }));
 check("LOBBY state keeps host editing helpers intact",
     typeof controller.setDifficulty === "function" && typeof controller.savePool === "function"
     && controller.selectedTrack === "Bumps" && controller.difficulty === "medium"
-    && controller.poolSize === 8 && controller.releaseInterval === 3);
+    && controller.poolSize === 8 && controller.releaseInterval === 3 && !controller.canCreate());
+handlers.BJAvalancheState({}, snapshot());
+controller.openCreate("Bumps");
 handlers.BJAvalancheState({}, snapshot({ availableTracks: [{ id: "Straight Up", maxParticipants: 4 }] }));
-check("vanished track resets selection to the first available", controller.createTrackId === "Straight Up");
+check("vanished track closes the form", controller.createTrackId === null);
 handlers.BJAvalancheState({}, snapshot({ difficulties: { easy: snapshot().difficulties.easy } }));
 check("vanished difficulty resets to the available preset and its defaults",
     controller.createDifficulty === "easy" && controller.createPoolSize === 4 && controller.createInterval === 5);
@@ -155,4 +184,11 @@ const used = new Set([...html.matchAll(/'(beamjoy\.window\.main\.tabs\.avalanche
 for (const key of used) check(`html key present in both locales ${key}`, typeof en[key] === "string" && typeof ru[key] === "string");
 const keys = (table) => Object.keys(table).filter((k) => k.startsWith("beamjoy.window.main.tabs.avalanche.")).sort();
 check("avalanche locale parity", JSON.stringify(keys(en)) === JSON.stringify(keys(ru)));
+check("mass units are localized", en["beamjoy.window.main.tabs.avalanche.massUnit"] === "kg"
+    && ru["beamjoy.window.main.tabs.avalanche.massUnit"] === "кг");
+const catalog = read("BeamJoyServer/services/avalancheCatalog.lua");
+const entries = [...catalog.matchAll(/\{ model = "([^"]+)", config = "([^"]+)", category =/g)];
+check("every catalog model and config has EN/RU labels", entries.length === 7 && entries.every(([, model, config]) =>
+    [en, ru].every((table) => table[`beamjoy.window.main.tabs.avalanche.props.model.${model}`]
+        && table[`beamjoy.window.main.tabs.avalanche.props.config.${config}`])));
 console.log("PASS Avalanche create UI");

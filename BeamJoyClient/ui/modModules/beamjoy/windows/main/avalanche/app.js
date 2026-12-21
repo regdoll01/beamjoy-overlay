@@ -74,6 +74,14 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             return out;
         };
         this.createProps = () => this.allowedProps(this.createTrackId, this.createDifficulty);
+        this.propLabel = (prop) => {
+            const prefix = "beamjoy.window.main.tabs.avalanche.props.";
+            const translateOrFallback = (key, fallback) => {
+                const translated = $filter("translate")(prefix + key);
+                return translated === prefix + key ? fallback : translated;
+            };
+            return `${translateOrFallback(`model.${prop.model}`, prop.model)} / ${translateOrFallback(`config.${prop.config}`, prop.config)}`;
+        };
         this.trackPropCount = (track) => this.allowedProps(track.id, this.createDifficulty).length;
         this.createFreeCapacity = () => {
             const info = this.state.createAvailability;
@@ -96,9 +104,17 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             return null;
         };
         // The server rejects Create with prop_cleanup_pending while this player's previous round is cleaning up.
-        this.canCreate = () => !this.createProblem() && !this.state.cleanupPending && !this.state.awaitingCleanup
+        this.canOpenCreate = (track) => !!track && this.tracks().some((item) => item.id === track.id)
+            && !this.state.sessionId && !this.state.cleanupPending && !this.state.awaitingCleanup
             && (!this.state.settings || this.state.settings.enabled !== false);
-        this.selectCreateTrack = (id) => { this.createTrackId = id; };
+        this.canCreate = () => !this.state.sessionId && !this.createProblem() && !this.state.cleanupPending && !this.state.awaitingCleanup
+            && (!this.state.settings || this.state.settings.enabled !== false);
+        this.openCreate = (id) => {
+            const track = this.tracks().find((item) => item.id === id);
+            if (!this.canOpenCreate(track)) return;
+            this.createTrackId = id;
+        };
+        this.cancelCreate = () => { this.createTrackId = null; };
         this.selectCreateDifficulty = (difficulty) => {
             const preset = (this.state.difficulties || {})[difficulty];
             if (!preset) return;
@@ -108,9 +124,7 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         };
         this.syncCreate = () => {
             const tracks = this.tracks();
-            if (!tracks.some((track) => track.id === this.createTrackId)) {
-                this.createTrackId = tracks.length ? tracks[0].id : null;
-            }
+            if (!tracks.some((track) => track.id === this.createTrackId) || this.state.sessionId) this.cancelCreate();
             const presets = this.state.difficulties || {};
             if (!presets[this.createDifficulty]) {
                 const list = this.difficultyList();
