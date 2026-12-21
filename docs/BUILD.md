@@ -51,9 +51,13 @@ python -B scripts\build_overlay.py --archive-url $compat.archive_url --archive-s
 
 - `BeamJoy-Overlay.zip`: `Client/BJ.zip` (содержимое BeamJoyClient в корне ZIP), `Server/BeamJoyServer/`, оригинальные `Server/BeamJoyServerHooks/` и корневые лицензии/уведомления. Overlay только в двух игровых каталогах, без удаления upstream-файлов; остальная база, updater, данные, конфиги и сторонние моды неизменны.
 - `BeamJoy-Overlay.manifest.json`: commit/tree overlay отдельно, upstream commit/SHA, buildversion, изменения и хеши файлов/ZIP. Сверка состава и байтов с Git (clean-фильтры); в ZIP — проверенные blob-байты, включая CRLF/бинарные, детерминированные пути/timestamps.
-- `overlay_content_sha256`: SHA-256 канонического компактного UTF-8 JSON (`ensure_ascii=False`, `separators=(",", ":")`) массива пар `[POSIX-путь, SHA-256 байтов]`, отсортированных по пути, для всех логических файлов (клиент `Client/BJ.zip/`, сервер, hooks, лицензии), кроме двух генерируемых `overlaybuild`; независимо от ZIP/timestamps/абсолютных путей. Оба маркера: ровно 64 lowercase ASCII hex + LF без BOM; логи клиента/сервера — первые 12 символов.
+- `overlay_content_sha256`: SHA-256 канонического компактного UTF-8 JSON (`ensure_ascii=False`, `separators=(",", ":")`) массива пар `[POSIX-путь, SHA-256 байтов]`, отсортированных по пути, для всех логических файлов (клиент `Client/BJ.zip/`, сервер, hooks, лицензии), кроме генерируемых `overlaybuild` и `overlayversion`; независимо от ZIP/timestamps/абсолютных путей. Оба `overlaybuild`: ровно 64 lowercase ASCII hex + LF без BOM; оба `overlayversion`: версия из `VERSION` + LF без BOM. Логи клиента/сервера показывают версию и первые 12 символов хеша.
 - Сверь состав, commit/tree, upstream SHA, `package_sha256`, хеши файлов, пересчитанный digest и оба маркера с manifest; расхождение — BLOCKED. Без обхода проверок/подмены маркеров. В игре — установленные хеши и оба стартовых лога.
 
 ## Сборка через GitHub Actions
 
 [overlay-package.yml](../.github/workflows/overlay-package.yml): PR/push в development/main — Ubuntu build fixture и Windows deploy fixture. Production — только ручной `workflow_dispatch` с main, `build_mode=production`, основной manifest и его точные URL/SHA; игровой код должен совпасть с подтверждённым commit. Artifact ZIP + manifest на 14 дней; без Release и деплоя.
+
+## Подготовка выпуска для main
+
+После принятия изменений в `development` запусти `python -B scripts/prepare_main_tree.py` для просмотра состава. Команда с `--apply --output .local/main-release-v0-1-0` создаёт отдельное дерево из зафиксированной `development` без `docs/`, `AGENTS.md` и `CLAUDE.md`; существующий каталог не перезаписывается. Проверь в нём `python -B scripts/check.py`, затем подготовь отдельный PR в `main` по утверждённому процессу. Ветку `main` обратно в `development` не сливай.
