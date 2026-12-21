@@ -15,7 +15,7 @@
 
 ---
 
-**BeamJoy Overlay** extends [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) for BeamNG.drive and BeamMP. This repository stores only the overlay layer (`BeamJoyClient/` and `BeamJoyServer/`), automated tests, reproducible packaging tools, and safe local deployment scripts without vendoring the full upstream tree.
+**BeamJoy Overlay** extends [BeamJoy-Revived](https://github.com/foodcache3/BeamJoy-Revived) for BeamNG.drive and BeamMP.
 
 See [CHANGELOG.md](CHANGELOG.md) for release changes and [GitHub Issues](https://github.com/regdoll01/beamjoy-overlay/issues) for task tracking.
 
@@ -23,9 +23,9 @@ See [CHANGELOG.md](CHANGELOG.md) for release changes and [GitHub Issues](https:/
 
 | Mode | Overview |
 | :--- | :--- |
-| ⚽ **Football** | Car football: score goals, win matches and climb the leaderboard. |
-| 🚚 **Escort** | Team-based cargo escort: protect the cargo or try to stop the opposing team. |
-| 🏔️ **Avalanche** | Reach the finish while dodging falling obstacles. |
+| ⚽&nbsp;<strong>Football</strong> | Car football: score goals, win matches and climb the leaderboard. |
+| 🚚&nbsp;<strong>Escort</strong> | Team-based cargo escort: protect the cargo or try to stop the opposing team. |
+| 🏔️&nbsp;<strong>Avalanche</strong> | Reach the finish while dodging falling obstacles. |
 
 ## Features
 
