@@ -10,7 +10,26 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-EXCLUDED = {"docs", "AGENTS.md", "CLAUDE.md"}
+EXCLUDED_TOP = {"docs", "AGENTS.md", "CLAUDE.md"}
+EXCLUDED_PATHS = {
+    ".github/ISSUE_TEMPLATE/task.md",
+    ".github/pull_request_template.md",
+    "scripts/Session-Control.ps1",
+    "scripts/prepare_main_tree.py",
+    "scripts/task.py",
+    "tests/escort-leaderboard-layout-harness.html",
+    "tests/football-activity-harness.html",
+    "tests/football-leaderboard-harness.html",
+    "tests/football-ui-test.html",
+    "tests/leaderboards-layout-harness.html",
+    "tests/leaderboards-layout-test.html",
+    "tests/session_control_regression.ps1",
+    "tests/test_task.py",
+}
+
+
+def is_excluded(path: PurePosixPath) -> bool:
+    return path.parts[0] in EXCLUDED_TOP or path.as_posix() in EXCLUDED_PATHS
 
 
 def git(*args: str) -> bytes:
@@ -44,7 +63,7 @@ def main() -> None:
             path = PurePosixPath(info.filename)
             if path.is_absolute() or ".." in path.parts or "\\" in info.filename:
                 raise SystemExit(f"Unsafe archive path: {info.filename}")
-            (skipped if path.parts[0] in EXCLUDED else files).append(info)
+            (skipped if is_excluded(path) else files).append(info)
         print(f"source={commit} files={len(files)} excluded={len(skipped)} output={output}")
         for info in skipped:
             print(f"exclude {info.filename}")
