@@ -435,7 +435,6 @@ local function classifyArenaUnavailableReason(arena)
     local arenaId = arena.id
     local bounds = arenaReservationBounds(arena)
     local now = GetCurrentTime()
-    pruneDrainingArenas(now)
 
     -- 1. Direct same-arena occupation takes precedence over indirect geometry conflicts.
     if M.sessions:find(function(session)
@@ -446,7 +445,7 @@ local function classifyArenaUnavailableReason(arena)
 
     -- 2. Direct same-arena drain takes precedence over indirect geometry conflicts.
     for _, reservation in pairs(drainingArenas) do
-        if reservation.arenaId == arenaId then
+        if now < reservation.releaseAt and reservation.arenaId == arenaId then
             return "draining"
         end
     end
@@ -467,7 +466,8 @@ local function classifyArenaUnavailableReason(arena)
     if unknownConflict == "overlap" then return "overlap" end
 
     for _, reservation in pairs(drainingArenas) do
-        if reservation.arenaId ~= arenaId and utils_activityBounds.overlaps(bounds, reservation.bounds) then
+        if now < reservation.releaseAt and reservation.arenaId ~= arenaId
+            and utils_activityBounds.overlaps(bounds, reservation.bounds) then
             if not bounds or not reservation.bounds then
                 unknownConflict = true
             else
@@ -498,7 +498,7 @@ local function buildArenaAvailability()
     for _, arena in ipairs(arenas) do
         if type(arena) == "table" and arena.id ~= nil then
             local reason = classifyArenaUnavailableReason(arena)
-            availability[tostring(arena.id)] = {
+            availability[#availability + 1] = {
                 arenaId = arena.id,
                 available = reason == nil,
                 reason = reason,
@@ -509,9 +509,10 @@ local function buildArenaAvailability()
 end
 
 local function conflictsWithArenaBounds(bounds, arenaId)
-    pruneDrainingArenas(GetCurrentTime())
+    local now = GetCurrentTime()
     for _, reservation in pairs(drainingArenas) do
-        if reservation.arenaId == arenaId or utils_activityBounds.overlaps(bounds, reservation.bounds) then
+        if now < reservation.releaseAt
+            and (reservation.arenaId == arenaId or utils_activityBounds.overlaps(bounds, reservation.bounds)) then
             return true
         end
     end
@@ -1409,7 +1410,6 @@ pushSessionTick = function(session)
 end
 
 pushSessionsList = function(target)
-    pruneDrainingArenas(GetCurrentTime())
     local list = M.sessions:map(summarize):values()
     local availability = buildArenaAvailability()
     communications_tx.sendToPlayer(target or communications_tx.ALL_PLAYERS,

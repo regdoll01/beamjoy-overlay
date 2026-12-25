@@ -134,7 +134,10 @@
     <p class="bjr-muted note" ng-if="$ctrl.drainingSlots() > 0" style="margin: 0.15em 0">
         {{'beamjoy.window.main.tabs.avalanche.slotsDraining' | translate}} ({{$ctrl.drainingSlots()}})
     </p>
-    <p class="avalanche-error note" ng-if="$ctrl.slotsFull() && $ctrl.state.errorCode !== 'no_spatial_slot'" style="margin: 0.15em 0">
+    <p class="avalanche-error note" ng-if="$ctrl.externallyBlocked()" style="margin: 0.15em 0">
+        {{'beamjoy.window.main.tabs.avalanche.slotsBlockedExternal' | translate}}
+    </p>
+    <p class="avalanche-error note" ng-if="$ctrl.slotsFull() && !$ctrl.externallyBlocked() && $ctrl.state.errorCode !== 'no_spatial_slot'" style="margin: 0.15em 0">
         {{'beamjoy.window.main.tabs.avalanche.errors.no_spatial_slot' | translate}}
     </p>
     <p class="bjr-muted" ng-if="$ctrl.state.settings && !$ctrl.state.settings.enabled" style="margin: 0.3em 0">

@@ -52,7 +52,22 @@ angular.module("beamjoy").component("bjMainFootball", {
             this.sessions = Array.isArray(sessions) ? sessions : [];
         });
         const offAvailability = $rootScope.$on("BJFootballArenaAvailability", (_, availability) => {
-            this.arenaAvailability = availability && typeof availability === "object" ? availability : {};
+            const map = {};
+            if (Array.isArray(availability)) {
+                availability.forEach((entry) => {
+                    if (entry && entry.arenaId != null) {
+                        map[String(entry.arenaId)] = entry;
+                    }
+                });
+            } else if (availability && typeof availability === "object") {
+                Object.entries(availability).forEach(([key, entry]) => {
+                    if (entry && typeof entry === "object") {
+                        const id = entry.arenaId != null ? entry.arenaId : key;
+                        map[String(id)] = entry;
+                    }
+                });
+            }
+            this.arenaAvailability = map;
         });
         this.getArenaAvailability = (arena) => {
             if (!arena || arena.id == null) return null;

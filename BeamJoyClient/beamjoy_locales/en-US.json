@@ -1393,6 +1393,7 @@
     "beamjoy.window.main.tabs.avalanche.freeCapacity": "Free vehicle slots",
     "beamjoy.window.main.tabs.avalanche.slotsLabel": "Sites",
     "beamjoy.window.main.tabs.avalanche.slotsDraining": "Clearing previous Avalanche site",
+    "beamjoy.window.main.tabs.avalanche.slotsBlockedExternal": "Avalanche sites are temporarily blocked by another active mode.",
     "beamjoy.window.main.tabs.avalanche.poolUnavailable": "Selected pool unavailable",
     "beamjoy.window.main.tabs.avalanche.difficultyUnavailable": "Selected difficulty unavailable",
     "beamjoy.window.main.tabs.avalanche.unavailableTag": "unavailable",

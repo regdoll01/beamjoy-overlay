@@ -153,7 +153,6 @@ local function slotBounds(slot)
 end
 
 local function computeSlotAvailability()
-    pruneDrainingSlots(os.time())
     local occupiedBySession = {}
     for _, session in pairs(sessions) do
         if session.slot ~= nil then occupiedBySession[session.slot] = true end
@@ -185,7 +184,6 @@ local function computeSlotAvailability()
 end
 
 local function reserveSlot()
-    pruneDrainingSlots(os.time())
     for slot in ipairs(slotOffsets) do
         local occupied = false
         for _, session in pairs(sessions) do
@@ -198,7 +196,6 @@ local function reserveSlot()
 end
 
 function M.conflictsWithArenaBounds(bounds)
-    pruneDrainingSlots(os.time())
     for _, session in pairs(sessions) do
         if utils_activityBounds.overlaps(bounds, slotBounds(session.slot)) then return true end
     end

@@ -102,6 +102,9 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             return Number.isFinite(value) && value > 0 ? value : 0;
         };
         this.hasSlotLimitInfo = () => this.maxSlots() !== null && this.occupiedSlots() !== null;
+        this.externallyBlocked = () => this.state.canCreate === false
+            && this.hasSlotLimitInfo()
+            && this.occupiedSlots() < this.maxSlots();
         this.slotsFull = () => {
             if (this.state.canCreate === false) return true;
             return this.hasSlotLimitInfo() && this.occupiedSlots() >= this.maxSlots();
