@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA_ANY_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-EXCLUDED_TOP = {"docs", "AGENTS.md", "CLAUDE.md"}
+EXCLUDED_TOP = {".agents", "docs", "AGENTS.md", "CLAUDE.md"}
 EXCLUDED_PATHS = {
     ".github/ISSUE_TEMPLATE/task.md",
     ".github/pull_request_template.md",
