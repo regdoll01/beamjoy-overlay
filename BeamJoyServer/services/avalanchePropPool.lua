@@ -1,4 +1,4 @@
-local M = { dependencies = { "services_avalancheCatalog" } }
+local M = { dependencies = { "services_avalancheCatalog", "services_core", "services_players" } }
 
 local propCatalog = require("services/avalancheCatalog")
 local MAX_NATIVE_SPAWN_DIAGNOSTICS = 24

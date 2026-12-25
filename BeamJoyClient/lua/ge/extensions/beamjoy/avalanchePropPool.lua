@@ -112,12 +112,12 @@ function M.propPosition(object)
     return position
 end
 
-function M.boundedPadSpeedTolerance(value)
+local function boundedPadSpeedTolerance(value)
     if not finiteNumber(value) then return PAD_SPEED_TOLERANCE end
     return math.max(PAD_SPEED_TOLERANCE, math.min(value, 0.2))
 end
 
-function M.boundedPadLandingOffset(value)
+local function boundedPadLandingOffset(value)
     if not finiteNumber(value) then return nil end
     return math.max(0, math.min(value, 0.25))
 end
@@ -182,7 +182,7 @@ end
 -- Reconcile the authoritative local slice of the server plan with exact owned
 -- objects. This is the gate shared by preparation, release, reset and health
 -- processing; a GE VID or a matching count alone never satisfies a slot.
-function M.reconcileOwnedPool(record, plan, ownerID, allowTopUp)
+local function reconcileOwnedPool(record, plan, ownerID, allowTopUp)
     local function serverVacancy(slot)
         -- Legacy snapshots predate per-slot registration state. Keep their initial
         -- pool behavior, but a modern plan must explicitly publish vacancy.
@@ -632,7 +632,7 @@ function M.prepare(old, state, getCurrent)
     -- The approved pool has no replacement spawn or ownership handoff.
     local canTopUp = #old.props == 0
         and isPreparationPhase(state)
-    local planReconciled, planError, missingSlots = M.reconcileOwnedPool(old, assignedPlan, localID, canTopUp)
+    local planReconciled, planError, missingSlots = reconcileOwnedPool(old, assignedPlan, localID, canTopUp)
     if not planReconciled then
         if planError == "prop_replacement_wait" then
             return false, beamjoy_avalancheDiagnostics.diagnostic("prop_sync_pending", { reason = "replacement_object_removal_pending",
@@ -783,8 +783,8 @@ function M.prepare(old, state, getCurrent)
                     and finiteNumber(candidate.measuredBounds.z) and finiteNumber(candidate.centerToRef.z) then
                     referenceHeight = candidate.measuredBounds.z * 0.5 - candidate.centerToRef.z
                 end
-                speedTolerance = M.boundedPadSpeedTolerance(candidate.padSpeedTolerance)
-                landingOffset = M.boundedPadLandingOffset(candidate.padLandingOffset)
+                speedTolerance = boundedPadSpeedTolerance(candidate.padSpeedTolerance)
+                landingOffset = boundedPadLandingOffset(candidate.padLandingOffset)
             end
             local padTarget = { x = pads[i].x, y = pads[i].y,
                 z = pads[i].z, surfaceZ = pads[i].surfaceZ }
@@ -855,7 +855,7 @@ function M.prepare(old, state, getCurrent)
             return false, old.propFailure
         end
     end
-    local reconciled, reconcileCode = M.reconcileOwnedPool(old, assignedPlan, localID, false)
+    local reconciled, reconcileCode = reconcileOwnedPool(old, assignedPlan, localID, false)
     if not reconciled then
         beamjoy_avalancheDiagnostics.propFailure(old, reconcileCode, { expected = expectedPoolSize, actual = #old.props })
         M.retire(getCurrent())

@@ -19,7 +19,7 @@ local function usableVehicleID(value)
     return finiteNumber(value) and value >= 0 and value % 1 == 0
 end
 
-function M.resetDiagnostic(entry)
+local function resetDiagnostic(entry)
     local context = { vid = entry.vid, cycle = entry.cycle, stage = entry.resetStage,
         reason = entry.resetStage, resetAck = entry.resetAck == true }
     local pad = entry.padPoint
@@ -272,7 +272,7 @@ function M.onPropCycleResetAck(record, vehicleId, token, round, epoch, cycle)
     return false
 end
 
-function M.progressPropCycleReset(record, entry, now)
+local function progressPropCycleReset(record, entry, now)
     if not entry.resetDeadlineAtMs or now >= entry.resetDeadlineAtMs then
         return false, "prop_cycle_reset_timeout"
     end
@@ -406,9 +406,9 @@ function M.update(old, state, assignedPlan)
                 return false, old.propFailure
             end
             if entry.status == "RESETTING" then
-                local resetOK, resetCode, detail = M.progressPropCycleReset(old, entry, now)
+                local resetOK, resetCode, detail = progressPropCycleReset(old, entry, now)
                 if resetOK == false then
-                    local context = M.resetDiagnostic(entry)
+                    local context = resetDiagnostic(entry)
                     context.phase, context.detail = state.phase, detail
                     beamjoy_avalancheDiagnostics.propFailure(old, resetCode, context)
                     beamjoy_avalanchePropPool.retire(old)
@@ -416,7 +416,7 @@ function M.update(old, state, assignedPlan)
                 end
                 releasePending = true
                 if not resetPending then
-                    resetPending = M.resetDiagnostic(entry)
+                    resetPending = resetDiagnostic(entry)
                     resetPending.reason = resetCode or resetPending.stage
                 end
             elseif entry.status == "HELD" or entry.status == "COOLDOWN" then

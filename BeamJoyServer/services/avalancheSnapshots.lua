@@ -109,7 +109,7 @@ function M.session(session, errorCode, view)
         startCount = session and session.startCount or nil,
         maxParticipants = view.capacity,
         availableTracks = view.enabledTracks,
-        resetWhitelist = resetWhitelist,
+        resetWhitelist = view.resetWhitelist,
         settings = view.settings,
         countdownEndsAt = session and session.phase == "COUNTDOWN" and session.countdownEndsAt or nil,
         startedAt = session and session.startedAt or nil,

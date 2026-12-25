@@ -271,7 +271,7 @@ end
 local pendingDiagnostic = beamjoy_avalancheDiagnostics.diagnostic
 assert(type(pendingDiagnostic) == "function", "runner diagnostic helper must remain reachable for its regression")
 do
-    local boundedPadLandingOffset = beamjoy_avalanchePropPool.boundedPadLandingOffset
+    local boundedPadLandingOffset = findUpvalue(beamjoy_avalanchePropPool.prepare, "boundedPadLandingOffset")
     assert(type(boundedPadLandingOffset) == "function")
     expect("landing offset clamps negative and oversized values and rejects non-finite values",
         boundedPadLandingOffset(-0.1) == 0 and boundedPadLandingOffset(0.5) == 0.25
@@ -3032,7 +3032,7 @@ end)()
         first.ownerID, first.serverVID, first.remoteVID, first.vid = 7, 1, firstVID, firstVID
     end
     legacyEntry.registered = true
-    local reconcileOwnedPool = beamjoy_avalanchePropPool.reconcileOwnedPool
+    local reconcileOwnedPool = findUpvalue(beamjoy_avalanchePropPool.prepare, "reconcileOwnedPool")
     assert(type(reconcileOwnedPool) == "function")
     for _, case in ipairs({
         { "network VID change", function(s) s.poolPlan[1].networkVID = 99 end },
@@ -3153,8 +3153,8 @@ end)()
             and runner.isOwnedProp(tostring(mixedRecord.props[1].vid), "rocks")
             and not runner.isOwnedProp(-1, "rocks"))
     local stableOnPad = beamjoy_avalanchePropPool.stableOnPad
-    local progressPropCycleReset = beamjoy_avalanchePropCycle.progressPropCycleReset
-    local resetDiagnostic = beamjoy_avalanchePropCycle.resetDiagnostic
+    local progressPropCycleReset = findUpvalue(beamjoy_avalanchePropCycle.update, "progressPropCycleReset")
+    local resetDiagnostic = findUpvalue(beamjoy_avalanchePropCycle.update, "resetDiagnostic")
     local referenceHeightsMatch = mixedRecord and #mixedRecord.props == 3
     for index, candidate in ipairs(candidates) do
         local entry = mixedRecord and mixedRecord.props[index]
@@ -3271,7 +3271,7 @@ end)()
         end
     end
     expect("mixed catalog pad reference heights derive from measured bounds", referenceHeightsMatch == true)
-    local boundedPadSpeedTolerance = beamjoy_avalanchePropPool.boundedPadSpeedTolerance
+    local boundedPadSpeedTolerance = findUpvalue(beamjoy_avalanchePropPool.prepare, "boundedPadSpeedTolerance")
     expect("invalid pad speed limits fall back and excessive limits stay capped",
         boundedPadSpeedTolerance("bad") == 0.05 and boundedPadSpeedTolerance(nil) == 0.05
             and boundedPadSpeedTolerance(5.0) == 0.2 and boundedPadSpeedTolerance(0.01) == 0.05)

@@ -390,6 +390,8 @@ check("lobby foundation starts with zero real prop slots and participants", init
     and initialState.propCounts.planned == 0 and initialState.participantReadyCount == 0
     and initialState.participantTotalCount == 1 and initialState.countdownEndsAt == nil)
 assert(initialState.propCatalog and #initialState.propCatalog >= 6, "catalog is included in session state")
+check("snapshot preserves the ordered reset whitelist", type(initialState.resetWhitelist) == "table"
+    and table.concat(initialState.resetWhitelist, ",") == "rocks,Puck,steel_coil,tirestacks,ball,blockwall,engine_props")
 assert(initialState.poolSize == 4 and initialState.difficulty == "medium"
     and initialState.releaseInterval == 3,
     "new lobby starts with the owner-approved four-prop pool")

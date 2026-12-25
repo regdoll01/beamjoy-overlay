@@ -47,6 +47,16 @@ class BuildOverlayTests(unittest.TestCase):
         self._seed(self.overlay / "BeamJoyServer/BeamJoyServer.lua", "overlay entry\n")
         self._seed(self.overlay / "BeamJoyServer/services/newMode.lua", "new service\n")
 
+        repo = Path(__file__).resolve().parents[1]
+        self.avalanche_paths = []
+        for component in ("BeamJoyClient", "BeamJoyServer"):
+            for module in (repo / component).rglob("avalanche*.lua"):
+                relative = module.relative_to(repo)
+                target = self.overlay / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(module.read_bytes())
+                self.avalanche_paths.append(relative)
+
         def git(*args):
             return subprocess.run(["git", "-C", str(self.overlay), *args], check=True, capture_output=True, text=True).stdout.strip()
 
@@ -119,6 +129,14 @@ class BuildOverlayTests(unittest.TestCase):
                 self.assertEqual(client_zip.read("lua/ge/extensions/beamjoy/unchanged.lua"), b"overlay-client\n")
                 client_marker = client_zip.read("lua/ge/extensions/beamjoy/overlaybuild").decode().strip()
                 self.assertEqual(client_zip.read("lua/ge/extensions/beamjoy/overlayversion"), b"0.1.0\n")
+                for path in self.avalanche_paths:
+                    component, *parts = path.parts
+                    relative = Path(*parts).as_posix()
+                    expected = (self.overlay / path).read_bytes()
+                    if component == "BeamJoyClient":
+                        self.assertEqual(client_zip.read(relative), expected)
+                    else:
+                        self.assertEqual(bundle.read(f"Server/BeamJoyServer/{relative}"), expected)
             self.assertRegex(server_marker, r"^[0-9a-f]{64}$")
             self.assertEqual(client_marker, server_marker)
             self.assertEqual(bundle.read("Server/BeamJoyServer/keep.lua"), b"keep-upstream\n")

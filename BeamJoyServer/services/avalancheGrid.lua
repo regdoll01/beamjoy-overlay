@@ -151,6 +151,7 @@ local function buildSessionSnapshot(session, errorCode, playerID)
         capacity = session and trackCapacity(session.trackId) or nil,
         enabledTracks = enabledTracks,
         settings = settings,
+        resetWhitelist = resetWhitelist,
         currentMap = currentMap,
         serverTime = os.time(),
     })

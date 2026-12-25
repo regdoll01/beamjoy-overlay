@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "BeamJoyServer"
 CLIENT = ROOT / "BeamJoyClient/lua/ge/extensions"
 # Files supplied by the pinned BeamJoy-Revived base.
-UPSTREAM_SERVER = {"dao_main", "services_players"}
+UPSTREAM_SERVER = {"dao_main", "services_core", "services_players"}
 
 
 def dependencies(path):
@@ -34,7 +34,12 @@ class AvalancheLoadersTest(unittest.TestCase):
         for name, path in modules.items():
             with self.subTest(module=name):
                 self.assertEqual(registered.count(name), 1)
-                for dependency in dependencies(path):
+                declared = dependencies(path)
+                source = path.read_text(encoding="utf-8")
+                for required in re.findall(r'\brequire\("([^"]+/avalanche\w*)"\)', source):
+                    required = required.removeprefix("ge/extensions/")
+                    self.assertIn(required.replace("/", "_"), declared)
+                for dependency in declared:
                     if dependency not in upstream:
                         dep_path = root.joinpath(*dependency.split("_")).with_suffix(".lua")
                         self.assertTrue(dep_path.is_file(), dependency)
