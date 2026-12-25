@@ -236,6 +236,7 @@ end
 beamjoy_avalancheDiagnostics = dofile(clientDir .. "avalancheDiagnostics.lua")
 beamjoy_avalanchePlacement = dofile(clientDir .. "avalanchePlacement.lua")
 beamjoy_avalanchePropGhost = dofile(clientDir .. "avalanchePropGhost.lua")
+beamjoy_avalanchePropPool = dofile(clientDir .. "avalanchePropPool.lua")
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 do
 local catalog = dofile(testsDir .. "/../BeamJoyServer/services/avalancheCatalog.lua")
@@ -269,7 +270,7 @@ end
 local pendingDiagnostic = beamjoy_avalancheDiagnostics.diagnostic
 assert(type(pendingDiagnostic) == "function", "runner diagnostic helper must remain reachable for its regression")
 do
-    local boundedPadLandingOffset = findUpvalue(runner.updateProps, "boundedPadLandingOffset")
+    local boundedPadLandingOffset = beamjoy_avalanchePropPool.boundedPadLandingOffset
     assert(type(boundedPadLandingOffset) == "function")
     expect("landing offset clamps negative and oversized values and rejects non-finite values",
         boundedPadLandingOffset(-0.1) == 0 and boundedPadLandingOffset(0.5) == 0.25
@@ -1248,7 +1249,7 @@ local function confirmReleaseAck(index)
         pendingAck.round, pendingAck.epoch, pendingAck.cycle)
 end
 ;(function()
-    local stableOnPad = findUpvalue(runner.updateProps, "stableOnPad")
+    local stableOnPad = beamjoy_avalanchePropPool.stableOnPad
     assert(type(stableOnPad) == "function")
     local position = vector(10, 20, 265)
     local velocity = vector(0, 0, 0)
@@ -2983,14 +2984,14 @@ end)()
     expect("numeric and owner-prefixed server keys settle after poolGeneration reaches five",
         runner.updateProps(state) == true and state.poolGeneration == 5
             and runner.poolReplicasReady(state))
-    local registeredProp = findUpvalue(runner.updateProps, "registeredProp")
-    local ownedPool = findUpvalue(registeredProp, "current")
+    local registeredProp = beamjoy_avalanchePropPool.registeredProp
+    local ownedPool = findUpvalue(runner.updateProps, "current")
     assert(type(registeredProp) == "function" and ownedPool and ownedPool.props[1])
     local legacyEntry = ownedPool.props[1]
     local savedSession, savedNetworkVID = legacyEntry.planSessionId, legacyEntry.networkVID
     legacyEntry.planSessionId, legacyEntry.networkVID = nil, nil
     expect("legacy entry without planSessionId accepts valid numeric server key",
-        registeredProp(legacyEntry) ~= nil)
+        registeredProp(ownedPool, legacyEntry) ~= nil)
     legacyEntry.planSessionId, legacyEntry.networkVID = savedSession, savedNetworkVID
     local first = propRegistry[firstVID]
     first.serverVID = first.remoteVID
@@ -3017,12 +3018,12 @@ end)()
             "prop_registration_identity_mismatch" },
     }) do
         case[2]()
-        local object, _, failure = registeredProp(legacyEntry)
+        local object, _, failure = registeredProp(ownedPool, legacyEntry)
         expect(case[1] .. " fails before registration", object == nil and failure == case[3])
         first.ownerID, first.serverVID, first.remoteVID, first.vid = 7, 1, firstVID, firstVID
     end
     legacyEntry.registered = true
-    local reconcileOwnedPool = findUpvalue(runner.updateProps, "reconcileOwnedPool")
+    local reconcileOwnedPool = beamjoy_avalanchePropPool.reconcileOwnedPool
     assert(type(reconcileOwnedPool) == "function")
     for _, case in ipairs({
         { "network VID change", function(s) s.poolPlan[1].networkVID = 99 end },
@@ -3142,7 +3143,7 @@ end)()
         mixedRecord and avalanche.isOwnedProp(mixedRecord.props[1].vid, "rocks")
             and runner.isOwnedProp(tostring(mixedRecord.props[1].vid), "rocks")
             and not runner.isOwnedProp(-1, "rocks"))
-    local stableOnPad = findUpvalue(runner.updateProps, "stableOnPad")
+    local stableOnPad = beamjoy_avalanchePropPool.stableOnPad
     local progressPropCycleReset = findUpvalue(runner.updateProps, "progressPropCycleReset")
     local resetDiagnostic = findUpvalue(runner.updateProps, "resetDiagnostic")
     local referenceHeightsMatch = mixedRecord and #mixedRecord.props == 3
@@ -3169,7 +3170,7 @@ end)()
         propRegistry[entry.vid].remoteVID = entry.vid
         propRegistry[entry.vid].vid = entry.vid
         if index == 1 then
-            local registeredProp = findUpvalue(runner.updateProps, "registeredProp")
+            local registeredProp = beamjoy_avalanchePropPool.registeredProp
             local ghostCalls, removedTasks, ghostTimer = {}, {}, nil
             beamjoy_vehicles.setGhostReason = function(vid, reason, state, force)
                 ghostCalls[#ghostCalls + 1] = { vid, reason, state, force }
@@ -3181,8 +3182,8 @@ end)()
                 end,
             }
             entry.registered = false
-            registeredProp(entry)
-            registeredProp(entry)
+            registeredProp(mixedRecord, entry)
+            registeredProp(mixedRecord, entry)
             local startGhost = beamjoy_avalanchePropGhost.startAvalanchePropGhost
             expect("registration replaces generic ghost with a three-second Avalanche reason once",
                 #ghostCalls == 5 and #removedTasks == 3
@@ -3261,7 +3262,7 @@ end)()
         end
     end
     expect("mixed catalog pad reference heights derive from measured bounds", referenceHeightsMatch == true)
-    local boundedPadSpeedTolerance = findUpvalue(runner.updateProps, "boundedPadSpeedTolerance")
+    local boundedPadSpeedTolerance = beamjoy_avalanchePropPool.boundedPadSpeedTolerance
     expect("invalid pad speed limits fall back and excessive limits stay capped",
         boundedPadSpeedTolerance("bad") == 0.05 and boundedPadSpeedTolerance(nil) == 0.05
             and boundedPadSpeedTolerance(5.0) == 0.2 and boundedPadSpeedTolerance(0.01) == 0.05)
