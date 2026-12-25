@@ -2,14 +2,14 @@
 
 Все роли читают [AGENTS.md](../../AGENTS.md) и работают только в рамках поручения.
 
-Параметры моделей для **Orca (Codex CLI)**:
+Параметры моделей для **Orca** (`--agent <id> --model <id> --effort <уровень>`, сверка через `orca agent models --agent <id> --json` по [workflow.md](../workflow.md#роли-и-передача-задачи)):
 
-| Роль | Model ID (`--model`) | `--effort` |
-| --- | --- | --- |
-| GameOperator | `gpt-6-luna` | `low` |
-| Tester | `gpt-6-luna` | `high` / `xhigh` |
+| Роль | Агент (`--agent`) | Model ID (`--model`) | `--effort` | Примечание |
+| --- | --- | --- | --- | --- |
+| GameOperator | `codex` | `gpt-6-luna` | `low` | Запуск стенда и `Verify` по скрипту |
+| Tester | `codex` | `gpt-6-luna` | `high` / `xhigh` | Постоянно контролировать и подгонять (может лениться); при необходимости эскалация на `codex` / `gpt-6.2-sol` или `antigravity` / `gemini-helium` по решению владельца |
 
-Запуск ролей в **Orca** и **Antigravity (вне Orca)** — по [workflow.md](../workflow.md#роли-и-передача-задачи) (в Antigravity — отдельные субагенты в свежем контексте с `workspace: "inherit"`).
+В остальных средах (вне Orca) модель и уровень усилия определяет владелец. Запуск ролей — по [workflow.md](../workflow.md#роли-и-передача-задачи) (в Antigravity — отдельные субагенты в свежем контексте с `workspace: "inherit"`).
 
 Постоянные адреса: BeamMP — `127.0.0.1:30814`, CEF CDP (`-cefdev`) — `http://127.0.0.1:8080/json` (доступен уже в главном меню), BeamMCP — `http://127.0.0.1:23512/mcp` (может подниматься только после подключения к серверу). При штатном запуске используй их без дополнительной диагностики. Конфигурация тестового стенда (`ServerRoot`, `BackupRoot`, при необходимости `LauncherDir`) хранится в `.project-local/test-server.json` корневого checkout `development`.
 
@@ -52,7 +52,7 @@ pwsh -NoProfile -File .\scripts\Session-Control.ps1 -Mode Verify `
 ## Worker — координатор
 
 1. Назначь GameOperator: передай разрешённую среду, целевую сборку, манифест и состояние очистки кэша.
-2. После `READY` от GameOperator (и подтверждённого `Verify`) назначь Tester: передай сценарии, критерии, commit/tree и манифест.
+2. После `READY` от GameOperator (и подтверждённого `Verify`) назначь Tester: передай сценарии, критерии, commit/tree и манифест. Постоянно контролируй и подгоняй Tester (он может лениться): требуй результат по каждому пункту плана и подтверждение его статуса с логами/доказательствами; не принимай общие отписки.
 3. Проверь результаты и опубликуй отчёт в Issue. Сборка и деплой — [BUILD.md](../BUILD.md), [DEPLOY.md](../DEPLOY.md).
 
 ## GameOperator
@@ -68,7 +68,7 @@ pwsh -NoProfile -File .\scripts\Session-Control.ps1 -Mode Verify `
 - Перед сценариями выполни `Session-Control.ps1 -Mode Verify -ManifestPath ... -Json` (или прими подтверждённый `READY`-вывод) и проверь совпадение commit/tree, обоих полных `overlaybuild` и обоих стартовых логов.
 - Выполняй игровые действия через `BeamMCP` (`get_game_state`, `lua_eval`, при доступном `:8080` — `cef_eval`, `console_logs`), при необходимости — Computer Use.
 - До входа в лобби режима с машиной создай её и убедись, что игрок управляет зарегистрированной машиной.
-- Верни Worker `PASS`/`FAIL`/`BLOCKED`/`NOT RUN` по сценариям, commit/tree, ID сборки, число клиентов и обезличенные доказательства ([verification.md](../verification.md)). Один клиент не доказывает мультиплеер.
+- Верни Worker `PASS`/`FAIL`/`BLOCKED`/`NOT RUN` по сценариям, commit/tree, ID сборки, число клиентов и обезличенные доказательства ([verification.md](../verification.md)). Проверь каждый пункт плана: для `PASS`/`FAIL` приложи результат фактического прогона; при блокере останови затронутые сценарии, зафиксируй причину и доказательство для `BLOCKED`, а оставшиеся непрогнанные сценарии отметь `NOT RUN` с причиной. Один клиент не доказывает мультиплеер.
 
 ## Блокеры и ограничения
 

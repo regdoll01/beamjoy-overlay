@@ -5,6 +5,7 @@
 | Документ | Назначение |
 | :--- | :--- |
 | [AGENTS.md](../AGENTS.md) | Правила работы агентов, границы и безопасность |
+| [LEAD.md](LEAD.md) | Постановка задач для Worker и контроль этапов |
 | [workflow.md](workflow.md) | Ветки (`development` / `main`), задачи, PR и `scripts/task.py` |
 | [verification.md](verification.md) | Офлайн-проверка `scripts/check.py`, CI и сценарии игровой приёмки |
 | [FILE_MAP.md](FILE_MAP.md) | Карта файлов, точек входа и игровых маршрутов |
