@@ -811,7 +811,7 @@ local function onSessionUpdate(session)
     local wasInSession = M.session ~= nil
     local wasCountdown = M.session ~= nil and M.session.state == "COUNTDOWN"
     local wasEscort = M.session ~= nil and M.session.state == "ESCORT"
-    local wasFinished = M.session ~= nil and M.session.state == "FINISHED"
+    local wasFinished = M.session ~= nil and M.session.id == session.id and M.session.state == "FINISHED"
     M.session = session
     M.countdownHudTargetMs = session.countdownSecondsLeft and
         (GetCurrentTimeMillis() + session.countdownSecondsLeft * 1000) or nil
@@ -1004,7 +1004,7 @@ local function onSessionUpdate(session)
         camera.blockCameras(table.unpack(escortBlockedCameras()))
     end
 
-    if session.state == "FINISHED" then
+    if session.state == "FINISHED" and not wasFinished then
         unlockScenario()
         camera.unblockCameras()
         M.respawnLockedUntilMs = nil
@@ -1014,26 +1014,22 @@ local function onSessionUpdate(session)
         end
         for vid in pairs(M.eliminatedVehicleVids) do
             beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
-            releaseEscortFreeze(vid)
         end
         M.eliminatedVehicleVids = {}
         M.escortFrozenVehicleVids = {}
         local myVeh = beamjoy_vehicles.getCurrentOwn()
         if myVeh then
             beamjoy_vehicles.setGhostReason(myVeh.vid, "escort", false)
+            beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false)
             beamjoy_vehicles.setGhostReason(myVeh.vid, "escortEliminated", false)
         end
-        if not wasFinished then
-            -- a round you played just ended : the notice stack offers its results (windows/notices)
-            -- while the HUD's winner popup is still on screen. Escort's `winner` is the
-            -- winning TEAM, not a player, so the notice names the translated team.
-            if beamjoy_notices then
-                local team = session.winner
-                local winnerLabel = team and
-                    beamjoy_lang.translate("beamjoy.window.escortHud.role." .. tostring(team)) or nil
-                local title = beamjoy_escort and beamjoy_escort.route and beamjoy_escort.route.name or nil
-                beamjoy_notices.results("escort", session.id, winnerLabel, title)
-            end
+        -- The notice opens the results panel with the winning team's translated name.
+        if beamjoy_notices then
+            local team = session.winner
+            local winnerLabel = team and
+                beamjoy_lang.translate("beamjoy.window.escortHud.role." .. tostring(team)) or nil
+            local title = beamjoy_escort and beamjoy_escort.route and beamjoy_escort.route.name or nil
+            beamjoy_notices.results("escort", session.id, winnerLabel, title)
         end
     end
 
@@ -1132,9 +1128,6 @@ end
 
 pushSessionStatus = function()
     local session = M.session
-    if not session then
-        return beamjoy_communications_ui.send("BJEscortSessionStatus", nil)
-    end
     local participant = getSelfParticipant()
     if not session or not participant then
         return beamjoy_communications_ui.send("BJEscortSessionStatus", nil)
