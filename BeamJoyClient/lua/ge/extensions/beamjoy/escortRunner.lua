@@ -39,6 +39,8 @@
 ---   * escortNametagColor lives here rather than in nametags.lua (2.0 reads
 ---     beamjoy_derbyRunner.derbyNametagColor from nametags.lua the same way).
 
+-- Runtime state
+
 local CAMERA_RELEASE_SECONDS = 3
 -- how often the cargo reports its own speed and distance to the nearest interceptor, in ms
 local CARGO_REPORT_INTERVAL_MS = 500
@@ -113,6 +115,8 @@ local M = {
     openSessions = {},
 }
 
+local lastGridReadySec, lastGridTimeoutSec = nil, nil
+
 ---@return BJEscortParticipant?
 local function getSelfParticipant()
     if not M.session then return nil end
@@ -127,6 +131,8 @@ local function getCargo(session)
     if not session then return nil end
     return table.find(session.participants, function(p) return p.isCargo end)
 end
+
+-- Activity lock, freeze and elimination
 
 ---@return boolean true from COUNTDOWN through ESCORT
 local function isEscortLocked()
@@ -165,6 +171,8 @@ local function applyElimination(vid)
     end
     acquireEscortFreeze(myVeh.vid)
 end
+
+-- Vehicle pools, spawn queue and confirmation
 
 local function flushSpawnQueue()
     pcall(function() MPVehicleGE.applyQueuedEvents() end)
@@ -264,6 +272,8 @@ local function onBJRequestCanSpawnVehicle(req, model, config, action)
     if action == "replace" then req.state = false end
 end
 
+-- Cameras, navigation and nametags
+
 ---@return string[]
 local function escortBlockedCameras()
     return { camera.CAMERAS.BIG_MAP, camera.CAMERAS.FREE, camera.CAMERAS.CINEMATIC, camera.CAMERAS.STEADYCAM }
@@ -298,62 +308,86 @@ local function releaseScenarioLock()
     beamjoy_communications_ui.send("BJEscortCountdown", { active = false })
 end
 
--- forward declarations : clearEscortState/onSessionUpdate below use these, the actual definitions
--- live further down next to the rest of the interception navigation-line code
-local setCargoGpsPath, updateCargoGpsGuidance
+--- Native GPS (core_groundMarkers) color set for the interception team's route to the cargo : red,
+--- matching the interception nametag color. The line color is per-route (setPath's options) but the
+--- floating arrows come from the GPS's active color set, so a set of our own is switched in for the
+--- single setPath call and the previous one put back — same technique as hunterRunner's setColoredGps.
+local INTERCEPTION_GPS_COLORS = { decals = { 1, 0.12, 0.08 }, arrows = { 0.85, 0.1, 0.06 } }
 
----@return boolean
-local function clearEscortState()
-    local had = M.session ~= nil
-    if not had then
-        -- A leave/unload can happen after Escort already ended (or before it ever started).
-        -- Only clear transient Escort bookkeeping; do not touch vehicle or scenario ownership.
-        M.eliminatedVehicleVids = {}
-        M.escortFrozenVehicleVids = {}
+--- core_groundMarkers.setPath in the interception red, or a plain setPath(nil) reset when `pos` is
+--- nil. Silent no-op when the game's ground-marker extension isn't available.
+---@param pos vec3?
+local function setCargoGpsPath(pos)
+    local gm = extensions.core_groundMarkers
+    if not gm then return end
+    local swapped, previous = false, nil
+    if pos and gm.colorSets then
+        gm.colorSets.bjEscort = INTERCEPTION_GPS_COLORS
+        previous = gm.colorSet
+        gm.colorSet = "bjEscort"
+        swapped = true
+    end
+    local ok, err = pcall(gm.setPath, pos, swapped and { color = INTERCEPTION_GPS_COLORS.decals } or nil)
+    if swapped then gm.colorSet = previous end
+    if not ok then LogError("beamjoy_escortRunner: GPS route failed: " .. tostring(err)) end
+end
+
+--- Interception-only : draws BeamNG's own navigation line from the local player to the cargo's LIVE
+--- position while a round is running. The target moves continuously, so unlike hunterRunner's
+--- waypoint routing (re-issued only when the waypoint changes) this is re-issued on every slow tick
+--- (~2 Hz, the same cadence as the cargo's own status report). Same vehicle lookup escortMarkers.lua
+--- uses for the cargo beacon: session cargo participant -> replicated vehicle by owner name. While
+--- the cargo's car isn't replicated yet there is simply no line (no crash, no stale guess), and the
+--- line is dropped as soon as the round ends, the player stops being interception, or the cargo dies.
+local function updateCargoGpsGuidance()
+    local session = M.session
+    local participant = session and getSelfParticipant() or nil
+    local active = session and session.state == "ESCORT" and
+        participant and participant.team == "interception" and not participant.eliminated
+    local cargo = active and getCargo(session) or nil
+    if cargo and not cargo.eliminated then
+        local mpVeh = beamjoy_vehicles.vehicles:find(function(v) return v.ownerName == cargo.playerName end)
+        local pos = mpVeh and mpVeh.veh and beamjoy_vehicles.getVehiclePositionRotation(mpVeh.veh)
+        if pos then
+            M.cargoGpsActive = true
+            setCargoGpsPath(pos)
+            return
+        end
+    end
+    if M.cargoGpsActive then
+        M.cargoGpsActive = false
+        setCargoGpsPath(nil)
+    end
+end
+
+--- Escort mode : a participant's nametag is colored by their team — delivery escorts blue,
+--- interception red, cargo orange. Same forced-override mechanism as nametags.lua's Infected /
+--- Derby branches (2.0 reads this from nametags.lua the same way it reads
+--- beamjoy_derbyRunner.derbyNametagColor). A no-op (isParticipant false) whenever there is no
+--- active Escort round or this vehicle's owner is not on its participant roster. Colors are freshly
+--- allocated BJColor instances on every call: nametags.lua mutates their alpha per frame, so they
+--- must never be shared or reused.
+---@param mpVeh BJVehicle
+---@return boolean isParticipant, BJColor? textColor, BJColor? bgColor
+local function escortNametagColor(mpVeh)
+    local session = M.session or M.spectatingSession
+    if not session or (session.state ~= "COUNTDOWN" and session.state ~= "ESCORT") then return false end
+    local participant = table.find(session.participants, function(p) return p.playerName == mpVeh.ownerName end)
+    if not participant then return false end
+    local textColor
+    if participant.isCargo then
+        textColor = BJColor(1, .55, .1, 1)
+    elseif participant.team == "delivery" then
+        textColor = BJColor(.3, .55, 1, 1)
+    elseif participant.team == "interception" then
+        textColor = BJColor(1, .2, .2, 1)
+    else
         return false
     end
-    M.session = nil
-    M.escortStartTimeMs = nil
-    M.gridReadyTargetMs = nil
-    M.gridTimeoutTargetMs = nil
-    M.countdownHudTargetMs = nil
-    M.holdReleaseTargetMs = nil
-    async.removeTask("BJEscortReleaseFreeze")
-    M.selfVehicleConfirmed = false
-    M.myVehicleVid = nil
-    M.lastCargoReportMs = nil
-    M.lastCargoDist = nil
-    M.cargoDetonated = false
-    M.cargoFinishReported = false
-    M.respawnLockedUntilMs = nil
-    M.respawnSecondsLeft = nil
-    M.lastSentSeconds = nil
-    M.lastWaitingChoosingOwn = nil
-    M.sentWaitingBroadcast = false
-    for vid in pairs(M.eliminatedVehicleVids) do
-        beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
-        releaseEscortFreeze(vid)
-    end
-    M.eliminatedVehicleVids = {}
-    -- drop the interception navigation line : a finished round / a left session has no cargo to
-    -- drive to any more
-    M.cargoGpsActive = false
-    setCargoGpsPath(nil)
-    restoreSpawnQueue()
-    local myVeh = beamjoy_vehicles.getCurrentOwn()
-    if myVeh then
-        -- clear only Escort-owned ghost reasons when the round ends or the player leaves
-        beamjoy_vehicles.setGhostReason(myVeh.vid, "escort", false)
-        beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false)
-        beamjoy_vehicles.setGhostReason(myVeh.vid, "escortEliminated", false)
-        releaseEscortFreeze(myVeh.vid)
-    end
-    M.escortFrozenVehicleVids = {}
-    releaseScenarioLock()
-    camera.stopForcedCameras()
-    camera.unblockCameras()
-    return had
+    return true, textColor, BJColor(0, 0, 0, .5)
 end
+
+-- Cargo telemetry and finish detection
 
 ---@param playerID integer
 ---@return BJEscortParticipant?
@@ -434,344 +468,317 @@ local function checkFinishCrossed()
     end
 end
 
---- Native GPS (core_groundMarkers) color set for the interception team's route to the cargo : red,
---- matching the interception nametag color. The line color is per-route (setPath's options) but the
---- floating arrows come from the GPS's active color set, so a set of our own is switched in for the
---- single setPath call and the previous one put back — same technique as hunterRunner's setColoredGps.
-local INTERCEPTION_GPS_COLORS = { decals = { 1, 0.12, 0.08 }, arrows = { 0.85, 0.1, 0.06 } }
-
---- core_groundMarkers.setPath in the interception red, or a plain setPath(nil) reset when `pos` is
---- nil. Silent no-op when the game's ground-marker extension isn't available.
----@param pos vec3?
-function setCargoGpsPath(pos)
-    local gm = extensions.core_groundMarkers
-    if not gm then return end
-    local swapped, previous = false, nil
-    if pos and gm.colorSets then
-        gm.colorSets.bjEscort = INTERCEPTION_GPS_COLORS
-        previous = gm.colorSet
-        gm.colorSet = "bjEscort"
-        swapped = true
-    end
-    local ok, err = pcall(gm.setPath, pos, swapped and { color = INTERCEPTION_GPS_COLORS.decals } or nil)
-    if swapped then gm.colorSet = previous end
-    if not ok then LogError("beamjoy_escortRunner: GPS route failed: " .. tostring(err)) end
-end
-
---- Interception-only : draws BeamNG's own navigation line from the local player to the cargo's LIVE
---- position while a round is running. The target moves continuously, so unlike hunterRunner's
---- waypoint routing (re-issued only when the waypoint changes) this is re-issued on every slow tick
---- (~2 Hz, the same cadence as the cargo's own status report). Same vehicle lookup escortMarkers.lua
---- uses for the cargo beacon: session cargo participant -> replicated vehicle by owner name. While
---- the cargo's car isn't replicated yet there is simply no line (no crash, no stale guess), and the
---- line is dropped as soon as the round ends, the player stops being interception, or the cargo dies.
-function updateCargoGpsGuidance()
-    local session = M.session
-    local participant = session and getSelfParticipant() or nil
-    local active = session and session.state == "ESCORT" and
-        participant and participant.team == "interception" and not participant.eliminated
-    local cargo = active and getCargo(session) or nil
-    if cargo and not cargo.eliminated then
-        local mpVeh = beamjoy_vehicles.vehicles:find(function(v) return v.ownerName == cargo.playerName end)
-        local pos = mpVeh and mpVeh.veh and beamjoy_vehicles.getVehiclePositionRotation(mpVeh.veh)
-        if pos then
-            M.cargoGpsActive = true
-            setCargoGpsPath(pos)
-            return
-        end
-    end
-    if M.cargoGpsActive then
-        M.cargoGpsActive = false
-        setCargoGpsPath(nil)
+---@param vid integer
+local function onVehicleDestroyed(vid)
+    M.eliminatedVehicleVids[vid] = nil
+    M.escortFrozenVehicleVids[vid] = nil
+    if vid ~= M.myVehicleVid then return end
+    M.myVehicleVid = nil
+    if not M.session or M.session.state ~= "ESCORT" then return end
+    local p = getSelfParticipant()
+    if not p then return end
+    if p.isCargo and not p.eliminated then
+        -- Explicit "the cargo vehicle was destroyed outright" signal. The server turns it into an
+        -- immediate interception win (winReason cargoDestroyed) instead of waiting for the gradual
+        -- speed-drop detonation, which would otherwise need speedTimeoutSec of stale 0 km/h first.
+        beamjoy_communications.send("escortCargoDestroyed", M.session.id, M.lastCargoDist or -1)
     end
 end
 
---- Returns the total player capacity of a session's frozen arena snapshot. Used by both
---- the participant status and the spectator status so the lobby can show "joined X/Y"
---- without needing a second cache request (the arena info is map-wide, but a finished
---- session may keep running on the same map while a new one is being set up).
----@param session BJEscortSession?
----@return integer
-local function maxParticipantsOf(session)
-    local arena = session and session.arenaSnapshot
-    if not arena then return 0 end
-    return #(arena.deliverySpawns or {}) + #(arena.interceptionSpawns or {})
+-- Reset policy and respawn penalty
+
+-- Reset and phase hooks refresh the HUD through the adapters below.
+local pushHud
+
+--- The same reset eligibility is used by the action filter and the native reset hook.
+local function canEscortReset(participant)
+    if not participant or participant.eliminated then return false end
+    if M.respawnLockedUntilMs and GetCurrentTimeMillis() < M.respawnLockedUntilMs then return false end
+    local s = M.session.settings
+    if participant.isCargo then
+        local blockDist = tonumber(s.cargoRespawnBlockDistanceM)
+        if M.lastCargoDist ~= nil and blockDist ~= nil and
+            M.lastCargoDist >= 0 and M.lastCargoDist <= blockDist then return false end
+        return s.cargoRespawnLimit == nil or
+            (participant.cargoRespawnCount or 0) < s.cargoRespawnLimit
+    end
+    local enabled, limit
+    if participant.team == "delivery" then
+        enabled, limit = s.deliveryRespawnEnabled, s.deliveryRespawnLimit
+    elseif participant.team == "interception" then
+        enabled, limit = s.interceptionRespawnEnabled, s.interceptionRespawnLimit
+    end
+    return enabled == true and (limit == nil or (participant.respawnCount or 0) < limit)
 end
 
----@param session BJEscortSession
-local function pushSessionStatus_impl(session)
+---@param restrictions tablelib<integer, string>
+local function onBJRequestRestrictions(restrictions)
+    if not M.session then return end
     local participant = getSelfParticipant()
-    if not session or not participant then
-        return beamjoy_communications_ui.send("BJEscortSessionStatus", nil)
-    end
-    local starter = findParticipantByID(session, session.starterID)
-    beamjoy_communications_ui.send("BJEscortSessionStatus", {
-        id = session.id,
-        state = session.state,
-        spectating = false,
-        participantCount = #session.participants,
-        maxParticipants = maxParticipantsOf(session),
-        participants = table.map(session.participants, function(p)
-            return {
-                playerID = p.playerID,
-                playerName = p.playerName,
-                displayName = p.displayName,
-                ready = p.ready,
-                team = p.team,
-                isCargo = p.isCargo,
-                vehicleModel = p.vehicleModel,
-                respawnCount = p.respawnCount,
-                eliminated = p.eliminated,
-            }
-        end),
-        team = participant.team,
-        isCargo = participant.isCargo,
-        ready = participant.ready,
-        isStarter = starter and starter.playerName == participant.playerName,
-        winner = session.winner,
-        winReason = session.winReason,
-        settings = {
-            minSpeed = session.settings.minSpeed,
-            speedTimeoutSec = session.settings.speedTimeoutSec,
-            teamAssignMode = session.settings.teamAssignMode,
-            cargoVehicleLabel = session.settings.cargoVehicleLabel,
-            deliveryVehicleLabel = session.settings.deliveryVehicleLabel,
-            interceptionVehicleLabel = session.settings.interceptionVehicleLabel,
-            randomizeVehiclePool = session.settings.randomizeVehiclePool,
-            deliveryRespawnEnabled = session.settings.deliveryRespawnEnabled,
-            deliveryRespawnDelaySec = session.settings.deliveryRespawnDelaySec,
-            deliveryRespawnLimit = session.settings.deliveryRespawnLimit,
-            interceptionRespawnEnabled = session.settings.interceptionRespawnEnabled,
-            interceptionRespawnDelaySec = session.settings.interceptionRespawnDelaySec,
-            interceptionRespawnLimit = session.settings.interceptionRespawnLimit,
-            overtimeDistanceM = session.settings.overtimeDistanceM,
-            overtimeDurationSec = session.settings.overtimeDurationSec,
-            vehicleConfirmTimeout = session.settings.vehicleConfirmTimeout,
-            roundDurationSec = session.settings.roundDurationSec,
-        },
-        gridReadySecondsLeft = M.gridReadyTargetMs and
-            math.max(0, math.ceil((M.gridReadyTargetMs - GetCurrentTimeMillis()) / 1000)) or nil,
-        gridTimeoutSecondsLeft = M.gridTimeoutTargetMs and
-            math.max(0, math.ceil((M.gridTimeoutTargetMs - GetCurrentTimeMillis()) / 1000)) or nil,
-        -- present in the incoming payload : buildBasePayload (services/escortGrid.lua) sets
-        -- roundSecondsLeft at the top level while in ESCORT with a round deadline (timed mode)
-        roundSecondsLeft = session.roundSecondsLeft,
-    })
-end
+    if not participant then return end
 
-local function pushSessionStatus()
-    if not M.session then
-        return beamjoy_communications_ui.send("BJEscortSessionStatus", nil)
+    -- No walking during LOBBY, COUNTDOWN, or ESCORT
+    if M.session.state == "LOBBY" or M.session.state == "ESCORT" then
+        restrictions:addAll({ "toggleWalkingMode", "dropPlayerAtCamera", "dropPlayerAtCameraNoReset" }, true)
     end
-    pushSessionStatus_impl(M.session)
-end
 
-local lastGridReadySec, lastGridTimeoutSec = nil, nil
-local function updateGridCountdown()
-    if not (M.gridReadyTargetMs or M.gridTimeoutTargetMs) then return end
-    local readySec = M.gridReadyTargetMs and
-        math.max(0, math.ceil((M.gridReadyTargetMs - GetCurrentTimeMillis()) / 1000)) or nil
-    local timeoutSec = M.gridTimeoutTargetMs and
-        math.max(0, math.ceil((M.gridTimeoutTargetMs - GetCurrentTimeMillis()) / 1000)) or nil
-    if readySec ~= lastGridReadySec or timeoutSec ~= lastGridTimeoutSec then
-        lastGridReadySec, lastGridTimeoutSec = readySec, timeoutSec
-        pushSessionStatus()
+    if not isEscortLocked() then return end
+
+    restrictions:addAll({
+        "nodegrabberAction", "nodegrabberGrab", "nodegrabberRender",
+        "nodegrabberStrength", "nodegrabberPadGrab", "nodegrabberPadMode",
+    }, true)
+    restrictions:addAll({ "toggle_slow_motion", "slower_motion", "faster_motion", "pause" }, true)
+    restrictions:addAll({ "switch_next_vehicle", "switch_previous_vehicle" }, true)
+
+    -- Reset gating:
+    --   * COUNTDOWN: nobody resets (grid frozen)
+    --   * ESCORT: everyone (cargo included) may only use recover_vehicle (Rewind), repairVehicleHere
+    --     (Repair) and flipVehicleUpright (Flip); every other reset/recover/reload type is blocked
+    --     (see below)
+    if M.session.state == "COUNTDOWN" then
+        restrictions:addAll({
+            "recover_vehicle", "recover_vehicle_alt", "recover_to_last_road",
+            "reset_physics", "reset_all_physics", "reload_vehicle",
+        }, true)
+    elseif M.session.state == "ESCORT" then
+        -- Only recover_vehicle (BeamNG's "Recover Vehicle", the Repair/Rewind bind), repairVehicleHere
+        -- and flipVehicleUpright are allowed; every other reset/recover/reload type is blocked outright.
+        restrictions:addAll({
+            "recover_vehicle_alt", "recover_to_last_road",
+            "reset_physics", "reset_all_physics", "reload_vehicle",
+        }, true)
+
+        if not canEscortReset(participant) then
+            restrictions:addAll({ "recover_vehicle", "repairVehicleHere", "flipVehicleUpright" }, true)
+        end
     end
 end
 
-local function pushOpenSessions()
-    beamjoy_communications_ui.send("BJEscortOpenSessions", M.openSessions or {})
-end
-
----@param list table[]
-local function onSessionsList(list)
-    local previousIds = table.map(M.openSessions or {}, function(s) return s.id end)
-    local selfName = MPConfig.getNickname()
-    table.forEach(list, function(s)
-        if not table.includes(previousIds, s.id) and s.starterName ~= selfName then
-            if beamjoy_notices then beamjoy_notices.announce("escort", s) end
-        end
-    end)
-    M.openSessions = list
-    pushOpenSessions()
-end
-
-local function pushHud()
-    local session = M.session or M.spectatingSession
-    if not session then
-        return beamjoy_communications_ui.send("BJEscortHud", { active = false })
-    end
-    if session.state == "FINISHED" then
-        -- show the round result in the HUD (winner + machine-readable reason + player role)
-        local participant = M.session and getSelfParticipant() or nil
-        return beamjoy_communications_ui.send("BJEscortHud", {
-              active = true, state = "FINISHED", id = session.id,
-              role = participant and (participant.isCargo and "cargo" or participant.team) or nil,
-              team = participant and participant.team or nil,
-              winner = session.winner, winReason = session.winReason,
-              cargoDetonated = M.cargoDetonated == true,
-              countdownWaiting = false, countdownChoosingOwn = false,
-              respawnSecondsLeft = nil,
-        })
-    end
-    if session.state == "LOBBY" or session.state == "COUNTDOWN" then
-        local readyCount = 0
-        for _, p in ipairs(session.participants) do
-            if p.ready then readyCount = readyCount + 1 end
-        end
-        local countdownSecondsLeft = nil
-        if session.state == "COUNTDOWN" and M.countdownHudTargetMs then
-            countdownSecondsLeft = math.max(0,
-                math.ceil((M.countdownHudTargetMs - GetCurrentTimeMillis()) / 1000))
-        end
-        if session.state == "COUNTDOWN" and M.lastSentSeconds ~= nil then
-            countdownSecondsLeft = M.lastSentSeconds
-        end
-        local participant = M.session and getSelfParticipant() or nil
-        return beamjoy_communications_ui.send("BJEscortHud", {
-            active = true, state = session.state, id = session.id,
-            readyCount = readyCount, participantCount = #session.participants,
-            countdownSecondsLeft = countdownSecondsLeft,
-            countdownWaiting = session.state == "COUNTDOWN" and M.sentWaitingBroadcast and
-                not M.lastWaitingChoosingOwn and M.countdownStartMs == nil or false,
-            countdownChoosingOwn = session.state == "COUNTDOWN" and M.sentWaitingBroadcast and
-                M.lastWaitingChoosingOwn == true and M.countdownStartMs == nil or false,
-            respawnSecondsLeft = nil,
-            role = participant and (participant.isCargo and "cargo" or participant.team) or nil,
-            team = participant and participant.team or nil,
-            cargoMinSpeed = session.settings and session.settings.minSpeed or nil,
-            winCondition = session.settings and session.settings.winCondition or nil,
-            cargoDetonated = false,
-        })
-    end
-    if session.state ~= "ESCORT" then
-        return beamjoy_communications_ui.send("BJEscortHud", { active = false })
-    end
-    local participant = M.session and getSelfParticipant() or nil
-    local cargo = getCargo(session)
-    local cargoSpeedKmh = cargo and cargo.cargoSpeedKmh or 0
-    -- this client's own vehicle, reused for both the interception distance and (when the local
-    -- player is the cargo) the live speed readout below
-    local myVeh = beamjoy_vehicles.getCurrentOwn()
-    -- For interception: distance from THIS client's own vehicle to the cargo's own vehicle.
-    -- Only computed for actual interception participants — spectators and cargo itself don't
-    -- need it and shouldn't pay the cost of a second vehicle lookup every HUD tick.
-    local myDistToCargo
-    if participant and participant.team == "interception" and not participant.eliminated and cargo then
-        local cargoVeh = beamjoy_vehicles.vehicles:find(function(v) return v.ownerName == cargo.playerName end)
-        if myVeh and cargoVeh and cargoVeh.veh then
-            local myPos = beamjoy_vehicles.getVehiclePositionRotation(myVeh.veh)
-            local cargoPos = beamjoy_vehicles.getVehiclePositionRotation(cargoVeh.veh)
-            if myPos and cargoPos then
-                myDistToCargo = myPos:distance(cargoPos)
-            end
-        end
-    end
-    local elapsedMs = session.escortElapsedMs or 0
-    if M.session and M.escortStartTimeMs then
-        elapsedMs = GetCurrentTimeMillis() - M.escortStartTimeMs
-    end
-    -- remaining seconds of the current approach window (nil while no interceptor is close enough
-    -- to arm it), straight from the server payload
-    local overtimeSecondsLeft = session.overtimeSecondsLeft
-    -- cargo's own view of low-speed state (mirror of server logic) and, crucially, its own live
-    -- speed : the server only echoes cargoSpeedKmh back at 1 Hz (see escortGrid.lua's
-    -- onSlowUpdate), so reading the echoed value here would leave the HUD frozen between pushes
-    -- (and stuck at 0 right after the round starts, which is what players actually see).
-    -- The low-speed rule is proximity-INDEPENDENT (anti-camp), so the warning mirrors that too:
-    -- below minSpeed means "about to detonate" whether or not an interceptor is nearby.
-    local cargoSpeedLow = false
-    if participant and participant.isCargo then
-        if myVeh then
-            cargoSpeedKmh = myVeh.veh:getVelocity():length() * 3.6
-        end
-        cargoSpeedLow = cargoSpeedKmh < (session.settings.minSpeed or 30)
-    end
-    beamjoy_communications_ui.send("BJEscortHud", {
-        active = true,
-        state = session.state,
-        id = session.id,
-        escortElapsedMs = elapsedMs,
-        role = participant and (participant.isCargo and "cargo" or participant.team) or nil,
-        team = participant and participant.team or nil,
-        isCargo = participant and participant.isCargo or false,
-        eliminated = participant and participant.eliminated == true or false,
-        cargoName = cargo and cargo.playerName or nil,
-        cargoDisplayName = cargo and cargo.displayName or nil,
-        -- spectator HUD banner ("watching <cargo>") : the UI derives the same value from
-        -- cargoDisplayName when it has no role, this field makes the payload self-describing
-        spectatingCargoName = (not participant) and (cargo and cargo.displayName) or nil,
-        cargoSpeedKmh = cargoSpeedKmh,
-        cargoMinSpeed = session.settings.minSpeed,
-        cargoSpeedLow = cargoSpeedLow,
-        cargoDetonated = M.cargoDetonated == true,
-        winCondition = session.settings and session.settings.winCondition or nil,
-        myDistToCargo = myDistToCargo,
-        overtimeSecondsLeft = overtimeSecondsLeft,
-        roundSecondsLeft = session.roundSecondsLeft,
-        countdownWaiting = false,
-        countdownChoosingOwn = false,
-        respawnSecondsLeft = M.respawnSecondsLeft,
-        winner = session.winner,
-        winReason = session.winReason,
-    })
-end
-
---- The info panel's results tab (windows/escortInfo/results) : escort has no standings to report,
---- only the winning team and the machine-readable reason the round ended. The winner is a TEAM
---- (delivery / interception), not a player, so the UI translates beamjoy.window.escortHud.role.<team>
---- and beamjoy.window.main.tabs.escort.reason.<winReason>.
---- The last participant payload is kept so the results notice can still open the panel once the
---- server has removed the session, the same way derbyRunner keeps its lastDerbyInfoPayload.
-local function pushEscortInfo()
-    local session = M.session or M.spectatingSession
-    if not session then
-        if M.lastInfoPayload then
-            beamjoy_communications_ui.send("BJEscortInfo", M.lastInfoPayload)
-        end
+--- ESCORT reset policy: only recover_vehicle (Rewind), repairVehicleHere (Repair) and
+--- flipVehicleUpright (Flip) are allowed; anything else that reaches this hook (e.g. the pause-rail
+--- recover_to_last_road button) is denied outright.
+--- 2.0's inputs.lua fires this as (req, resetType, mpVeh) — the third argument is not needed here.
+--- COUNTDOWN is denied outright as well : in 2.0 the pause-menu Repair / Flip tiles reach this hook
+--- directly (they bypass the action filter), so the "nobody resets on the frozen grid" rule cannot
+--- rely on onBJRequestRestrictions alone — same COUNTDOWN denial as derbyRunner.lua's own hook.
+---@param req RequestAuthorization
+---@param resetType string
+local function onBJRequestCurrentVehicleReset(req, resetType)
+    if not M.session then return end
+    if M.session.state == "COUNTDOWN" then
+        req.state = false
         return
     end
-    if session.state == "LOBBY" or session.state == "COUNTDOWN" then
-        -- a new round's lobby / countdown : the previous round's result is no longer "the" result
-        M.lastInfoPayload = nil
-        return beamjoy_communications_ui.send("BJEscortInfo", { active = false })
+    if M.session.state ~= "ESCORT" then return end
+    local RESET = beamjoy_inputs.RESET
+    if resetType ~= RESET.RECOVER and resetType ~= RESET.REPAIR and resetType ~= RESET.FLIP_UPRIGHT then
+        req.state = false
+        return
     end
-    local payload = {
-        active = true,
-        id = session.id,
-        state = session.state,
-        -- route arenas carry their race name (beamjoy_escort.route) ; timed "Chase Clock" arenas
-        -- have no route at all, so there is no title to show
-        title = (beamjoy_escort and beamjoy_escort.route and beamjoy_escort.route.name) or nil,
-        winner = session.winner,
-        winReason = session.winReason,
-    }
-    if M.session then M.lastInfoPayload = payload end
-    beamjoy_communications_ui.send("BJEscortInfo", payload)
+    local participant = getSelfParticipant()
+    if not canEscortReset(participant) then req.state = false end
 end
 
---- Pushes the spectator-facing summary to the Activities tab. Kept separate from
---- BJEscortSessionStatus because a spectator has no participant row in the session
---- (getSelfParticipant returns nil) and therefore never produces a normal status.
---- The HUD is pushed too: onSpectateUpdate/onSpectateRemoved used to call pushHud()
---- directly, this is now their single entry point so the Angular panel and the HUD
---- can never disagree about whether spectating is still active.
-local function pushSpectateStatus()
-    pushHud()
-    local session = M.spectatingSession
-    if not session then
-        return beamjoy_communications_ui.send("BJEscortSpectateStatus", { active = false })
+--- Reset handler for every role (cargo included): report to server + apply local freeze for the
+--- role's own respawn delay.
+---@param vid integer
+local function onVehicleResetted(vid)
+    if not M.session or M.session.state ~= "ESCORT" then return end
+    local p = getSelfParticipant()
+    if not p then return end
+    local myVeh = beamjoy_vehicles.getCurrentOwn()
+    if not myVeh or myVeh.vid ~= vid then return end
+    if p.eliminated then applyElimination(); return end
+
+    -- report to server so the respawn counter increments and the limit is enforced (cargo included)
+    beamjoy_communications.send("escortRespawnTick", M.session.id)
+
+    -- local freeze / ghost for the configured delay (self-enforced; the server doesn't push this)
+    local delaySec
+    if p.isCargo then
+        delaySec = M.session.settings.cargoRespawnFreezeSec
+    elseif p.team == "delivery" then
+        delaySec = M.session.settings.deliveryRespawnDelaySec
+    else
+        delaySec = M.session.settings.interceptionRespawnDelaySec
     end
-    beamjoy_communications_ui.send("BJEscortSpectateStatus", {
-        active = true,
-        id = session.id,
-        state = session.state,
-        winner = session.winner,
-        winReason = session.winReason,
-        roundSecondsLeft = session.roundSecondsLeft,
-        participantCount = #session.participants,
-        maxParticipants = maxParticipantsOf(session),
-    })
+    if delaySec and delaySec > 0 then
+        M.respawnLockedUntilMs = GetCurrentTimeMillis() + delaySec * 1000
+        M.respawnSecondsLeft = math.ceil(delaySec)
+        acquireEscortFreeze(vid)
+        beamjoy_vehicles.setGhostReason(vid, "escortRespawn", true)
+        pushHud()
+        -- the penalty window itself blocks resets in onBJRequestRestrictions : not a static
+        -- setting, so the restriction pass has to be re-run when it starts
+        extensions.hook("onBJScenarioChanged")
+    end
+end
+
+local function updateRespawnLock()
+    if not M.respawnLockedUntilMs then return end
+    if isSelfEliminated() then
+        M.respawnLockedUntilMs = nil
+        M.respawnSecondsLeft = nil
+        pushHud()
+        applyElimination()
+        return
+    end
+    local myVeh = beamjoy_vehicles.getCurrentOwn()
+    if myVeh then acquireEscortFreeze(myVeh.vid) end
+    local remaining = math.max(0, math.ceil((M.respawnLockedUntilMs - GetCurrentTimeMillis()) / 1000))
+    if remaining ~= M.respawnSecondsLeft then
+        M.respawnSecondsLeft = remaining
+        pushHud()
+    end
+    if GetCurrentTimeMillis() >= M.respawnLockedUntilMs then
+        M.respawnLockedUntilMs = nil
+        M.respawnSecondsLeft = nil
+        if myVeh then
+            releaseEscortFreeze(myVeh.vid)
+            beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false, false, false)
+            -- the generic "respawn" ghost can also be applied around a reset : clear it as well so
+            -- the player is never left intangible after the penalty window ends
+            beamjoy_vehicles.setGhostReason(myVeh.vid, "respawn", false)
+            local forceTaskName = "escortRespawnGhostForce-" .. myVeh.vid
+            async.removeTask(forceTaskName)
+            async.delayTask(function()
+                beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false, true)
+            end, 2000, forceTaskName)
+        end
+        pushHud()
+        -- penalty over : resets are allowed again, so restrictions must be recomputed
+        extensions.hook("onBJScenarioChanged")
+    end
+end
+
+-- Phase changes and snapshot handling
+
+local pushSessionStatus, pushEscortInfo, pushOpenSessions, pushSpectateStatus
+
+---@return boolean
+local function clearEscortState()
+    local had = M.session ~= nil
+    if not had then
+        -- A leave/unload can happen after Escort already ended (or before it ever started).
+        -- Only clear transient Escort bookkeeping; do not touch vehicle or scenario ownership.
+        M.eliminatedVehicleVids = {}
+        M.escortFrozenVehicleVids = {}
+        return false
+    end
+    M.session = nil
+    M.escortStartTimeMs = nil
+    M.gridReadyTargetMs = nil
+    M.gridTimeoutTargetMs = nil
+    M.countdownHudTargetMs = nil
+    M.holdReleaseTargetMs = nil
+    async.removeTask("BJEscortReleaseFreeze")
+    M.selfVehicleConfirmed = false
+    M.myVehicleVid = nil
+    M.lastCargoReportMs = nil
+    M.lastCargoDist = nil
+    M.cargoDetonated = false
+    M.cargoFinishReported = false
+    M.respawnLockedUntilMs = nil
+    M.respawnSecondsLeft = nil
+    M.lastSentSeconds = nil
+    M.lastWaitingChoosingOwn = nil
+    M.sentWaitingBroadcast = false
+    for vid in pairs(M.eliminatedVehicleVids) do
+        beamjoy_vehicles.setGhostReason(vid, "escortEliminated", false)
+        releaseEscortFreeze(vid)
+    end
+    M.eliminatedVehicleVids = {}
+    -- drop the interception navigation line : a finished round / a left session has no cargo to
+    -- drive to any more
+    M.cargoGpsActive = false
+    setCargoGpsPath(nil)
+    restoreSpawnQueue()
+    local myVeh = beamjoy_vehicles.getCurrentOwn()
+    if myVeh then
+        -- clear only Escort-owned ghost reasons when the round ends or the player leaves
+        beamjoy_vehicles.setGhostReason(myVeh.vid, "escort", false)
+        beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false)
+        beamjoy_vehicles.setGhostReason(myVeh.vid, "escortEliminated", false)
+        releaseEscortFreeze(myVeh.vid)
+    end
+    M.escortFrozenVehicleVids = {}
+    releaseScenarioLock()
+    camera.stopForcedCameras()
+    camera.unblockCameras()
+    return had
+end
+
+---@param vid integer
+local function onBJVehicleInstantiated(vid)
+    if not M.session then return end
+    if M.session.state ~= "COUNTDOWN" and M.session.state ~= "ESCORT" then return end
+    local p = getSelfParticipant()
+    if not p then return end
+    local mpVeh = beamjoy_vehicles.getVehicle(vid, true)
+    if not mpVeh or not mpVeh.isLocal then return end
+
+    if M.session.state == "ESCORT" then
+        -- mid-round vehicle (re)instantiation — the ordinary reset/recover re-creates the vehicle
+        -- too : just re-apply the ghost. Respawn counting happens in onVehicleResetted ->
+        -- escortRespawnTick, for cargo and non-cargo alike.
+        M.myVehicleVid = vid
+        if p.eliminated then
+            applyElimination(vid)
+            return
+        end
+        beamjoy_vehicles.setGhostReason(vid, "escort", true)
+        beamjoy_vehicles.setGhostReason(vid, "escortRespawn", false)
+        beamjoy_vehicles.setGhostReason(vid, "respawn", false)
+        -- do not leave the player ghosted until the end of the round : the re-applied "escort"
+        -- ghost is only brief spawn protection, released the same forced way as at round start
+        local forceTaskName = "escortInstantiateGhostForce-" .. vid
+        async.removeTask(forceTaskName)
+        async.delayTask(function()
+            beamjoy_vehicles.setGhostReason(vid, "escort", false, true)
+        end, 2000, forceTaskName)
+        return
+    end
+
+    -- COUNTDOWN: same treatment as the initial teleport
+    M.myVehicleVid = vid
+    if p.spawnPos then
+        beamjoy_vehicles.setVehiclePositionRotation(mpVeh.veh,
+            vec3(p.spawnPos.x, p.spawnPos.y, p.spawnPos.z),
+            vec3(p.spawnDir.x, p.spawnDir.y, p.spawnDir.z),
+            vec3(0, 0, 1), { cling = false })
+    end
+    acquireEscortFreeze(vid)
+    beamjoy_vehicles.setGhostReason(vid, "escort", true)
+    if M.scenarioLocked then
+        camera.setCamera(camera.CAMERAS.EXTERNAL)
+        camera.blockCameras(table.unpack(escortBlockedCameras()))
+    end
+    confirmOwnVehicle(M.session.id)
+end
+
+---@param cargoPlayerID integer
+local function onCargoDetonated(cargoPlayerID)
+    local p = getSelfParticipant()
+    if not p or not p.isCargo then return end
+    M.cargoDetonated = true
+    pushHud()
+    -- the cargo is always THIS client's own vehicle, so the whole "Explode" sequence applies:
+    -- velocity kick, body crumpled 0.2 s later, then the actual fire/explosion (same sequence as
+    -- beamjoy_vehicles' own explode() helper)
+    local myVeh = beamjoy_vehicles.getCurrentOwn()
+    if myVeh then
+        local vid = myVeh.vid
+        myVeh.veh:applyClusterVelocityScaleAdd(myVeh.veh:getRefNodeId(), 1, 0, 0, 3)
+        core_jobsystem.create(function(job)
+            job.sleep(.2)
+            local currVeh = beamjoy_vehicles.getCurrentOwn()
+            if currVeh and currVeh.vid == vid then
+                currVeh.veh:queueLuaCommand("beamstate.breakAllBreakgroups()")
+            end
+        end)
+        myVeh.veh:queueLuaCommand("fire.explodeVehicle()")
+    end
 end
 
 ---@param session BJEscortSession
@@ -960,8 +967,7 @@ local function onSessionUpdate(session)
         local myVeh = beamjoy_vehicles.getCurrentOwn()
         local delaySec = 0 -- escort has no per-role start delay; everyone releases together
         if M.scenarioLocked then
-            unlockScenario()
-            beamjoy_communications_ui.send("BJEscortCountdown", { active = false })
+            releaseScenarioLock()
         end
         if myVeh then
             acquireEscortFreeze(myVeh.vid)
@@ -974,8 +980,7 @@ local function onSessionUpdate(session)
                 releaseEscortFreeze(currVeh.vid)
             end
             if M.scenarioLocked then
-                unlockScenario()
-                beamjoy_communications_ui.send("BJEscortCountdown", { active = false })
+                releaseScenarioLock()
             end
             local vid = currVeh and currVeh.vid or (myVeh and myVeh.vid)
             if not vid then return end
@@ -1086,6 +1091,291 @@ local function updateCountdown()
     end
 end
 
+---@param list table[]
+local function onSessionsList(list)
+    local previousIds = table.map(M.openSessions or {}, function(s) return s.id end)
+    local selfName = MPConfig.getNickname()
+    table.forEach(list, function(s)
+        if not table.includes(previousIds, s.id) and s.starterName ~= selfName then
+            if beamjoy_notices then beamjoy_notices.announce("escort", s) end
+        end
+    end)
+    M.openSessions = list
+    pushOpenSessions()
+end
+
+local function updateGridCountdown()
+    if not (M.gridReadyTargetMs or M.gridTimeoutTargetMs) then return end
+    local readySec = M.gridReadyTargetMs and
+        math.max(0, math.ceil((M.gridReadyTargetMs - GetCurrentTimeMillis()) / 1000)) or nil
+    local timeoutSec = M.gridTimeoutTargetMs and
+        math.max(0, math.ceil((M.gridTimeoutTargetMs - GetCurrentTimeMillis()) / 1000)) or nil
+    if readySec ~= lastGridReadySec or timeoutSec ~= lastGridTimeoutSec then
+        lastGridReadySec, lastGridTimeoutSec = readySec, timeoutSec
+        pushSessionStatus()
+    end
+end
+
+-- HUD and UI snapshots
+
+--- Returns the total player capacity of a session's frozen arena snapshot. Used by both
+--- the participant status and the spectator status so the lobby can show "joined X/Y"
+--- without needing a second cache request (the arena info is map-wide, but a finished
+--- session may keep running on the same map while a new one is being set up).
+---@param session BJEscortSession?
+---@return integer
+local function maxParticipantsOf(session)
+    local arena = session and session.arenaSnapshot
+    if not arena then return 0 end
+    return #(arena.deliverySpawns or {}) + #(arena.interceptionSpawns or {})
+end
+
+pushSessionStatus = function()
+    local session = M.session
+    if not session then
+        return beamjoy_communications_ui.send("BJEscortSessionStatus", nil)
+    end
+    local participant = getSelfParticipant()
+    if not session or not participant then
+        return beamjoy_communications_ui.send("BJEscortSessionStatus", nil)
+    end
+    local starter = findParticipantByID(session, session.starterID)
+    beamjoy_communications_ui.send("BJEscortSessionStatus", {
+        id = session.id,
+        state = session.state,
+        spectating = false,
+        participantCount = #session.participants,
+        maxParticipants = maxParticipantsOf(session),
+        participants = table.map(session.participants, function(p)
+            return {
+                playerID = p.playerID,
+                playerName = p.playerName,
+                displayName = p.displayName,
+                ready = p.ready,
+                team = p.team,
+                isCargo = p.isCargo,
+                vehicleModel = p.vehicleModel,
+                respawnCount = p.respawnCount,
+                eliminated = p.eliminated,
+            }
+        end),
+        team = participant.team,
+        isCargo = participant.isCargo,
+        ready = participant.ready,
+        isStarter = starter and starter.playerName == participant.playerName,
+        winner = session.winner,
+        winReason = session.winReason,
+        settings = {
+            minSpeed = session.settings.minSpeed,
+            speedTimeoutSec = session.settings.speedTimeoutSec,
+            teamAssignMode = session.settings.teamAssignMode,
+            cargoVehicleLabel = session.settings.cargoVehicleLabel,
+            deliveryVehicleLabel = session.settings.deliveryVehicleLabel,
+            interceptionVehicleLabel = session.settings.interceptionVehicleLabel,
+            randomizeVehiclePool = session.settings.randomizeVehiclePool,
+            deliveryRespawnEnabled = session.settings.deliveryRespawnEnabled,
+            deliveryRespawnDelaySec = session.settings.deliveryRespawnDelaySec,
+            deliveryRespawnLimit = session.settings.deliveryRespawnLimit,
+            interceptionRespawnEnabled = session.settings.interceptionRespawnEnabled,
+            interceptionRespawnDelaySec = session.settings.interceptionRespawnDelaySec,
+            interceptionRespawnLimit = session.settings.interceptionRespawnLimit,
+            overtimeDistanceM = session.settings.overtimeDistanceM,
+            overtimeDurationSec = session.settings.overtimeDurationSec,
+            vehicleConfirmTimeout = session.settings.vehicleConfirmTimeout,
+            roundDurationSec = session.settings.roundDurationSec,
+        },
+        gridReadySecondsLeft = M.gridReadyTargetMs and
+            math.max(0, math.ceil((M.gridReadyTargetMs - GetCurrentTimeMillis()) / 1000)) or nil,
+        gridTimeoutSecondsLeft = M.gridTimeoutTargetMs and
+            math.max(0, math.ceil((M.gridTimeoutTargetMs - GetCurrentTimeMillis()) / 1000)) or nil,
+        -- present in the incoming payload : buildBasePayload (services/escortGrid.lua) sets
+        -- roundSecondsLeft at the top level while in ESCORT with a round deadline (timed mode)
+        roundSecondsLeft = session.roundSecondsLeft,
+    })
+end
+
+pushOpenSessions = function()
+    beamjoy_communications_ui.send("BJEscortOpenSessions", M.openSessions or {})
+end
+
+pushHud = function()
+    local session = M.session or M.spectatingSession
+    if not session then
+        return beamjoy_communications_ui.send("BJEscortHud", { active = false })
+    end
+    if session.state == "FINISHED" then
+        -- show the round result in the HUD (winner + machine-readable reason + player role)
+        local participant = M.session and getSelfParticipant() or nil
+        return beamjoy_communications_ui.send("BJEscortHud", {
+              active = true, state = "FINISHED", id = session.id,
+              role = participant and (participant.isCargo and "cargo" or participant.team) or nil,
+              team = participant and participant.team or nil,
+              winner = session.winner, winReason = session.winReason,
+              cargoDetonated = M.cargoDetonated == true,
+              countdownWaiting = false, countdownChoosingOwn = false,
+              respawnSecondsLeft = nil,
+        })
+    end
+    if session.state == "LOBBY" or session.state == "COUNTDOWN" then
+        local readyCount = 0
+        for _, p in ipairs(session.participants) do
+            if p.ready then readyCount = readyCount + 1 end
+        end
+        local countdownSecondsLeft = nil
+        if session.state == "COUNTDOWN" and M.countdownHudTargetMs then
+            countdownSecondsLeft = math.max(0,
+                math.ceil((M.countdownHudTargetMs - GetCurrentTimeMillis()) / 1000))
+        end
+        if session.state == "COUNTDOWN" and M.lastSentSeconds ~= nil then
+            countdownSecondsLeft = M.lastSentSeconds
+        end
+        local participant = M.session and getSelfParticipant() or nil
+        return beamjoy_communications_ui.send("BJEscortHud", {
+            active = true, state = session.state, id = session.id,
+            readyCount = readyCount, participantCount = #session.participants,
+            countdownSecondsLeft = countdownSecondsLeft,
+            countdownWaiting = session.state == "COUNTDOWN" and M.sentWaitingBroadcast and
+                not M.lastWaitingChoosingOwn and M.countdownStartMs == nil or false,
+            countdownChoosingOwn = session.state == "COUNTDOWN" and M.sentWaitingBroadcast and
+                M.lastWaitingChoosingOwn == true and M.countdownStartMs == nil or false,
+            respawnSecondsLeft = nil,
+            role = participant and (participant.isCargo and "cargo" or participant.team) or nil,
+            team = participant and participant.team or nil,
+            cargoMinSpeed = session.settings and session.settings.minSpeed or nil,
+            winCondition = session.settings and session.settings.winCondition or nil,
+            cargoDetonated = false,
+        })
+    end
+    if session.state ~= "ESCORT" then
+        return beamjoy_communications_ui.send("BJEscortHud", { active = false })
+    end
+    local participant = M.session and getSelfParticipant() or nil
+    local cargo = getCargo(session)
+    local cargoSpeedKmh = cargo and cargo.cargoSpeedKmh or 0
+    -- this client's own vehicle, reused for both the interception distance and (when the local
+    -- player is the cargo) the live speed readout below
+    local myVeh = beamjoy_vehicles.getCurrentOwn()
+    -- For interception: distance from THIS client's own vehicle to the cargo's own vehicle.
+    -- Only computed for actual interception participants — spectators and cargo itself don't
+    -- need it and shouldn't pay the cost of a second vehicle lookup every HUD tick.
+    local myDistToCargo
+    if participant and participant.team == "interception" and not participant.eliminated and cargo then
+        local cargoVeh = beamjoy_vehicles.vehicles:find(function(v) return v.ownerName == cargo.playerName end)
+        if myVeh and cargoVeh and cargoVeh.veh then
+            local myPos = beamjoy_vehicles.getVehiclePositionRotation(myVeh.veh)
+            local cargoPos = beamjoy_vehicles.getVehiclePositionRotation(cargoVeh.veh)
+            if myPos and cargoPos then
+                myDistToCargo = myPos:distance(cargoPos)
+            end
+        end
+    end
+    local elapsedMs = session.escortElapsedMs or 0
+    if M.session and M.escortStartTimeMs then
+        elapsedMs = GetCurrentTimeMillis() - M.escortStartTimeMs
+    end
+    -- remaining seconds of the current approach window (nil while no interceptor is close enough
+    -- to arm it), straight from the server payload
+    local overtimeSecondsLeft = session.overtimeSecondsLeft
+    -- cargo's own view of low-speed state (mirror of server logic) and, crucially, its own live
+    -- speed : the server only echoes cargoSpeedKmh back at 1 Hz (see escortGrid.lua's
+    -- onSlowUpdate), so reading the echoed value here would leave the HUD frozen between pushes
+    -- (and stuck at 0 right after the round starts, which is what players actually see).
+    -- The low-speed rule is proximity-INDEPENDENT (anti-camp), so the warning mirrors that too:
+    -- below minSpeed means "about to detonate" whether or not an interceptor is nearby.
+    local cargoSpeedLow = false
+    if participant and participant.isCargo then
+        if myVeh then
+            cargoSpeedKmh = myVeh.veh:getVelocity():length() * 3.6
+        end
+        cargoSpeedLow = cargoSpeedKmh < (session.settings.minSpeed or 30)
+    end
+    beamjoy_communications_ui.send("BJEscortHud", {
+        active = true,
+        state = session.state,
+        id = session.id,
+        escortElapsedMs = elapsedMs,
+        role = participant and (participant.isCargo and "cargo" or participant.team) or nil,
+        team = participant and participant.team or nil,
+        isCargo = participant and participant.isCargo or false,
+        eliminated = participant and participant.eliminated == true or false,
+        cargoName = cargo and cargo.playerName or nil,
+        cargoDisplayName = cargo and cargo.displayName or nil,
+        -- spectator HUD banner ("watching <cargo>") : the UI derives the same value from
+        -- cargoDisplayName when it has no role, this field makes the payload self-describing
+        spectatingCargoName = (not participant) and (cargo and cargo.displayName) or nil,
+        cargoSpeedKmh = cargoSpeedKmh,
+        cargoMinSpeed = session.settings.minSpeed,
+        cargoSpeedLow = cargoSpeedLow,
+        cargoDetonated = M.cargoDetonated == true,
+        winCondition = session.settings and session.settings.winCondition or nil,
+        myDistToCargo = myDistToCargo,
+        overtimeSecondsLeft = overtimeSecondsLeft,
+        roundSecondsLeft = session.roundSecondsLeft,
+        countdownWaiting = false,
+        countdownChoosingOwn = false,
+        respawnSecondsLeft = M.respawnSecondsLeft,
+        winner = session.winner,
+        winReason = session.winReason,
+    })
+end
+
+--- The info panel's results tab (windows/escortInfo/results) : escort has no standings to report,
+--- only the winning team and the machine-readable reason the round ended. The winner is a TEAM
+--- (delivery / interception), not a player, so the UI translates beamjoy.window.escortHud.role.<team>
+--- and beamjoy.window.main.tabs.escort.reason.<winReason>.
+--- The last participant payload is kept so the results notice can still open the panel once the
+--- server has removed the session, the same way derbyRunner keeps its lastDerbyInfoPayload.
+pushEscortInfo = function()
+    local session = M.session or M.spectatingSession
+    if not session then
+        if M.lastInfoPayload then
+            beamjoy_communications_ui.send("BJEscortInfo", M.lastInfoPayload)
+        end
+        return
+    end
+    if session.state == "LOBBY" or session.state == "COUNTDOWN" then
+        -- a new round's lobby / countdown : the previous round's result is no longer "the" result
+        M.lastInfoPayload = nil
+        return beamjoy_communications_ui.send("BJEscortInfo", { active = false })
+    end
+    local payload = {
+        active = true,
+        id = session.id,
+        state = session.state,
+        -- route arenas carry their race name (beamjoy_escort.route) ; timed "Chase Clock" arenas
+        -- have no route at all, so there is no title to show
+        title = (beamjoy_escort and beamjoy_escort.route and beamjoy_escort.route.name) or nil,
+        winner = session.winner,
+        winReason = session.winReason,
+    }
+    if M.session then M.lastInfoPayload = payload end
+    beamjoy_communications_ui.send("BJEscortInfo", payload)
+end
+
+--- Pushes the spectator-facing summary to the Activities tab. Kept separate from
+--- BJEscortSessionStatus because a spectator has no participant row in the session
+--- (getSelfParticipant returns nil) and therefore never produces a normal status.
+--- The HUD is pushed too: onSpectateUpdate/onSpectateRemoved used to call pushHud()
+--- directly, this is now their single entry point so the Angular panel and the HUD
+--- can never disagree about whether spectating is still active.
+pushSpectateStatus = function()
+    pushHud()
+    local session = M.spectatingSession
+    if not session then
+        return beamjoy_communications_ui.send("BJEscortSpectateStatus", { active = false })
+    end
+    beamjoy_communications_ui.send("BJEscortSpectateStatus", {
+        active = true,
+        id = session.id,
+        state = session.state,
+        winner = session.winner,
+        winReason = session.winReason,
+        roundSecondsLeft = session.roundSecondsLeft,
+        participantCount = #session.participants,
+        maxParticipants = maxParticipantsOf(session),
+    })
+end
+
 local function pushCountdown()
     if not M.session or M.session.state ~= "COUNTDOWN" then return end
     if M.countdownStartMs and M.lastSentSeconds ~= nil then
@@ -1096,263 +1386,8 @@ local function pushCountdown()
     end
 end
 
---- The same reset eligibility is used by the action filter and the native reset hook.
-local function canEscortReset(participant)
-    if not participant or participant.eliminated then return false end
-    if M.respawnLockedUntilMs and GetCurrentTimeMillis() < M.respawnLockedUntilMs then return false end
-    local s = M.session.settings
-    if participant.isCargo then
-        local blockDist = tonumber(s.cargoRespawnBlockDistanceM)
-        if M.lastCargoDist ~= nil and blockDist ~= nil and
-            M.lastCargoDist >= 0 and M.lastCargoDist <= blockDist then return false end
-        return s.cargoRespawnLimit == nil or
-            (participant.cargoRespawnCount or 0) < s.cargoRespawnLimit
-    end
-    local enabled, limit
-    if participant.team == "delivery" then
-        enabled, limit = s.deliveryRespawnEnabled, s.deliveryRespawnLimit
-    elseif participant.team == "interception" then
-        enabled, limit = s.interceptionRespawnEnabled, s.interceptionRespawnLimit
-    end
-    return enabled == true and (limit == nil or (participant.respawnCount or 0) < limit)
-end
+-- Commands and extension hooks
 
----@param restrictions tablelib<integer, string>
-local function onBJRequestRestrictions(restrictions)
-    if not M.session then return end
-    local participant = getSelfParticipant()
-    if not participant then return end
-
-    -- No walking during LOBBY, COUNTDOWN, or ESCORT
-    if M.session.state == "LOBBY" or M.session.state == "ESCORT" then
-        restrictions:addAll({ "toggleWalkingMode", "dropPlayerAtCamera", "dropPlayerAtCameraNoReset" }, true)
-    end
-
-    if not isEscortLocked() then return end
-
-    restrictions:addAll({
-        "nodegrabberAction", "nodegrabberGrab", "nodegrabberRender",
-        "nodegrabberStrength", "nodegrabberPadGrab", "nodegrabberPadMode",
-    }, true)
-    restrictions:addAll({ "toggle_slow_motion", "slower_motion", "faster_motion", "pause" }, true)
-    restrictions:addAll({ "switch_next_vehicle", "switch_previous_vehicle" }, true)
-
-    -- Reset gating:
-    --   * COUNTDOWN: nobody resets (grid frozen)
-    --   * ESCORT: everyone (cargo included) may only use recover_vehicle (Rewind), repairVehicleHere
-    --     (Repair) and flipVehicleUpright (Flip); every other reset/recover/reload type is blocked
-    --     (see below)
-    if M.session.state == "COUNTDOWN" then
-        restrictions:addAll({
-            "recover_vehicle", "recover_vehicle_alt", "recover_to_last_road",
-            "reset_physics", "reset_all_physics", "reload_vehicle",
-        }, true)
-    elseif M.session.state == "ESCORT" then
-        -- Only recover_vehicle (BeamNG's "Recover Vehicle", the Repair/Rewind bind), repairVehicleHere
-        -- and flipVehicleUpright are allowed; every other reset/recover/reload type is blocked outright.
-        restrictions:addAll({
-            "recover_vehicle_alt", "recover_to_last_road",
-            "reset_physics", "reset_all_physics", "reload_vehicle",
-        }, true)
-
-        if not canEscortReset(participant) then
-            restrictions:addAll({ "recover_vehicle", "repairVehicleHere", "flipVehicleUpright" }, true)
-        end
-    end
-end
-
---- ESCORT reset policy: only recover_vehicle (Rewind), repairVehicleHere (Repair) and
---- flipVehicleUpright (Flip) are allowed; anything else that reaches this hook (e.g. the pause-rail
---- recover_to_last_road button) is denied outright.
---- 2.0's inputs.lua fires this as (req, resetType, mpVeh) — the third argument is not needed here.
---- COUNTDOWN is denied outright as well : in 2.0 the pause-menu Repair / Flip tiles reach this hook
---- directly (they bypass the action filter), so the "nobody resets on the frozen grid" rule cannot
---- rely on onBJRequestRestrictions alone — same COUNTDOWN denial as derbyRunner.lua's own hook.
----@param req RequestAuthorization
----@param resetType string
-local function onBJRequestCurrentVehicleReset(req, resetType)
-    if not M.session then return end
-    if M.session.state == "COUNTDOWN" then
-        req.state = false
-        return
-    end
-    if M.session.state ~= "ESCORT" then return end
-    local RESET = beamjoy_inputs.RESET
-    if resetType ~= RESET.RECOVER and resetType ~= RESET.REPAIR and resetType ~= RESET.FLIP_UPRIGHT then
-        req.state = false
-        return
-    end
-    local participant = getSelfParticipant()
-    if not canEscortReset(participant) then req.state = false end
-end
-
---- Reset handler for every role (cargo included): report to server + apply local freeze for the
---- role's own respawn delay.
----@param vid integer
-local function onVehicleResetted(vid)
-    if not M.session or M.session.state ~= "ESCORT" then return end
-    local p = getSelfParticipant()
-    if not p then return end
-    local myVeh = beamjoy_vehicles.getCurrentOwn()
-    if not myVeh or myVeh.vid ~= vid then return end
-    if p.eliminated then applyElimination(); return end
-
-    -- report to server so the respawn counter increments and the limit is enforced (cargo included)
-    beamjoy_communications.send("escortRespawnTick", M.session.id)
-
-    -- local freeze / ghost for the configured delay (self-enforced; the server doesn't push this)
-    local delaySec
-    if p.isCargo then
-        delaySec = M.session.settings.cargoRespawnFreezeSec
-    elseif p.team == "delivery" then
-        delaySec = M.session.settings.deliveryRespawnDelaySec
-    else
-        delaySec = M.session.settings.interceptionRespawnDelaySec
-    end
-    if delaySec and delaySec > 0 then
-        M.respawnLockedUntilMs = GetCurrentTimeMillis() + delaySec * 1000
-        M.respawnSecondsLeft = math.ceil(delaySec)
-        acquireEscortFreeze(vid)
-        beamjoy_vehicles.setGhostReason(vid, "escortRespawn", true)
-        pushHud()
-        -- the penalty window itself blocks resets in onBJRequestRestrictions : not a static
-        -- setting, so the restriction pass has to be re-run when it starts
-        extensions.hook("onBJScenarioChanged")
-    end
-end
-
-local function updateRespawnLock()
-    if not M.respawnLockedUntilMs then return end
-    if isSelfEliminated() then
-        M.respawnLockedUntilMs = nil
-        M.respawnSecondsLeft = nil
-        pushHud()
-        applyElimination()
-        return
-    end
-    local myVeh = beamjoy_vehicles.getCurrentOwn()
-    if myVeh then acquireEscortFreeze(myVeh.vid) end
-    local remaining = math.max(0, math.ceil((M.respawnLockedUntilMs - GetCurrentTimeMillis()) / 1000))
-    if remaining ~= M.respawnSecondsLeft then
-        M.respawnSecondsLeft = remaining
-        pushHud()
-    end
-    if GetCurrentTimeMillis() >= M.respawnLockedUntilMs then
-        M.respawnLockedUntilMs = nil
-        M.respawnSecondsLeft = nil
-        if myVeh then
-            releaseEscortFreeze(myVeh.vid)
-            beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false, false, false)
-            -- the generic "respawn" ghost can also be applied around a reset : clear it as well so
-            -- the player is never left intangible after the penalty window ends
-            beamjoy_vehicles.setGhostReason(myVeh.vid, "respawn", false)
-            local forceTaskName = "escortRespawnGhostForce-" .. myVeh.vid
-            async.removeTask(forceTaskName)
-            async.delayTask(function()
-                beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false, true)
-            end, 2000, forceTaskName)
-        end
-        pushHud()
-        -- penalty over : resets are allowed again, so restrictions must be recomputed
-        extensions.hook("onBJScenarioChanged")
-    end
-end
-
----@param vid integer
-local function onBJVehicleInstantiated(vid)
-    if not M.session then return end
-    if M.session.state ~= "COUNTDOWN" and M.session.state ~= "ESCORT" then return end
-    local p = getSelfParticipant()
-    if not p then return end
-    local mpVeh = beamjoy_vehicles.getVehicle(vid, true)
-    if not mpVeh or not mpVeh.isLocal then return end
-
-    if M.session.state == "ESCORT" then
-        -- mid-round vehicle (re)instantiation — the ordinary reset/recover re-creates the vehicle
-        -- too : just re-apply the ghost. Respawn counting happens in onVehicleResetted ->
-        -- escortRespawnTick, for cargo and non-cargo alike.
-        M.myVehicleVid = vid
-        if p.eliminated then
-            applyElimination(vid)
-            return
-        end
-        beamjoy_vehicles.setGhostReason(vid, "escort", true)
-        beamjoy_vehicles.setGhostReason(vid, "escortRespawn", false)
-        beamjoy_vehicles.setGhostReason(vid, "respawn", false)
-        -- do not leave the player ghosted until the end of the round : the re-applied "escort"
-        -- ghost is only brief spawn protection, released the same forced way as at round start
-        local forceTaskName = "escortInstantiateGhostForce-" .. vid
-        async.removeTask(forceTaskName)
-        async.delayTask(function()
-            beamjoy_vehicles.setGhostReason(vid, "escort", false, true)
-        end, 2000, forceTaskName)
-        return
-    end
-
-    -- COUNTDOWN: same treatment as the initial teleport
-    M.myVehicleVid = vid
-    if p.spawnPos then
-        beamjoy_vehicles.setVehiclePositionRotation(mpVeh.veh,
-            vec3(p.spawnPos.x, p.spawnPos.y, p.spawnPos.z),
-            vec3(p.spawnDir.x, p.spawnDir.y, p.spawnDir.z),
-            vec3(0, 0, 1), { cling = false })
-    end
-    acquireEscortFreeze(vid)
-    beamjoy_vehicles.setGhostReason(vid, "escort", true)
-    if M.scenarioLocked then
-        camera.setCamera(camera.CAMERAS.EXTERNAL)
-        camera.blockCameras(table.unpack(escortBlockedCameras()))
-    end
-    confirmOwnVehicle(M.session.id)
-end
-
----@param vid integer
-local function onVehicleDestroyed(vid)
-    M.eliminatedVehicleVids[vid] = nil
-    M.escortFrozenVehicleVids[vid] = nil
-    if vid ~= M.myVehicleVid then return end
-    M.myVehicleVid = nil
-    if not M.session or M.session.state ~= "ESCORT" then return end
-    local p = getSelfParticipant()
-    if not p then return end
-    if p.isCargo and not p.eliminated then
-        -- Explicit "the cargo vehicle was destroyed outright" signal. The server turns it into an
-        -- immediate interception win (winReason cargoDestroyed) instead of waiting for the gradual
-        -- speed-drop detonation, which would otherwise need speedTimeoutSec of stale 0 km/h first.
-        beamjoy_communications.send("escortCargoDestroyed", M.session.id, M.lastCargoDist or -1)
-    end
-end
-
----@param sessionId string
----@param cargoPlayerID integer
-local function onCargoDetonated(cargoPlayerID)
-    local p = getSelfParticipant()
-    if not p or not p.isCargo then return end
-    M.cargoDetonated = true
-    pushHud()
-    -- the cargo is always THIS client's own vehicle, so the whole "Explode" sequence applies:
-    -- velocity kick, body crumpled 0.2 s later, then the actual fire/explosion (same sequence as
-    -- beamjoy_vehicles' own explode() helper)
-    local myVeh = beamjoy_vehicles.getCurrentOwn()
-    if myVeh then
-        local vid = myVeh.vid
-        myVeh.veh:applyClusterVelocityScaleAdd(myVeh.veh:getRefNodeId(), 1, 0, 0, 3)
-        core_jobsystem.create(function(job)
-            job.sleep(.2)
-            local currVeh = beamjoy_vehicles.getCurrentOwn()
-            if currVeh and currVeh.vid == vid then
-                currVeh.veh:queueLuaCommand("beamstate.breakAllBreakgroups()")
-            end
-        end)
-        myVeh.veh:queueLuaCommand("fire.explodeVehicle()")
-    end
-end
-
-local function onCargoDetonatedEvent(cargoPlayerID)
-    onCargoDetonated(cargoPlayerID)
-end
-
---- Console entry points
 local function startEscort(opts)
     beamjoy_communications.send("escortStart", opts or {})
 end
@@ -1398,7 +1433,7 @@ local function onInit()
     beamjoy_communications.addHandler("escortSessionRemoved", M.onSessionRemoved)
     beamjoy_communications.addHandler("escortSpectateUpdate", M.onSpectateUpdate)
     beamjoy_communications.addHandler("escortSpectateRemoved", M.onSpectateRemoved)
-    beamjoy_communications.addHandler("escortCargoDetonated", onCargoDetonatedEvent)
+    beamjoy_communications.addHandler("escortCargoDetonated", onCargoDetonated)
 
     beamjoy_communications_ui.addHandler("BJEscortStart", M.startEscort)
     beamjoy_communications_ui.addHandler("BJEscortJoin", M.joinEscort)
@@ -1470,33 +1505,6 @@ local function onSlowUpdate()
         flushSpawnQueue()
         if not (M.session and M.session.state == "COUNTDOWN") then restoreSpawnQueue() end
     end
-end
-
---- Escort mode : a participant's nametag is colored by their team — delivery escorts blue,
---- interception red, cargo orange. Same forced-override mechanism as nametags.lua's Infected /
---- Derby branches (2.0 reads this from nametags.lua the same way it reads
---- beamjoy_derbyRunner.derbyNametagColor). A no-op (isParticipant false) whenever there is no
---- active Escort round or this vehicle's owner is not on its participant roster. Colors are freshly
---- allocated BJColor instances on every call: nametags.lua mutates their alpha per frame, so they
---- must never be shared or reused.
----@param mpVeh BJVehicle
----@return boolean isParticipant, BJColor? textColor, BJColor? bgColor
-local function escortNametagColor(mpVeh)
-    local session = M.session or M.spectatingSession
-    if not session or (session.state ~= "COUNTDOWN" and session.state ~= "ESCORT") then return false end
-    local participant = table.find(session.participants, function(p) return p.playerName == mpVeh.ownerName end)
-    if not participant then return false end
-    local textColor
-    if participant.isCargo then
-        textColor = BJColor(1, .55, .1, 1)
-    elseif participant.team == "delivery" then
-        textColor = BJColor(.3, .55, 1, 1)
-    elseif participant.team == "interception" then
-        textColor = BJColor(1, .2, .2, 1)
-    else
-        return false
-    end
-    return true, textColor, BJColor(0, 0, 0, .5)
 end
 
 --- Leaving the server / unloading the extension / exiting : besides the spawn-queue reset, drop the
