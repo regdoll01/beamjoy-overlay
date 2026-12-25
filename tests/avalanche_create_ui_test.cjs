@@ -241,7 +241,14 @@ controller.create();
 check("2/2 blocks BJAvalancheCreate send", sends.length === beforeSlotBlocked);
 handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 0, maxSlots: 2, drainingSlots: 0, canCreate: false }));
 check("server canCreate=false blocks create even when occupiedSlots < maxSlots (e.g. external conflict)",
-    controller.slotsFull() && !controller.canCreate() && controller.createProblem() === "no_spatial_slot");
+    controller.externallyBlocked() && controller.slotsFull() && !controller.canCreate()
+    && controller.createProblem() === "no_spatial_slot");
+check("template distinguishes external block message from full sites message",
+    html.includes("avalanche.slotsBlockedExternal")
+    && html.includes("$ctrl.externallyBlocked()")
+    && html.includes("$ctrl.slotsFull() && !$ctrl.externallyBlocked()"));
+handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 2, maxSlots: 2, drainingSlots: 0, canCreate: false }));
+check("full 2/2 is not marked externallyBlocked", !controller.externallyBlocked() && controller.slotsFull());
 handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 1, maxSlots: 2, drainingSlots: 0, canCreate: true }));
 controller.createPoolSize = 10;
 check("freeing a slot back to 1/2 re-enables create",

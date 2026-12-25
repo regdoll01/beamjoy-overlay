@@ -88,7 +88,11 @@ check("open lobby Join button stays separate on session.joinable",
     && !/joinSession[\s\S]{0,80}canStartArena/.test(act));
 check("client bridge forwards arenaAvailability as BJFootballArenaAvailability",
     fbBridge.includes("onSessionsList(list, availability)")
+    && fbBridge.includes("normalizeArenaAvailability")
     && fbBridge.includes('"BJFootballArenaAvailability"'));
+check("Russian Football wording avoids ambiguous phrasing",
+    srvRu["football.error.arenaOverlap"].includes("зоной другого запущенного режима")
+    && ru["beamjoy.window.main.tabs.football.arenaUnavailable.unknownBounds"].includes("одновременно с другим режимом"));
 
 let fbComponent;
 vm.runInNewContext(actJs, {
@@ -114,11 +118,27 @@ fbHandlers.BJFootballArenaInfo({}, {
         { id: 3, name: "Custom", enabled: true },
     ],
 });
-fbHandlers.BJFootballArenaAvailability({}, {
-    "1": { arenaId: 1, available: false, reason: "occupied" },
-    "2": { arenaId: 2, available: true },
-    "3": { arenaId: 3, available: false, reason: "unknownBounds" },
-});
+// Sequential IDs (1, 2) delivered as a 0-based JS array (matching CEF serialization).
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 1, available: false, reason: "occupied" },
+    { arenaId: 2, available: true },
+]);
+check("sequential array keeps arena 1 blocked and arena 2 free without off-by-one shift",
+    !fbCtrl.canStartArena({ id: 1, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 1 }) === "occupied"
+    && fbCtrl.canStartArena({ id: 2, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 2 }) === null);
+// Sparse IDs (1, 5) delivered as a 0-based JS array.
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 1, available: false, reason: "occupied" },
+    { arenaId: 5, available: true },
+]);
+check("sparse array keeps arena 1 blocked and arena 5 free",
+    !fbCtrl.canStartArena({ id: 1, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 1 }) === "occupied"
+    && fbCtrl.canStartArena({ id: 5, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 5 }) === null);
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 1, available: false, reason: "occupied" },
+    { arenaId: 2, available: true },
+    { arenaId: 3, available: false, reason: "unknownBounds" },
+]);
 check("controller blocks occupied and unknownBounds arenas while keeping free arena startable",
     !fbCtrl.canStartArena({ id: 1, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 1 }) === "occupied"
     && fbCtrl.canStartArena({ id: 2, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 2 }) === null
@@ -127,9 +147,9 @@ fbCtrl.start({ stopPropagation() {} }, { id: 1, enabled: true });
 check("start() does not open settings for an occupied arena", fbCtrl.startingArena == null);
 fbCtrl.start({ stopPropagation() {} }, { id: 2, enabled: true });
 check("start() opens settings for a free arena", fbCtrl.startingArena && fbCtrl.startingArena.id === 2);
-fbHandlers.BJFootballArenaAvailability({}, {
-    "2": { arenaId: 2, available: false, reason: "draining" },
-});
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 2, available: false, reason: "draining" },
+]);
 fbCtrl.confirmStart({ stopPropagation() {} });
 check("confirmStart() cancels cleanly if arena becomes draining before submit",
     fbSends.length === 0 && fbCtrl.startingArena === null);

@@ -1631,12 +1631,23 @@ do
     check("third session rejected in LOBBY/LOBBY with no_spatial_slot",
         not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
 
-    -- Move session 1 through PREPARING -> COUNTDOWN -> ACTIVE -> RESULTS while session 2 stays in LOBBY.
-    local task1 = beginRound(1, s1, { 1 })
-    check("session 1 entered PREPARING", state(1).phase == "PREPARING" or state(1).phase == "COUNTDOWN")
-    assertLobbies("PREPARING/COUNTDOWN still keeps 2/2 slots occupied", 2, 0, false)
+    -- Move session 1 through PREPARING, then COUNTDOWN, then ACTIVE, then RESULTS while session 2 stays in LOBBY.
+    handlers.avalancheStart(context(1), s1)
+    check("session 1 entered PREPARING", state(1).phase == "PREPARING")
+    assertLobbies("PREPARING keeps 2/2 slots occupied", 2, 0, false)
     handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
-    check("third session rejected while session 1 is preparing/counting down",
+    check("third session rejected while session 1 is PREPARING",
+        not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
+
+    -- Complete pool & participant readiness to enter COUNTDOWN (distinct from PREPARING).
+    local prepSession = state(1)
+    registerPlannedProps(prepSession)
+    startReady(1, s1, prepSession.round)
+    local task1 = #scheduled
+    check("session 1 entered COUNTDOWN", state(1).phase == "COUNTDOWN")
+    assertLobbies("COUNTDOWN keeps 2/2 slots occupied", 2, 0, false)
+    handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    check("third session rejected while session 1 is COUNTDOWN",
         not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
 
     finishCountdown(task1)
@@ -1666,10 +1677,28 @@ do
     -- Ack cleanup while drain timer is still running: slot stays draining.
     confirmCleanup(1)
     assertLobbies("cleanup ACK alone keeps draining slot held until PROP_DRAIN_SECONDS expires", 2, 1, false)
-    -- Advance past drain expiry and tick onSlowUpdate: slot 1 releases, session 2 stays untouched.
+    -- Event ordering: avalancheStateRequest AFTER expiry but BEFORE onSlowUpdate must NOT delete
+    -- the drainingSlots entry, otherwise onSlowUpdate would skip the broadcast & Football notify.
+    local savedFbGrid = services_footballGrid
+    local fbNotifyCount = 0
+    services_footballGrid = {
+        conflictsWithArenaBounds = function() return false end,
+        pushSessionsList = function() fbNotifyCount = fbNotifyCount + 1 end,
+    }
     mockTime = mockTime + 6
+    handlers.avalancheStateRequest(context(3))
+    do
+        local reqLobbies = lastMessage("avalancheLobbies", 3)
+        check("targeted stateRequest sees expired slot free (1/2, canCreate=true)",
+            reqLobbies and reqLobbies.occupiedSlots == 1 and reqLobbies.drainingSlots == 0 and reqLobbies.canCreate == true)
+        check("targeted stateRequest before onSlowUpdate did not notify Football yet",
+            fbNotifyCount == 0)
+        assertLobbies("global broadcast is still 2/2 until onSlowUpdate runs", 2, 1, false)
+    end
     grid.onSlowUpdate()
-    assertLobbies("onSlowUpdate frees expired drain slot to 1/2 and canCreate=true", 1, 0, true)
+    assertLobbies("onSlowUpdate frees expired drain slot to 1/2 and canCreate=true even after stateRequest", 1, 0, true)
+    check("onSlowUpdate notifies Football after drain expiry even after prior stateRequest", fbNotifyCount == 1)
+    services_footballGrid = savedFbGrid
     check("session 2 remains unaffected when slot 1 frees", state(2).sessionId == s2 and state(2).phase == "LOBBY")
 
     -- Player 3 can now occupy the freed slot.
