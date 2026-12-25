@@ -21,6 +21,7 @@
 - Для таких задач используй `python -B scripts/task.py start|checkpoint|closeout <N>` ([docs/workflow.md](docs/workflow.md)). При ручной работе перед PR обязательно выполни `python -B scripts/check.py` и `git diff --check`.
 - Для параллельных задач используй отдельный зарегистрированный `git worktree` этого репозитория, оставляя корневой каталог на `development`. Правила сред (Orca / Antigravity) и ограничения `task.py --worktree` — [docs/workflow.md](docs/workflow.md#ветки-и-рабочие-деревья).
 - Коммить только явными путями (`--path`), без `git add .`. Не расчищай рабочее дерево через `git reset --hard`, `git clean`, автоматический `stash` или `git push --force`.
+- Codex при коммите добавляет трейлер `Co-authored-by: Codex <noreply@openai.com>`.
 - Это самостоятельный репозиторий `regdoll01/beamjoy-overlay`. Исходный `foodcache3/BeamJoy-Revived` — только справочник и неизменяемая база для сборки: не добавляй его как `remote` и не сливай его ветки.
 
 ## Код и совместимость
