@@ -233,6 +233,9 @@ log = function(level, category, message)
     clientLogs[#clientLogs + 1] = { level = level, category = category, message = message }
 end
 
+beamjoy_avalancheDiagnostics = dofile(clientDir .. "avalancheDiagnostics.lua")
+beamjoy_avalanchePlacement = dofile(clientDir .. "avalanchePlacement.lua")
+beamjoy_avalanchePropGhost = dofile(clientDir .. "avalanchePropGhost.lua")
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 do
 local catalog = dofile(testsDir .. "/../BeamJoyServer/services/avalancheCatalog.lua")
@@ -263,7 +266,7 @@ local function findUpvalue(fn, target, seen)
         if nested ~= nil then return nested end
     end
 end
-local pendingDiagnostic = findUpvalue(runner.updateProps, "diagnostic")
+local pendingDiagnostic = beamjoy_avalancheDiagnostics.diagnostic
 assert(type(pendingDiagnostic) == "function", "runner diagnostic helper must remain reachable for its regression")
 do
     local boundedPadLandingOffset = findUpvalue(runner.updateProps, "boundedPadLandingOffset")
@@ -273,7 +276,7 @@ do
             and boundedPadLandingOffset(0 / 0) == nil and boundedPadLandingOffset(math.huge) == nil)
 end
 ;(function()
-    local reservePadPoints = findUpvalue(runner.updateProps, "reservePadPoints")
+    local reservePadPoints = beamjoy_avalanchePlacement.reservePadPoints
     assert(type(reservePadPoints) == "function")
     local originalBe = be
     local originalVec3 = vec3
@@ -302,7 +305,7 @@ end
     vec3 = originalVec3
 end)()
 ;(function()
-    local reservePadPoints = findUpvalue(runner.updateProps, "reservePadPoints")
+    local reservePadPoints = beamjoy_avalanchePlacement.reservePadPoints
     local originalBe, originalVec3, originalCreateObject = be, vec3, createObject
     local originalActivePrefab = activePrefab
     vec3 = function(x, y, z) return { x = x, y = y, z = z } end
@@ -317,8 +320,8 @@ end)()
         end
         return samples
     end
-    local createPadMesh = findUpvalue(runner.apply, "createPadMesh")
-    local choosePadSpec = findUpvalue(runner.apply, "choosePadSpec")
+    local createPadMesh = beamjoy_avalanchePlacement.createPadMesh
+    local choosePadSpec = beamjoy_avalanchePlacement.choosePadSpec
     assert(type(createPadMesh) == "function" and type(choosePadSpec) == "function")
     for _, arenaOffsetX in ipairs({ 0, 2600 }) do
         local startZ = arenaOffsetX == 0 and 250 or 640.57
@@ -3180,7 +3183,7 @@ end)()
             entry.registered = false
             registeredProp(entry)
             registeredProp(entry)
-            local startGhost = findUpvalue(registeredProp, "startAvalanchePropGhost")
+            local startGhost = beamjoy_avalanchePropGhost.startAvalanchePropGhost
             expect("registration replaces generic ghost with a three-second Avalanche reason once",
                 #ghostCalls == 5 and #removedTasks == 3
                     and removedTasks[1] == "ghostRespawnProtect-" .. entry.vid
