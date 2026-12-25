@@ -82,9 +82,10 @@ end
 
 local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
+package.path = testsDir .. "/../BeamJoyServer/?.lua;" .. package.path
 local servicesDir = testsDir .. "/../BeamJoyServer/services/"
 utils_activityBounds = dofile(testsDir .. "/../BeamJoyServer/utils/activityBounds.lua")
-services_avalancheCatalog = dofile(servicesDir .. "avalancheCatalog.lua")
+services_avalancheCatalog = require("services/avalancheCatalog")
 services_vehicles = dofile(servicesDir .. "vehicles.lua")
 services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
 local service = dofile(servicesDir .. "avalanche.lua")

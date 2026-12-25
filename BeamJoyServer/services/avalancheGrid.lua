@@ -1,4 +1,8 @@
-local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds", "services_avalancheCatalog" } }
+local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds", "services_avalancheCatalog",
+    "services_avalancheProgress", "services_avalancheSnapshots" } }
+
+local progressState = require("services/avalancheProgress")
+local snapshots = require("services/avalancheSnapshots")
 
 -- ==== Constants, state & phase helpers ====
 local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "blockwall", "engine_props" }
@@ -26,9 +30,6 @@ local PROP_DRAIN_SECONDS = 5
 local PROP_PREPARATION_TIMEOUT_SECONDS = 60
 local RESULTS_DISPLAY_SECONDS = 5
 local RESULTS_RETURN_TIMEOUT_SECONDS = 20
-local PROGRESS_RATE_LIMIT_MS = 220
-local PROGRESS_MAX_PER_SECOND = 4
-local PROGRESS_MAX_DISTANCE = 100000
 local drainingSlots = {}
 local resetRound
 local finishTimedOutRound
@@ -208,215 +209,41 @@ local function validTrackId(id)
 end
 
 -- ==== Snapshot projection ====
-local function isFiniteNumber(value)
-    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
-end
-
-local function clearParticipantProgress(participant)
-    participant.progress = nil
-    participant.distanceToFinish = nil
-    participant.rank = nil
-    participant.tied = nil
-    participant.lastProgressAtMs = nil
-    participant.progressWindowSec = nil
-    participant.progressWindowCount = nil
-end
-
-local function clearRoundProgress(session)
-    if not session then return end
-    session.lastProgressBroadcastSec = nil
-    for _, participant in pairs(session.participants or {}) do
-        clearParticipantProgress(participant)
-    end
-end
-
-local function progressBucket(progress)
-    return math.floor(progress * 1000 + 0.5)
-end
-
-local function computeRanks(session)
-    local previous = {}
-    local ranked = {}
-    for id, participant in pairs(session and session.participants or {}) do
-        previous[id] = { rank = participant.rank, tied = participant.tied }
-        participant.rank = nil
-        participant.tied = nil
-        if isFiniteNumber(participant.progress) and participant.progress >= 0 and participant.progress <= 1
-            and isFiniteNumber(participant.distanceToFinish) and participant.distanceToFinish >= 0 then
-            ranked[#ranked + 1] = participant
-        end
-    end
-    table.sort(ranked, function(a, b)
-        local bucketA, bucketB = progressBucket(a.progress), progressBucket(b.progress)
-        if bucketA ~= bucketB then return bucketA > bucketB end
-        return a.playerID < b.playerID
-    end)
-    local index = 1
-    while index <= #ranked do
-        local bucket = progressBucket(ranked[index].progress)
-        local groupEnd = index
-        while groupEnd + 1 <= #ranked and progressBucket(ranked[groupEnd + 1].progress) == bucket do
-            groupEnd = groupEnd + 1
-        end
-        local isTie = groupEnd > index
-        for pos = index, groupEnd do
-            ranked[pos].rank = index
-            ranked[pos].tied = isTie
-        end
-        index = groupEnd + 1
-    end
-    local changed = false
-    for id, participant in pairs(session and session.participants or {}) do
-        local prev = previous[id]
-        if prev.rank ~= participant.rank or prev.tied ~= participant.tied then
-            changed = true
-        end
-    end
-    return #ranked, changed
-end
-
-local function participantRows(session)
-    local rows = {}
-    if not session then return rows end
-    for _, participant in pairs(session.participants) do
-        local row = {
-            playerID = participant.playerID,
-            playerName = participant.playerName,
-            status = participant.status,
-            startSlot = participant.startSlot,
-            membershipGeneration = participant.membershipGeneration,
-        }
-        if isFiniteNumber(participant.progress) then row.progress = participant.progress end
-        if isFiniteNumber(participant.distanceToFinish) then row.distanceToFinish = participant.distanceToFinish end
-        if type(participant.rank) == "number" then
-            row.rank = participant.rank
-            row.tied = participant.tied == true
-        end
-        rows[#rows + 1] = row
-    end
-    table.sort(rows, function(a, b) return a.playerID < b.playerID end)
-    return rows
-end
-
 local function buildSessionSnapshot(session, errorCode, playerID)
     local currentMap = tostring(services_core.getCurrentMap() or "")
     snapshotSequence = snapshotSequence + 1
     local cleanup = playerCleanup[playerID]
     local cleanupPending = session and session.phase == "LOBBY" and next(session.cleanupPending) ~= nil or false
-    local participants = participantRows(session)
-    local readyCount = 0
-    local rankedCount = 0
-    local returnReadyCount = 0
-    for _, participant in ipairs(participants) do
-        local entry = session.participants[participant.playerID]
-        if entry.startReady == true then readyCount = readyCount + 1 end
-        if type(entry.rank) == "number" then rankedCount = rankedCount + 1 end
-        if session.returnReady and session.returnReady[participant.playerID] == true then
-            returnReadyCount = returnReadyCount + 1
-        end
-    end
-    local pending = session and session.propPendingDiagnostic
-    local pendingReason = type(pending) == "table" and type(pending.context) == "table"
-        and pending.context.reason or nil
+    local participants = snapshots.participantRows(session)
     if not cleanup and cleanupPending then
         local receipt = cleanupReceipts[playerID]
         if receipt and receipt.session == session and receipt.round == (session.round or 0) then cleanup = receipt end
     end
-    local out = {
+    return snapshots.session(session, errorCode, {
         sequence = snapshotSequence,
-        snapshotVersion = 1,
-        phaseStartedAt = session and session.phaseStartedAt or nil,
-        propCounts = propCounts(session),
-        participantReadyCount = readyCount,
-        participantTotalCount = #participants,
-        rankedCount = rankedCount,
-        returnReadyCount = returnReadyCount,
-        returnTotalCount = session and session.phase == "RESULTS" and #participants or 0,
-        statusReason = session and (session.statusReason
-            or pendingReason and boundedDiagnosticValue(pendingReason, 160)) or nil,
-        active = session ~= nil,
-        sessionId = session and session.id or nil,
-        phase = session and session.phase or "INACTIVE",
-        trackId = session and session.trackId or nil,
-        map = session and session.map or nil,
-        hostID = session and session.hostID or nil,
-        propOwnerID = session and (session.propOwnerID or false) or false,
-        propOwners = session and session.propOwners or {},
-        poolPlan = session and session.poolPlan or {},
-        poolGeneration = session and session.poolGeneration or nil,
-        propPoolSize = session and session.poolSize or nil,
-        poolSize = session and session.poolSize or nil,
-        difficulty = session and session.difficulty or nil,
-        releaseInterval = session and session.releaseInterval or nil,
-        roundDurationSec = session and session.roundDurationSec or propCatalog.roundDurationDefault,
-        propGhostSec = session and session.propGhostSec or propCatalog.propGhostDefault,
-        roundDurationMin = propCatalog.roundDurationMin,
-        roundDurationMax = propCatalog.roundDurationMax,
-        propGhostMin = propCatalog.propGhostMin,
-        propGhostMax = propCatalog.propGhostMax,
-        roundEndsAt = session and session.roundEndsAt or nil,
-        poolAvailability = session and buildPoolAvailability and buildPoolAvailability(session, participants) or nil,
-        -- Idle viewers only: native vehicle slots the future host would have for the pool.
-        createAvailability = not session and playerID and buildCreateAvailability
-            and buildCreateAvailability(playerID) or nil,
-        propReadyOwners = session and session.propReadyOwners or {},
-        poolReleaseOwners = session and session.poolReleaseOwners or {},
-        startBarrier = session and session.startBarrier or nil,
-        preparationEndsAt = session and session.preparationEndsAt or nil,
-        propCatalog = propCatalog and propCatalog.entries or {},
-        propProfiles = propCatalog and propCatalog.profiles or {},
-        difficulties = propCatalog and propCatalog.difficulties or {},
-        poolSizeMin = propCatalog and propCatalog.poolSizeMin,
-        poolSizeMax = propCatalog and propCatalog.poolSizeMax,
-        intervalMin = propCatalog and propCatalog.intervalMin,
-        intervalMax = propCatalog and propCatalog.intervalMax,
-        propsReady = session and session.propsReady == true or false,
+        cleanup = cleanup,
         cleanupPending = cleanupPending,
-        awaitingCleanup = playerCleanup[playerID] ~= nil,
-        cleanupSessionId = cleanup and cleanup.session.id or nil,
-        cleanupRound = cleanup and cleanup.round or nil,
-        cleanupTicket = cleanup and cleanup.ticket or nil,
         participants = participants,
+        propCounts = propCounts(session),
+        poolAvailability = session and buildPoolAvailability(session, participants) or nil,
+        createAvailability = not session and playerID and buildCreateAvailability(playerID) or nil,
+        awaitingCleanup = playerCleanup[playerID] ~= nil,
         offsetX = session and slotOffsets[session.slot] or nil,
-        startCount = session and session.startCount or nil,
-        maxParticipants = session and trackCapacity(session.trackId) or nil,
-        availableTracks = enabledTracks,
-        resetWhitelist = resetWhitelist,
+        capacity = session and trackCapacity(session.trackId) or nil,
+        enabledTracks = enabledTracks,
         settings = settings,
-        countdownEndsAt = session and session.phase == "COUNTDOWN" and session.countdownEndsAt or nil,
-        startedAt = session and session.startedAt or nil,
-        round = session and session.round or 0,
-        epoch = session and session.epoch or 0,
-        winner = session and session.winner or nil,
-        winnerTimeMs = session and session.winnerTimeMs or nil,
-        serverTime = os.time(),
         currentMap = currentMap,
-    }
-    if errorCode then out.errorCode = errorCode end
-    return out
+        serverTime = os.time(),
+    })
 end
+
 local function sendTo(id, errorCode)
     communications_tx.sendToPlayer(id, "avalancheState", buildSessionSnapshot(playerSessions[id], errorCode, id))
 end
 
 local function publishLobbies(target)
-    local lobbies = {}
-    for _, session in pairs(sessions) do
-        if session.phase == "LOBBY" then
-            local participants = participantRows(session)
-            lobbies[#lobbies + 1] = {
-                sessionId = session.id, trackId = session.trackId, map = session.map,
-                hostName = session.participants[session.hostID].playerName,
-                count = #participants, capacity = trackCapacity(session.trackId),
-                difficulty = session.difficulty, poolSize = session.poolSize,
-                releaseInterval = session.releaseInterval,
-                roundDurationSec = session.roundDurationSec, propGhostSec = session.propGhostSec,
-            }
-        end
-    end
-    table.sort(lobbies, function(a, b) return a.sessionId < b.sessionId end)
     communications_tx.sendToPlayer(target or communications_tx.ALL_PLAYERS, "avalancheLobbies", {
-        lobbies = lobbies, availableTracks = enabledTracks, settings = settings,
+        lobbies = snapshots.lobbies(sessions, trackCapacity), availableTracks = enabledTracks, settings = settings,
     })
 end
 
@@ -738,7 +565,7 @@ end
 
 buildPoolAvailability = function(session, participants)
     if not session or not propCatalog then return nil end
-    local rows = participants or participantRows(session)
+    local rows = participants or snapshots.participantRows(session)
     local hasParticipants = #rows > 0
     local _, totalFree, capacityError
     if hasParticipants then
@@ -1165,7 +992,7 @@ resetRound = function(session, reason, detail)
     session.replacementDeadlineAt = nil
     session.replacementGeneration = (session.replacementGeneration or 0) + 1
     session.startBarrier = nil
-    clearRoundProgress(session)
+    progressState.clearRoundProgress(session)
     -- The results ACK covers the car. Each client still owns its local
     -- arena until it acknowledges teardown in this lobby and round.
     for id, participant in pairs(session.participants) do
@@ -1256,7 +1083,7 @@ function M.avalancheStart(ctxt, sessionId)
     session.returnReady, session.resultsDisplayEndsAt, session.returnDeadlineAt = {}, nil, nil
     session.countdownEndsAt = nil
     session.preparationEndsAt = os.time() + PROP_PREPARATION_TIMEOUT_SECONDS
-    local participants = participantRows(session)
+    local participants = snapshots.participantRows(session)
     local plan, owners, planError = buildPoolPlan(session, participants)
     if not plan or #plan > MAX_PROP_POOL_SIZE then
         setPhase(session, "LOBBY", planError or "prop_catalog_unavailable")
@@ -1293,7 +1120,7 @@ function M.avalancheStart(ctxt, sessionId)
     session.startBarrier = { sessionId = session.id, round = session.round, epoch = session.epoch,
         expected = #participants, ready = 0, state = "PREPARING" }
     session.startCount = #participants
-    clearRoundProgress(session)
+    progressState.clearRoundProgress(session)
     for slot, row in ipairs(participants) do
         local participant = session.participants[row.playerID]
         participant.status, participant.startSlot, participant.startReady = "RACING", slot, false
@@ -1450,11 +1277,7 @@ function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
         finishTimedOutRound(session)
         return
     end
-    elapsedMs = tonumber(elapsedMs)
-    if not elapsedMs or elapsedMs ~= elapsedMs or elapsedMs < 0 or elapsedMs > 3600000 then return end
-    participant.status = "FINISHED"
-    session.winner = { playerID = participant.playerID, playerName = participant.playerName }
-    session.winnerTimeMs = math.floor(elapsedMs)
+    if not progressState.finish(session, participant, elapsedMs) then return end
     setPhase(session, "RESULTS")
     if services_avalancheLeaderboard then
         local ok, recorded = pcall(services_avalancheLeaderboard.recordFinishedRound,
@@ -1484,37 +1307,9 @@ function M.avalancheProgress(ctxt, sessionId, round, progress, distanceToFinish)
         or session.phase ~= "ACTIVE" or tonumber(round) ~= tonumber(session.round) then return false end
     local participant = session.participants[ctxt.senderID]
     if not participant or participant.status ~= "RACING" then return false end
-    local pct = tonumber(progress)
-    local dist = tonumber(distanceToFinish)
-    if not isFiniteNumber(pct) or pct < 0 or pct > 1
-        or not isFiniteNumber(dist) or dist < 0 or dist > PROGRESS_MAX_DISTANCE then
-        return false
-    end
-    local nowSec = os.time()
-    local nowMs
-    if type(GetCurrentTimeMillis) == "function" then
-        local ok, value = pcall(GetCurrentTimeMillis)
-        if ok and isFiniteNumber(value) then nowMs = value end
-    end
-    if nowMs and participant.lastProgressAtMs ~= nil and nowMs - participant.lastProgressAtMs < PROGRESS_RATE_LIMIT_MS then
-        return false
-    end
-    if participant.progressWindowSec == nowSec then
-        if (participant.progressWindowCount or 0) >= PROGRESS_MAX_PER_SECOND then return false end
-        participant.progressWindowCount = (participant.progressWindowCount or 0) + 1
-    else
-        participant.progressWindowSec = nowSec
-        participant.progressWindowCount = 1
-    end
-    if nowMs then participant.lastProgressAtMs = nowMs end
-    participant.progress = pct
-    participant.distanceToFinish = dist
-    local _, ranksChanged = computeRanks(session)
-    if ranksChanged or session.lastProgressBroadcastSec ~= nowSec then
-        session.lastProgressBroadcastSec = nowSec
-        broadcast(session)
-    end
-    return true
+    local accepted, changed = progressState.submit(session, participant, progress, distanceToFinish)
+    if changed then broadcast(session) end
+    return accepted
 end
 
 function M.avalancheReturnReady(ctxt, sessionId, round)
@@ -1588,7 +1383,7 @@ local function removeParticipant(session, playerID, disconnected)
     elseif session.phase == "ACTIVE" then
         for _, participant in pairs(session.participants) do
             if participant.status == "RACING" then
-                computeRanks(session)
+                progressState.computeRanks(session)
                 return true
             end
         end
