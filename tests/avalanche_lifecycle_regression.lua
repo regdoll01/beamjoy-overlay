@@ -1606,4 +1606,85 @@ do
             and state(1).participants[1].status == "FINISHED" and records == 1)
 end
 
+-- Two-session slot limit matrix across every phase, drain/cleanup accounting, and single-slot release.
+do
+    grid.clearForMapChange()
+    local function lastLobbies()
+        return lastMessage("avalancheLobbies", communications_tx.ALL_PLAYERS) or lastMessage("avalancheLobbies")
+    end
+    local function assertLobbies(label, expectedOccupied, expectedDraining, expectedCanCreate)
+        local p = lastLobbies()
+        check(label, p and p.occupiedSlots == expectedOccupied and p.maxSlots == 2
+            and p.drainingSlots == expectedDraining and p.canCreate == expectedCanCreate)
+    end
+    assertLobbies("clean map reports 0/2 slots free and canCreate=true", 0, 0, true)
+
+    -- Create session 1 and session 2 in LOBBY; 3rd session is rejected.
+    mockTime = mockTime + 10
+    handlers.avalancheCreate(context(1), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    local s1 = state(1).sessionId
+    assertLobbies("first LOBBY reserves 1/2 slots", 1, 0, true)
+    handlers.avalancheCreate(context(2), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    local s2 = state(2).sessionId
+    assertLobbies("second LOBBY reserves 2/2 slots and disables canCreate", 2, 0, false)
+    handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    check("third session rejected in LOBBY/LOBBY with no_spatial_slot",
+        not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
+
+    -- Move session 1 through PREPARING -> COUNTDOWN -> ACTIVE -> RESULTS while session 2 stays in LOBBY.
+    local task1 = beginRound(1, s1, { 1 })
+    check("session 1 entered PREPARING", state(1).phase == "PREPARING" or state(1).phase == "COUNTDOWN")
+    assertLobbies("PREPARING/COUNTDOWN still keeps 2/2 slots occupied", 2, 0, false)
+    handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    check("third session rejected while session 1 is preparing/counting down",
+        not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
+
+    finishCountdown(task1)
+    check("session 1 entered ACTIVE", state(1).phase == "ACTIVE")
+    assertLobbies("ACTIVE + LOBBY keeps 2/2 slots occupied", 2, 0, false)
+    handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    check("third session rejected while session 1 is ACTIVE",
+        not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
+
+    local round1 = state(1).round
+    mockTime = mockTime + 2
+    handlers.avalancheFinish(context(1), s1, round1, 2000)
+    check("session 1 entered RESULTS", state(1).phase == "RESULTS")
+    assertLobbies("RESULTS + LOBBY keeps 2/2 slots occupied with drainingSlots=1", 2, 1, false)
+    handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    check("third session rejected while session 1 is in RESULTS",
+        not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
+
+    -- Leave session 1: cleanup ticket + drain keep slot 1 reserved without touching session 2.
+    handlers.avalancheLeave(context(1), s1)
+    check("session 2 stays intact in LOBBY after player 1 leaves", state(2).sessionId == s2 and state(2).phase == "LOBBY")
+    assertLobbies("removed session 1 holds slot during cleanup/drain (2/2, canCreate=false)", 2, 1, false)
+    handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    check("third session rejected during slotCleanup + drain",
+        not state(3).sessionId and state(3).errorCode == "no_spatial_slot")
+
+    -- Ack cleanup while drain timer is still running: slot stays draining.
+    confirmCleanup(1)
+    assertLobbies("cleanup ACK alone keeps draining slot held until PROP_DRAIN_SECONDS expires", 2, 1, false)
+    -- Advance past drain expiry and tick onSlowUpdate: slot 1 releases, session 2 stays untouched.
+    mockTime = mockTime + 6
+    grid.onSlowUpdate()
+    assertLobbies("onSlowUpdate frees expired drain slot to 1/2 and canCreate=true", 1, 0, true)
+    check("session 2 remains unaffected when slot 1 frees", state(2).sessionId == s2 and state(2).phase == "LOBBY")
+
+    -- Player 3 can now occupy the freed slot.
+    handlers.avalancheCreate(context(3), "Bumps", { difficulty = "easy", poolSize = 4, releaseInterval = 5 })
+    check("player 3 creates session in freed slot 1 while session 2 stays intact",
+        state(3).sessionId ~= nil and state(3).sessionId ~= s2 and state(2).sessionId == s2)
+    assertLobbies("re-occupied slot returns to 2/2 and canCreate=false", 2, 0, false)
+
+    -- Confirm leaving an unused LOBBY holds slot under cleanup until detached cleanup ACK arrives.
+    mockTime = mockTime + 10
+    handlers.avalancheLeave(context(3), state(3).sessionId)
+    assertLobbies("leaving an unused LOBBY holds slot until detached cleanup ACK (2/2)", 2, 1, false)
+    confirmCleanup(3)
+    assertLobbies("detached cleanup ACK frees slot back to 1/2 and canCreate=true", 1, 0, true)
+    grid.clearForMapChange()
+end
+
 print("All Avalanche lifecycle regression checks passed.")

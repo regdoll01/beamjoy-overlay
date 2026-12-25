@@ -52,6 +52,12 @@ local env = setmetatable({
     GetCurrentTime = function() return currentTime end,
     services_football = {
         getArena = function(id) return arenas[tonumber(id)] end,
+        getArenas = function()
+            local list = {}
+            for _, item in pairs(arenas) do list[#list + 1] = item end
+            table.sort(list, function(x, y) return x.id < y.id end)
+            return list
+        end,
         sanitizeDefaults = function(value) return table.deepcopy(value or baseDefaults) end,
     },
     services_vehiclePresets = {
@@ -65,8 +71,11 @@ local env = setmetatable({
     services_crews = { pullIn = function() end },
     communications_tx = {
         ALL_PLAYERS = "all",
-        sendToPlayer = function(target, event, payload)
-            messages[#messages + 1] = { target = target, event = event, payload = payload }
+        sendToPlayer = function(target, event, payload, extra, extra2)
+            messages[#messages + 1] = {
+                target = target, event = event, payload = payload,
+                extra = extra, extra2 = extra2,
+            }
         end,
     },
     communications_rx = { addHandler = function() end },
@@ -88,9 +97,26 @@ local function ctxt(id)
     return { sender = { playerName = "p" .. id, lang = "en-US" }, senderID = id, time = 100 }
 end
 
+local function lastMessage(event, target)
+    for i = #messages, 1, -1 do
+        local m = messages[i]
+        if m.event == event and (target == nil or m.target == target) then return m end
+    end
+end
+
 local aId = grid.footballStart(ctxt(1), 1, { goalCollision = true })
 local a = grid.sessions[aId]
 check("first arena creates a session", a ~= nil and a.arena.id == 1)
+do
+    local listMsg = lastMessage("footballSessionsList", "all")
+    local avail = listMsg and listMsg.extra
+    check("footballSessionsList includes arenaAvailability map after start",
+        type(avail) == "table" and avail["1"] and avail["1"].available == false and avail["1"].reason == "occupied"
+            and avail["2"] and avail["2"].available == true and avail["2"].reason == nil
+            and avail["3"] and avail["3"].available == false and avail["3"].reason == "overlap"
+            and avail["4"] and avail["4"].available == false and avail["4"].reason == "unknownBounds"
+            and avail["5"] and avail["5"].available == false and avail["5"].reason == "unknownBounds")
+end
 grid.footballJoin(ctxt(2), aId)
 check("first session has its own two-player roster", a.participants[1] ~= nil and a.participants[2] ~= nil)
 grid.footballJoin(ctxt(5), aId)
@@ -98,13 +124,20 @@ grid.footballJoin(ctxt(6), aId)
 check("session A can retain a full roster for active owner-leave coverage",
     a.participants:length() == 4 and a.participants[5] ~= nil and a.participants[6] ~= nil)
 
-local blockedId = grid.footballStart(ctxt(3), 1)
-check("same physical arena cannot host a second live session", blockedId == nil and grid.sessions:length() == 1)
+local blockedId, blockedReason = grid.footballStart(ctxt(3), 1)
+check("same physical arena cannot host a second live session",
+    blockedId == nil and blockedReason == "arenaOccupied" and grid.sessions:length() == 1)
 
-check("different id with overlapping rotated bounds is rejected", grid.footballStart(ctxt(3), 3) == nil)
-check("legacy arena without bounds cannot coexist", grid.footballStart(ctxt(3), 4) == nil)
+local overlapId, overlapReason = grid.footballStart(ctxt(3), 3)
+check("different id with overlapping rotated bounds is rejected with arenaOverlap",
+    overlapId == nil and overlapReason == "arenaOverlap")
+local noBoundsId, noBoundsReason = grid.footballStart(ctxt(3), 4)
+check("legacy arena without bounds cannot coexist and reports arenaUnknownBounds",
+    noBoundsId == nil and noBoundsReason == "arenaUnknownBounds")
 
-check("arena with solid props of uncertified footprint must run alone", grid.footballStart(ctxt(3), 5) == nil)
+local solidPropId, solidPropReason = grid.footballStart(ctxt(3), 5)
+check("arena with solid props of uncertified footprint reports arenaUnknownBounds",
+    solidPropId == nil and solidPropReason == "arenaUnknownBounds")
 
 local bId = grid.footballStart(ctxt(3), 2, { goalCollision = false })
 local b = grid.sessions[bId]
@@ -196,10 +229,25 @@ check("cleanup cancels only session A's timers",
     removedTaskKeys["BJFootballGrid-" .. a.id .. "-gridTimeout"] == true and
     taskKeys["BJFootballGrid-" .. b.id .. "-gridTimeout"] ~= nil)
 
-check("removed arena remains reserved while the mode ball drains", grid.footballStart(ctxt(5), 1) == nil)
+local drainId, drainReason = grid.footballStart(ctxt(5), 1)
+check("removed arena remains reserved while the mode ball drains with arenaDraining reason",
+    drainId == nil and drainReason == "arenaDraining")
+do
+    local avail = lastMessage("footballSessionsList", "all").extra
+    check("arenaAvailability reports draining during BALL_DRAIN_SECONDS",
+        avail["1"].available == false and avail["1"].reason == "draining")
+end
 check("Avalanche bounds query still sees the removed Football session during drain",
     grid.conflictsWithArenaBounds(avalancheBounds))
+local msgCountBeforeExpiry = #messages
 currentTime = currentTime + 5
+grid.onSlowUpdate()
+do
+    local listMsg = lastMessage("footballSessionsList", "all")
+    check("onSlowUpdate broadcasts updated arenaAvailability when drain expires",
+        #messages > msgCountBeforeExpiry and listMsg.extra["1"].available == true
+            and listMsg.extra["1"].reason == nil)
+end
 check("the same Avalanche bounds are clear at drain expiry", not grid.conflictsWithArenaBounds(avalancheBounds))
 local reusedId = grid.footballStart(ctxt(5), 1)
 check("cleaned Football arena becomes available while another match is active", reusedId ~= nil and grid.sessions[bId] == b)
@@ -261,5 +309,99 @@ check("countdown stays closed after stale ACKs", kickoff.countdownElapsed and ki
 for id = 11, 13 do grid.footballBallReady(ctxt(id), kickoffId, epoch, vid, "football") end
 check("current-epoch ACKs for the reused VID unlock kickoff",
     kickoff.state == "PLAY" and kickoff.ball.vid == vid and replacement.ballReadyEpoch == epoch)
+
+-- Cross-mode separation: bundled Derby/Parking/Dock (Z <= 146) vs Avalanche slots (Z: 200..900).
+grid.onMapChanged()
+local savedArenas = arenas
+arenas = {
+    [1] = {
+        id = 1, name = "Derby", enabled = true, ballModel = "ball", ballConfig = "ball",
+        ballSpawn = { x = 320.5, y = 79.5, z = 116 }, goals = { { x = 1 }, { x = 2 } },
+        teamSpawns = { { { x = 320, y = 80, z = 116 } }, { { x = 320, y = 79, z = 116 } } },
+        defaults = table.deepcopy(baseDefaults), vehiclePresetId = 1, props = {},
+        bounds = { center = { x = 320.5, y = 79.5, z = 116 }, width = 240, length = 93, height = 30, yaw = 37.167957251177 },
+    },
+    [2] = {
+        id = 2, name = "Parking", enabled = true, ballModel = "ball", ballConfig = "ball",
+        ballSpawn = { x = -18.62, y = 608.75, z = 73.94 }, goals = { { x = 1 }, { x = 2 } },
+        teamSpawns = { { { x = -18, y = 609, z = 74 } }, { { x = -18, y = 608, z = 74 } } },
+        defaults = table.deepcopy(baseDefaults), vehiclePresetId = 1, props = {},
+        bounds = { center = { x = -18.62, y = 608.75, z = 73.94 }, width = 90, length = 53, height = 30, yaw = 270.40368602628 },
+    },
+    [3] = {
+        id = 3, name = "Dock", enabled = true, ballModel = "ball", ballConfig = "ball",
+        ballSpawn = { x = -411, y = 2143, z = 76 }, goals = { { x = 1 }, { x = 2 } },
+        teamSpawns = { { { x = -411, y = 2144, z = 76 } }, { { x = -411, y = 2142, z = 76 } } },
+        defaults = table.deepcopy(baseDefaults), vehiclePresetId = 1, props = {},
+        bounds = { center = { x = -411, y = 2143, z = 76 }, width = 102, length = 32, height = 19, yaw = 166.5 },
+    },
+    [4] = {
+        id = 4, name = "CustomUnknown", enabled = true, ballModel = "ball", ballConfig = "ball",
+        ballSpawn = { x = 5000, y = 5000, z = 10 }, goals = { { x = 1 }, { x = 2 } },
+        teamSpawns = { { { x = 5000, y = 5001, z = 10 } }, { { x = 5000, y = 4999, z = 10 } } },
+        defaults = table.deepcopy(baseDefaults), vehiclePresetId = 1, bounds = nil,
+    },
+}
+local avSlot1 = { minX = -1000, maxX = 1400, minY = -1300, maxY = 1400, minZ = 200, maxZ = 900 }
+local avSlot2 = { minX = 1600, maxX = 4000, minY = -1300, maxY = 1400, minZ = 200, maxZ = 900 }
+env.services_avalancheGrid = {
+    conflictsWithArenaBounds = function(bounds)
+        return env.utils_activityBounds.overlaps(bounds, avSlot1)
+            or env.utils_activityBounds.overlaps(bounds, avSlot2)
+    end,
+    findSessionByParticipant = function() return nil end,
+}
+local derbyId = grid.footballStart(ctxt(20), 1)
+local parkingId = grid.footballStart(ctxt(21), 2)
+local dockId = grid.footballStart(ctxt(22), 3)
+check("all three bundled Football arenas coexist alongside two active Avalanche slots",
+    derbyId ~= nil and parkingId ~= nil and dockId ~= nil)
+check("bundled Football arenas (Z <= 146) do not conflict with Avalanche slots (Z: 200..900)",
+    not grid.conflictsWithArenaBounds(avSlot1) and not grid.conflictsWithArenaBounds(avSlot2))
+local customId, customReason = grid.footballStart(ctxt(23), 4)
+check("custom arena with nil bounds is fail-safe blocked by Avalanche with unknownBounds reason",
+    customId == nil and customReason == "arenaUnknownBounds")
+-- Confirm the reverse case: unknown-bounds Football arena still fail-safe blocks Avalanche.
+env.services_avalancheGrid = nil
+grid.onMapChanged()
+local activeUnknownId = grid.footballStart(ctxt(24), 4)
+check("custom nil-bounds Football arena can start alone and fail-safe blocks Avalanche queries",
+    activeUnknownId ~= nil and grid.conflictsWithArenaBounds(avSlot1) and grid.conflictsWithArenaBounds(avSlot2))
+-- Confirm known overlap is not downgraded to unknownBounds when an unknown-bounds session exists too.
+env.services_football.getArenas = function() return savedArenas end
+arenas = savedArenas
+grid.onMapChanged()
+local sOverlap = grid.footballStart(ctxt(30), 1) -- arena 1 at x=100
+check("arena 1 starts for overlap priority check", sOverlap ~= nil)
+local availPriority = grid.buildArenaAvailability()
+check("availability marks rotated overlap as overlap and nil/solid arenas as unknownBounds",
+    availPriority["3"].reason == "overlap" and availPriority["4"].reason == "unknownBounds"
+        and availPriority["5"].reason == "unknownBounds")
+-- Verify toast localization uses services_lang.get with key lookup.
+-- Place mocked Avalanche conflict far from arena 1 (so arena 1 can start), overlapping arena 4 (unknownBounds).
+env.services_avalancheGrid = {
+    conflictsWithArenaBounds = function(bounds)
+        return env.utils_activityBounds.overlaps(bounds, avSlot1)
+    end,
+    findSessionByParticipant = function() return nil end,
+}
+grid.onMapChanged()
+local lastToast
+env.services_lang = { get = function(key, lang) return lang .. ":" .. key end }
+local toastOrig = env.communications_tx.sendToPlayer
+env.communications_tx.sendToPlayer = function(target, event, payload, extra, extra2)
+    if event == "toast" then lastToast = extra end
+    return toastOrig(target, event, payload, extra, extra2)
+end
+local tStart = grid.footballStart(ctxt(40), 1)
+assert(tStart ~= nil)
+local _, rOcc = grid.footballStart(ctxt(41), 1)
+check("localized server toast is sent for arenaOccupied",
+    rOcc == "arenaOccupied" and lastToast == "en-US:football.error.arenaOccupied")
+local _, rUnk = grid.footballStart(ctxt(41), 4)
+check("localized server toast is sent for arenaUnknownBounds",
+    rUnk == "arenaUnknownBounds" and lastToast == "en-US:football.error.arenaUnknownBounds")
+env.communications_tx.sendToPlayer = toastOrig
+env.services_avalancheGrid = nil
 
 print(string.format("PASS football multi-session isolation %d/%d", checks, checks))
