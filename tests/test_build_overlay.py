@@ -41,7 +41,6 @@ class BuildOverlayTests(unittest.TestCase):
         self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua", "overlay-client\n")
         self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/footballRunner.lua", "football\n")
         self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/escortRunner.lua", "escort\n")
-        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/avalancheRunner.lua", "avalanche\n")
         self._seed(self.overlay / "BeamJoyClient/art/overlay.bin", "overlay-art\n")
         self._seed(self.overlay / "BeamJoyServer/buildversion", "2511\n")
         self._seed(self.overlay / "BeamJoyServer/BeamJoyServer.lua", "overlay entry\n")
@@ -121,6 +120,8 @@ class BuildOverlayTests(unittest.TestCase):
             self.assertEqual(bundle.read("Server/BeamJoyServer/overlayversion"), b"0.1.0\n")
             with zipfile.ZipFile(bundle.open("Client/BJ.zip")) as client_zip:
                 client_names = set(client_zip.namelist())
+                self.assertIn("lua/ge/extensions/beamjoy/avalanchePropPool.lua", client_names)
+                self.assertIn("Server/BeamJoyServer/services/avalanchePropPool.lua", names)
                 self.assertIn("lua/ge/extensions/beamjoy/buildversion", client_names)
                 self.assertIn("lua/ge/extensions/beamjoy/unchanged.lua", client_names)
                 self.assertNotIn("BeamJoyClient/lua/ge/extensions/beamjoy/buildversion", client_names)

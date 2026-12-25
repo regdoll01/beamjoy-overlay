@@ -425,8 +425,10 @@ check("hard catalog rejects nil track", services_avalancheCatalog.getAllowedProp
 check("hard catalog rejects empty track", services_avalancheCatalog.getAllowedPropsForDifficulty("hard", "") == nil)
 check("extreme catalog fails closed", services_avalancheCatalog.getAllowedPropsForDifficulty("extreme", "Straight Up") == nil)
 do
-    local buildPoolPlan = require("services/avalanchePropPool").buildPlan
-    local plan = assert(buildPoolPlan({ id = "catalog-plan", difficulty = "hard",
+    local propPool = require("services/avalanchePropPool")
+    check("native spawn reservation rejects a missing player before looking up a baseline",
+        propPool.reserveNativeSpawn({ phase = "PREPARING", propBaselines = {} }, nil, "rocks", {}, 7) == false)
+    local plan = assert(propPool.buildPlan({ id = "catalog-plan", difficulty = "hard",
         trackId = "Straight Up", poolSize = 12, round = 1, epoch = 1 }, { { playerID = 1 } }))
     local hasRock2 = false
     for _, item in ipairs(plan) do

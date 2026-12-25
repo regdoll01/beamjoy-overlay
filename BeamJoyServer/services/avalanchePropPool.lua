@@ -335,8 +335,9 @@ end
 --- The native callback has no reliable source marker, so the exception is restricted to an
 --- assigned owner, preparation phase, exact allowlisted model/config, and free planned slots.
 function M.reserveNativeSpawn(session, player, jbeam, vehData, vehID)
-    local baseline = session and session.propBaselines and session.propBaselines[player.playerID]
-    if not player or not session or (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
+    if not player or not session then return false end
+    local baseline = session.propBaselines and session.propBaselines[player.playerID]
+    if (session.phase ~= "PREPARING" and session.phase ~= "COUNTDOWN")
         or session.propsReady == true or session.propBaselineReady ~= true
         or type(baseline) ~= "table" then return false end
     local config, hasExactConfig = M.resolvePropConfig(jbeam, vehData)

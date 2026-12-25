@@ -1,5 +1,4 @@
 local path = (arg[0]:match("^(.*)[/\\]") or "tests") .. "/../BeamJoyClient/lua/ge/extensions/beamjoy/"
-beamjoy_avalanchePropGhost = dofile(path .. "avalanchePropGhost.lua")
 local pool = dofile(path .. "avalanchePropPool.lua")
 
 local now, live, registry = 0, {}, {}

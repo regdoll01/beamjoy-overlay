@@ -22,15 +22,18 @@ def module_name(path, root):
 
 class AvalancheLoadersTest(unittest.TestCase):
     def test_beammp_dependencies(self):
-        self.assert_registered(SERVER, SERVER / "BeamJoyServer.lua", UPSTREAM_SERVER)
+        self.assert_registered(SERVER, SERVER / "BeamJoyServer.lua", UPSTREAM_SERVER,
+                               "services/avalancheGrid.lua", "services_avalanchePropPool")
 
     def test_ge_dependencies(self):
-        self.assert_registered(CLIENT, CLIENT / "beamjoy/main.lua", set())
+        self.assert_registered(CLIENT, CLIENT / "beamjoy/main.lua", set(),
+                               "beamjoy/avalancheRunner.lua", "beamjoy_avalanchePropPool")
 
-    def assert_registered(self, root, entry, upstream):
+    def assert_registered(self, root, entry, upstream, facade, prop_pool):
         registered = dependencies(entry)
         modules = {module_name(path, root): path for path in root.rglob("avalanche*.lua")}
-        self.assertTrue(modules)
+        self.assertIn(prop_pool, modules)
+        self.assertIn(prop_pool, dependencies(root / facade))
         for name, path in modules.items():
             with self.subTest(module=name):
                 self.assertEqual(registered.count(name), 1)
