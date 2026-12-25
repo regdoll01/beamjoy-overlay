@@ -41,6 +41,7 @@ local M = {
         "beamjoy_escort", "beamjoy_escortRunner", "beamjoy_escortMarkers",
         "beamjoy_footballRunner",
         "beamjoy_football",
+        "beamjoy_avalanchePropPool",
         "beamjoy_avalancheRunner", "beamjoy_avalanche", "beamjoy_avalancheMarkers",
         "beamjoy_footballResults",
         "beamjoy_freeroamData", "beamjoy_stations",
