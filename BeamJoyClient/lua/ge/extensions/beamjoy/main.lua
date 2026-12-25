@@ -43,6 +43,7 @@ local M = {
         "beamjoy_football",
         "beamjoy_avalancheDiagnostics", "beamjoy_avalanchePlacement", "beamjoy_avalanchePropGhost",
         "beamjoy_avalanchePropPool",
+        "beamjoy_avalanchePropCycle",
         "beamjoy_avalancheRunner", "beamjoy_avalanche", "beamjoy_avalancheMarkers",
         "beamjoy_footballResults",
         "beamjoy_freeroamData", "beamjoy_stations",

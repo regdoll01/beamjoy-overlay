@@ -605,6 +605,12 @@ local _, cleanedRound = beginRound(1, lateSession)
 check("only completed cleanup permits the next round", cleanedRound == lateRound + 1)
 handlers.avalancheLeave(context(1), lateSession)
 handlers.avalancheLeave(context(2), lateSession)
+local nextTicket = state(1).cleanupTicket
+handlers.avalancheCleanupReady(context(1), lateSession, lateRound, firstTicket)
+handlers.avalancheCleanupReady(context(1), lateSession, cleanedRound, firstTicket)
+check("a receipt from the prior round cannot release the new cleanup obligation",
+    state(1).awaitingCleanup and state(1).cleanupRound == cleanedRound
+        and state(1).cleanupTicket == nextTicket and nextTicket ~= firstTicket)
 confirmCleanup(1)
 confirmCleanup(2)
 
@@ -765,8 +771,11 @@ check("first cleanup leaves the second race and props owner intact", not state(1
     and state(3) == secondActive and grid.findSessionByParticipant(3).propOwnerID == 3)
 handlers.avalancheCreate(context(1), "Straight Up")
 check("departed player cannot create another arena until their own cleanup", state(1).errorCode == "prop_cleanup_pending")
-settleProps()
 grid.onPlayerDisconnect(1)
+handlers.avalancheCreate(context(1), "Straight Up")
+check("clearing disconnected cleanup still leaves the timed drain on the only free arena",
+    state(1).errorCode == "no_spatial_slot" and state(3) == secondActive)
+settleProps()
 handlers.avalancheCreate(context(1), "Straight Up")
 check("released horizontal slot is reusable", state(1).offsetX == 0 and state(1).sessionId ~= firstSession)
 finishCountdown(aTask)
@@ -788,7 +797,14 @@ check("old ACK cannot confirm a second departure in the same preview",
     state(2).awaitingCleanup and state(2).cleanupTicket == replacementTicket
         and previewTicket ~= replacementTicket)
 handlers.avalancheLeave(context(1), previewSession)
-confirmCleanup(1)
+local disconnectedTicket = state(1).cleanupTicket
+grid.onPlayerDisconnect(1)
+handlers.avalancheStateRequest(context(1))
+local afterDisconnect = state(1)
+handlers.avalancheCleanupReady(context(1), previewSession, 0, disconnectedTicket)
+check("disconnected client's ACK cannot release the other client or recreate a receipt",
+    state(1) == afterDisconnect and not state(1).awaitingCleanup
+        and state(2).cleanupTicket == replacementTicket)
 handlers.avalancheCreate(context(1), "Straight Up")
 check("closed preview keeps its slot until the last client removes it", state(1).errorCode == "no_spatial_slot")
 confirmCleanup(2)

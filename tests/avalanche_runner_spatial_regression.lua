@@ -237,6 +237,7 @@ beamjoy_avalancheDiagnostics = dofile(clientDir .. "avalancheDiagnostics.lua")
 beamjoy_avalanchePlacement = dofile(clientDir .. "avalanchePlacement.lua")
 beamjoy_avalanchePropGhost = dofile(clientDir .. "avalanchePropGhost.lua")
 beamjoy_avalanchePropPool = dofile(clientDir .. "avalanchePropPool.lua")
+beamjoy_avalanchePropCycle = dofile(clientDir .. "avalanchePropCycle.lua")
 local runner = dofile(clientDir .. "avalancheRunner.lua")
 do
 local catalog = dofile(testsDir .. "/../BeamJoyServer/services/avalancheCatalog.lua")
@@ -1571,6 +1572,11 @@ beamjoy_vehicles.vehicles = propRegistry
     first.object.position = vector(1000, 1000, 500)
     expect("duplicate release cannot repeat impulse", runner.onPropReleaseAck(first.vid, first.token,
         first.round, first.epoch, first.cycle) and #releaseImpulses == 1)
+    expect("matching release token cannot bypass a stale round, epoch or cycle",
+        not runner.onPropReleaseAck(first.vid, first.token, first.round - 1, first.epoch, first.cycle)
+        and not runner.onPropReleaseAck(first.vid, first.token, first.round, first.epoch - 1, first.cycle)
+        and not runner.onPropReleaseAck(first.vid, first.token, first.round, first.epoch, first.cycle - 1)
+        and #releaseImpulses == 1)
     expect("released object retains owner and VID", propObjects[first.vid] == first.object
         and propRegistry[first.vid].ownerID == 7 and #propSpawnOptions == 4)
     expect("one prop enters reset", runner.requestPropCycleReset(preparing, first.vid))
@@ -1617,6 +1623,9 @@ beamjoy_vehicles.vehicles = propRegistry
         #ghostCalls == 2 and ghostCalls[2].vid == first.vid
             and ghostCalls[2].reason == "avalancheProp" and ghostCalls[2].enabled == true
             and ghostDelays[2].delay == 3000)
+    expect("duplicate reset ACK does not move the prop or extend ghost protection again",
+        runner.onPropCycleResetAck(reset.vid, reset.token, reset.round, reset.epoch, reset.cycle)
+        and #ghostCalls == 2 and #vehicleMoves == movesBeforeRetry and #releaseImpulses == 1)
     runner.updateProps(preparing)
     nowMs = nowMs + 500
     runner.updateProps(preparing)
@@ -3144,8 +3153,8 @@ end)()
             and runner.isOwnedProp(tostring(mixedRecord.props[1].vid), "rocks")
             and not runner.isOwnedProp(-1, "rocks"))
     local stableOnPad = beamjoy_avalanchePropPool.stableOnPad
-    local progressPropCycleReset = findUpvalue(runner.updateProps, "progressPropCycleReset")
-    local resetDiagnostic = findUpvalue(runner.updateProps, "resetDiagnostic")
+    local progressPropCycleReset = beamjoy_avalanchePropCycle.progressPropCycleReset
+    local resetDiagnostic = beamjoy_avalanchePropCycle.resetDiagnostic
     local referenceHeightsMatch = mixedRecord and #mixedRecord.props == 3
     for index, candidate in ipairs(candidates) do
         local entry = mixedRecord and mixedRecord.props[index]
