@@ -25,18 +25,18 @@
 
 ## Роли и передача задачи
 
-Параметры моделей для **Orca**:
+Параметры моделей для **Orca** (`--agent <id> --model <id> --effort <уровень>`):
 
-| Роль | Модель | `--effort` | Результат |
-| --- | --- | --- | --- |
-| Explorer | `fast Luna` | `high` | Исследование и план |
-| Developer | `Sol 6.2` или `Helium` | `medium` / `high` | Реализация и проверка |
-| Developer (резерв) | `Sonnet 5.5` | `medium` / `high` | Реализация и проверка |
-| Reviewer | `Sol` или `Helium` (один постоянный из двух) | `high` | Независимый вердикт |
-| Владелец / Lead по его поручению | — | — | Решения, интеграция, порядок задач |
+| Роль | Агент (`--agent`) | Model ID (`--model`) | `--effort` | Результат |
+| --- | --- | --- | --- | --- |
+| Explorer | `codex` | `gpt-6-luna` (режим Fast) | `high` | Исследование и план |
+| Developer | `codex` / `antigravity` | `gpt-6.2-sol` или `gemini-helium` | `medium` / `high` | Реализация и проверка |
+| Developer (резерв) | `antigravity` | `claude-sonnet-5-5` | `medium` / `high` | Реализация и проверка |
+| Reviewer | `codex` или `antigravity` | `gpt-6.2-sol` или `gemini-helium` (одна постоянная пара) | `high` | Независимый вердикт |
+| Владелец / Lead по его поручению | — | — | — | Решения, интеграция, порядок задач |
 
-- **Orca:** передавай выбранную модель и уровень усилия из строки роли (для `Reviewer` выбирается один постоянный вариант из `Sol` или `Helium`, без разделения по объёму изменений). `Sonnet 5.5` — резервная модель для `Developer` без дополнительных условий. При отказе CLI проверь доступность модели/усилия на хосте; не подменяй их самостоятельно.
-- **Остальные среды (вне Orca, включая Antigravity):** выбор модели и уровня усилия определяет владелец. Роли `Explorer`, `Developer` и независимый `Reviewer` запускай в свежем контексте; в Antigravity `AGENTS.md` читается нативно (дублировать в `GEMINI.md` не нужно), для параллельной работы с правками используй зарегистрированный worktree (`workspace: "share"` или `.local/wt-*`), для read-only ролей (`Explorer`, `Reviewer`) — `workspace: "inherit"`.
+- **Orca:** перед запуском сверь доступные пары и уровни командой `orca agent models --agent <id> --json` (на хосте `gemini-helium` и `claude-sonnet-5-5` находятся у агента `antigravity`, отдельного агента `claude` может не быть). Режим Fast указывается только для `Explorer` (выбирай поддерживаемый клиентом/UI способ; не выдумывай отдельный флаг `worker-start`). Для `Reviewer` владелец выбирает одну постоянную пару (`codex` / `gpt-6.2-sol` или `antigravity` / `gemini-helium`) без разделения по объёму изменений. Резерв `Developer` — `antigravity` / `claude-sonnet-5-5` с `medium` или `high`; переход на резерв определяет владелец. При отказе CLI проверь доступность модели и усилия на хосте; не подменяй их самостоятельно.
+- **Остальные среды (вне Orca):** выбор модели и уровня усилия определяет владелец. Роли `Explorer`, `Developer` и независимый `Reviewer` запускай в свежем контексте; в Antigravity `AGENTS.md` читается нативно (дублировать в `GEMINI.md` не нужно), для параллельной работы с правками используй зарегистрированный worktree (`workspace: "share"` или `.local/wt-*`), для read-only ролей (`Explorer`, `Reviewer`) — `workspace: "inherit"`.
 
 Worker назначает Explorer → Developer → независимый Reviewer последовательно, каждый в новом чате / свежем контексте субагента; передаёт результаты и сверяет критерии приёмки. Независимые задачи допустимо вести параллельно. Выбор модели/усилия и переход на резерв определяет владелец. Не запускай несколько разработчиков одной задачи.
 
@@ -59,7 +59,7 @@ Worker назначает Explorer → Developer → независимый Revi
 python -B scripts/task.py start <N> [--kind feature|fix|chore|docs] [--branch <имя>] [--worktree .local/wt-<имя>]
 ```
 
-Проверяет `origin`, открытость Issue и маркер `## Status` / `ACCEPTED`. С `--worktree .local/wt-<имя>` создаёт изолированное рабочее дерево от `origin/development`, не трогая корневую рабочую папку. Без `--worktree`: на ветке этой задачи (в том числе в зарегистрированном worktree среды — Orca или Antigravity) продолжает работу; с чистой `development` подтягивает `origin/development` fast-forward и создаёт или переключает ветку задачи. Не передавай внешний путь worktree среды в `--worktree`.
+Проверяет `origin`, открытость Issue и маркер `## Status` / `ACCEPTED`. С `--worktree .local/wt-<имя>` использует существующую ветку задачи, если она есть, иначе создаёт новую от `origin/development`, не трогая корневую рабочую папку. Без `--worktree`: на ветке этой задачи (в том числе в зарегистрированном worktree среды — Orca или Antigravity) продолжает работу; с чистой `development` подтягивает `origin/development` fast-forward и создаёт или переключает ветку задачи. Не передавай внешний путь worktree среды в `--worktree`.
 
 ```sh
 python -B scripts/task.py checkpoint <N> --path <файл> [--path <файл>...] \
