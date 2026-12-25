@@ -154,7 +154,7 @@ local reusedEpoch = a.ballEpoch
 grid.footballGoal(ctxt(1), aId, 3, 101, "football", 2, reusedEpoch)
 grid.footballGoal(ctxt(3), bId, 3, 201, "football", 2, b.ballEpoch)
 check("invalid defended team cannot change score or sequence with either collision setting",
-    a.score[2] == 1 and b.score[2] == 1 and a.goalSeqs[1] == 1 and b.goalSeqs[3] == 1)
+    a.score[1] == 0 and b.score[1] == 0 and a.score[2] == 1 and b.score[2] == 1 and a.goalSeqs[1] == 1 and b.goalSeqs[3] == 1)
 grid.footballGoal(ctxt(1), aId, 1, 101, "football", 1, reusedEpoch)
 grid.footballGoal(ctxt(3), bId, 1, 201, "football", 1, b.ballEpoch)
 check("repeated goal sequence is rejected after the pause even with the current epoch",

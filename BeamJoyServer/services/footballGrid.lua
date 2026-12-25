@@ -311,6 +311,7 @@ end
 ---@param session BJFootballSession
 ---@param departing BJFootballParticipant
 local function recordDepartedParticipant(session, departing)
+    if not departing then return end
     if services_footballGoals and services_footballGoals.recordMatchParticipantLeft then
         services_footballGoals.recordMatchParticipantLeft(session.id, departing)
     end
