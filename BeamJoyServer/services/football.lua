@@ -405,6 +405,12 @@ local function footballArenaSave(ctxt, arena)
     if targetIndex then M.data[targetIndex] = arena else M.data[#M.data + 1] = arena end
     saveData()
     pushCacheToAll()
+    if services_footballGrid and type(services_footballGrid.pushSessionsList) == "function" then
+        services_footballGrid.pushSessionsList()
+    end
+    if services_avalancheGrid and type(services_avalancheGrid.refreshLobbies) == "function" then
+        services_avalancheGrid.refreshLobbies()
+    end
     if ctxt.sender then communications_tx.sendToPlayer(ctxt.senderID, "footballArenaSaved", true, arena.id) end
 end
 
@@ -425,6 +431,12 @@ local function footballArenaDelete(ctxt, arenaId)
     table.remove(M.data, targetIndex)
     saveData()
     pushCacheToAll()
+    if services_footballGrid and type(services_footballGrid.pushSessionsList) == "function" then
+        services_footballGrid.pushSessionsList()
+    end
+    if services_avalancheGrid and type(services_avalancheGrid.refreshLobbies) == "function" then
+        services_avalancheGrid.refreshLobbies()
+    end
     if ctxt.sender then communications_tx.sendToPlayer(ctxt.senderID, "footballArenaDeleted", true, targetId) end
 end
 

@@ -838,7 +838,10 @@ do
                 return { entries = { { model = "etk800" } } }
             end,
         }
-        env.utils_activityBounds = { overlaps = function() return opts.arenaOverlap == true end }
+        env.utils_activityBounds = {
+            overlaps = function() return opts.arenaOverlap == true end,
+            fromOrientedBox = function(b) return b end,
+        }
         env.utils_async = { delayTask = function() end, removeTask = function() end }
         env.services_football = {
             sanitizeDefaults = opts.realSanitize or function(d) return d or {} end,
@@ -856,6 +859,7 @@ do
                         { { pos = { x = -5, y = 0, z = 0 }, dir = { x = 1, y = 0, z = 0 } } },
                     },
                     vehiclePresetId = 1,
+                    bounds = not opts.noBounds and { center = { x = 0, y = 0, z = 0 }, width = 20, length = 20, height = 10, yaw = 0 } or nil,
                     defaults = opts.arenaDefaults or {},
                 }
             end,
@@ -873,6 +877,7 @@ do
         { name = "Avalanche session", opts = { inAvalanche = true }, reason = "inAvalancheSession", toast = "Avalanche" },
         { name = "Escort session", opts = { inEscort = true }, reason = "inEscortSession", toast = "Escort" },
         { name = "Arena overlap", opts = { avalancheOverlap = true }, reason = "arenaOverlap", toast = "overlaps" },
+        { name = "Arena unknown bounds", opts = { avalancheOverlap = true, noBounds = true }, reason = "arenaUnknownBounds", toast = "unknown boundaries" },
         { name = "Missing preset", opts = { noPreset = true }, reason = "missingVehiclePreset", toast = "preset" },
     }
     for _, tc in ipairs(toastCases) do

@@ -223,6 +223,44 @@ handlers.BJAvalancheState({}, snapshot({ difficulties: { easy: snapshot().diffic
 check("vanished difficulty resets to the available preset and its defaults",
     controller.createDifficulty === "easy" && controller.createPoolSize === 4 && controller.createInterval === 5);
 
+// Slot limit (X/2), draining status, blocking at 2/2, and re-enabling after release.
+handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 1, maxSlots: 2, drainingSlots: 0, canCreate: true }));
+controller.openCreate("Bumps");
+controller.selectCreateDifficulty("hard");
+controller.createPoolSize = 10;
+check("1/2 slots allows opening and creating",
+    controller.hasSlotLimitInfo() && controller.occupiedSlots() === 1 && controller.maxSlots() === 2
+    && !controller.slotsFull() && controller.canCreate());
+handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 2, maxSlots: 2, drainingSlots: 1, canCreate: false }));
+check("2/2 with drainingSlots disables create and reports no_spatial_slot",
+    controller.occupiedSlots() === 2 && controller.drainingSlots() === 1 && controller.slotsFull()
+    && controller.createProblem() === "no_spatial_slot" && !controller.canCreate()
+    && !controller.canOpenCreate(controller.tracks()[0]));
+const beforeSlotBlocked = sends.length;
+controller.create();
+check("2/2 blocks BJAvalancheCreate send", sends.length === beforeSlotBlocked);
+handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 0, maxSlots: 2, drainingSlots: 0, canCreate: false }));
+check("server canCreate=false blocks create even when occupiedSlots < maxSlots (e.g. external conflict)",
+    controller.externallyBlocked() && controller.slotsFull() && !controller.canCreate()
+    && controller.createProblem() === "no_spatial_slot");
+check("template distinguishes external block message from full sites message",
+    html.includes("avalanche.slotsBlockedExternal")
+    && html.includes("$ctrl.externallyBlocked()")
+    && html.includes("$ctrl.slotsFull() && !$ctrl.externallyBlocked()"));
+handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 2, maxSlots: 2, drainingSlots: 0, canCreate: false }));
+check("full 2/2 is not marked externallyBlocked", !controller.externallyBlocked() && controller.slotsFull());
+handlers.BJAvalancheState({}, snapshot({ occupiedSlots: 1, maxSlots: 2, drainingSlots: 0, canCreate: true }));
+controller.createPoolSize = 10;
+check("freeing a slot back to 1/2 re-enables create",
+    !controller.slotsFull() && controller.canCreate() && controller.createProblem() === null);
+check("template renders X/2 slot chip and draining status",
+    html.includes("avalanche.slotsLabel") && html.includes("$ctrl.occupiedSlots()")
+    && html.includes("$ctrl.maxSlots()") && html.includes("$ctrl.drainingSlots() > 0")
+    && html.includes("avalanche.slotsDraining"));
+check("bridge stores slotStatus across avalancheState updates",
+    bridge.includes("local slotStatus = {}") && bridge.includes("M.state.occupiedSlots = slotStatus.occupiedSlots")
+    && bridge.includes("M.state.canCreate = slotStatus.canCreate"));
+
 check("bridge forwards options only when provided", bridge.includes('send("avalancheCreate", id, opts)')
     && bridge.includes('send("avalancheCreate", id)'));
 const used = new Set([...html.matchAll(/'(beamjoy\.window\.main\.tabs\.avalanche\.[A-Za-z.]*[A-Za-z])'/g)].map((m) => m[1]));
