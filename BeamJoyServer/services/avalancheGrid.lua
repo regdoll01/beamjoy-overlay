@@ -1,9 +1,10 @@
 local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds", "services_avalancheCatalog",
-    "services_avalancheProgress", "services_avalancheSnapshots", "services_avalancheCleanup" } }
+    "services_avalancheProgress", "services_avalancheSnapshots", "services_avalancheCleanup", "services_avalancheArenaReservations" } }
 
 local progressState = require("services/avalancheProgress")
 local snapshots = require("services/avalancheSnapshots")
 local cleanupModule = require("services/avalancheCleanup")
+local reservationsModule = require("services/avalancheArenaReservations")
 
 -- ==== Constants, state & phase helpers ====
 local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "blockwall", "engine_props" }
@@ -21,15 +22,12 @@ end
 local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
 local cleanupState = cleanupModule.new()
+local arenas = reservationsModule.new(cleanupState)
 local membershipSequence = 0
 local snapshotSequence = 0
-local slotOffsets = { 0, 2600 }
--- Match the Runner's bounded wait for BeamMP's spawn echo before deleting props.
-local PROP_DRAIN_SECONDS = 5
 local PROP_PREPARATION_TIMEOUT_SECONDS = 60
 local RESULTS_DISPLAY_SECONDS = 5
 local RESULTS_RETURN_TIMEOUT_SECONDS = 20
-local drainingSlots = {}
 local resetRound
 local finishTimedOutRound
 local allPoolOwnersReady
@@ -150,44 +148,8 @@ local function poolPlanSummary(plan)
     return table.concat(entries, ";"):gsub("[%c]", " "):sub(1, 2400)
 end
 
-local function isSlotDraining(slot)
-    local releaseAt = drainingSlots[slot]
-    return cleanupState.holdsSlot(slot) or (releaseAt ~= nil and os.time() < releaseAt)
-end
-
-local function beginPropDrain(session)
-    if session.round and session.drainingRound ~= session.round then
-        session.drainingRound = session.round
-        drainingSlots[session.slot] = os.time() + PROP_DRAIN_SECONDS
-    end
-end
-
-local function slotBounds(slot)
-    local x = slotOffsets[slot]
-    -- Cover both bundled splines and reset volumes, including the wide lower triggers.
-    return { minX = x - 1000, maxX = x + 1400, minY = -1300, maxY = 1400, minZ = 200, maxZ = 900 }
-end
-
-local function reserveSlot()
-    for slot in ipairs(slotOffsets) do
-        local occupied = false
-        for _, session in pairs(sessions) do
-            if session.slot == slot then occupied = true; break end
-        end
-        local bounds = slotBounds(slot)
-        if not occupied and not isSlotDraining(slot) and (not services_footballGrid or not services_footballGrid.conflictsWithArenaBounds
-            or not services_footballGrid.conflictsWithArenaBounds(bounds)) then return slot end
-    end
-end
-
 function M.conflictsWithArenaBounds(bounds)
-    for _, session in pairs(sessions) do
-        if utils_activityBounds.overlaps(bounds, slotBounds(session.slot)) then return true end
-    end
-    for slot in ipairs(slotOffsets) do
-        if isSlotDraining(slot) and utils_activityBounds.overlaps(bounds, slotBounds(slot)) then return true end
-    end
-    return false
+    return arenas.conflicts(sessions, bounds)
 end
 
 local function trackCapacity(trackId)
@@ -222,7 +184,7 @@ local function buildSessionSnapshot(session, errorCode, playerID)
         poolAvailability = session and buildPoolAvailability(session, participants) or nil,
         createAvailability = not session and playerID and buildCreateAvailability(playerID) or nil,
         awaitingCleanup = cleanupState.awaiting(playerID),
-        offsetX = session and slotOffsets[session.slot] or nil,
+        offsetX = session and arenas.offset(session.slot) or nil,
         capacity = session and trackCapacity(session.trackId) or nil,
         enabledTracks = enabledTracks,
         settings = settings,
@@ -897,7 +859,7 @@ function M.avalancheCreate(ctxt, trackId, opts)
     if map == "" then return sendTo(ctxt.senderID, "map_unavailable") end
     local chosen, optionsError = validateCreateOptions(ctxt, trackId, opts)
     if not chosen then return sendTo(ctxt.senderID, optionsError) end
-    local slot = reserveSlot()
+    local slot = arenas.reserve(sessions)
     if not slot then return sendTo(ctxt.senderID, "no_spatial_slot") end
     local session = {
         id = UUID(),
@@ -951,7 +913,7 @@ resetRound = function(session, reason, detail)
     logPropFailure("round_reset", session, session and session.propOwnerID,
         "reason=" .. tostring(reason or "unspecified") .. " phase=" .. tostring(session and session.phase)
             .. (detail and (" " .. propDiagnosticText(detail)) or ""))
-    beginPropDrain(session)
+    arenas.beginDrain(session)
     -- A reset invalidates every client callback from the just-drained pool, even if the
     -- next round reuses the same membership and vehicle IDs.
     session.epoch = (session.epoch or 0) + 1
@@ -1038,7 +1000,7 @@ function M.avalancheStart(ctxt, sessionId)
     if session.hostID ~= ctxt.senderID then return sendTo(ctxt.senderID, "host_only") end
     -- RESULTS belongs to the previous round until its return completes or times out.
     if session.phase ~= "LOBBY" then return sendTo(ctxt.senderID, "round_in_progress") end
-    if isSlotDraining(session.slot) then
+    if arenas.isDraining(session.slot) then
         return sendTo(ctxt.senderID, "prop_cleanup_pending")
     end
     local capacity = trackCapacity(session.trackId)
@@ -1233,7 +1195,7 @@ finishTimedOutRound = function(session)
     session.returnReady = {}
     session.resultsDisplayEndsAt = os.time() + RESULTS_DISPLAY_SECONDS
     session.returnDeadlineAt = session.resultsDisplayEndsAt + RESULTS_RETURN_TIMEOUT_SECONDS
-    beginPropDrain(session)
+    arenas.beginDrain(session)
     broadcast(session)
     utils_async.delayTask(function() finishReturnedSession(sessionId, round) end,
         RESULTS_DISPLAY_SECONDS, "avalanche-results-" .. sessionId .. "-" .. round)
@@ -1265,7 +1227,7 @@ function M.avalancheFinish(ctxt, sessionId, round, elapsedMs)
     session.returnReady = {}
     session.resultsDisplayEndsAt = os.time() + RESULTS_DISPLAY_SECONDS
     session.returnDeadlineAt = session.resultsDisplayEndsAt + RESULTS_RETURN_TIMEOUT_SECONDS
-    beginPropDrain(session)
+    arenas.beginDrain(session)
     broadcast(session)
     utils_async.delayTask(function()
         finishReturnedSession(sessionId, round)
@@ -1328,7 +1290,7 @@ local function removeParticipant(session, playerID, disconnected)
     local wasHost = session.hostID == playerID
     session.participants[playerID] = nil
     if participantCount(session) == 0 then
-        beginPropDrain(session)
+        arenas.beginDrain(session)
         sessions[session.id] = nil
     elseif wasHost then
         local ids = {}
@@ -1397,7 +1359,8 @@ function M.onPlayerDisconnect(playerID)
 end
 
 function M.clearForMapChange()
-    sessions, playerSessions, drainingSlots = {}, {}, {}
+    sessions, playerSessions = {}, {}
+    arenas.clear()
     cleanupState.clear()
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "avalancheState", buildSessionSnapshot())
     publishLobbies()
