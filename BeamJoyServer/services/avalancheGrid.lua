@@ -1,8 +1,9 @@
 local M = { dependencies = { "services_avalancheCrew", "services_vehicles", "utils_activityBounds", "services_avalancheCatalog",
-    "services_avalancheProgress", "services_avalancheSnapshots" } }
+    "services_avalancheProgress", "services_avalancheSnapshots", "services_avalancheCleanup" } }
 
 local progressState = require("services/avalancheProgress")
 local snapshots = require("services/avalancheSnapshots")
+local cleanupModule = require("services/avalancheCleanup")
 
 -- ==== Constants, state & phase helpers ====
 local resetWhitelist = { "rocks", "Puck", "steel_coil", "tirestacks", "ball", "blockwall", "engine_props" }
@@ -19,9 +20,7 @@ local function isCatalogModel(model)
 end
 local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
--- A slot outlives its lobby while a connected client still owns its geometry.
-local slotCleanup, playerCleanup, cleanupReceipts = {}, {}, {}
-local cleanupSequence = 0
+local cleanupState = cleanupModule.new()
 local membershipSequence = 0
 local snapshotSequence = 0
 local slotOffsets = { 0, 2600 }
@@ -153,7 +152,7 @@ end
 
 local function isSlotDraining(slot)
     local releaseAt = drainingSlots[slot]
-    return slotCleanup[slot] ~= nil or (releaseAt ~= nil and os.time() < releaseAt)
+    return cleanupState.holdsSlot(slot) or (releaseAt ~= nil and os.time() < releaseAt)
 end
 
 local function beginPropDrain(session)
@@ -212,13 +211,8 @@ end
 local function buildSessionSnapshot(session, errorCode, playerID)
     local currentMap = tostring(services_core.getCurrentMap() or "")
     snapshotSequence = snapshotSequence + 1
-    local cleanup = playerCleanup[playerID]
-    local cleanupPending = session and session.phase == "LOBBY" and next(session.cleanupPending) ~= nil or false
+    local cleanup, cleanupPending = cleanupState.snapshot(session, playerID)
     local participants = snapshots.participantRows(session)
-    if not cleanup and cleanupPending then
-        local receipt = cleanupReceipts[playerID]
-        if receipt and receipt.session == session and receipt.round == (session.round or 0) then cleanup = receipt end
-    end
     return snapshots.session(session, errorCode, {
         sequence = snapshotSequence,
         cleanup = cleanup,
@@ -227,7 +221,7 @@ local function buildSessionSnapshot(session, errorCode, playerID)
         propCounts = propCounts(session),
         poolAvailability = session and buildPoolAvailability(session, participants) or nil,
         createAvailability = not session and playerID and buildCreateAvailability(playerID) or nil,
-        awaitingCleanup = playerCleanup[playerID] ~= nil,
+        awaitingCleanup = cleanupState.awaiting(playerID),
         offsetX = session and slotOffsets[session.slot] or nil,
         capacity = session and trackCapacity(session.trackId) or nil,
         enabledTracks = enabledTracks,
@@ -253,25 +247,6 @@ local function broadcast(session, errorCode)
 end
 
 -- ==== Finish, return, cleanup, leave & disconnect helpers ====
-local function requireCleanup(session, playerID)
-    if session.cleanupPending[playerID] then return end
-    cleanupSequence = cleanupSequence + 1
-    local cleanup = { session = session, round = session.round or 0, ticket = cleanupSequence }
-    session.cleanupPending[playerID] = cleanup
-    playerCleanup[playerID] = cleanup
-    slotCleanup[session.slot] = session
-end
-
-local function releaseCleanup(playerID, cleanup)
-    local session = cleanup.session
-    playerCleanup[playerID], session.cleanupPending[playerID] = nil, nil
-    if not next(session.cleanupPending) then slotCleanup[session.slot] = nil end
-end
-
-local function matchesCleanup(cleanup, sessionId, round)
-    return cleanup and cleanup.session.id == sessionId and cleanup.round == round
-end
-
 local function participantCount(session)
     local count = 0
     for _ in pairs(session.participants) do count = count + 1 end
@@ -457,7 +432,7 @@ end
 local function addParticipant(session, ctxt)
     membershipSequence = membershipSequence + 1
     playerSessions[ctxt.senderID] = session
-    if session.round then requireCleanup(session, ctxt.senderID) end
+    if session.round then cleanupState.require(session, ctxt.senderID) end
     session.participants[ctxt.senderID] = {
         playerID = ctxt.senderID,
         playerName = tostring(ctxt.sender.playerName or ("Player " .. tostring(ctxt.senderID))),
@@ -912,7 +887,7 @@ end
 function M.avalancheCreate(ctxt, trackId, opts)
     if not ctxt or not ctxt.sender then return end
     if playerSessions[ctxt.senderID] then return sendTo(ctxt.senderID, "lobby_exists") end
-    if playerCleanup[ctxt.senderID] then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
+    if cleanupState.awaiting(ctxt.senderID) then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
     if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
         return sendTo(ctxt.senderID, "football_session_active")
     end
@@ -960,7 +935,7 @@ function M.avalancheJoin(ctxt, sessionId)
     local joined = playerSessions[ctxt.senderID]
     if joined == session then return sendTo(ctxt.senderID) end
     if joined then return sendTo(ctxt.senderID, "lobby_exists") end
-    if playerCleanup[ctxt.senderID] then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
+    if cleanupState.awaiting(ctxt.senderID) then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
     if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
         return sendTo(ctxt.senderID, "football_session_active")
     end
@@ -996,7 +971,7 @@ resetRound = function(session, reason, detail)
     -- The results ACK covers the car. Each client still owns its local
     -- arena until it acknowledges teardown in this lobby and round.
     for id, participant in pairs(session.participants) do
-        requireCleanup(session, id)
+        cleanupState.require(session, id)
         participant.status, participant.startSlot, participant.startReady = "WAITING", nil, nil
     end
 end
@@ -1239,7 +1214,7 @@ local function finishReturnedSession(sessionId, round)
     if os.time() < (session.returnDeadlineAt or math.huge) then return end
     local ids = {}
     for playerID in pairs(session.participants) do
-        requireCleanup(session, playerID)
+        cleanupState.require(session, playerID)
         ids[#ids + 1] = playerID
     end
     sessions[sessionId] = nil
@@ -1317,8 +1292,7 @@ function M.avalancheReturnReady(ctxt, sessionId, round)
     local id = ctxt.senderID
     local session = playerSessions[id]
     if not session or session.id ~= sessionId or round ~= session.round or session.phase ~= "RESULTS" then
-        if matchesCleanup(playerCleanup[id], sessionId, round)
-            or matchesCleanup(cleanupReceipts[id], sessionId, round) then sendTo(id) end
+        if cleanupState.knows(id, sessionId, round) then sendTo(id) end
         return
     end
     local changed = session.returnReady[id] ~= true
@@ -1333,15 +1307,11 @@ end
 function M.avalancheCleanupReady(ctxt, sessionId, round, ticket)
     if not ctxt or not ctxt.sender then return end
     local id = ctxt.senderID
-    local cleanup = playerCleanup[id]
-    if not matchesCleanup(cleanup, sessionId, round) or cleanup.ticket ~= ticket then
-        local receipt = cleanupReceipts[id]
-        if matchesCleanup(receipt, sessionId, round) and receipt.ticket == ticket then sendTo(id) end
+    local session, duplicate = cleanupState.acknowledge(id, sessionId, round, ticket)
+    if not session then
+        if duplicate then sendTo(id) end
         return
     end
-    releaseCleanup(id, cleanup)
-    cleanupReceipts[id] = cleanup
-    local session = cleanup.session
     local unblocked = sessions[sessionId] == session and session.phase == "LOBBY"
         and not next(session.cleanupPending)
     if unblocked then broadcast(session) end
@@ -1352,7 +1322,7 @@ local function removeParticipant(session, playerID, disconnected)
     local wasPoolOwner = session.poolAssignments
         and session.poolAssignments[tonumber(playerID) or playerID] ~= nil
     if not disconnected and (session.phase ~= "LOBBY" or not session.round) then
-        requireCleanup(session, playerID)
+        cleanupState.require(session, playerID)
     end
     playerSessions[playerID] = nil
     local wasHost = session.hostID == playerID
@@ -1416,9 +1386,7 @@ function M.onPlayerJoin(playerID)
 end
 
 function M.onPlayerDisconnect(playerID)
-    local cleanup = playerCleanup[playerID]
-    if cleanup then releaseCleanup(playerID, cleanup) end
-    cleanupReceipts[playerID] = nil
+    local cleanup = cleanupState.disconnect(playerID)
     local session = playerSessions[playerID]
     if session then
         removeParticipant(session, playerID, true)
@@ -1430,7 +1398,7 @@ end
 
 function M.clearForMapChange()
     sessions, playerSessions, drainingSlots = {}, {}, {}
-    slotCleanup, playerCleanup, cleanupReceipts = {}, {}, {}
+    cleanupState.clear()
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "avalancheState", buildSessionSnapshot())
     publishLobbies()
 end
