@@ -66,5 +66,97 @@ check("arena goalCollision label exists in EN and RU", !!en["beamjoy.window.conf
 check("arena editor defaults normalize goalCollision", /goalCollision = raw\.goalCollision == true/.test(
     read("lua/ge/extensions/beamjoy/ui/footballEditor.lua")));
 
+// Arena availability / blocked start / preserved joinable lobby entry checks.
+const vm = require("vm");
+const serverRoot = path.resolve(__dirname, "..", "BeamJoyServer");
+const srvEn = JSON.parse(fs.readFileSync(path.join(serverRoot, "locales/en-US.json"), "utf8"));
+const srvRu = JSON.parse(fs.readFileSync(path.join(serverRoot, "locales/ru_RU.json"), "utf8"));
+const fbBridge = read("lua/ge/extensions/beamjoy/football.lua");
+const reasonKeys = ["occupied", "draining", "overlap", "unknownBounds"];
+check("all four Football arenaUnavailable reasons exist in client EN and RU",
+    reasonKeys.every((r) => !!en[`beamjoy.window.main.tabs.football.arenaUnavailable.${r}`]
+        && /[А-Яа-я]/.test(ru[`beamjoy.window.main.tabs.football.arenaUnavailable.${r}`])));
+const serverReasonKeys = ["arenaOccupied", "arenaDraining", "arenaOverlap", "arenaUnknownBounds"];
+check("all four Football server error keys exist in server EN and RU",
+    serverReasonKeys.every((k) => !!srvEn[`football.error.${k}`]
+        && /[А-Яа-я]/.test(srvRu[`football.error.${k}`])));
+check("template disables Start button via canStartArena and shows localized reason",
+    /ng-disabled="!\$ctrl\.canStartArena\(arena\)"/.test(act)
+    && /football\.arenaUnavailable\.' \+ \$ctrl\.arenaUnavailableReason\(arena\)/.test(act));
+check("open lobby Join button stays separate on session.joinable",
+    /ng-if="session\.joinable" ng-click="\$ctrl\.joinSession\(\$event, session\)"/.test(act)
+    && !/joinSession[\s\S]{0,80}canStartArena/.test(act));
+check("client bridge forwards arenaAvailability as BJFootballArenaAvailability",
+    fbBridge.includes("onSessionsList(list, availability)")
+    && fbBridge.includes("normalizeArenaAvailability")
+    && fbBridge.includes('"BJFootballArenaAvailability"'));
+check("Russian Football wording avoids ambiguous phrasing",
+    srvRu["football.error.arenaOverlap"].includes("другой зарезервированной площадкой")
+    && srvRu["football.error.arenaUnknownBounds"].includes("одновременно с другой сессией")
+    && ru["beamjoy.window.main.tabs.football.arenaUnavailable.unknownBounds"].includes("одновременно с другой сессией"));
+
+let fbComponent;
+vm.runInNewContext(actJs, {
+    angular: { module: () => ({ component: (_, value) => { fbComponent = value; } }) },
+    Map, Array, String, Number, Math, Object,
+});
+const fbHandlers = {}, fbSends = [];
+const fbCtrl = {};
+fbComponent.controller.call(
+    fbCtrl,
+    { $on: (n, cb) => { fbHandlers[n] = cb; return () => {}; }, $broadcast: () => {} },
+    { $on: () => {} },
+    () => (k) => en[k] || k,
+    { players: { self: { playerID: 1 } }, permissions: { hasAllPermissions: () => false },
+        send: (name, args) => fbSends.push({ name, args }) },
+    { latest: () => null },
+    {}
+);
+fbHandlers.BJFootballArenaInfo({}, {
+    arenas: [
+        { id: 1, name: "Derby", enabled: true },
+        { id: 2, name: "Parking", enabled: true },
+        { id: 3, name: "Custom", enabled: true },
+    ],
+});
+// Sequential IDs (1, 2) delivered as a 0-based JS array (matching CEF serialization).
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 1, available: false, reason: "occupied" },
+    { arenaId: 2, available: true },
+]);
+check("sequential array keeps arena 1 blocked and arena 2 free without off-by-one shift",
+    !fbCtrl.canStartArena({ id: 1, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 1 }) === "occupied"
+    && fbCtrl.canStartArena({ id: 2, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 2 }) === null);
+// Sparse IDs (1, 5) delivered as a 0-based JS array.
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 1, available: false, reason: "occupied" },
+    { arenaId: 5, available: true },
+]);
+check("sparse array keeps arena 1 blocked and arena 5 free",
+    !fbCtrl.canStartArena({ id: 1, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 1 }) === "occupied"
+    && fbCtrl.canStartArena({ id: 5, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 5 }) === null);
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 1, available: false, reason: "occupied" },
+    { arenaId: 2, available: true },
+    { arenaId: 3, available: false, reason: "unknownBounds" },
+]);
+check("controller blocks occupied and unknownBounds arenas while keeping free arena startable",
+    !fbCtrl.canStartArena({ id: 1, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 1 }) === "occupied"
+    && fbCtrl.canStartArena({ id: 2, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 2 }) === null
+    && !fbCtrl.canStartArena({ id: 3, enabled: true }) && fbCtrl.arenaUnavailableReason({ id: 3 }) === "unknownBounds");
+fbCtrl.start({ stopPropagation() {} }, { id: 1, enabled: true });
+check("start() does not open settings for an occupied arena", fbCtrl.startingArena == null);
+fbCtrl.start({ stopPropagation() {} }, { id: 2, enabled: true });
+check("start() opens settings for a free arena", fbCtrl.startingArena && fbCtrl.startingArena.id === 2);
+fbHandlers.BJFootballArenaAvailability({}, [
+    { arenaId: 2, available: false, reason: "draining" },
+]);
+fbCtrl.confirmStart({ stopPropagation() {} });
+check("confirmStart() cancels cleanly if arena becomes draining before submit",
+    fbSends.length === 0 && fbCtrl.startingArena === null);
+fbCtrl.joinSession({ stopPropagation() {} }, { id: "s-open", joinable: true });
+check("joinSession() remains usable even when arenas are unavailable",
+    fbSends.length === 1 && fbSends[0].name === "BJFootballJoin" && fbSends[0].args[0] === "s-open");
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);

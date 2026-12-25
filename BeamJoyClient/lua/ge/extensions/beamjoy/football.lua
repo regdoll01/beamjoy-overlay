@@ -32,6 +32,9 @@ local M = {
     ---@type table[] open lobbies / live sessions, as broadcast by footballGrid.lua
     sessions = {},
 
+    ---@type table[] per-arena availability records, as broadcast by footballGrid.lua
+    arenaAvailability = {},
+
     ---@type table? last footballSessionUpdate snapshot for a session this client is in
     session = nil,
 }
@@ -100,6 +103,10 @@ local function pushSessions()
     beamjoy_communications_ui.send("BJFootballSessions", M.sessions or {})
 end
 
+local function pushArenaAvailability()
+    beamjoy_communications_ui.send("BJFootballArenaAvailability", M.arenaAvailability or {})
+end
+
 local function pushSession()
     beamjoy_communications_ui.send("BJFootballSession", M.session)
 end
@@ -158,10 +165,38 @@ local function retrieveCache(caches)
     end
 end
 
+local function normalizeArenaAvailability(raw)
+    if type(raw) ~= "table" then return {} end
+    local list = {}
+    for key, entry in pairs(raw) do
+        if type(entry) == "table" then
+            local arenaId = entry.arenaId ~= nil and entry.arenaId or key
+            if arenaId ~= nil then
+                list[#list + 1] = {
+                    arenaId = arenaId,
+                    available = entry.available == true,
+                    reason = entry.reason,
+                }
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        local na, nb = tonumber(a.arenaId), tonumber(b.arenaId)
+        if na and nb and na ~= nb then return na < nb end
+        return tostring(a.arenaId) < tostring(b.arenaId)
+    end)
+    return list
+end
+
 ---@param list table?
-local function onSessionsList(list)
+---@param availability table?
+local function onSessionsList(list, availability)
     M.sessions = type(list) == "table" and list or {}
+    if type(availability) == "table" then
+        M.arenaAvailability = normalizeArenaAvailability(availability)
+    end
     pushSessions()
+    pushArenaAvailability()
 end
 
 ---@param session table?
@@ -263,6 +298,7 @@ local function onInit()
     beamjoy_communications_ui.addHandler("BJFootballSessionsRequest", function()
         beamjoy_communications.send("footballSessionsRequest")
         pushSessions()
+        pushArenaAvailability()
     end)
     beamjoy_communications_ui.addHandler("BJFootballSessionStatusRequest", function()
         beamjoy_communications.send("footballSessionStatusRequest")
@@ -289,6 +325,7 @@ local function cleanup()
     M.arenas = {}
     M.selectedArenaId = nil
     M.sessions = {}
+    M.arenaAvailability = {}
     M.session = nil
 end
 
@@ -296,6 +333,7 @@ M.onInit = onInit
 M.retrieveCache = retrieveCache
 M.pushArenaInfo = pushArenaInfo
 M.pushSessions = pushSessions
+M.pushArenaAvailability = pushArenaAvailability
 M.pushSession = pushSession
 M.pushPropModels = pushPropModels
 M.selectEditorArena = selectEditorArena

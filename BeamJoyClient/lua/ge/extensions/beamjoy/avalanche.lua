@@ -39,6 +39,7 @@ local CLEANUP_RETRY_MAX_MS = 5000
 local loadRequested
 local returnError, trackError, roundError
 local lobbyList = {}
+local slotStatus = {}
 local lastSnapshotSequence = 0
 local lastSnapshotAtMs
 local lastStateRequestAtMs
@@ -97,6 +98,12 @@ local function controlsRestricted()
 end
 local function push()
     M.state.lobbies = lobbyList
+    if slotStatus.maxSlots ~= nil then
+        M.state.occupiedSlots = slotStatus.occupiedSlots
+        M.state.maxSlots = slotStatus.maxSlots
+        M.state.drainingSlots = slotStatus.drainingSlots
+        M.state.canCreate = slotStatus.canCreate
+    end
     beamjoy_communications_ui.send("BJAvalancheState", M.state)
 end
 local function notifyState()
@@ -463,6 +470,14 @@ local function onInit()
     beamjoy_communications.addHandler("avalancheLobbies", function(payload)
         if type(payload) ~= "table" then return end
         lobbyList = type(payload.lobbies) == "table" and payload.lobbies or {}
+        if payload.maxSlots ~= nil then
+            slotStatus = {
+                occupiedSlots = payload.occupiedSlots,
+                maxSlots = payload.maxSlots,
+                drainingSlots = payload.drainingSlots,
+                canCreate = payload.canCreate,
+            }
+        end
         M.state.availableTracks, M.state.settings = payload.availableTracks, payload.settings
         push()
     end)
@@ -543,7 +558,7 @@ function M.onWorldReadyState(state)
 end
 function M.onClientEndMission()
     runner.abandonReturn()
-    lobbyList, resetDebounce = {}, {}
+    lobbyList, slotStatus, resetDebounce = {}, {}, {}
     lastSessionId, currentRound, roundStartedAtMs, finishReported = nil, nil, nil, nil
     propAckKey, propAckValue, propPendingAckSignature, propReadyRetryAtMs, startReadyReported = nil, nil, nil, nil, nil
     propPendingLogAtMs = {}

@@ -116,9 +116,27 @@ local function poolPlanSummary(plan)
 end
 
 -- === Arena reservation and drain ===
+local function pruneDrainingSlots(now)
+    local current = now or os.time()
+    local changed = false
+    for slot, releaseAt in pairs(drainingSlots) do
+        if releaseAt ~= nil and current >= releaseAt then
+            drainingSlots[slot] = nil
+            changed = true
+        end
+    end
+    return changed
+end
+
 local function isSlotDraining(slot)
     local releaseAt = drainingSlots[slot]
     return slotCleanup[slot] ~= nil or (releaseAt ~= nil and os.time() < releaseAt)
+end
+
+local function notifyFootballAvailability()
+    if services_footballGrid and type(services_footballGrid.pushSessionsList) == "function" then
+        services_footballGrid.pushSessionsList()
+    end
 end
 
 local function beginPropDrain(session)
@@ -132,6 +150,37 @@ local function slotBounds(slot)
     local x = slotOffsets[slot]
     -- Cover both bundled splines and reset volumes, including the wide lower triggers.
     return { minX = x - 1000, maxX = x + 1400, minY = -1300, maxY = 1400, minZ = 200, maxZ = 900 }
+end
+
+local function computeSlotAvailability()
+    local occupiedBySession = {}
+    for _, session in pairs(sessions) do
+        if session.slot ~= nil then occupiedBySession[session.slot] = true end
+    end
+    local occupiedSlots = 0
+    local drainingCount = 0
+    local hasFreeSlot = false
+    for slot in ipairs(slotOffsets) do
+        local hasSession = occupiedBySession[slot] == true
+        local draining = isSlotDraining(slot)
+        if draining then drainingCount = drainingCount + 1 end
+        if hasSession or draining then
+            occupiedSlots = occupiedSlots + 1
+        else
+            local bounds = slotBounds(slot)
+            local blockedByFootball = services_footballGrid
+                and type(services_footballGrid.conflictsWithArenaBounds) == "function"
+                and services_footballGrid.conflictsWithArenaBounds(bounds)
+            if not blockedByFootball then hasFreeSlot = true end
+        end
+    end
+    local maxSlots = #slotOffsets
+    return {
+        occupiedSlots = occupiedSlots,
+        maxSlots = maxSlots,
+        drainingSlots = drainingCount,
+        canCreate = hasFreeSlot and occupiedSlots < maxSlots,
+    }
 end
 
 local function reserveSlot()
@@ -381,9 +430,20 @@ local function publishLobbies(target)
         end
     end
     table.sort(lobbies, function(a, b) return a.sessionId < b.sessionId end)
+    local slotInfo = computeSlotAvailability()
     communications_tx.sendToPlayer(target or communications_tx.ALL_PLAYERS, "avalancheLobbies", {
-        lobbies = lobbies, availableTracks = enabledTracks, settings = settings,
+        lobbies = lobbies,
+        availableTracks = enabledTracks,
+        settings = settings,
+        occupiedSlots = slotInfo.occupiedSlots,
+        maxSlots = slotInfo.maxSlots,
+        drainingSlots = slotInfo.drainingSlots,
+        canCreate = slotInfo.canCreate,
     })
+end
+
+function M.refreshLobbies()
+    publishLobbies()
 end
 
 local function broadcast(session, errorCode)
@@ -636,7 +696,10 @@ function M.avalancheCreate(ctxt, trackId, opts)
     if services_avalancheCrew and type(services_avalancheCrew.joinCreatedLobby) == "function" then
         services_avalancheCrew.joinCreatedLobby(ctxt, M.avalancheJoin, session.id)
     end
-    if sessions[session.id] == session then broadcast(session) end
+    if sessions[session.id] == session then
+        broadcast(session)
+        notifyFootballAvailability()
+    end
 end
 
 function M.avalancheJoin(ctxt, sessionId)
@@ -934,6 +997,7 @@ local function finishReturnedSession(sessionId, round)
     for _, playerID in ipairs(ids) do playerSessions[playerID] = nil end
     for _, playerID in ipairs(ids) do sendTo(playerID) end
     publishLobbies()
+    notifyFootballAvailability()
 end
 
 finishTimedOutRound = function(session)
@@ -1064,7 +1128,13 @@ function M.avalancheCleanupReady(ctxt, sessionId, round, ticket)
     local session = cleanup.session
     local unblocked = sessions[sessionId] == session and session.phase == "LOBBY"
         and not next(session.cleanupPending)
-    if unblocked then broadcast(session) end
+    local slotFreed = slotCleanup[session.slot] == nil
+    if unblocked then
+        broadcast(session)
+    elseif slotFreed then
+        publishLobbies()
+        notifyFootballAvailability()
+    end
     if not unblocked or playerSessions[id] ~= session then sendTo(id) end
 end
 
@@ -1126,6 +1196,7 @@ function M.avalancheLeave(ctxt, sessionId, membershipGeneration)
     removeParticipant(session, ctxt.senderID)
     sendTo(ctxt.senderID)
     broadcast(session)
+    if sessions[session.id] == nil then notifyFootballAvailability() end
 end
 
 function M.onPlayerJoin(playerID)
@@ -1143,8 +1214,19 @@ function M.onPlayerDisconnect(playerID)
     if session then
         removeParticipant(session, playerID, true)
         broadcast(session)
+        if sessions[session.id] == nil then notifyFootballAvailability() end
     elseif cleanup and sessions[cleanup.session.id] == cleanup.session then
         broadcast(cleanup.session)
+    elseif cleanup and slotCleanup[cleanup.session.slot] == nil then
+        publishLobbies()
+        notifyFootballAvailability()
+    end
+end
+
+function M.onSlowUpdate()
+    if pruneDrainingSlots(os.time()) then
+        publishLobbies()
+        notifyFootballAvailability()
     end
 end
 
@@ -1153,6 +1235,7 @@ function M.clearForMapChange()
     slotCleanup, playerCleanup, cleanupReceipts = {}, {}, {}
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "avalancheState", buildSessionSnapshot())
     publishLobbies()
+    notifyFootballAvailability()
 end
 
 function M.onInit()

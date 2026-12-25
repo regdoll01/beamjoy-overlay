@@ -89,12 +89,33 @@ angular.module("beamjoy").component("bjMainAvalanche", {
             return `${translateOrFallback(`model.${prop.model}`, prop.model)} / ${translateOrFallback(`config.${prop.config}`, prop.config)}`;
         };
         this.trackPropCount = (track) => this.allowedProps(track.id, this.createDifficulty).length;
+        this.occupiedSlots = () => {
+            const value = Number(this.state.occupiedSlots);
+            return Number.isFinite(value) ? value : null;
+        };
+        this.maxSlots = () => {
+            const value = Number(this.state.maxSlots);
+            return Number.isFinite(value) && value > 0 ? value : null;
+        };
+        this.drainingSlots = () => {
+            const value = Number(this.state.drainingSlots);
+            return Number.isFinite(value) && value > 0 ? value : 0;
+        };
+        this.hasSlotLimitInfo = () => this.maxSlots() !== null && this.occupiedSlots() !== null;
+        this.externallyBlocked = () => this.state.canCreate === false
+            && this.hasSlotLimitInfo()
+            && this.occupiedSlots() < this.maxSlots();
+        this.slotsFull = () => {
+            if (this.state.canCreate === false) return true;
+            return this.hasSlotLimitInfo() && this.occupiedSlots() >= this.maxSlots();
+        };
         this.createFreeCapacity = () => {
             const info = this.state.createAvailability;
             return info && typeof info.freeCapacity === "number" ? info.freeCapacity : null;
         };
         this.createProblem = () => {
             if (this.state.awaitingCleanup) return "prop_cleanup_pending";
+            if (this.slotsFull()) return "no_spatial_slot";
             if (!this.createTrackId || !this.createPreset()) return "prop_catalog_unavailable";
             if (!this.createProps().length) return "prop_catalog_unavailable";
             const size = toNumber(this.createPoolSize);
@@ -118,8 +139,10 @@ angular.module("beamjoy").component("bjMainAvalanche", {
         // The server rejects Create with prop_cleanup_pending while this player's previous round is cleaning up.
         this.canOpenCreate = (track) => !!track && this.tracks().some((item) => item.id === track.id)
             && !this.state.sessionId && !this.state.cleanupPending && !this.state.awaitingCleanup
+            && !this.slotsFull()
             && (!this.state.settings || this.state.settings.enabled !== false);
         this.canCreate = () => !this.state.sessionId && !this.createProblem() && !this.state.cleanupPending && !this.state.awaitingCleanup
+            && !this.slotsFull()
             && (!this.state.settings || this.state.settings.enabled !== false);
         this.openCreate = (id) => {
             const track = this.tracks().find((item) => item.id === id);

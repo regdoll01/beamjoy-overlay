@@ -47,9 +47,41 @@ angular.module("beamjoy").component("bjMainFootball", {
 
         // OPEN SESSIONS --------------------------------------------------------------------------
         this.sessions = [];
+        this.arenaAvailability = {};
         const offSessions = $rootScope.$on("BJFootballSessions", (_, sessions) => {
             this.sessions = Array.isArray(sessions) ? sessions : [];
         });
+        const offAvailability = $rootScope.$on("BJFootballArenaAvailability", (_, availability) => {
+            const map = {};
+            if (Array.isArray(availability)) {
+                availability.forEach((entry) => {
+                    if (entry && entry.arenaId != null) {
+                        map[String(entry.arenaId)] = entry;
+                    }
+                });
+            } else if (availability && typeof availability === "object") {
+                Object.entries(availability).forEach(([key, entry]) => {
+                    if (entry && typeof entry === "object") {
+                        const id = entry.arenaId != null ? entry.arenaId : key;
+                        map[String(id)] = entry;
+                    }
+                });
+            }
+            this.arenaAvailability = map;
+        });
+        this.getArenaAvailability = (arena) => {
+            if (!arena || arena.id == null) return null;
+            return this.arenaAvailability[String(arena.id)] || this.arenaAvailability[arena.id] || null;
+        };
+        this.isArenaUnavailable = (arena) => {
+            const info = this.getArenaAvailability(arena);
+            return !!info && info.available === false;
+        };
+        this.arenaUnavailableReason = (arena) => {
+            const info = this.getArenaAvailability(arena);
+            return info && info.available === false && info.reason ? info.reason : null;
+        };
+        this.canStartArena = (arena) => !!arena && arena.enabled === true && !this.isArenaUnavailable(arena);
 
         // SESSION --------------------------------------------------------------------------------
         this.status = null;
@@ -195,7 +227,7 @@ angular.module("beamjoy").component("bjMainFootball", {
         // ACTIONS --------------------------------------------------------------------------------
         this.start = (event, arena) => {
             event.stopPropagation();
-            if (!arena || !arena.enabled) return;
+            if (!this.canStartArena(arena)) return;
             this.startingArena = arena;
             const d = arena.defaults || {};
             this.startOptions = {
@@ -220,6 +252,11 @@ angular.module("beamjoy").component("bjMainFootball", {
         this.confirmStart = (event) => {
             event.stopPropagation();
             if (!this.startingArena || !this.startOptions) return;
+            if (!this.canStartArena(this.startingArena)) {
+                this.startingArena = null;
+                this.startOptions = null;
+                return;
+            }
             beamjoyStore.send("BJFootballStart", [this.startingArena.id, this.startOptions]);
             this.startingArena = null;
             this.startOptions = null;
@@ -250,7 +287,7 @@ angular.module("beamjoy").component("bjMainFootball", {
         };
 
         $scope.$on("$destroy", () => {
-            [offArena, offPresets, offSessions, offStatus, offTick, offResults].forEach((off) => off());
+            [offArena, offPresets, offSessions, offAvailability, offStatus, offTick, offResults].forEach((off) => off());
         });
     },
 });
