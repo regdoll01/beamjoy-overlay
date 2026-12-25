@@ -23,7 +23,7 @@ class OverlayMarkerContractTests(unittest.TestCase):
         builder = (ROOT / "scripts/build_overlay.py").read_text(encoding="utf-8")
         self.assertIn('write_text(overlay_digest + "\\n", encoding="utf-8", newline="\\n")', builder)
         self.assertIn('write_text(overlay_version + "\\n", encoding="utf-8", newline="\\n")', builder)
-        self.assertRegex((ROOT / "VERSION").read_bytes(), rb"^\d+\.\d+\.\d+\n$")
+        self.assertRegex((ROOT / "VERSION").read_bytes(), rb"^\d+\.\d+\.\d+\n\Z")
 
     def test_common_matrix_has_only_one_positive_encoding(self):
         rows = [line.split("|") for line in (ROOT / "tests/overlay_marker_vectors.tsv").read_text(encoding="utf-8").splitlines()]
