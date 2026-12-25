@@ -423,13 +423,7 @@ check("hard catalog rejects nil track", services_avalancheCatalog.getAllowedProp
 check("hard catalog rejects empty track", services_avalancheCatalog.getAllowedPropsForDifficulty("hard", "") == nil)
 check("extreme catalog fails closed", services_avalancheCatalog.getAllowedPropsForDifficulty("extreme", "Straight Up") == nil)
 do
-    local buildPoolPlan
-    for index = 1, 80 do
-        local name, value = debug.getupvalue(grid.avalancheStart, index)
-        if not name then break end
-        if name == "buildPoolPlan" then buildPoolPlan = value; break end
-    end
-    assert(type(buildPoolPlan) == "function")
+    local buildPoolPlan = require("services/avalanchePropPool").buildPlan
     local plan = assert(buildPoolPlan({ id = "catalog-plan", difficulty = "hard",
         trackId = "Straight Up", poolSize = 12, round = 1, epoch = 1 }, { { playerID = 1 } }))
     local hasRock2 = false
