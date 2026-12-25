@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
+import re
 import subprocess
 import zipfile
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
+SHA_ANY_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 EXCLUDED_TOP = {"docs", "AGENTS.md", "CLAUDE.md"}
 EXCLUDED_PATHS = {
     ".github/ISSUE_TEMPLATE/task.md",
@@ -39,6 +42,32 @@ def git(*args: str) -> bytes:
     return result.stdout
 
 
+def verify_compatibility_manifest(commit: str) -> None:
+    raw = git("show", f"{commit}:scripts/upstream-compatibility.json")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Invalid scripts/upstream-compatibility.json at {commit}: {exc}")
+    overlay_commit = str(data.get("compatible_overlay_commit", ""))
+    if not SHA_ANY_RE.fullmatch(overlay_commit):
+        raise SystemExit(
+            f"scripts/upstream-compatibility.json at {commit}: "
+            "compatible_overlay_commit must be a 40- or 64-char hex SHA"
+        )
+    diff = subprocess.run(
+        ["git", "-C", str(ROOT), "diff", "--quiet", overlay_commit, commit, "--", "BeamJoyClient", "BeamJoyServer"],
+        capture_output=True,
+    )
+    if diff.returncode == 1:
+        raise SystemExit(
+            f"BeamJoyClient/ or BeamJoyServer/ at {commit} differs from compatible_overlay_commit "
+            f"{overlay_commit} in scripts/upstream-compatibility.json. "
+            "Update scripts/upstream-compatibility.json before staging main."
+        )
+    if diff.returncode != 0:
+        raise SystemExit(diff.stderr.decode("utf-8", "replace").strip() or "git diff check failed")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ref", default="development", help="Committed source ref (default: development)")
@@ -53,6 +82,7 @@ def main() -> None:
     if output.exists():
         parser.error("output already exists; choose a new path")
     commit = git("rev-parse", "--verify", f"{args.ref}^{{commit}}").decode().strip()
+    verify_compatibility_manifest(commit)
     archive = git("archive", "--format=zip", commit)
     with zipfile.ZipFile(io.BytesIO(archive)) as source:
         files = []
