@@ -20,9 +20,9 @@
 ---     against the arena's goal planes (same lateral/forward/up projection raceRunner uses for race
 ---     gates), reporting one footballGoal candidate per epoch
 ---
---- NOT authoritative : the server owns score, teams, clocks and dedupe. This file only produces
---- reports (footballTouch / footballGoal), each carrying the ball's network identity and, for goals,
---- a per-client monotonic sequence.
+--- The server owns the phase, teams, score, clocks, and the ball owner/epoch/identity. The runner
+--- applies snapshots and the explicit ball-replace update, then reports observations from its
+--- local BeamMP objects. HUD values come from this snapshot plus the local respawn timer.
 ---
 --- Open item this file deliberately instruments : whether a BeamMP-synced PROP object actually shows
 --- up in another object's `objectCollisions` table is UNVERIFIED. The contact probe therefore logs
@@ -131,16 +131,12 @@ local goalCageObjects = {}
 local goalCageSignature = nil
 local goalCageCollision = false
 local lastGoalCageInfo = nil
-local function blockMatchCameras()
-    camera.blockCameras(camera.CAMERAS.BIG_MAP, camera.CAMERAS.FREE,
-        camera.CAMERAS.CINEMATIC, camera.CAMERAS.STEADYCAM)
-end
 
 local M = {
     dependencies = { "beamjoy_communications", "beamjoy_vehicles", "beamjoy_vehiclePresets", "beamjoy_props",
         "beamjoy_football", "beamjoy_lang", "beamjoy_inputs", "beamjoy_ui_activityEditor", "camera", "async" },
 
-    ---@type table? last footballSessionUpdate payload
+    ---@type table? server session snapshot with compact ticks and explicit ball resets applied
     session = nil,
     ---@type integer? local game VID of the ball object this client knows about
     ballLocalVid = nil,
@@ -274,223 +270,15 @@ local function selfParticipant()
     return table.find(session.participants, function(p) return p.playerName == selfName end)
 end
 
-local function pushHud(session)
-    if not session then
-        return beamjoy_communications_ui.send("BJFootballHud", { active = false })
-    end
-    local participant = selfParticipant()
-    if not participant then
-        return beamjoy_communications_ui.send("BJFootballHud", { active = false })
-    end
-    local readyCount = 0
-    for _, p in ipairs(session.participants or {}) do
-        if p.ready then readyCount = readyCount + 1 end
-    end
-    local score = session.score or {}
-    beamjoy_communications_ui.send("BJFootballHud", {
-        active = true,
-        sessionId = session.id,
-        state = session.state,
-        arenaName = session.arenaName or (session.arena and session.arena.name),
-        team = participant.team,
-        score = { score[1] or 0, score[2] or 0 },
-        scoreLimit = session.scoreLimit or (session.settings and session.settings.scoreLimit),
-        matchSecondsLeft = session.matchSecondsLeft,
-        countdownSecondsLeft = session.countdownSecondsLeft,
-        goalResetSecondsLeft = session.goalResetSecondsLeft,
-        resetReason = session.resetReason,
-        kickoffFreezeSecondsLeft = session.kickoffFreezeSecondsLeft,
-        respawnSecondsLeft = M.respawnLockedUntilMs and
-            math.max(0, math.ceil((M.respawnLockedUntilMs - GetCurrentTimeMillis()) / 1000)) or 0,
-        gridReadySecondsLeft = session.gridReadySecondsLeft,
-        participantCount = session.participantCount or #(session.participants or {}),
-        readyCount = readyCount,
-        lastGoal = session.lastGoal,
-        winner = session.winner,
-        winReason = session.winReason,
-    })
-end
+local pushHud
 
-local function ballInteractionGuarded()
-    if not M.ballInteractionGuardUntilMs then return false end
-    if GetCurrentTimeMillis() < M.ballInteractionGuardUntilMs then return true end
-    M.ballInteractionGuardUntilMs = nil
-    return false
-end
-
----@param session table
----@return string? ballModel
-local function ballModelOf(session)
-    local arena = session and session.arena
-    return arena and arena.ballModel or nil
-end
-
----@param session table
----@return {pos:{x:number,y:number,z:number}, dir:{x:number,y:number,z:number}}?
-local function ballSpawnOf(session)
-    local arena = session and session.arena
-    return arena and arena.ballSpawn or nil
-end
-
---- Treat the saved ball spawn point as the ground contact point, then lift the ball by its radius.
----@param session table
----@param vid integer?
----@return vec3?
-local function ballGroundPosition(session, vid)
-    local spawn = ballSpawnOf(session)
-    if not spawn or not spawn.pos then return nil end
-
-    local height = tonumber(M.ballHeight)
-    if (not height or height <= 0) and vid then
-        local obj = be:getObjectByID(vid)
-        if obj then
-            local ok, measured = pcall(function() return obj:getInitialHeight() end)
-            height = ok and tonumber(measured) or nil
-            if height and height > 0 then M.ballHeight = height end
-        end
-    end
-    local radius = height and height > 0 and height / 2 or BALL_FALLBACK_RADIUS
-    return vec3(spawn.pos.x, spawn.pos.y, spawn.pos.z + radius + BALL_GROUND_CLEARANCE)
-end
-
----@param session table
----@return integer
-local function ballEpochOf(session)
-    return tonumber(session.ballEpoch) or 0
-end
-
----@return boolean
-local function isPlayActive()
-    return M.session ~= nil and M.session.state == "PLAY"
-end
-
----@return boolean
-local function isBallOwner(session)
-    local participant = selfParticipant()
-    return participant ~= nil and session.ballSpawnerID == participant.playerID
-end
-
+-- Native vehicle lifecycle shared by the ball and preset handout
 --- BE object handle of a VID, nil when the object is gone (also covers the "not synced yet" case).
 ---@param vid integer?
 ---@return NGVehicle?
 local function objectByID(vid)
     if not vid then return nil end
     return be:getObjectByID(vid)
-end
-
----@param p Point4F?
----@return {x: number, y: number, z: number, w: number}?
-local function snapshotColorField(p)
-    if not p then return nil end
-    return { x = p.x, y = p.y, z = p.z, w = p.w }
-end
-
---- NGPaint at the flat material defaults the vehicle colour API expects (field names as the game's
---- own validateVehiclePaint reads them). Used for the team override and for the restore, so both go
---- through the exact same liveUpdateVehicleColors path.
----@param r number
----@param g number
----@param b number
----@param a number?
----@return NGPaint
-local function ngPaint(r, g, b, a)
-    return {
-        baseColor = { r, g, b, a or 1 },
-        metallic = .5,
-        roughness = .5,
-        clearcoat = .5,
-        clearcoatRoughness = .5,
-    }
-end
-
---- Paints every paint slot of one vehicle through beamjoy_vehicles.paint (which calls
---- extensions.core_vehicle_manager.liveUpdateVehicleColors, the mechanism BeamMP already syncs to
---- every other client). Contained : a model without paintable slots, or a vehicle that is not fully
---- loaded, must never take the runner down.
----@param veh NGVehicle
----@param paint NGPaint
----@return boolean
-local function paintVehicle(veh, paint)
-    local ok, err = pcall(beamjoy_vehicles.paint, veh, { [1] = paint, [2] = paint, [3] = paint })
-    if not ok then
-        LogWarn(string.format("beamjoy_football: repaint failed (vid=%s) : %s",
-            tostring(veh:getID()), tostring(err)))
-        return false
-    end
-    return true
-end
-
---- Hands the local player's car back the colours it had before this runner painted it. A no-op when
---- nothing was ever overridden, when the car has since been deleted (respawn / leave : the object
---- lookup simply misses) and when called twice. The snapshot is dropped either way, so a replaced
---- car is never restored to the previous car's colours.
-local function restoreTeamColor()
-    local vid = M.paintedVid
-    local snapshot = M.originalPaints
-    M.paintedVid = nil
-    M.paintedTeam = nil
-    M.originalPaints = nil
-    if not vid or not snapshot then return end
-
-    local obj = objectByID(vid)
-    if not obj then return end
-    local paintData = {}
-    for slot = 1, 3 do
-        local snap = snapshot[slot]
-        if snap then paintData[slot] = ngPaint(snap.x, snap.y, snap.z, snap.w) end
-    end
-    if next(paintData) == nil then return end
-
-    local ok, err = pcall(beamjoy_vehicles.paint, obj, paintData)
-    if not ok then
-        LogWarn(string.format("beamjoy_football: paint restore failed (vid=%s) : %s",
-            tostring(vid), tostring(err)))
-    else
-        LogInfo(string.format("beamjoy_football: original paint restored (vid=%s)", tostring(vid)))
-    end
-end
-
---- Paints the LOCAL player's own car in the colour of their football team. Called every frame while
---- the session is in PLAY, but only actually paints when the car or the assigned team changed : one
---- paint call is a live colour update / network sync, not something to redo every frame. Only this
---- client's own current vehicle is ever touched ; every other player's client repaints its own car
---- the same way, so no cross-client or global override is involved.
----@param participant table? this client's participant row
-local function applyTeamColor(participant)
-    local team = tonumber(participant and participant.team)
-    local color = team and TEAM_COLORS[team]
-    if not color then return end
-    local own = beamjoy_vehicles.getCurrentOwn()
-    if not own or not own.veh then return end
-    if not M.playerCarVid or own.vid ~= M.playerCarVid then
-        if M.paintedVid then restoreTeamColor() end
-        return
-    end
-
-    -- switched / respawned into another car : the old one gets its colours back (a no-op when it is
-    -- already gone), the new one is snapshotted below
-    if M.paintedVid and M.paintedVid ~= own.vid then restoreTeamColor() end
-    if M.paintedVid == own.vid and M.paintedTeam == team then return end
-
-    if not M.originalPaints then
-        -- the car's real, currently rendered colours ; getFullConfig(veh).paints stays empty for a
-        -- car that just uses its own .pc colours, which would make the restore a no-op later (same
-        -- source and reasoning as infectedRunner's own role-colour override)
-        M.originalPaints = {
-            snapshotColorField(own.veh.color),
-            snapshotColorField(own.veh.colorPalette0),
-            snapshotColorField(own.veh.colorPalette1),
-        }
-        M.paintedVid = own.vid
-    end
-    M.paintedTeam = team
-    if not paintVehicle(own.veh, ngPaint(color.r, color.g, color.b, 1)) then
-        -- do not stamp a team colour that never actually landed : the next frame retries
-        M.paintedTeam = nil
-        return
-    end
-    LogInfo(string.format("beamjoy_football: team %d colour applied (vid=%s)",
-        team, tostring(own.vid)))
 end
 
 --- BeamMP only frees the server's copy of a vehicle when the local object is deleted AFTER the
@@ -548,6 +336,81 @@ local function deleteWhenRegistered(veh, vid, purpose, deadlineMs, onDone)
     async.delayTask(function()
         deleteWhenRegistered(veh or current, vid, purpose, deadline, onDone)
     end, HANDOUT_DELETE_POLL_MS, "footballSafeDelete-" .. tostring(vid) .. "-" .. tostring(veh or current))
+end
+
+--- Keep vehicle creation on the activity's normal COUNTDOWN transition, as Derby/Infected do.
+--- During PLAY this helper only returns control to that same match vehicle if the ball took focus.
+local function ensurePlayerVehicle(session)
+    local own = beamjoy_vehicles.getCurrentOwn()
+    local isBall = own and (own.vid == M.ballLocalVid or own.jbeam == (session.arena or {}).ballModel or
+        own.type == "Prop")
+    if own and own.veh and own.veh.jbeam ~= beamjoy_vehicles.WALKING and not isBall then
+        M.playerCarVid = own.vid
+        return true
+    end
+    local car = M.playerCarVid and be:getObjectByID(M.playerCarVid)
+    if car then be:enterVehicle(0, car) end
+    return false
+end
+
+-- Match ball: spawn, ownership and BeamMP identity
+local function ballInteractionGuarded()
+    if not M.ballInteractionGuardUntilMs then return false end
+    if GetCurrentTimeMillis() < M.ballInteractionGuardUntilMs then return true end
+    M.ballInteractionGuardUntilMs = nil
+    return false
+end
+
+---@param session table
+---@return string? ballModel
+local function ballModelOf(session)
+    local arena = session and session.arena
+    return arena and arena.ballModel or nil
+end
+
+---@param session table
+---@return {pos:{x:number,y:number,z:number}, dir:{x:number,y:number,z:number}}?
+local function ballSpawnOf(session)
+    local arena = session and session.arena
+    return arena and arena.ballSpawn or nil
+end
+
+--- Treat the saved ball spawn point as the ground contact point, then lift the ball by its radius.
+---@param session table
+---@param vid integer?
+---@return vec3?
+local function ballGroundPosition(session, vid)
+    local spawn = ballSpawnOf(session)
+    if not spawn or not spawn.pos then return nil end
+
+    local height = tonumber(M.ballHeight)
+    if (not height or height <= 0) and vid then
+        local obj = be:getObjectByID(vid)
+        if obj then
+            local ok, measured = pcall(function() return obj:getInitialHeight() end)
+            height = ok and tonumber(measured) or nil
+            if height and height > 0 then M.ballHeight = height end
+        end
+    end
+    local radius = height and height > 0 and height / 2 or BALL_FALLBACK_RADIUS
+    return vec3(spawn.pos.x, spawn.pos.y, spawn.pos.z + radius + BALL_GROUND_CLEARANCE)
+end
+
+---@param session table
+---@return integer
+local function ballEpochOf(session)
+    return tonumber(session.ballEpoch) or 0
+end
+
+---@return boolean
+local function isPlayActive()
+    return M.session ~= nil and M.session.state == "PLAY"
+end
+
+---@return boolean
+local function isBallOwner(session)
+    local participant = selfParticipant()
+    return participant ~= nil and session.ballSpawnerID == participant.playerID
 end
 
 --- Every ball object THIS client created for a match. `ballLocalVid` is only the currently
@@ -737,173 +600,247 @@ local function resetOwnedBallForEpoch(session, epoch, freeze)
     return true
 end
 
---- Keep vehicle creation on the activity's normal COUNTDOWN transition, as Derby/Infected do.
---- During PLAY this helper only returns control to that same match vehicle if the ball took focus.
-local function ensurePlayerVehicle(session)
-    local own = beamjoy_vehicles.getCurrentOwn()
-    local isBall = own and (own.vid == M.ballLocalVid or own.jbeam == (session.arena or {}).ballModel or
-        own.type == "Prop")
-    if own and own.veh and own.veh.jbeam ~= beamjoy_vehicles.WALKING and not isBall then
-        M.playerCarVid = own.vid
-        return true
-    end
-    local car = M.playerCarVid and be:getObjectByID(M.playerCarVid)
-    if car then be:enterVehicle(0, car) end
-    return false
-end
-
-local function flushSpawnQueue()
-    pcall(function() MPVehicleGE.applyQueuedEvents() end)
-end
-
---- Captures what is needed to put the player back in a car if a preset spawn fails after the old
---- car was already removed. The preset pool/entry/spawn point are validated BEFORE any deletion, so
---- this is only the spawnNewVehicle failure case.
----@param own BJVehicle?
----@return table? restore { model, config, pos, rot }
-local function captureRestoreVehicle(own)
-    if not own or not own.veh then return nil end
-    local identity = beamjoy_vehicles.getCurrentConfigIdentity(own.veh)
-    if not identity or not identity.model then return nil end
-    local pos, rot = beamjoy_vehicles.getVehiclePositionRotation(own.veh)
-    if not pos then return nil end
-    return {
-        model = identity.model,
-        config = identity.config,
-        pos = vec3(pos.x, pos.y, pos.z),
-        rot = rot,
-    }
-end
-
---- Deletes every car this runner previously handed out for a match, whether the player is still in
---- it or left it parked. A preset car that nobody deletes stays in the player's BeamMP vehicle list
---- forever; enough of them reach MaxCars/MaxCars-equivalent caps, after which BeamMP rejects and
---- instantly deletes every new spawn (the preset car never appears and the ball respawns forever).
---- The server counts a replacement against the player's cap only between the spawn and the delete,
---- so the old car has to be gone before the new one is requested : the reason the handout replaces
---- first and spawns second, exactly like Escort's forceRandomPoolVehicle.
---- Deletion waits for BeamMP's spawn echo (serverVID) of the exact old object, otherwise BeamMP
---- never sends `Od` and the old slot still counts against cap=1 when the replacement arrives.
 ---@param session table
----@param previousOwn BJVehicle?
----@param onDone fun()
-local function releaseModeVehicles(session, previousOwn, onDone)
-    local seen, targets = {}, {}
-    local function add(vid, expected)
-        if not vid or seen[vid] then return end
-        if not expected and vid == M.modeVehicleVid then
-            -- No object identity for this legacy VID: never risk deleting a reused local object.
-            return
-        end
-        local current = be:getObjectByID(vid)
-        if not current then return end
-        if expected and current ~= expected then
-            LogWarn(string.format(
-                "beamjoy_football: old match vehicle %s changed object; leaving the new one alone",
-                tostring(vid)))
-            return
-        end
-        if session and session.arena and current.jbeam == session.arena.ballModel then return end
-        seen[vid] = true
-        if M.frozenVid == vid then M.frozenVid = nil end
-        targets[#targets + 1] = { vid = vid, veh = current }
+local function notifyBallSpawnFailure(session)
+    if M.ballSpawnFailureNotified then return end
+    M.ballSpawnFailureNotified = true
+    local message = "Football could not spawn the match ball. Check MaxCars and the arena ball model."
+    if beamjoy_lang and beamjoy_lang.translate then
+        local ok, translated = pcall(beamjoy_lang.translate,
+            "beamjoy.window.main.tabs.football.errors.ballSpawn")
+        if ok and type(translated) == "string" and #translated > 0 then message = translated end
     end
-    add(M.modeVehicleVid, M.modeVehicleObject)
-    if previousOwn then add(previousOwn.vid, previousOwn.veh) end
-    if #targets == 0 then return onDone() end
+    LogError("beamjoy_football: ball spawn permanently failed for session " .. tostring(session.id) ..
+        " ; no further attempts")
+    if toast and toast.error then pcall(toast.error, message) end
+end
 
-    local remaining = #targets
-    local finished = false
-    local function complete()
-        if finished then return end
-        remaining = remaining - 1
-        if remaining > 0 then return end
-        finished = true
-        onDone()
-    end
-    for _, target in ipairs(targets) do
-        deleteWhenRegistered(target.veh, target.vid, "old match vehicle",
-            GetCurrentTimeMillis() + HANDOUT_DELETE_TIMEOUT_MS, function(deleted, reason)
-                if not deleted then
-                    LogWarn(string.format(
-                        "beamjoy_football: old match vehicle cleanup incomplete (vid=%s, %s)",
-                        tostring(target.vid), tostring(reason)))
-                end
-                complete()
-            end)
+--- The budget is tied to session + owner + epoch, so a repeated snapshot or a redundant
+--- footballBallReplace nudge for the same epoch never resets it. A new epoch/owner/session gets a
+--- fresh budget (legitimate reset/replacement).
+---@param session table
+local function ensureBallSpawnBudget(session)
+    local key = tostring(session.id) .. "|" .. tostring(session.ballSpawnerID) .. "|" ..
+        tostring(ballEpochOf(session))
+    if M.ballSpawnBudgetKey ~= key then
+        M.ballSpawnBudgetKey = key
+        M.ballSpawnAttempts = 0
+        M.ballSpawnNextAtMs = nil
+        M.ballSpawnFailureNotified = false
     end
 end
 
 ---@param session table
----@param participant table
----@param previousOwn BJVehicle?
----@param restore table?
----@param onDone fun(ok:boolean, permanent:boolean?)
-local function spawnCountdownVehicle(session, participant, previousOwn, restore, onDone)
-    local pool = session.settings and session.settings.vehiclePool
-    if type(pool) ~= "table" or #pool == 0 then
-        LogWarn("beamjoy_football: session has no resolved vehicle preset pool")
-        return onDone(false, true)
+local function ensureBall(session)
+    if (session.state ~= "COUNTDOWN" and not isPlayActive()) or not isBallOwner(session) then return end
+    if not ensurePlayerVehicle(session) then return end
+    local epoch = ballEpochOf(session)
+    if epoch <= 0 then return end
+    local resetting = session.goalResetSecondsLeft and session.goalResetSecondsLeft > 0
+
+    -- already at the kickoff spot for this epoch : keep it frozen through the reset pause, then
+    -- release it in place rather than constructing another network vehicle.
+    local currentBall = M.ballLocalVid and objectByID(M.ballLocalVid)
+    if M.spawnedEpoch == epoch and M.ballSessionId == session.id and currentBall and
+        (not M.ballModel or currentBall.jbeam == M.ballModel) then
+        if not resetting and M.ballResetFrozen then
+            beamjoy_vehicles.setFreeze(M.ballLocalVid, false)
+            M.ballResetFrozen = false
+            M.lastBallPos = nil
+        end
+        return
     end
-    local installed = beamjoy_vehicles.getAllVehicleConfigs(nil, { trailers = true, props = true })
-    local available = table.filter(pool, function(entry) return installed[entry.model] ~= nil end)
-    if #available == 0 then
-        LogWarn("beamjoy_football: none of the preset vehicles are installed locally")
-        return onDone(false, true)
+
+    if M.ballOwnedLocally and M.ballSessionId == session.id and M.ballLocalVid and
+        resetOwnedBallForEpoch(session, epoch, resetting == true) then return end
+    -- If the ball is gone during the pause, wait until the pause ends before making a replacement.
+    if resetting then return end
+
+    local spawn = ballSpawnOf(session)
+    local model = ballModelOf(session)
+    if not spawn or not spawn.pos or not model then return end
+
+    ensureBallSpawnBudget(session)
+    local now = GetCurrentTimeMillis()
+    if M.ballSpawnAttempts >= BALL_SPAWN_MAX_ATTEMPTS then
+        notifyBallSpawnFailure(session)
+        return
     end
-    local entry = available[math.random(#available)]
-    local spawn = participant and participant.spawnPos
-    if not spawn then
-        LogWarn("beamjoy_football: participant has no assigned team spawn")
-        return onDone(false, false)
+    if M.ballSpawnNextAtMs and now < M.ballSpawnNextAtMs then return end
+    if M.lastBallSpawnAttemptMs and now - M.lastBallSpawnAttemptMs < BALL_SPAWN_RETRY_MS then
+        return
     end
-    local pos = vec3(spawn.x, spawn.y, spawn.z)
+    M.ballSpawnAttempts = M.ballSpawnAttempts + 1
+    M.lastBallSpawnAttemptMs = now
+
+    destroyBall("epoch " .. tostring(M.spawnedEpoch) .. " -> " .. tostring(epoch))
+
+    -- Spawn slightly clear of the ground first; after creation use the actual model height to place
+    -- its centre exactly above the saved ground point.
+    local pos = vec3(spawn.pos.x, spawn.pos.y,
+        spawn.pos.z + BALL_FALLBACK_RADIUS + BALL_GROUND_CLEARANCE)
+    local dir
     local opt = { pos = pos }
-    if entry.config then opt.config = entry.config end
-    if participant.spawnDir then
-        local dir = vec3(participant.spawnDir.x, participant.spawnDir.y, participant.spawnDir.z)
+    if spawn.dir then
+        dir = vec3(spawn.dir.x, spawn.dir.y, spawn.dir.z)
         if dir:length() > 1e-4 then opt.rot = quatFromDir(dir:normalized(), vec3(0, 0, 1)) end
     end
+    local config = session.arena and session.arena.ballConfig
+    if type(config) == "string" and #config > 0 then opt.config = config end
 
-    -- The player's cap is checked by the server at spawn time : remove the old car (and any preset
-    -- car left over from an earlier match) first, otherwise a cap of 1 rejects this spawn and
-    -- BeamMP deletes the preset car instantly. The callback fires only after the exact old object
-    -- is gone (or the bounded wait gives up), never on a bare async timer.
-    releaseModeVehicles(session, previousOwn, function()
-        if M.session ~= session then return onDone(false, false) end
-        local ok, veh = pcall(core_vehicles.spawnNewVehicle, entry.model, opt)
-        if not ok or not veh then
-            LogWarn(string.format("beamjoy_football: preset vehicle spawn failed (%s)", tostring(veh)))
-            if restore then
-                local optRestore = { pos = restore.pos }
-                if restore.config then optRestore.config = restore.config end
-                if restore.rot then optRestore.rot = restore.rot end
-                local okRestore, vehRestore = pcall(core_vehicles.spawnNewVehicle, restore.model, optRestore)
-                if okRestore and vehRestore then
-                    be:enterVehicle(0, vehRestore)
-                    M.playerCarVid = vehRestore:getID()
-                    LogInfo(string.format("beamjoy_football: previous car restored after failed handout (%s)",
-                        tostring(restore.model)))
-                else
-                    LogError("beamjoy_football: player left without a car after a failed handout")
-                end
-            end
-            return onDone(false, false)
+    local veh = spawnBallVehicle(model, opt)
+    if not veh then
+        M.ballSpawnNextAtMs = now + BALL_SPAWN_BACKOFF_MS
+        return
+    end
+
+    local vid = veh:getID()
+    local groundedPos = ballGroundPosition(session, vid)
+    if groundedPos then
+        local ok, err = pcall(function()
+            beamjoy_vehicles.setVehiclePositionRotation(veh, groundedPos, dir, vec3(0, 0, 1), {
+                cling = false,
+                safe = false,
+            })
+        end)
+        if not ok then
+            LogWarn(string.format("beamjoy_football: grounded ball placement failed (vid=%s) : %s",
+                tostring(vid), tostring(err)))
         end
-        be:enterVehicle(0, veh)
-        M.playerCarVid = veh:getID()
-        M.modeVehicleVid = veh:getID()
-        M.modeVehicleObject = veh
-        if camera.getCamera() == camera.CAMERAS.FREE then camera.toggleFreeCam() end
-        beamjoy_vehicles.setVehiclePositionRotation(veh, pos,
-            participant.spawnDir and vec3(participant.spawnDir.x, participant.spawnDir.y, participant.spawnDir.z) or nil,
-            vec3(0, 0, 1), { cling = false })
-        LogInfo(string.format("beamjoy_football: countdown issued preset vehicle=%s vid=%s team=%s",
-            tostring(entry.model), tostring(veh:getID()), tostring(participant.team)))
-        onDone(true)
-    end)
+    end
+    M.ballLocalVid = vid
+    M.ballOwnedLocally = true
+    M.ballResetFrozen = false
+    M.spawnedEpoch = epoch
+    M.ballSessionId = session.id
+    M.ballModel = model
+    trackMatchBall(session, veh, vid, model)
+    M.ballRemoteVID = nil
+    M.ballSpawnNextAtMs = nil
+    M.lastBallPos = nil
+    M.ballWidth, M.ballHeight = nil, nil
+    LogInfo(string.format(
+        "beamjoy_football: ball spawned (session=%s epoch=%d localVID=%s model=%s config=%s pos=%.2f,%.2f,%.2f)",
+        tostring(session.id), epoch, tostring(vid), tostring(model), tostring(config),
+        groundedPos and groundedPos.x or pos.x,
+        groundedPos and groundedPos.y or pos.y,
+        groundedPos and groundedPos.z or pos.z))
 end
 
+--- Cross-client identity of the ball (BeamMP remote vehicle id), resolved lazily from BeamJoy's own
+--- vehicle registry, which is populated from MPVehicleGE for local AND remote vehicles.
+---@param localVid integer?
+---@return integer? vid
+local function ballReportVID(localVid)
+    if M.ballRemoteVID then return M.ballRemoteVID end
+    if not localVid then return nil end
+    local entry = beamjoy_vehicles.getVehicle(localVid, true)
+    if entry and entry.remoteVID then
+        M.ballRemoteVID = entry.remoteVID
+        LogInfo(string.format(
+            "beamjoy_football: ball network identity resolved (localVID=%s remoteVID=%s owner=%s type=%s)",
+            tostring(localVid), tostring(entry.remoteVID), tostring(entry.ownerName),
+            tostring(entry.type)))
+    end
+    -- A local GE VID is not stable across clients. Never report it to the server as a fallback;
+    -- wait for MPVehicleGE/BeamJoy registration to expose the shared remoteVID.
+    return M.ballRemoteVID
+end
+
+--- Finds the local game object representing the match ball, on ANY client (owner or not):
+---   1. the object this client spawned itself (owner side)
+---   2. the remote id the server's last snapshot carries (session.ball, set on the first touch)
+---   3. a scan of BeamJoy's vehicle registry for the arena's ball model owned by session.ballSpawnerID
+---@param session table
+---@return integer? localVid
+local function resolveBallLocalVid(session)
+    local key = string.format("%s|%d|%s", tostring(session.id), ballEpochOf(session),
+        tostring(session.ballSpawnerID))
+    if M.ballLookupKey ~= key then
+        M.ballLookupKey = key
+        if not (M.ballOwnedLocally and M.ballSessionId == session.id and
+                M.spawnedEpoch == ballEpochOf(session)) then
+            M.ballLocalVid = nil
+            M.ballRemoteVID = nil
+            M.ballOwnedLocally = false
+        end
+        M.lastBallPos = nil
+        M.ballWidth, M.ballHeight = nil, nil
+    end
+    -- The owner's own BeamMP vehicle has remoteVehID == -1 (see MPVehicleGE.Vehicle:new),
+    -- so getVehicleByRemoteID(session.ball.vid) cannot find it even though the server identity
+    -- was correct. Never throw away the owner's local object because that one lookup missed:
+    -- ensureBall would then treat the ball as missing and spawn a duplicate every retry.
+    local ownedObject = M.ballLocalVid and objectByID(M.ballLocalVid)
+    local ownedModel = ballModelOf(session)
+    if M.ballOwnedLocally and M.ballSessionId == session.id and
+        M.spawnedEpoch == ballEpochOf(session) and ownedObject and
+        (not ownedModel or ownedObject.jbeam == ownedModel) then
+        return M.ballLocalVid
+    end
+    if session.ball and session.ball.vid then
+        local entry = beamjoy_vehicles.getVehicleByRemoteID(session.ball.vid)
+        if entry and entry.veh then
+            M.ballLocalVid = entry.vid
+            M.ballRemoteVID = session.ball.vid
+            M.ballOwnedLocally = entry.isLocal == true
+            return entry.vid
+        end
+        M.ballLocalVid = nil
+        M.ballRemoteVID = nil
+    elseif M.ballLocalVid and objectByID(M.ballLocalVid) then
+        return M.ballLocalVid
+    end
+    M.ballLocalVid = nil
+    M.ballRemoteVID = nil
+
+    -- the registry scan is the expensive fallback : no more than twice a second while the ball has
+    -- not shown up yet
+    local now = GetCurrentTimeMillis()
+    if M.lastBallLookupMs and now - M.lastBallLookupMs < 500 then return nil end
+    M.lastBallLookupMs = now
+
+    local model = ballModelOf(session)
+    if not model then return nil end
+    ---@type BJVehicle?
+    local found
+    beamjoy_vehicles.vehicles:forEach(function(v)
+        if found or v.jbeam ~= model then return end
+        if session.ballSpawnerID and v.ownerID ~= session.ballSpawnerID then return end
+        found = v
+    end)
+    if found then
+        M.ballLocalVid = found.vid
+        M.ballRemoteVID = found.remoteVID
+        M.ballOwnedLocally = found.isLocal == true
+        return found.vid
+    end
+end
+
+--- World position of the ball object. `NGVehicle:getPosition()` is the accessor the rest of this
+--- codebase uses for both player cars and spawned vehicles (delivery.lua, busRun.lua, stations.lua).
+---@param vid integer
+---@return vec3?
+local function ballWorldPos(vid)
+    local obj = be:getObjectByID(vid)
+    if not obj then return nil end
+    local ok, pos = pcall(function() return obj:getPosition() end)
+    if not ok or not pos then return nil end
+    return vec3(pos)
+end
+
+---@param vid integer
+local function rememberBallExtents(vid)
+    if M.ballWidth and M.ballHeight then return end
+    local obj = be:getObjectByID(vid)
+    if not obj then return end
+    local okW, w = pcall(function() return obj:getInitialWidth() end)
+    local okH, h = pcall(function() return obj:getInitialHeight() end)
+    M.ballWidth = (okW and tonumber(w)) or 0
+    M.ballHeight = (okH and tonumber(h)) or 0
+end
+
+-- Goal cages, collision and report probes
 local function goalFiniteNumber(value)
     return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
 end
@@ -1410,246 +1347,6 @@ local function ensureGoalCages(session)
     return true
 end
 
----@param session table
-local function notifyBallSpawnFailure(session)
-    if M.ballSpawnFailureNotified then return end
-    M.ballSpawnFailureNotified = true
-    local message = "Football could not spawn the match ball. Check MaxCars and the arena ball model."
-    if beamjoy_lang and beamjoy_lang.translate then
-        local ok, translated = pcall(beamjoy_lang.translate,
-            "beamjoy.window.main.tabs.football.errors.ballSpawn")
-        if ok and type(translated) == "string" and #translated > 0 then message = translated end
-    end
-    LogError("beamjoy_football: ball spawn permanently failed for session " .. tostring(session.id) ..
-        " ; no further attempts")
-    if toast and toast.error then pcall(toast.error, message) end
-end
-
---- The budget is tied to session + owner + epoch, so a repeated snapshot or a redundant
---- footballBallReplace nudge for the same epoch never resets it. A new epoch/owner/session gets a
---- fresh budget (legitimate reset/replacement).
----@param session table
-local function ensureBallSpawnBudget(session)
-    local key = tostring(session.id) .. "|" .. tostring(session.ballSpawnerID) .. "|" ..
-        tostring(ballEpochOf(session))
-    if M.ballSpawnBudgetKey ~= key then
-        M.ballSpawnBudgetKey = key
-        M.ballSpawnAttempts = 0
-        M.ballSpawnNextAtMs = nil
-        M.ballSpawnFailureNotified = false
-    end
-end
-
----@param session table
-local function ensureBall(session)
-    if (session.state ~= "COUNTDOWN" and not isPlayActive()) or not isBallOwner(session) then return end
-    if not ensurePlayerVehicle(session) then return end
-    local epoch = ballEpochOf(session)
-    if epoch <= 0 then return end
-    local resetting = session.goalResetSecondsLeft and session.goalResetSecondsLeft > 0
-
-    -- already at the kickoff spot for this epoch : keep it frozen through the reset pause, then
-    -- release it in place rather than constructing another network vehicle.
-    local currentBall = M.ballLocalVid and objectByID(M.ballLocalVid)
-    if M.spawnedEpoch == epoch and M.ballSessionId == session.id and currentBall and
-        (not M.ballModel or currentBall.jbeam == M.ballModel) then
-        if not resetting and M.ballResetFrozen then
-            beamjoy_vehicles.setFreeze(M.ballLocalVid, false)
-            M.ballResetFrozen = false
-            M.lastBallPos = nil
-        end
-        return
-    end
-
-    if M.ballOwnedLocally and M.ballSessionId == session.id and M.ballLocalVid and
-        resetOwnedBallForEpoch(session, epoch, resetting == true) then return end
-    -- If the ball is gone during the pause, wait until the pause ends before making a replacement.
-    if resetting then return end
-
-    local spawn = ballSpawnOf(session)
-    local model = ballModelOf(session)
-    if not spawn or not spawn.pos or not model then return end
-
-    ensureBallSpawnBudget(session)
-    local now = GetCurrentTimeMillis()
-    if M.ballSpawnAttempts >= BALL_SPAWN_MAX_ATTEMPTS then
-        notifyBallSpawnFailure(session)
-        return
-    end
-    if M.ballSpawnNextAtMs and now < M.ballSpawnNextAtMs then return end
-    if M.lastBallSpawnAttemptMs and now - M.lastBallSpawnAttemptMs < BALL_SPAWN_RETRY_MS then
-        return
-    end
-    M.ballSpawnAttempts = M.ballSpawnAttempts + 1
-    M.lastBallSpawnAttemptMs = now
-
-    destroyBall("epoch " .. tostring(M.spawnedEpoch) .. " -> " .. tostring(epoch))
-
-    -- Spawn slightly clear of the ground first; after creation use the actual model height to place
-    -- its centre exactly above the saved ground point.
-    local pos = vec3(spawn.pos.x, spawn.pos.y,
-        spawn.pos.z + BALL_FALLBACK_RADIUS + BALL_GROUND_CLEARANCE)
-    local dir
-    local opt = { pos = pos }
-    if spawn.dir then
-        dir = vec3(spawn.dir.x, spawn.dir.y, spawn.dir.z)
-        if dir:length() > 1e-4 then opt.rot = quatFromDir(dir:normalized(), vec3(0, 0, 1)) end
-    end
-    local config = session.arena and session.arena.ballConfig
-    if type(config) == "string" and #config > 0 then opt.config = config end
-
-    local veh = spawnBallVehicle(model, opt)
-    if not veh then
-        M.ballSpawnNextAtMs = now + BALL_SPAWN_BACKOFF_MS
-        return
-    end
-
-    local vid = veh:getID()
-    local groundedPos = ballGroundPosition(session, vid)
-    if groundedPos then
-        local ok, err = pcall(function()
-            beamjoy_vehicles.setVehiclePositionRotation(veh, groundedPos, dir, vec3(0, 0, 1), {
-                cling = false,
-                safe = false,
-            })
-        end)
-        if not ok then
-            LogWarn(string.format("beamjoy_football: grounded ball placement failed (vid=%s) : %s",
-                tostring(vid), tostring(err)))
-        end
-    end
-    M.ballLocalVid = vid
-    M.ballOwnedLocally = true
-    M.ballResetFrozen = false
-    M.spawnedEpoch = epoch
-    M.ballSessionId = session.id
-    M.ballModel = model
-    trackMatchBall(session, veh, vid, model)
-    M.ballRemoteVID = nil
-    M.ballSpawnNextAtMs = nil
-    M.lastBallPos = nil
-    M.ballWidth, M.ballHeight = nil, nil
-    LogInfo(string.format(
-        "beamjoy_football: ball spawned (session=%s epoch=%d localVID=%s model=%s config=%s pos=%.2f,%.2f,%.2f)",
-        tostring(session.id), epoch, tostring(vid), tostring(model), tostring(config),
-        groundedPos and groundedPos.x or pos.x,
-        groundedPos and groundedPos.y or pos.y,
-        groundedPos and groundedPos.z or pos.z))
-end
-
---- Cross-client identity of the ball (BeamMP remote vehicle id), resolved lazily from BeamJoy's own
---- vehicle registry, which is populated from MPVehicleGE for local AND remote vehicles.
----@param localVid integer?
----@return integer? vid
-local function ballReportVID(localVid)
-    if M.ballRemoteVID then return M.ballRemoteVID end
-    if not localVid then return nil end
-    local entry = beamjoy_vehicles.getVehicle(localVid, true)
-    if entry and entry.remoteVID then
-        M.ballRemoteVID = entry.remoteVID
-        LogInfo(string.format(
-            "beamjoy_football: ball network identity resolved (localVID=%s remoteVID=%s owner=%s type=%s)",
-            tostring(localVid), tostring(entry.remoteVID), tostring(entry.ownerName),
-            tostring(entry.type)))
-    end
-    -- A local GE VID is not stable across clients. Never report it to the server as a fallback;
-    -- wait for MPVehicleGE/BeamJoy registration to expose the shared remoteVID.
-    return M.ballRemoteVID
-end
-
---- Finds the local game object representing the match ball, on ANY client (owner or not):
----   1. the object this client spawned itself (owner side)
----   2. the remote id the server's last snapshot carries (session.ball, set on the first touch)
----   3. a scan of BeamJoy's vehicle registry for the arena's ball model owned by session.ballSpawnerID
----@param session table
----@return integer? localVid
-local function resolveBallLocalVid(session)
-    local key = string.format("%s|%d|%s", tostring(session.id), ballEpochOf(session),
-        tostring(session.ballSpawnerID))
-    if M.ballLookupKey ~= key then
-        M.ballLookupKey = key
-        if not (M.ballOwnedLocally and M.ballSessionId == session.id and
-                M.spawnedEpoch == ballEpochOf(session)) then
-            M.ballLocalVid = nil
-            M.ballRemoteVID = nil
-            M.ballOwnedLocally = false
-        end
-        M.lastBallPos = nil
-        M.ballWidth, M.ballHeight = nil, nil
-    end
-    -- The owner's own BeamMP vehicle has remoteVehID == -1 (see MPVehicleGE.Vehicle:new),
-    -- so getVehicleByRemoteID(session.ball.vid) cannot find it even though the server identity
-    -- was correct. Never throw away the owner's local object because that one lookup missed:
-    -- ensureBall would then treat the ball as missing and spawn a duplicate every retry.
-    local ownedObject = M.ballLocalVid and objectByID(M.ballLocalVid)
-    local ownedModel = ballModelOf(session)
-    if M.ballOwnedLocally and M.ballSessionId == session.id and
-        M.spawnedEpoch == ballEpochOf(session) and ownedObject and
-        (not ownedModel or ownedObject.jbeam == ownedModel) then
-        return M.ballLocalVid
-    end
-    if session.ball and session.ball.vid then
-        local entry = beamjoy_vehicles.getVehicleByRemoteID(session.ball.vid)
-        if entry and entry.veh then
-            M.ballLocalVid = entry.vid
-            M.ballRemoteVID = session.ball.vid
-            M.ballOwnedLocally = entry.isLocal == true
-            return entry.vid
-        end
-        M.ballLocalVid = nil
-        M.ballRemoteVID = nil
-    elseif M.ballLocalVid and objectByID(M.ballLocalVid) then
-        return M.ballLocalVid
-    end
-    M.ballLocalVid = nil
-    M.ballRemoteVID = nil
-
-    -- the registry scan is the expensive fallback : no more than twice a second while the ball has
-    -- not shown up yet
-    local now = GetCurrentTimeMillis()
-    if M.lastBallLookupMs and now - M.lastBallLookupMs < 500 then return nil end
-    M.lastBallLookupMs = now
-
-    local model = ballModelOf(session)
-    if not model then return nil end
-    ---@type BJVehicle?
-    local found
-    beamjoy_vehicles.vehicles:forEach(function(v)
-        if found or v.jbeam ~= model then return end
-        if session.ballSpawnerID and v.ownerID ~= session.ballSpawnerID then return end
-        found = v
-    end)
-    if found then
-        M.ballLocalVid = found.vid
-        M.ballRemoteVID = found.remoteVID
-        M.ballOwnedLocally = found.isLocal == true
-        return found.vid
-    end
-end
-
---- World position of the ball object. `NGVehicle:getPosition()` is the accessor the rest of this
---- codebase uses for both player cars and spawned vehicles (delivery.lua, busRun.lua, stations.lua).
----@param vid integer
----@return vec3?
-local function ballWorldPos(vid)
-    local obj = be:getObjectByID(vid)
-    if not obj then return nil end
-    local ok, pos = pcall(function() return obj:getPosition() end)
-    if not ok or not pos then return nil end
-    return vec3(pos)
-end
-
----@param vid integer
-local function rememberBallExtents(vid)
-    if M.ballWidth and M.ballHeight then return end
-    local obj = be:getObjectByID(vid)
-    if not obj then return end
-    local okW, w = pcall(function() return obj:getInitialWidth() end)
-    local okH, h = pcall(function() return obj:getInitialHeight() end)
-    M.ballWidth = (okW and tonumber(w)) or 0
-    M.ballHeight = (okH and tonumber(h)) or 0
-end
-
 --- Rate-limited diagnostic : every collision id on the local car, its BeamJoy type (so "is it a
 --- PROP?" is answerable from the log) and whether it is the tracked ball.
 ---@param ownVid integer
@@ -1917,6 +1614,279 @@ local function probeOutOfBounds(session)
     beamjoy_communications.send("footballOutOfBounds", session.id, epoch, remoteVID, BALL_KEY)
 end
 
+-- Local participant: preset car, placement, ghost, inputs and camera
+local function blockMatchCameras()
+    camera.blockCameras(camera.CAMERAS.BIG_MAP, camera.CAMERAS.FREE,
+        camera.CAMERAS.CINEMATIC, camera.CAMERAS.STEADYCAM)
+end
+
+---@param p Point4F?
+---@return {x: number, y: number, z: number, w: number}?
+local function snapshotColorField(p)
+    if not p then return nil end
+    return { x = p.x, y = p.y, z = p.z, w = p.w }
+end
+
+--- NGPaint at the flat material defaults the vehicle colour API expects (field names as the game's
+--- own validateVehiclePaint reads them). Used for the team override and for the restore, so both go
+--- through the exact same liveUpdateVehicleColors path.
+---@param r number
+---@param g number
+---@param b number
+---@param a number?
+---@return NGPaint
+local function ngPaint(r, g, b, a)
+    return {
+        baseColor = { r, g, b, a or 1 },
+        metallic = .5,
+        roughness = .5,
+        clearcoat = .5,
+        clearcoatRoughness = .5,
+    }
+end
+
+--- Paints every paint slot of one vehicle through beamjoy_vehicles.paint (which calls
+--- extensions.core_vehicle_manager.liveUpdateVehicleColors, the mechanism BeamMP already syncs to
+--- every other client). Contained : a model without paintable slots, or a vehicle that is not fully
+--- loaded, must never take the runner down.
+---@param veh NGVehicle
+---@param paint NGPaint
+---@return boolean
+local function paintVehicle(veh, paint)
+    local ok, err = pcall(beamjoy_vehicles.paint, veh, { [1] = paint, [2] = paint, [3] = paint })
+    if not ok then
+        LogWarn(string.format("beamjoy_football: repaint failed (vid=%s) : %s",
+            tostring(veh:getID()), tostring(err)))
+        return false
+    end
+    return true
+end
+
+--- Hands the local player's car back the colours it had before this runner painted it. A no-op when
+--- nothing was ever overridden, when the car has since been deleted (respawn / leave : the object
+--- lookup simply misses) and when called twice. The snapshot is dropped either way, so a replaced
+--- car is never restored to the previous car's colours.
+local function restoreTeamColor()
+    local vid = M.paintedVid
+    local snapshot = M.originalPaints
+    M.paintedVid = nil
+    M.paintedTeam = nil
+    M.originalPaints = nil
+    if not vid or not snapshot then return end
+
+    local obj = objectByID(vid)
+    if not obj then return end
+    local paintData = {}
+    for slot = 1, 3 do
+        local snap = snapshot[slot]
+        if snap then paintData[slot] = ngPaint(snap.x, snap.y, snap.z, snap.w) end
+    end
+    if next(paintData) == nil then return end
+
+    local ok, err = pcall(beamjoy_vehicles.paint, obj, paintData)
+    if not ok then
+        LogWarn(string.format("beamjoy_football: paint restore failed (vid=%s) : %s",
+            tostring(vid), tostring(err)))
+    else
+        LogInfo(string.format("beamjoy_football: original paint restored (vid=%s)", tostring(vid)))
+    end
+end
+
+--- Paints the LOCAL player's own car in the colour of their football team. Called every frame while
+--- the session is in PLAY, but only actually paints when the car or the assigned team changed : one
+--- paint call is a live colour update / network sync, not something to redo every frame. Only this
+--- client's own current vehicle is ever touched ; every other player's client repaints its own car
+--- the same way, so no cross-client or global override is involved.
+---@param participant table? this client's participant row
+local function applyTeamColor(participant)
+    local team = tonumber(participant and participant.team)
+    local color = team and TEAM_COLORS[team]
+    if not color then return end
+    local own = beamjoy_vehicles.getCurrentOwn()
+    if not own or not own.veh then return end
+    if not M.playerCarVid or own.vid ~= M.playerCarVid then
+        if M.paintedVid then restoreTeamColor() end
+        return
+    end
+
+    -- switched / respawned into another car : the old one gets its colours back (a no-op when it is
+    -- already gone), the new one is snapshotted below
+    if M.paintedVid and M.paintedVid ~= own.vid then restoreTeamColor() end
+    if M.paintedVid == own.vid and M.paintedTeam == team then return end
+
+    if not M.originalPaints then
+        -- the car's real, currently rendered colours ; getFullConfig(veh).paints stays empty for a
+        -- car that just uses its own .pc colours, which would make the restore a no-op later (same
+        -- source and reasoning as infectedRunner's own role-colour override)
+        M.originalPaints = {
+            snapshotColorField(own.veh.color),
+            snapshotColorField(own.veh.colorPalette0),
+            snapshotColorField(own.veh.colorPalette1),
+        }
+        M.paintedVid = own.vid
+    end
+    M.paintedTeam = team
+    if not paintVehicle(own.veh, ngPaint(color.r, color.g, color.b, 1)) then
+        -- do not stamp a team colour that never actually landed : the next frame retries
+        M.paintedTeam = nil
+        return
+    end
+    LogInfo(string.format("beamjoy_football: team %d colour applied (vid=%s)",
+        team, tostring(own.vid)))
+end
+
+local function flushSpawnQueue()
+    pcall(function() MPVehicleGE.applyQueuedEvents() end)
+end
+
+--- Captures what is needed to put the player back in a car if a preset spawn fails after the old
+--- car was already removed. The preset pool/entry/spawn point are validated BEFORE any deletion, so
+--- this is only the spawnNewVehicle failure case.
+---@param own BJVehicle?
+---@return table? restore { model, config, pos, rot }
+local function captureRestoreVehicle(own)
+    if not own or not own.veh then return nil end
+    local identity = beamjoy_vehicles.getCurrentConfigIdentity(own.veh)
+    if not identity or not identity.model then return nil end
+    local pos, rot = beamjoy_vehicles.getVehiclePositionRotation(own.veh)
+    if not pos then return nil end
+    return {
+        model = identity.model,
+        config = identity.config,
+        pos = vec3(pos.x, pos.y, pos.z),
+        rot = rot,
+    }
+end
+
+--- Deletes every car this runner previously handed out for a match, whether the player is still in
+--- it or left it parked. A preset car that nobody deletes stays in the player's BeamMP vehicle list
+--- forever; enough of them reach MaxCars/MaxCars-equivalent caps, after which BeamMP rejects and
+--- instantly deletes every new spawn (the preset car never appears and the ball respawns forever).
+--- The server counts a replacement against the player's cap only between the spawn and the delete,
+--- so the old car has to be gone before the new one is requested : the reason the handout replaces
+--- first and spawns second, exactly like Escort's forceRandomPoolVehicle.
+--- Deletion waits for BeamMP's spawn echo (serverVID) of the exact old object, otherwise BeamMP
+--- never sends `Od` and the old slot still counts against cap=1 when the replacement arrives.
+---@param session table
+---@param previousOwn BJVehicle?
+---@param onDone fun()
+local function releaseModeVehicles(session, previousOwn, onDone)
+    local seen, targets = {}, {}
+    local function add(vid, expected)
+        if not vid or seen[vid] then return end
+        if not expected and vid == M.modeVehicleVid then
+            -- No object identity for this legacy VID: never risk deleting a reused local object.
+            return
+        end
+        local current = be:getObjectByID(vid)
+        if not current then return end
+        if expected and current ~= expected then
+            LogWarn(string.format(
+                "beamjoy_football: old match vehicle %s changed object; leaving the new one alone",
+                tostring(vid)))
+            return
+        end
+        if session and session.arena and current.jbeam == session.arena.ballModel then return end
+        seen[vid] = true
+        if M.frozenVid == vid then M.frozenVid = nil end
+        targets[#targets + 1] = { vid = vid, veh = current }
+    end
+    add(M.modeVehicleVid, M.modeVehicleObject)
+    if previousOwn then add(previousOwn.vid, previousOwn.veh) end
+    if #targets == 0 then return onDone() end
+
+    local remaining = #targets
+    local finished = false
+    local function complete()
+        if finished then return end
+        remaining = remaining - 1
+        if remaining > 0 then return end
+        finished = true
+        onDone()
+    end
+    for _, target in ipairs(targets) do
+        deleteWhenRegistered(target.veh, target.vid, "old match vehicle",
+            GetCurrentTimeMillis() + HANDOUT_DELETE_TIMEOUT_MS, function(deleted, reason)
+                if not deleted then
+                    LogWarn(string.format(
+                        "beamjoy_football: old match vehicle cleanup incomplete (vid=%s, %s)",
+                        tostring(target.vid), tostring(reason)))
+                end
+                complete()
+            end)
+    end
+end
+
+---@param session table
+---@param participant table
+---@param previousOwn BJVehicle?
+---@param restore table?
+---@param onDone fun(ok:boolean, permanent:boolean?)
+local function spawnCountdownVehicle(session, participant, previousOwn, restore, onDone)
+    local pool = session.settings and session.settings.vehiclePool
+    if type(pool) ~= "table" or #pool == 0 then
+        LogWarn("beamjoy_football: session has no resolved vehicle preset pool")
+        return onDone(false, true)
+    end
+    local installed = beamjoy_vehicles.getAllVehicleConfigs(nil, { trailers = true, props = true })
+    local available = table.filter(pool, function(entry) return installed[entry.model] ~= nil end)
+    if #available == 0 then
+        LogWarn("beamjoy_football: none of the preset vehicles are installed locally")
+        return onDone(false, true)
+    end
+    local entry = available[math.random(#available)]
+    local spawn = participant and participant.spawnPos
+    if not spawn then
+        LogWarn("beamjoy_football: participant has no assigned team spawn")
+        return onDone(false, false)
+    end
+    local pos = vec3(spawn.x, spawn.y, spawn.z)
+    local opt = { pos = pos }
+    if entry.config then opt.config = entry.config end
+    if participant.spawnDir then
+        local dir = vec3(participant.spawnDir.x, participant.spawnDir.y, participant.spawnDir.z)
+        if dir:length() > 1e-4 then opt.rot = quatFromDir(dir:normalized(), vec3(0, 0, 1)) end
+    end
+
+    -- The player's cap is checked by the server at spawn time : remove the old car (and any preset
+    -- car left over from an earlier match) first, otherwise a cap of 1 rejects this spawn and
+    -- BeamMP deletes the preset car instantly. The callback fires only after the exact old object
+    -- is gone (or the bounded wait gives up), never on a bare async timer.
+    releaseModeVehicles(session, previousOwn, function()
+        if M.session ~= session then return onDone(false, false) end
+        local ok, veh = pcall(core_vehicles.spawnNewVehicle, entry.model, opt)
+        if not ok or not veh then
+            LogWarn(string.format("beamjoy_football: preset vehicle spawn failed (%s)", tostring(veh)))
+            if restore then
+                local optRestore = { pos = restore.pos }
+                if restore.config then optRestore.config = restore.config end
+                if restore.rot then optRestore.rot = restore.rot end
+                local okRestore, vehRestore = pcall(core_vehicles.spawnNewVehicle, restore.model, optRestore)
+                if okRestore and vehRestore then
+                    be:enterVehicle(0, vehRestore)
+                    M.playerCarVid = vehRestore:getID()
+                    LogInfo(string.format("beamjoy_football: previous car restored after failed handout (%s)",
+                        tostring(restore.model)))
+                else
+                    LogError("beamjoy_football: player left without a car after a failed handout")
+                end
+            end
+            return onDone(false, false)
+        end
+        be:enterVehicle(0, veh)
+        M.playerCarVid = veh:getID()
+        M.modeVehicleVid = veh:getID()
+        M.modeVehicleObject = veh
+        if camera.getCamera() == camera.CAMERAS.FREE then camera.toggleFreeCam() end
+        beamjoy_vehicles.setVehiclePositionRotation(veh, pos,
+            participant.spawnDir and vec3(participant.spawnDir.x, participant.spawnDir.y, participant.spawnDir.z) or nil,
+            vec3(0, 0, 1), { cling = false })
+        LogInfo(string.format("beamjoy_football: countdown issued preset vehicle=%s vid=%s team=%s",
+            tostring(entry.model), tostring(veh:getID()), tostring(participant.team)))
+        onDone(true)
+    end)
+end
+
 ---@param session table
 local function applyKickoffFreeze(session)
     local own = beamjoy_vehicles.getCurrentOwn()
@@ -2151,11 +2121,10 @@ local function startCountdown(session, participant)
     end)
 end
 
---- Server increments ballEpoch only on an accepted goal; never use local goal candidates to move
---- players. The epoch also starts at 1 for the opening kickoff. A missed/early compact tick is
---- harmless: the pending placement is retried until the local car becomes available.
+--- Place the car once per server epoch: opening kickoff, goal or out-of-bounds reset.
+--- Retry placement until the local car becomes available.
 local function queueTeamSpawn(session)
-    local epoch = tonumber(session.ballEpoch) or 0
+    local epoch = ballEpochOf(session)
     if session.state ~= "PLAY" or epoch < 1 or M.placedEpoch == epoch or M.teleportEpoch == epoch then return end
     M.teleportEpoch = epoch
     M.teleportPending = true
@@ -2240,6 +2209,90 @@ local function tryTeleport(session)
         tostring(participant.playerName), tostring(participant.team), tostring(own.vid)))
 end
 
+--- Same input-filter guard used by Escort: Ctrl node grabbing must not move a participant's
+--- vehicle (or the ball) during a match. Do not alter free-roam or other modes.
+local function onBJRequestRestrictions(restrictions)
+    if not M.session or not selfParticipant() then return end
+    local state = M.session.state
+    if state ~= "COUNTDOWN" and state ~= "PLAY" then return end
+    restrictions:addAll({
+        "nodegrabberAction", "nodegrabberGrab", "nodegrabberRender",
+        "nodegrabberStrength", "nodegrabberPadGrab", "nodegrabberPadMode",
+        "toggleWalkingMode", "dropPlayerAtCamera", "dropPlayerAtCameraNoReset",
+        "switch_next_vehicle", "switch_previous_vehicle",
+        "toggle_slow_motion", "slower_motion", "faster_motion",
+        "recover_vehicle_alt", "recover_to_last_road",
+        "reset_physics", "reset_all_physics", "reload_vehicle",
+    }, true)
+    if state == "COUNTDOWN" or M.teleportPending or M.session.kickoffFrozen or
+        (tonumber(M.session.goalResetSecondsLeft) or 0) > 0 or M.respawnLockedUntilMs then
+        restrictions:addAll({ "recover_vehicle" }, true)
+    end
+end
+
+local function onBJRequestCurrentVehicleReset(req, resetType)
+    if not M.session or not selfParticipant() then return end
+    if M.session.state == "COUNTDOWN" then req.state = false; return end
+    if M.session.state ~= "PLAY" then return end
+    local reset = beamjoy_inputs.RESET
+    if M.teleportPending or M.respawnLockedUntilMs or M.session.kickoffFrozen or
+        (tonumber(M.session.goalResetSecondsLeft) or 0) > 0 or
+        (resetType ~= reset.RECOVER and resetType ~= reset.REPAIR and
+            resetType ~= reset.FLIP_UPRIGHT) then
+        req.state = false
+    end
+end
+
+--- Escort-style penalty applies only to the participant's own car, never to the football prop.
+local function onVehicleResetted(vid)
+    if M.goalTeleportVid == vid and M.goalTeleportEpoch and M.goalTeleportEpoch > 1 and
+        M.goalTeleportUntilMs and GetCurrentTimeMillis() < M.goalTeleportUntilMs and
+        M.session and M.session.state == "PLAY" then
+        -- This may arrive after setVehiclePositionRotation returns. Defer until every shared reset
+        -- hook has had a chance to install its reason, then remove only generic respawn protection.
+        local epoch, session = M.goalTeleportEpoch, M.session
+        async.delayTask(function()
+            if M.goalTeleportVid == vid and M.goalTeleportEpoch == epoch and M.session == session and
+                not (M.respawnVid == vid and M.respawnLockedUntilMs) then
+                clearSharedRespawnProtection(vid, true)
+            end
+        end, 0, "footballGoalTeleportRespawnHook-" .. vid)
+        return
+    end
+    if not M.session or M.session.state ~= "PLAY" or not selfParticipant() or M.placingTeamSpawn then return end
+    local own = beamjoy_vehicles.getCurrentOwn()
+    if not own or own.vid ~= vid or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING or
+        own.type == beamjoy_vehicles.TYPES.PROP then return end
+    if vid == M.ignoreResetVid and M.ignoreResetUntilMs and
+        GetCurrentTimeMillis() < M.ignoreResetUntilMs then return end
+    if M.teleportPending or M.session.kickoffFrozen or
+        (tonumber(M.session.goalResetSecondsLeft) or 0) > 0 then return end
+
+    local freezeSec = math.clamp(math.floor(tonumber(M.session.settings and
+        M.session.settings.respawnFreezeSec) or 2), 0, 15)
+    if freezeSec == 0 then
+        if M.respawnVid then clearRespawnLock() end
+        -- Run after all onVehicleResetted hooks, including the shared vehicle handler.
+        local session = M.session
+        async.delayTask(function()
+            if M.session == session then
+                clearSharedRespawnProtection(vid, true)
+            end
+        end, 0, "footballRespawnZero-" .. vid)
+        return
+    end
+    if M.respawnVid and M.respawnVid ~= vid then clearRespawnLock() end
+    M.respawnVid = vid
+    M.respawnLockedUntilMs = GetCurrentTimeMillis() + freezeSec * 1000
+    M.lastRespawnSeconds = nil
+    beamjoy_vehicles.setFreeze(vid, true)
+    beamjoy_vehicles.setGhostReason(vid, "footballRespawn", true)
+    async.removeTask("ghostFootballRespawnForce-" .. vid)
+    extensions.hook("onBJScenarioChanged")
+    pushHud(M.session)
+end
+
+-- Phase transitions and server snapshot updates
 local function cleanupAll(reason)
     local wasInMatch = M.session and (M.session.state == "COUNTDOWN" or M.session.state == "PLAY")
     destroyBall(reason)
@@ -2364,34 +2417,21 @@ local function onSessionUpdate(session)
         end
         ensurePlayerVehicle(session)
         ensureBall(session)
-    elseif session.state == "FINISHED" then
+    else -- LOBBY or FINISHED
+        local finished = session.state == "FINISHED"
         camera.unblockCameras()
         restoreMatchCamera()
         clearRespawnLock()
         clearMatchGhost()
+        if not finished then restoreSpawnQueue() end
         beamjoy_props.hide("footballArena")
         hideGoalCages()
-        destroyBall("match finished")
+        destroyBall(finished and "match finished" or ("state " .. tostring(session.state)))
         releaseFreeze()
         restoreTeamColor()
         M.teleportPending = false
         M.teleportEpoch = nil
         M.playSessionId = nil
-    else -- LOBBY
-        camera.unblockCameras()
-        restoreMatchCamera()
-        clearRespawnLock()
-        clearMatchGhost()
-        restoreSpawnQueue()
-        beamjoy_props.hide("footballArena")
-        hideGoalCages()
-        destroyBall("state " .. tostring(session.state))
-        releaseFreeze()
-        restoreTeamColor()
-        M.teleportPending = false
-        M.teleportEpoch = nil
-        M.playSessionId = nil
-        M.lastBallPos = nil
     end
 
     -- ownership moved away from this client : never keep a ball we no longer own. Check the
@@ -2497,89 +2537,6 @@ local function onUpdate()
     probeOutOfBounds(session)
 end
 
---- Same input-filter guard used by Escort: Ctrl node grabbing must not move a participant's
---- vehicle (or the ball) during a match. Do not alter free-roam or other modes.
-local function onBJRequestRestrictions(restrictions)
-    if not M.session or not selfParticipant() then return end
-    local state = M.session.state
-    if state ~= "COUNTDOWN" and state ~= "PLAY" then return end
-    restrictions:addAll({
-        "nodegrabberAction", "nodegrabberGrab", "nodegrabberRender",
-        "nodegrabberStrength", "nodegrabberPadGrab", "nodegrabberPadMode",
-        "toggleWalkingMode", "dropPlayerAtCamera", "dropPlayerAtCameraNoReset",
-        "switch_next_vehicle", "switch_previous_vehicle",
-        "toggle_slow_motion", "slower_motion", "faster_motion",
-        "recover_vehicle_alt", "recover_to_last_road",
-        "reset_physics", "reset_all_physics", "reload_vehicle",
-    }, true)
-    if state == "COUNTDOWN" or M.teleportPending or M.session.kickoffFrozen or
-        (tonumber(M.session.goalResetSecondsLeft) or 0) > 0 or M.respawnLockedUntilMs then
-        restrictions:addAll({ "recover_vehicle" }, true)
-    end
-end
-
-local function onBJRequestCurrentVehicleReset(req, resetType)
-    if not M.session or not selfParticipant() then return end
-    if M.session.state == "COUNTDOWN" then req.state = false; return end
-    if M.session.state ~= "PLAY" then return end
-    local reset = beamjoy_inputs.RESET
-    if M.teleportPending or M.respawnLockedUntilMs or M.session.kickoffFrozen or
-        (tonumber(M.session.goalResetSecondsLeft) or 0) > 0 or
-        (resetType ~= reset.RECOVER and resetType ~= reset.REPAIR and
-            resetType ~= reset.FLIP_UPRIGHT) then
-        req.state = false
-    end
-end
-
---- Escort-style penalty applies only to the participant's own car, never to the football prop.
-local function onVehicleResetted(vid)
-    if M.goalTeleportVid == vid and M.goalTeleportEpoch and M.goalTeleportEpoch > 1 and
-        M.goalTeleportUntilMs and GetCurrentTimeMillis() < M.goalTeleportUntilMs and
-        M.session and M.session.state == "PLAY" then
-        -- This may arrive after setVehiclePositionRotation returns. Defer until every shared reset
-        -- hook has had a chance to install its reason, then remove only generic respawn protection.
-        local epoch, session = M.goalTeleportEpoch, M.session
-        async.delayTask(function()
-            if M.goalTeleportVid == vid and M.goalTeleportEpoch == epoch and M.session == session and
-                not (M.respawnVid == vid and M.respawnLockedUntilMs) then
-                clearSharedRespawnProtection(vid, true)
-            end
-        end, 0, "footballGoalTeleportRespawnHook-" .. vid)
-        return
-    end
-    if not M.session or M.session.state ~= "PLAY" or not selfParticipant() or M.placingTeamSpawn then return end
-    local own = beamjoy_vehicles.getCurrentOwn()
-    if not own or own.vid ~= vid or not own.veh or own.veh.jbeam == beamjoy_vehicles.WALKING or
-        own.type == beamjoy_vehicles.TYPES.PROP then return end
-    if vid == M.ignoreResetVid and M.ignoreResetUntilMs and
-        GetCurrentTimeMillis() < M.ignoreResetUntilMs then return end
-    if M.teleportPending or M.session.kickoffFrozen or
-        (tonumber(M.session.goalResetSecondsLeft) or 0) > 0 then return end
-
-    local freezeSec = math.clamp(math.floor(tonumber(M.session.settings and
-        M.session.settings.respawnFreezeSec) or 2), 0, 15)
-    if freezeSec == 0 then
-        if M.respawnVid then clearRespawnLock() end
-        -- Run after all onVehicleResetted hooks, including the shared vehicle handler.
-        local session = M.session
-        async.delayTask(function()
-            if M.session == session then
-                clearSharedRespawnProtection(vid, true)
-            end
-        end, 0, "footballRespawnZero-" .. vid)
-        return
-    end
-    if M.respawnVid and M.respawnVid ~= vid then clearRespawnLock() end
-    M.respawnVid = vid
-    M.respawnLockedUntilMs = GetCurrentTimeMillis() + freezeSec * 1000
-    M.lastRespawnSeconds = nil
-    beamjoy_vehicles.setFreeze(vid, true)
-    beamjoy_vehicles.setGhostReason(vid, "footballRespawn", true)
-    async.removeTask("ghostFootballRespawnForce-" .. vid)
-    extensions.hook("onBJScenarioChanged")
-    pushHud(M.session)
-end
-
 local function onSlowUpdate()
     local session = M.session
     if M.spawnQueueForced then
@@ -2587,6 +2544,50 @@ local function onSlowUpdate()
         if not (session and session.state == "COUNTDOWN") then restoreSpawnQueue() end
     end
     if session and session.state == "PLAY" then ensureBall(session) end
+end
+
+--- Leaving the server / unloading : never leave a spawned ball or a frozen car behind.
+local function onServerLeave()
+    cleanupAll("server leave")
+end
+
+local function onClientEndMission()
+    hideGoalCages()
+end
+
+-- HUD and leaderboard bridge. Finished-match notices and the results cache subscribe separately.
+pushHud = function(session)
+    local participant = session and selfParticipant()
+    if not participant then
+        return beamjoy_communications_ui.send("BJFootballHud", { active = false })
+    end
+    local readyCount = 0
+    for _, p in ipairs(session.participants or {}) do
+        if p.ready then readyCount = readyCount + 1 end
+    end
+    local score = session.score or {}
+    beamjoy_communications_ui.send("BJFootballHud", {
+        active = true,
+        sessionId = session.id,
+        state = session.state,
+        arenaName = session.arenaName or (session.arena and session.arena.name),
+        team = participant.team,
+        score = { score[1] or 0, score[2] or 0 },
+        scoreLimit = session.scoreLimit or (session.settings and session.settings.scoreLimit),
+        matchSecondsLeft = session.matchSecondsLeft,
+        countdownSecondsLeft = session.countdownSecondsLeft,
+        goalResetSecondsLeft = session.goalResetSecondsLeft,
+        resetReason = session.resetReason,
+        kickoffFreezeSecondsLeft = session.kickoffFreezeSecondsLeft,
+        respawnSecondsLeft = M.respawnLockedUntilMs and
+            math.max(0, math.ceil((M.respawnLockedUntilMs - GetCurrentTimeMillis()) / 1000)) or 0,
+        gridReadySecondsLeft = session.gridReadySecondsLeft,
+        participantCount = session.participantCount or #(session.participants or {}),
+        readyCount = readyCount,
+        lastGoal = session.lastGoal,
+        winner = session.winner,
+        winReason = session.winReason,
+    })
 end
 
 local function onInit()
@@ -2603,25 +2604,12 @@ local function onInit()
     end)
 end
 
---- Leaving the server / unloading : never leave a spawned ball or a frozen car behind.
-local function onServerLeave()
-    cleanupAll("server leave")
-end
-
-local function onClientEndMission()
-    hideGoalCages()
-end
-
-local function onExtensionUnloaded()
-    hideGoalCages()
-end
-
 M.onInit = onInit
 M.onUpdate = onUpdate
 M.onSlowUpdate = onSlowUpdate
 M.onServerLeave = onServerLeave
 M.onClientEndMission = onClientEndMission
-M.onExtensionUnloaded = onExtensionUnloaded
+M.onExtensionUnloaded = onClientEndMission
 M.onBJRequestRestrictions = onBJRequestRestrictions
 M.onBJRequestCurrentVehicleReset = onBJRequestCurrentVehicleReset
 M.onVehicleResetted = onVehicleResetted

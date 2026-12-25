@@ -161,6 +161,8 @@
 ---rule applies whether or not an interceptor is nearby)
 ---@field debugSolo boolean? staff-only bypass, same as hunterGrid's own (see "/escort debug" cmds)
 
+-- Session state and lookup
+
 local M = {
     dependencies = { "services_escort", "services_vehiclePresets",
         "utils_async", "services_identity", "services_races" },
@@ -181,6 +183,8 @@ local MINIMUM_PARTICIPANTS = 2
 local function findSessionByParticipant(playerID)
     return M.sessions:find(function(s) return s.participants[playerID] ~= nil end)
 end
+
+-- Participants, teams and spawns
 
 ---@param session BJEscortSession
 ---@param playerID integer
@@ -393,187 +397,7 @@ local function assignSpawns(session)
     end)
 end
 
---- see raceGrid.lua's own resolveDisplayName for the full "why"
----@param playerID integer
----@param fallbackName string
----@return string
-local function resolveDisplayName(playerID, fallbackName)
-    return services_identity.getIdentityKey(playerID) or fallbackName
-end
-
----@param session BJEscortSession
----@return table
-local function summarize(session)
-    local starter = session.participants[session.starterID]
-    local arena = session.arenaSnapshot
-    return {
-        id = session.id,
-        starterName = starter and resolveDisplayName(starter.playerID, starter.playerName) or "?",
-        joinable = session.joinable,
-        participantCount = session.participants:length(),
-        maxParticipants = #arena.deliverySpawns + #arena.interceptionSpawns,
-        state = session.state,
-    }
-end
-
----@param session BJEscortSession
----@return table
-local function buildBasePayload(session)
-    local payload = table.clone(session)
-    -- server-private bookkeeping: never ship the anti-camp start timestamp to clients
-    payload._speedDropSince = nil
-    payload.participants = table.map(session.participants:values(), function(p)
-        local c = table.clone(p)
-        c.displayName = resolveDisplayName(p.playerID, p.playerName)
-        return c
-    end)
-    if session.state == "ESCORT" and session.startedAt then
-        payload.escortElapsedMs = math.floor((GetCurrentTime() - session.startedAt) * 1000)
-    end
-    if session.state == "COUNTDOWN" and session.countdownStartedAt then
-        payload.countdownSecondsLeft = math.max(0,
-            math.ceil(session.settings.countdown - (GetCurrentTime() - session.countdownStartedAt)))
-    end
-    -- duplicated at the top level for convenience: the cloned settings already carry it, but the HUD
-    -- reads a flat payload
-    payload.winCondition = session.settings.winCondition
-    -- remaining seconds of the current overtime window. "timed" : the proximity indicator (nil while
-    -- no interceptor is within overtimeDistanceM). "route" : the contested-finish window opened by
-    -- escortCargoFinishCrossed, counting down to deliveredOvertime.
-    if session.state == "ESCORT" and session.overtimeDeadlineAt then
-        payload.overtimeSecondsLeft = math.max(0, math.ceil(session.overtimeDeadlineAt - GetCurrentTime()))
-    end
-    -- round-length countdown (timed mode only : route leaves roundDeadlineAt nil, so this key is
-    -- simply absent there). Always exposed while in ESCORT in timed mode, regardless of the
-    -- overtime window : the two clocks run in parallel.
-    -- Spectators get the very same payload (buildBasePayload feeds escortSpectateUpdate too), so
-    -- both the participant HUD and the spectator HUD read one authoritative number.
-    if session.state == "ESCORT" and session.roundDeadlineAt then
-        payload.roundSecondsLeft = math.max(0, math.ceil(session.roundDeadlineAt - GetCurrentTime()))
-    end
-    if session.state == "LOBBY" and session.joinable then
-        payload.gridReadySecondsLeft = session.allReadyAt and
-            math.max(0, math.ceil(session.settings.gridReadyTimeout - (GetCurrentTime() - session.allReadyAt)))
-            or nil
-        payload.gridTimeoutSecondsLeft = math.max(0,
-            math.ceil(session.settings.gridTimeout - (GetCurrentTime() - session.createdAt)))
-    end
-    return payload
-end
-
----@param session BJEscortSession
-local function pushSessionUpdate(session)
-    local base = buildBasePayload(session)
-    session.participants:forEach(function(_, playerID)
-        communications_tx.sendToPlayer(playerID, "escortSessionUpdate", base)
-    end)
-    M.spectators:forEach(function(sessionId, playerID)
-        if sessionId == session.id then
-            communications_tx.sendToPlayer(playerID, "escortSpectateUpdate", base)
-        end
-    end)
-end
-
-local function pushOpenSessionsList()
-    local visible = M.sessions:filter(function(s)
-        return (s.state == "LOBBY" and s.joinable) or s.state == "COUNTDOWN" or s.state == "ESCORT"
-    end):map(summarize):values()
-    communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "escortSessionsList", visible)
-end
-
----@param session BJEscortSession
-local function removeSession(session)
-    if services_escortLeaderboard and services_escortLeaderboard.discardMatch then
-        services_escortLeaderboard.discardMatch(session.id)
-    end
-    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-readyTimeout")
-    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-gridTimeout")
-    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-vehicleConfirm")
-    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-countdown")
-    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-cleanup")
-    session.participants:forEach(function(_, playerID)
-        communications_tx.sendToPlayer(playerID, "escortSessionRemoved", session.id)
-    end)
-    M.spectators:forEach(function(sessionId, playerID)
-        if sessionId == session.id then
-            communications_tx.sendToPlayer(playerID, "escortSpectateRemoved", session.id)
-            M.spectators[playerID] = nil
-        end
-    end)
-    M.sessions[session.id] = nil
-    pushOpenSessionsList()
-end
-
---- Posts a real win to Discord (services/discord.lua's onEscortEnd), the same optional webhook
---- services/derbyGrid.lua's endGame fires : a staff-only solo test round never posts, and a cancel
---- (removeSession, never a win) has no winner to report
----@param session BJEscortSession
-local function notifyDiscordEnd(session)
-    if session.debugSolo then return end
-    if not (services_discord and services_discord.onEscortEnd) then return end
-    local delivery, interception, cargo = {}, {}, nil
-    session.participants:forEach(function(p)
-        local name = resolveDisplayName(p.playerID, p.playerName)
-        if p.team == "delivery" then
-            delivery[#delivery + 1] = name
-        elseif p.team == "interception" then
-            interception[#interception + 1] = name
-        end
-        if p.isCargo then cargo = name end
-    end)
-    pcall(services_discord.onEscortEnd, {
-        winner = session.winner,
-        winReason = session.winReason,
-        winCondition = session.settings.winCondition,
-        cargo = cargo,
-        delivery = delivery,
-        interception = interception,
-        players = session.participants:length(),
-        durationSec = session.startedAt and
-            math.max(0, math.floor(GetCurrentTime() - session.startedAt)) or nil,
-    })
-end
-
---- a real win, as opposed to escortCancel, which tears the session down immediately with no
---- FINISHED/results step at all
----@param session BJEscortSession
----@param winner BJEscortWinner
----@param winReason string? machine-readable reason, stored next to winner and shipped to every
----participant/spectator so the UI can explain *why* the round ended (see BJEscortSession.winReason)
-local function endEscort(session, winner, winReason)
-    if session.state == "FINISHED" then return end
-    session.state = "FINISHED"
-    session.winner = winner
-    session.winReason = winReason
-    -- Persist only the server's immutable normal-round result; the stats service filters debug,
-    -- cancelled/pre-start and non-final teardown paths.
-    if services_escortLeaderboard and services_escortLeaderboard.recordFinishedMatch then
-        local saved, err = pcall(services_escortLeaderboard.recordFinishedMatch, session)
-        if not saved then LogError("escort leaderboard: " .. tostring(err)) end
-    end
-    session.overtimeStartedAt = nil
-    session.overtimeDeadlineAt = nil
-    -- detonation visual : pushed only for the reasons that actually blow the cargo up (a plain
-    -- cargoLeft / deliveryWipedOut must not fake an explosion), to every participant AND to the
-    -- spectators so nobody's HUD disagrees about what happened. Doesn't affect state: winner is
-    -- already decided by the time this fires.
-    if winReason == "speedTimeout" or winReason == "cargoDestroyed" then
-        session.participants:forEach(function(_, playerID)
-            communications_tx.sendToPlayer(playerID, "escortCargoDetonated",
-                session.cargoPlayerID)
-        end)
-        M.spectators:forEach(function(sessionId, playerID)
-            if sessionId == session.id then
-                communications_tx.sendToPlayer(playerID, "escortCargoDetonated",
-                    session.cargoPlayerID)
-            end
-        end)
-    end
-    pushSessionUpdate(session)
-    notifyDiscordEnd(session)
-    utils_async.delayTask(function() removeSession(session) end,
-        10, "BJEscortGrid-" .. session.id .. "-cleanup")
-end
+-- Route, finish and round settings
 
 --- Resolves the arena's referenced race (arena.raceId) into the plain route descriptor the session
 --- carries: the label and the gate list, which are informational (client preview / UI naming) — route
@@ -752,6 +576,75 @@ local function buildSettings(arena, overrides)
     }
 end
 
+-- Round phases and grid timeouts
+
+-- Phase changes publish snapshots and results through the adapters below.
+local pushSessionUpdate, pushOpenSessionsList, notifyDiscordEnd
+
+---@param session BJEscortSession
+local function removeSession(session)
+    if services_escortLeaderboard and services_escortLeaderboard.discardMatch then
+        services_escortLeaderboard.discardMatch(session.id)
+    end
+    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-readyTimeout")
+    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-gridTimeout")
+    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-vehicleConfirm")
+    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-countdown")
+    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-cleanup")
+    session.participants:forEach(function(_, playerID)
+        communications_tx.sendToPlayer(playerID, "escortSessionRemoved", session.id)
+    end)
+    M.spectators:forEach(function(sessionId, playerID)
+        if sessionId == session.id then
+            communications_tx.sendToPlayer(playerID, "escortSpectateRemoved", session.id)
+            M.spectators[playerID] = nil
+        end
+    end)
+    M.sessions[session.id] = nil
+    pushOpenSessionsList()
+end
+
+--- a real win, as opposed to escortCancel, which tears the session down immediately with no
+--- FINISHED/results step at all
+---@param session BJEscortSession
+---@param winner BJEscortWinner
+---@param winReason string? machine-readable reason, stored next to winner and shipped to every
+---participant/spectator so the UI can explain *why* the round ended (see BJEscortSession.winReason)
+local function endEscort(session, winner, winReason)
+    if session.state == "FINISHED" then return end
+    session.state = "FINISHED"
+    session.winner = winner
+    session.winReason = winReason
+    -- Persist only the server's immutable normal-round result; the stats service filters debug,
+    -- cancelled/pre-start and non-final teardown paths.
+    if services_escortLeaderboard and services_escortLeaderboard.recordFinishedMatch then
+        local saved, err = pcall(services_escortLeaderboard.recordFinishedMatch, session)
+        if not saved then LogError("escort leaderboard: " .. tostring(err)) end
+    end
+    session.overtimeStartedAt = nil
+    session.overtimeDeadlineAt = nil
+    -- detonation visual : pushed only for the reasons that actually blow the cargo up (a plain
+    -- cargoLeft / deliveryWipedOut must not fake an explosion), to every participant AND to the
+    -- spectators so nobody's HUD disagrees about what happened. Doesn't affect state: winner is
+    -- already decided by the time this fires.
+    if winReason == "speedTimeout" or winReason == "cargoDestroyed" then
+        session.participants:forEach(function(_, playerID)
+            communications_tx.sendToPlayer(playerID, "escortCargoDetonated",
+                session.cargoPlayerID)
+        end)
+        M.spectators:forEach(function(sessionId, playerID)
+            if sessionId == session.id then
+                communications_tx.sendToPlayer(playerID, "escortCargoDetonated",
+                    session.cargoPlayerID)
+            end
+        end)
+    end
+    pushSessionUpdate(session)
+    notifyDiscordEnd(session)
+    utils_async.delayTask(function() removeSession(session) end,
+        10, "BJEscortGrid-" .. session.id .. "-cleanup")
+end
+
 ---@param session BJEscortSession
 local function beginCountdown(session)
     session.state = "COUNTDOWN"
@@ -816,13 +709,15 @@ local function beginEscort(sessionId)
     pushSessionUpdate(session)
 end
 
--- Forward-declared: both the vehicle-confirm timeout below and checkAllVehiclesConfirmed reference
--- it before its actual definition. The declaration MUST precede those two functions. If it comes
--- after them (as it used to), their references compile to a GLOBAL lookup instead of this local,
--- the global stays nil because the later `function startCountdownTimer` assigns the local of the
--- same name, and the countdown therefore never started once every vehicle was confirmed
--- ("attempt to call a nil value (global 'startCountdownTimer')").
-local startCountdownTimer
+---@param session BJEscortSession
+local function startCountdownTimer(session)
+    if session.countdownTicking then return end
+    session.countdownTicking = true
+    session.countdownStartedAt = GetCurrentTime()
+    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-vehicleConfirm")
+    utils_async.delayTask(function() beginEscort(session.id) end,
+        session.settings.countdown, "BJEscortGrid-" .. session.id .. "-countdown")
+end
 
 ---@param sessionId string
 local function onVehicleConfirmTimeout(sessionId)
@@ -838,19 +733,6 @@ local function checkAllVehiclesConfirmed(session)
     if session.participants:every(function(p) return p.vehicleConfirmed end) then
         startCountdownTimer(session)
     end
-end
-
--- 2.0 port fix : 1.10.7 wrote `function startCountdownTimer(session)`, which assigns a GLOBAL
--- (same class of bug the comment above describes) instead of the forward-declared local. It is
--- assigned to the local below so onVehicleConfirmTimeout / checkAllVehiclesConfirmed resolve it.
----@param session BJEscortSession
-startCountdownTimer = function(session)
-    if session.countdownTicking then return end
-    session.countdownTicking = true
-    session.countdownStartedAt = GetCurrentTime()
-    utils_async.removeTask("BJEscortGrid-" .. session.id .. "-vehicleConfirm")
-    utils_async.delayTask(function() beginEscort(session.id) end,
-        session.settings.countdown, "BJEscortGrid-" .. session.id .. "-countdown")
 end
 
 -- forward-declared for updateAllReadyState
@@ -899,139 +781,7 @@ local function onGridTimeout(sessionId)
     beginCountdown(session)
 end
 
----@param ctxt BJSContext
----@param opts table?
-local function escortStart(ctxt, opts)
-    if not ctxt.sender then return end
-    -- starting a session ends any spectating this player was doing, otherwise the client would
-    -- keep receiving escortSpectateUpdate for the old session next to its new session payload
-    local spectateId = M.spectators[ctxt.senderID]
-    if spectateId then
-        M.spectators[ctxt.senderID] = nil
-        communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateRemoved", spectateId)
-    end
-    if findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
-    end
-    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            "Leave your Football session before entering Escort")
-    end
-    local arena = services_escort.getArena()
-    if not arena or not arena.enabled then return end
-
-    opts = opts or {}
-    local settings = buildSettings(arena, opts)
-    -- route mode needs a resolvable finish (arena finish gate, legacy manual point or legacy race
-    -- finish gate): refuse to open a session that could never be finished. Route mode also starts
-    -- delivery on the race's own start grid when the referenced race has one.
-    local finish = nil
-    local routeDeliverySpawns = nil
-    if settings.winCondition == "route" then
-        finish = resolveFinish(arena, settings)
-        if not finish then
-            communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-                "Enabling route mode requires a finish gate, a finish point or a valid race")
-            return
-        end
-        local race = arena.raceId and services_races.getById(arena.raceId)
-        if race and table.isArray(race.startPositions) and #race.startPositions > 0 then
-            routeDeliverySpawns = table.deepcopy(race.startPositions)
-        end
-    end
-
-    ---@type BJEscortSession
-    local session = {
-        id = UUID(),
-        starterID = ctxt.senderID,
-        joinable = true,
-        settings = settings,
-        state = "LOBBY",
-        createdAt = ctxt.time,
-        participants = Table(),
-        arenaSnapshot = table.deepcopy(arena),
-        finish = finish,
-        countdownTicking = false,
-        debugSolo = opts.debugSolo == true and services_permissions.isStaff(ctxt.sender.playerName),
-    }
-    if routeDeliverySpawns then
-        -- route mode: delivery (cargo + escorts) starts together on the race's own start grid,
-        -- interceptors keep the arena's interception spawns (seeded from infected)
-        session.arenaSnapshot.deliverySpawns = routeDeliverySpawns
-    end
-    addParticipant(session, ctxt.senderID, ctxt.sender.playerName)
-    M.sessions[session.id] = session
-
-    utils_async.delayTask(function() onGridTimeout(session.id) end,
-        session.settings.gridTimeout, "BJEscortGrid-" .. session.id .. "-gridTimeout")
-
-    pushSessionUpdate(session)
-    pushOpenSessionsList()
-    -- every free crewmate of the starter rides along, through the same escortJoin entry point the
-    -- UI/chat use (which re-checks state, joinability and the arena cap), exactly like derbyStart
-    services_crews.pullIn(ctxt.senderID, "escort", session.id)
-    return session.id
-end
-
----@param ctxt BJSContext
----@param sessionId string
-local function escortJoin(ctxt, sessionId)
-    if not ctxt.sender then return end
-    -- joining ends any spectating this player was doing (same reasoning as escortStart)
-    local spectateId = M.spectators[ctxt.senderID]
-    if spectateId then
-        M.spectators[ctxt.senderID] = nil
-        communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateRemoved", spectateId)
-    end
-    local session = M.sessions[sessionId]
-    if not session or session.state ~= "LOBBY" or not session.joinable then return end
-    local arena = services_escort.getArena()
-    if not arena or not arena.enabled then return end
-    if session.participants[ctxt.senderID] then return end
-    if findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
-    end
-    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            "Leave your Football session before entering Escort")
-    end
-    local maxParticipants = #session.arenaSnapshot.deliverySpawns +
-        #session.arenaSnapshot.interceptionSpawns
-    if session.participants:length() >= maxParticipants then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            services_lang.get("error.escort.arenaFull", ctxt.sender.lang))
-    end
-
-    addParticipant(session, ctxt.senderID, ctxt.sender.playerName)
-    updateAllReadyState(session)
-    pushSessionUpdate(session)
-    pushOpenSessionsList()
-end
-
----@param ctxt BJSContext
----@param sessionId string
-local function escortSpectate(ctxt, sessionId)
-    if not ctxt.sender then return end
-    local session = M.sessions[sessionId]
-    if not session or session.state == "LOBBY" or session.state == "FINISHED" then return end
-    if findSessionByParticipant(ctxt.senderID) then
-        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
-    end
-    M.spectators[ctxt.senderID] = sessionId
-    communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateUpdate", buildBasePayload(session))
-end
-
----@param ctxt BJSContext
-local function escortStopSpectate(ctxt)
-    if not ctxt.sender then return end
-    local sessionId = M.spectators[ctxt.senderID]
-    if not sessionId then return end
-    M.spectators[ctxt.senderID] = nil
-    communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateRemoved", sessionId)
-end
+-- Team wipeout and round victory
 
 ---@param session BJEscortSession
 local function countActive(session)
@@ -1058,140 +808,6 @@ local function checkTeamWipeout(session)
     end
 end
 
----@param ctxt BJSContext
----@param sessionId string
-local function escortLeave(ctxt, sessionId)
-    if not ctxt.sender then return end
-    local session = M.sessions[sessionId]
-    if not session or not session.participants[ctxt.senderID] then return end
-
-    local leaving = session.participants[ctxt.senderID]
-    local wasCargo = leaving.isCargo
-    if session.state == "ESCORT" and session.startedAt and services_escortLeaderboard and
-        services_escortLeaderboard.recordParticipantLeft then
-        services_escortLeaderboard.recordParticipantLeft(session.id, leaving)
-    end
-    session.participants[ctxt.senderID] = nil
-    communications_tx.sendToPlayer(ctxt.senderID, "escortSessionRemoved", sessionId)
-    if session.participants:length() == 0 then
-        return removeSession(session)
-    end
-    if ctxt.senderID == session.starterID then
-        session.starterID = session.participants:keys()[1]
-    end
-
-    if session.state == "LOBBY" then
-        tryStartFromLobby(session)
-    elseif session.state == "COUNTDOWN" or session.state == "ESCORT" then
-        if wasCargo then
-            -- cargo leaving mid-round is an interception win, same as the cargo being destroyed ;
-            -- clear the slot first so the FINISHED payload/endEscort never points at a gone player
-            session.cargoPlayerID = nil
-            return endEscort(session, "interception", "cargoLeft")
-        end
-        checkTeamWipeout(session)
-        checkAllVehiclesConfirmed(session)
-    end
-    if M.sessions[sessionId] then
-        pushSessionUpdate(session)
-        pushOpenSessionsList()
-    end
-end
-
----@param ctxt BJSContext
----@param sessionId string
-local function escortCancel(ctxt, sessionId)
-    if not ctxt.sender then return end
-    local session = M.sessions[sessionId]
-    if not session then return end
-    if session.starterID ~= ctxt.senderID and
-        not services_permissions.isStaff(ctxt.sender.playerName) then
-        return
-    end
-    removeSession(session)
-end
-
----@param ctxt BJSContext
----@param sessionId string
----@param ready boolean
----@param model string?
-local function escortReady(ctxt, sessionId, ready, model)
-    if not ctxt.sender then return end
-    local session = M.sessions[sessionId]
-    if not session or session.state ~= "LOBBY" then return end
-    local participant = session.participants[ctxt.senderID]
-    if not participant then return end
-
-    participant.ready = ready == true
-    if participant.ready and type(model) == "string" and model ~= "" then
-        participant.vehicleModel = model
-    end
-    if participant.ready then
-        tryStartFromLobby(session)
-    else
-        updateAllReadyState(session)
-    end
-    if M.sessions[sessionId] then
-        pushSessionUpdate(session)
-    end
-end
-
----@param playerID integer
-local function unreadyOnVehicleChange(playerID)
-    local session = findSessionByParticipant(playerID)
-    if not session or session.state ~= "LOBBY" then return end
-    local participant = session.participants[playerID]
-    if not participant or not participant.ready then return end
-    participant.ready = false
-    updateAllReadyState(session)
-    pushSessionUpdate(session)
-end
-
----@param ctxt BJSContext
----@param sessionId string
-local function escortVehicleConfirmed(ctxt, sessionId)
-    if not ctxt.sender then return end
-    local session = M.sessions[sessionId]
-    if not session or session.state ~= "COUNTDOWN" then return end
-    local participant = session.participants[ctxt.senderID]
-    if not participant or participant.vehicleConfirmed then return end
-    participant.vehicleConfirmed = true
-    checkAllVehiclesConfirmed(session)
-    pushSessionUpdate(session)
-end
-
---- Periodic speed/position update from the cargo's own client (throttled client-side to ~2 Hz).
---- Server is the authority on what happens with that data: keeps the latest speed, keeps the
---- latest reported interceptor distance, and lets tickCargoSpeed (in onSlowUpdate) decide when the
---- cargo has been under minSpeed long enough to detonate. Stored without pushing a payload on
---- purpose — the 1 Hz onSlowUpdate handles that.
----@param ctxt BJSContext
----@param sessionId string
----@param speedKmh number
----@param closestInterceptorDistM number
-local function escortCargoUpdate(ctxt, sessionId, speedKmh, closestInterceptorDistM)
-    if not ctxt.sender then return end
-    local session = M.sessions[sessionId]
-    if not session or session.state ~= "ESCORT" then return end
-    if session.cargoPlayerID ~= ctxt.senderID then return end
-    local participant = session.participants[session.cargoPlayerID]
-    if not participant or participant.eliminated then return end
-    participant.cargoSpeedKmh = tonumber(speedKmh) or 0
-    participant.cargoLastUpdateAt = GetCurrentTime()
-    -- 2.0 port note : 1.10.7 stored math.huge for "no interceptor reported". BeamJoy 2.0's JSON
-    -- encoder turns infinity/NaN into JSON null (utils/jsonOld.lua), so the field would reach the
-    -- client as null instead of a number. nil is the equivalent "not close" value for every reader
-    -- here (tickCargoSpeed / escortCargoFinishCrossed both test `dist ~= nil`), and it is simply
-    -- omitted from the payload.
-    participant.cargoClosestInterceptorDistM = tonumber(closestInterceptorDistM)
-end
-
---- Cargo's own client reports its vehicle was destroyed outright. This is ALWAYS an immediate
---- interception win (cargoDestroyed) : destruction never goes through the cargoRespawn* path, so the
---- round is not restarted with a fresh cargo and no automatic respawn follows. Distinct from the
---- gradual speed-drop detonation handled by tickCargoSpeed ; both end the round the same way, only the
---- winReason differs, and both are eligible for the detonation visual.
----@param ctxt BJSContext
 ---@param sessionId string
 local function escortCargoDestroyed(ctxt, sessionId)
     if not ctxt.sender then return end
@@ -1237,6 +853,39 @@ local function escortCargoFinishCrossed(ctxt, sessionId)
         pushSessionUpdate(session)
     end
 end
+
+--- overtime-window ticker, mode-specific :
+---   - "route" : the window is the contested finish opened by escortCargoFinishCrossed. Surviving it
+---     means delivery made it home anyway => deliveredOvertime.
+---   - "timed" : the window is just the HUD proximity indicator, so elapsing it simply clears the
+---     countdown and the next approach re-arms a fresh one. The round itself is decided by
+---     tickRoundTimer (cargoSurvived) or the anti-camp rule, never here.
+---@param session BJEscortSession
+local function tickOvertime(session)
+    if session.state ~= "ESCORT" or not session.overtimeDeadlineAt then return end
+    if GetCurrentTime() >= session.overtimeDeadlineAt then
+        if session.settings.winCondition == "route" then
+            endEscort(session, "delivery", "deliveredOvertime")
+        else
+            -- timed: proximity indicator window simply resets
+            session.overtimeStartedAt = nil
+            session.overtimeDeadlineAt = nil
+        end
+    end
+end
+
+--- round-length ceiling (timed mode only): when the clock runs out with the cargo still alive,
+--- delivery wins. In route mode roundDeadlineAt is never set at ESCORT entry (see beginEscort), so
+--- this tick is a no-op there — the resolved finish point decides that mode instead.
+---@param session BJEscortSession
+local function tickRoundTimer(session)
+    if session.state ~= "ESCORT" or not session.roundDeadlineAt then return end
+    if GetCurrentTime() >= session.roundDeadlineAt then
+        endEscort(session, "delivery", "cargoSurvived")
+    end
+end
+
+-- Respawn accounting and cargo speed
 
 --- A participant's own client reports a crash/reset (self-reported, matching Hunter's own accepted
 --- trust model). Two branches :
@@ -1374,40 +1023,424 @@ local function tickCargoSpeed(session)
     end
 end
 
---- overtime-window ticker, mode-specific :
----   - "route" : the window is the contested finish opened by escortCargoFinishCrossed. Surviving it
----     means delivery made it home anyway => deliveredOvertime.
----   - "timed" : the window is just the HUD proximity indicator, so elapsing it simply clears the
----     countdown and the next approach re-arms a fresh one. The round itself is decided by
----     tickRoundTimer (cargoSurvived) or the anti-camp rule, never here.
+--- Periodic speed/position update from the cargo's own client (throttled client-side to ~2 Hz).
+--- Server is the authority on what happens with that data: keeps the latest speed, keeps the
+--- latest reported interceptor distance, and lets tickCargoSpeed (in onSlowUpdate) decide when the
+--- cargo has been under minSpeed long enough to detonate. Stored without pushing a payload on
+--- purpose — the 1 Hz onSlowUpdate handles that.
+---@param ctxt BJSContext
+---@param sessionId string
+---@param speedKmh number
+---@param closestInterceptorDistM number
+local function escortCargoUpdate(ctxt, sessionId, speedKmh, closestInterceptorDistM)
+    if not ctxt.sender then return end
+    local session = M.sessions[sessionId]
+    if not session or session.state ~= "ESCORT" then return end
+    if session.cargoPlayerID ~= ctxt.senderID then return end
+    local participant = session.participants[session.cargoPlayerID]
+    if not participant or participant.eliminated then return end
+    participant.cargoSpeedKmh = tonumber(speedKmh) or 0
+    participant.cargoLastUpdateAt = GetCurrentTime()
+    -- 2.0 port note : 1.10.7 stored math.huge for "no interceptor reported". BeamJoy 2.0's JSON
+    -- encoder turns infinity/NaN into JSON null (utils/jsonOld.lua), so the field would reach the
+    -- client as null instead of a number. nil is the equivalent "not close" value for every reader
+    -- here (tickCargoSpeed / escortCargoFinishCrossed both test `dist ~= nil`), and it is simply
+    -- omitted from the payload.
+    participant.cargoClosestInterceptorDistM = tonumber(closestInterceptorDistM)
+end
+
+--- Cargo's own client reports its vehicle was destroyed outright. This is ALWAYS an immediate
+--- interception win (cargoDestroyed) : destruction never goes through the cargoRespawn* path, so the
+--- round is not restarted with a fresh cargo and no automatic respawn follows. Distinct from the
+--- gradual speed-drop detonation handled by tickCargoSpeed ; both end the round the same way, only the
+--- winReason differs, and both are eligible for the detonation visual.
+---@param ctxt BJSContext
+
+--- per-second tick : cargo anti-camp speed monitor + overtime-window ticker + round timer, iterated
+--- across every live session. Also the ESCORT session-payload refresh : cargoSpeedKmh,
+--- cargoClosestInterceptorDistM, overtimeSecondsLeft, roundSecondsLeft, respawnCount and
+--- cargoRespawnCount only change
+--- while the round runs and are not pushed by the events that mutate them (escortCargoUpdate stores
+--- without pushing, by design — it fires at 2 Hz per cargo), so without this 1 Hz push every client
+--- HUD would freeze at its start-of-round values.
+local function onSlowUpdate()
+    M.sessions:forEach(function(session)
+        if session.state == "ESCORT" then
+            tickCargoSpeed(session)
+            if M.sessions[session.id] then -- tickCargoSpeed may have just ended the session
+                tickOvertime(session)
+            end
+            -- round-length ceiling : the clock delivery has to survive. Same liveness guard as
+            -- tickOvertime above.
+            if M.sessions[session.id] then tickRoundTimer(session) end
+            -- tickCargoSpeed/tickRoundTimer can end the round (detonation / round timer expiry) and
+            -- remove the session ; only push if it is still alive and actually in ESCORT
+            if M.sessions[session.id] and session.state == "ESCORT" then
+                pushSessionUpdate(session)
+            end
+        end
+    end)
+end
+
+-- Session snapshots and Discord
+
+--- see raceGrid.lua's own resolveDisplayName for the full "why"
+---@param playerID integer
+---@param fallbackName string
+---@return string
+local function resolveDisplayName(playerID, fallbackName)
+    return services_identity.getIdentityKey(playerID) or fallbackName
+end
+
 ---@param session BJEscortSession
-local function tickOvertime(session)
-    if session.state ~= "ESCORT" or not session.overtimeDeadlineAt then return end
-    if GetCurrentTime() >= session.overtimeDeadlineAt then
-        if session.settings.winCondition == "route" then
-            endEscort(session, "delivery", "deliveredOvertime")
-        else
-            -- timed: proximity indicator window simply resets
-            session.overtimeStartedAt = nil
-            session.overtimeDeadlineAt = nil
+---@return table
+local function summarize(session)
+    local starter = session.participants[session.starterID]
+    local arena = session.arenaSnapshot
+    return {
+        id = session.id,
+        starterName = starter and resolveDisplayName(starter.playerID, starter.playerName) or "?",
+        joinable = session.joinable,
+        participantCount = session.participants:length(),
+        maxParticipants = #arena.deliverySpawns + #arena.interceptionSpawns,
+        state = session.state,
+    }
+end
+
+---@param session BJEscortSession
+---@return table
+local function buildBasePayload(session)
+    local payload = table.clone(session)
+    -- server-private bookkeeping: never ship the anti-camp start timestamp to clients
+    payload._speedDropSince = nil
+    payload.participants = table.map(session.participants:values(), function(p)
+        local c = table.clone(p)
+        c.displayName = resolveDisplayName(p.playerID, p.playerName)
+        return c
+    end)
+    if session.state == "ESCORT" and session.startedAt then
+        payload.escortElapsedMs = math.floor((GetCurrentTime() - session.startedAt) * 1000)
+    end
+    if session.state == "COUNTDOWN" and session.countdownStartedAt then
+        payload.countdownSecondsLeft = math.max(0,
+            math.ceil(session.settings.countdown - (GetCurrentTime() - session.countdownStartedAt)))
+    end
+    -- duplicated at the top level for convenience: the cloned settings already carry it, but the HUD
+    -- reads a flat payload
+    payload.winCondition = session.settings.winCondition
+    -- remaining seconds of the current overtime window. "timed" : the proximity indicator (nil while
+    -- no interceptor is within overtimeDistanceM). "route" : the contested-finish window opened by
+    -- escortCargoFinishCrossed, counting down to deliveredOvertime.
+    if session.state == "ESCORT" and session.overtimeDeadlineAt then
+        payload.overtimeSecondsLeft = math.max(0, math.ceil(session.overtimeDeadlineAt - GetCurrentTime()))
+    end
+    -- round-length countdown (timed mode only : route leaves roundDeadlineAt nil, so this key is
+    -- simply absent there). Always exposed while in ESCORT in timed mode, regardless of the
+    -- overtime window : the two clocks run in parallel.
+    -- Spectators get the very same payload (buildBasePayload feeds escortSpectateUpdate too), so
+    -- both the participant HUD and the spectator HUD read one authoritative number.
+    if session.state == "ESCORT" and session.roundDeadlineAt then
+        payload.roundSecondsLeft = math.max(0, math.ceil(session.roundDeadlineAt - GetCurrentTime()))
+    end
+    if session.state == "LOBBY" and session.joinable then
+        payload.gridReadySecondsLeft = session.allReadyAt and
+            math.max(0, math.ceil(session.settings.gridReadyTimeout - (GetCurrentTime() - session.allReadyAt)))
+            or nil
+        payload.gridTimeoutSecondsLeft = math.max(0,
+            math.ceil(session.settings.gridTimeout - (GetCurrentTime() - session.createdAt)))
+    end
+    return payload
+end
+
+---@param session BJEscortSession
+pushSessionUpdate = function(session)
+    local base = buildBasePayload(session)
+    session.participants:forEach(function(_, playerID)
+        communications_tx.sendToPlayer(playerID, "escortSessionUpdate", base)
+    end)
+    M.spectators:forEach(function(sessionId, playerID)
+        if sessionId == session.id then
+            communications_tx.sendToPlayer(playerID, "escortSpectateUpdate", base)
+        end
+    end)
+end
+
+pushOpenSessionsList = function()
+    local visible = M.sessions:filter(function(s)
+        return (s.state == "LOBBY" and s.joinable) or s.state == "COUNTDOWN" or s.state == "ESCORT"
+    end):map(summarize):values()
+    communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "escortSessionsList", visible)
+end
+
+--- Posts a real win to Discord (services/discord.lua's onEscortEnd), the same optional webhook
+--- services/derbyGrid.lua's endGame fires : a staff-only solo test round never posts, and a cancel
+--- (removeSession, never a win) has no winner to report
+---@param session BJEscortSession
+notifyDiscordEnd = function(session)
+    if session.debugSolo then return end
+    if not (services_discord and services_discord.onEscortEnd) then return end
+    local delivery, interception, cargo = {}, {}, nil
+    session.participants:forEach(function(p)
+        local name = resolveDisplayName(p.playerID, p.playerName)
+        if p.team == "delivery" then
+            delivery[#delivery + 1] = name
+        elseif p.team == "interception" then
+            interception[#interception + 1] = name
+        end
+        if p.isCargo then cargo = name end
+    end)
+    pcall(services_discord.onEscortEnd, {
+        winner = session.winner,
+        winReason = session.winReason,
+        winCondition = session.settings.winCondition,
+        cargo = cargo,
+        delivery = delivery,
+        interception = interception,
+        players = session.participants:length(),
+        durationSec = session.startedAt and
+            math.max(0, math.floor(GetCurrentTime() - session.startedAt)) or nil,
+    })
+end
+
+-- Session requests
+
+---@param ctxt BJSContext
+---@param opts table?
+local function escortStart(ctxt, opts)
+    if not ctxt.sender then return end
+    -- starting a session ends any spectating this player was doing, otherwise the client would
+    -- keep receiving escortSpectateUpdate for the old session next to its new session payload
+    local spectateId = M.spectators[ctxt.senderID]
+    if spectateId then
+        M.spectators[ctxt.senderID] = nil
+        communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateRemoved", spectateId)
+    end
+    if findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
+    end
+    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Football session before entering Escort")
+    end
+    local arena = services_escort.getArena()
+    if not arena or not arena.enabled then return end
+
+    opts = opts or {}
+    local settings = buildSettings(arena, opts)
+    -- route mode needs a resolvable finish (arena finish gate, legacy manual point or legacy race
+    -- finish gate): refuse to open a session that could never be finished. Route mode also starts
+    -- delivery on the race's own start grid when the referenced race has one.
+    local finish = nil
+    local routeDeliverySpawns = nil
+    if settings.winCondition == "route" then
+        finish = resolveFinish(arena, settings)
+        if not finish then
+            communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+                "Enabling route mode requires a finish gate, a finish point or a valid race")
+            return
+        end
+        local race = arena.raceId and services_races.getById(arena.raceId)
+        if race and table.isArray(race.startPositions) and #race.startPositions > 0 then
+            routeDeliverySpawns = table.deepcopy(race.startPositions)
         end
     end
+
+    ---@type BJEscortSession
+    local session = {
+        id = UUID(),
+        starterID = ctxt.senderID,
+        joinable = true,
+        settings = settings,
+        state = "LOBBY",
+        createdAt = ctxt.time,
+        participants = Table(),
+        arenaSnapshot = table.deepcopy(arena),
+        finish = finish,
+        countdownTicking = false,
+        debugSolo = opts.debugSolo == true and services_permissions.isStaff(ctxt.sender.playerName),
+    }
+    if routeDeliverySpawns then
+        -- route mode: delivery (cargo + escorts) starts together on the race's own start grid,
+        -- interceptors keep the arena's interception spawns (seeded from infected)
+        session.arenaSnapshot.deliverySpawns = routeDeliverySpawns
+    end
+    addParticipant(session, ctxt.senderID, ctxt.sender.playerName)
+    M.sessions[session.id] = session
+
+    utils_async.delayTask(function() onGridTimeout(session.id) end,
+        session.settings.gridTimeout, "BJEscortGrid-" .. session.id .. "-gridTimeout")
+
+    pushSessionUpdate(session)
+    pushOpenSessionsList()
+    -- every free crewmate of the starter rides along, through the same escortJoin entry point the
+    -- UI/chat use (which re-checks state, joinability and the arena cap), exactly like derbyStart
+    services_crews.pullIn(ctxt.senderID, "escort", session.id)
+    return session.id
 end
 
---- round-length ceiling (timed mode only): when the clock runs out with the cargo still alive,
---- delivery wins. In route mode roundDeadlineAt is never set at ESCORT entry (see beginEscort), so
---- this tick is a no-op there — the resolved finish point decides that mode instead.
----@param session BJEscortSession
-local function tickRoundTimer(session)
-    if session.state ~= "ESCORT" or not session.roundDeadlineAt then return end
-    if GetCurrentTime() >= session.roundDeadlineAt then
-        endEscort(session, "delivery", "cargoSurvived")
+---@param ctxt BJSContext
+---@param sessionId string
+local function escortJoin(ctxt, sessionId)
+    if not ctxt.sender then return end
+    -- joining ends any spectating this player was doing (same reasoning as escortStart)
+    local spectateId = M.spectators[ctxt.senderID]
+    if spectateId then
+        M.spectators[ctxt.senderID] = nil
+        communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateRemoved", spectateId)
+    end
+    local session = M.sessions[sessionId]
+    if not session or session.state ~= "LOBBY" or not session.joinable then return end
+    local arena = services_escort.getArena()
+    if not arena or not arena.enabled then return end
+    if session.participants[ctxt.senderID] then return end
+    if findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
+    end
+    if services_footballGrid and services_footballGrid.findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            "Leave your Football session before entering Escort")
+    end
+    local maxParticipants = #session.arenaSnapshot.deliverySpawns +
+        #session.arenaSnapshot.interceptionSpawns
+    if session.participants:length() >= maxParticipants then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            services_lang.get("error.escort.arenaFull", ctxt.sender.lang))
+    end
+
+    addParticipant(session, ctxt.senderID, ctxt.sender.playerName)
+    updateAllReadyState(session)
+    pushSessionUpdate(session)
+    pushOpenSessionsList()
+end
+
+---@param ctxt BJSContext
+---@param sessionId string
+local function escortSpectate(ctxt, sessionId)
+    if not ctxt.sender then return end
+    local session = M.sessions[sessionId]
+    if not session or session.state == "LOBBY" or session.state == "FINISHED" then return end
+    if findSessionByParticipant(ctxt.senderID) then
+        return communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
+            services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang))
+    end
+    M.spectators[ctxt.senderID] = sessionId
+    communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateUpdate", buildBasePayload(session))
+end
+
+---@param ctxt BJSContext
+local function escortStopSpectate(ctxt)
+    if not ctxt.sender then return end
+    local sessionId = M.spectators[ctxt.senderID]
+    if not sessionId then return end
+    M.spectators[ctxt.senderID] = nil
+    communications_tx.sendToPlayer(ctxt.senderID, "escortSpectateRemoved", sessionId)
+end
+
+---@param ctxt BJSContext
+---@param sessionId string
+local function escortLeave(ctxt, sessionId)
+    if not ctxt.sender then return end
+    local session = M.sessions[sessionId]
+    if not session or not session.participants[ctxt.senderID] then return end
+
+    local leaving = session.participants[ctxt.senderID]
+    local wasCargo = leaving.isCargo
+    if session.state == "ESCORT" and session.startedAt and services_escortLeaderboard and
+        services_escortLeaderboard.recordParticipantLeft then
+        services_escortLeaderboard.recordParticipantLeft(session.id, leaving)
+    end
+    session.participants[ctxt.senderID] = nil
+    communications_tx.sendToPlayer(ctxt.senderID, "escortSessionRemoved", sessionId)
+    if session.participants:length() == 0 then
+        return removeSession(session)
+    end
+    if ctxt.senderID == session.starterID then
+        session.starterID = session.participants:keys()[1]
+    end
+
+    if session.state == "LOBBY" then
+        tryStartFromLobby(session)
+    elseif session.state == "COUNTDOWN" or session.state == "ESCORT" then
+        if wasCargo then
+            -- cargo leaving mid-round is an interception win, same as the cargo being destroyed ;
+            -- clear the slot first so the FINISHED payload/endEscort never points at a gone player
+            session.cargoPlayerID = nil
+            return endEscort(session, "interception", "cargoLeft")
+        end
+        checkTeamWipeout(session)
+        checkAllVehiclesConfirmed(session)
+    end
+    if M.sessions[sessionId] then
+        pushSessionUpdate(session)
+        pushOpenSessionsList()
     end
 end
 
---- ============================================================================================
---- Staff-only solo-testing debug tools ("/escort debug ..."), mirroring hunterGrid's own
---- ============================================================================================
+---@param ctxt BJSContext
+---@param sessionId string
+local function escortCancel(ctxt, sessionId)
+    if not ctxt.sender then return end
+    local session = M.sessions[sessionId]
+    if not session then return end
+    if session.starterID ~= ctxt.senderID and
+        not services_permissions.isStaff(ctxt.sender.playerName) then
+        return
+    end
+    removeSession(session)
+end
+
+---@param ctxt BJSContext
+---@param sessionId string
+---@param ready boolean
+---@param model string?
+local function escortReady(ctxt, sessionId, ready, model)
+    if not ctxt.sender then return end
+    local session = M.sessions[sessionId]
+    if not session or session.state ~= "LOBBY" then return end
+    local participant = session.participants[ctxt.senderID]
+    if not participant then return end
+
+    participant.ready = ready == true
+    if participant.ready and type(model) == "string" and model ~= "" then
+        participant.vehicleModel = model
+    end
+    if participant.ready then
+        tryStartFromLobby(session)
+    else
+        updateAllReadyState(session)
+    end
+    if M.sessions[sessionId] then
+        pushSessionUpdate(session)
+    end
+end
+
+---@param playerID integer
+local function unreadyOnVehicleChange(playerID)
+    local session = findSessionByParticipant(playerID)
+    if not session or session.state ~= "LOBBY" then return end
+    local participant = session.participants[playerID]
+    if not participant or not participant.ready then return end
+    participant.ready = false
+    updateAllReadyState(session)
+    pushSessionUpdate(session)
+end
+
+---@param ctxt BJSContext
+---@param sessionId string
+local function escortVehicleConfirmed(ctxt, sessionId)
+    if not ctxt.sender then return end
+    local session = M.sessions[sessionId]
+    if not session or session.state ~= "COUNTDOWN" then return end
+    local participant = session.participants[ctxt.senderID]
+    if not participant or participant.vehicleConfirmed then return end
+    participant.vehicleConfirmed = true
+    checkAllVehiclesConfirmed(session)
+    pushSessionUpdate(session)
+end
+
+-- Chat commands and staff controls
 
 ---@param ctxt BJSContext
 ---@return string? error
@@ -1594,49 +1627,7 @@ local function chatEscort(ctxt, args, command)
     end
 end
 
-local function onInit()
-    communications_rx.addHandler("escortStart", M.escortStart)
-    communications_rx.addHandler("escortJoin", M.escortJoin)
-    communications_rx.addHandler("escortLeave", M.escortLeave)
-    communications_rx.addHandler("escortCancel", M.escortCancel)
-    communications_rx.addHandler("escortReady", M.escortReady)
-    communications_rx.addHandler("escortVehicleConfirmed", M.escortVehicleConfirmed)
-    communications_rx.addHandler("escortCargoUpdate", M.escortCargoUpdate)
-    communications_rx.addHandler("escortCargoDestroyed", M.escortCargoDestroyed)
-    communications_rx.addHandler("escortCargoFinishCrossed", M.escortCargoFinishCrossed)
-    communications_rx.addHandler("escortRespawnTick", M.escortRespawnTick)
-    communications_rx.addHandler("escortSpectate", M.escortSpectate)
-    communications_rx.addHandler("escortStopSpectate", M.escortStopSpectate)
-
-    services_chatCommands.addCommand("escort", "chat.command.escort.desc", M.chatEscort,
-        { commandKey = "chat.command.escort.command" })
-end
-
---- per-second tick : cargo anti-camp speed monitor + overtime-window ticker + round timer, iterated
---- across every live session. Also the ESCORT session-payload refresh : cargoSpeedKmh,
---- cargoClosestInterceptorDistM, overtimeSecondsLeft, roundSecondsLeft, respawnCount and
---- cargoRespawnCount only change
---- while the round runs and are not pushed by the events that mutate them (escortCargoUpdate stores
---- without pushing, by design — it fires at 2 Hz per cargo), so without this 1 Hz push every client
---- HUD would freeze at its start-of-round values.
-local function onSlowUpdate()
-    M.sessions:forEach(function(session)
-        if session.state == "ESCORT" then
-            tickCargoSpeed(session)
-            if M.sessions[session.id] then -- tickCargoSpeed may have just ended the session
-                tickOvertime(session)
-            end
-            -- round-length ceiling : the clock delivery has to survive. Same liveness guard as
-            -- tickOvertime above.
-            if M.sessions[session.id] then tickRoundTimer(session) end
-            -- tickCargoSpeed/tickRoundTimer can end the round (detonation / round timer expiry) and
-            -- remove the session ; only push if it is still alive and actually in ESCORT
-            if M.sessions[session.id] and session.state == "ESCORT" then
-                pushSessionUpdate(session)
-            end
-        end
-    end)
-end
+-- Extension hooks and network registration
 
 ---@param playerID integer
 local function onPlayerDisconnect(playerID)
@@ -1684,6 +1675,24 @@ end
 --- an arena snapshot belongs to one map and its spawns/finish points are meaningless on the next)
 local function onMapChanged()
     M.sessions:forEach(function(session) removeSession(session) end)
+end
+
+local function onInit()
+    communications_rx.addHandler("escortStart", M.escortStart)
+    communications_rx.addHandler("escortJoin", M.escortJoin)
+    communications_rx.addHandler("escortLeave", M.escortLeave)
+    communications_rx.addHandler("escortCancel", M.escortCancel)
+    communications_rx.addHandler("escortReady", M.escortReady)
+    communications_rx.addHandler("escortVehicleConfirmed", M.escortVehicleConfirmed)
+    communications_rx.addHandler("escortCargoUpdate", M.escortCargoUpdate)
+    communications_rx.addHandler("escortCargoDestroyed", M.escortCargoDestroyed)
+    communications_rx.addHandler("escortCargoFinishCrossed", M.escortCargoFinishCrossed)
+    communications_rx.addHandler("escortRespawnTick", M.escortRespawnTick)
+    communications_rx.addHandler("escortSpectate", M.escortSpectate)
+    communications_rx.addHandler("escortStopSpectate", M.escortStopSpectate)
+
+    services_chatCommands.addCommand("escort", "chat.command.escort.desc", M.chatEscort,
+        { commandKey = "chat.command.escort.command" })
 end
 
 M.onInit = onInit

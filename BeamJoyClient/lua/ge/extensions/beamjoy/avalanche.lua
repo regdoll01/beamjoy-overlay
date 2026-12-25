@@ -1,4 +1,4 @@
-local M = { state = { active = false } }
+local M = { state = { active = false }, dependencies = { "beamjoy_avalancheRunner" } }
 local runner = require("ge/extensions/beamjoy/avalancheRunner")
 
 function M.isOwnedProp(vid, model)

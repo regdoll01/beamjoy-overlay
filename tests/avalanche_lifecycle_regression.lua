@@ -82,9 +82,10 @@ end
 
 local scriptPath = debug.getinfo(1, "S").source:sub(2)
 local testsDir = scriptPath:match("^(.*)[/\\][^/\\]+$") or "."
+package.path = testsDir .. "/../BeamJoyServer/?.lua;" .. package.path
 local servicesDir = testsDir .. "/../BeamJoyServer/services/"
 utils_activityBounds = dofile(testsDir .. "/../BeamJoyServer/utils/activityBounds.lua")
-services_avalancheCatalog = dofile(servicesDir .. "avalancheCatalog.lua")
+services_avalancheCatalog = require("services/avalancheCatalog")
 services_vehicles = dofile(servicesDir .. "vehicles.lua")
 services_avalancheGrid = dofile(servicesDir .. "avalancheGrid.lua")
 local service = dofile(servicesDir .. "avalanche.lua")
@@ -389,6 +390,8 @@ check("lobby foundation starts with zero real prop slots and participants", init
     and initialState.propCounts.planned == 0 and initialState.participantReadyCount == 0
     and initialState.participantTotalCount == 1 and initialState.countdownEndsAt == nil)
 assert(initialState.propCatalog and #initialState.propCatalog >= 6, "catalog is included in session state")
+check("snapshot preserves the ordered reset whitelist", type(initialState.resetWhitelist) == "table"
+    and table.concat(initialState.resetWhitelist, ",") == "rocks,Puck,steel_coil,tirestacks,ball,blockwall,engine_props")
 assert(initialState.poolSize == 4 and initialState.difficulty == "medium"
     and initialState.releaseInterval == 3,
     "new lobby starts with the owner-approved four-prop pool")
@@ -422,14 +425,10 @@ check("hard catalog rejects nil track", services_avalancheCatalog.getAllowedProp
 check("hard catalog rejects empty track", services_avalancheCatalog.getAllowedPropsForDifficulty("hard", "") == nil)
 check("extreme catalog fails closed", services_avalancheCatalog.getAllowedPropsForDifficulty("extreme", "Straight Up") == nil)
 do
-    local buildPoolPlan
-    for index = 1, 80 do
-        local name, value = debug.getupvalue(grid.avalancheStart, index)
-        if not name then break end
-        if name == "buildPoolPlan" then buildPoolPlan = value; break end
-    end
-    assert(type(buildPoolPlan) == "function")
-    local plan = assert(buildPoolPlan({ id = "catalog-plan", difficulty = "hard",
+    local propPool = require("services/avalanchePropPool")
+    check("native spawn reservation rejects a missing player before looking up a baseline",
+        propPool.reserveNativeSpawn({ phase = "PREPARING", propBaselines = {} }, nil, "rocks", {}, 7) == false)
+    local plan = assert(propPool.buildPlan({ id = "catalog-plan", difficulty = "hard",
         trackId = "Straight Up", poolSize = 12, round = 1, epoch = 1 }, { { playerID = 1 } }))
     local hasRock2 = false
     for _, item in ipairs(plan) do
@@ -610,6 +609,12 @@ local _, cleanedRound = beginRound(1, lateSession)
 check("only completed cleanup permits the next round", cleanedRound == lateRound + 1)
 handlers.avalancheLeave(context(1), lateSession)
 handlers.avalancheLeave(context(2), lateSession)
+local nextTicket = state(1).cleanupTicket
+handlers.avalancheCleanupReady(context(1), lateSession, lateRound, firstTicket)
+handlers.avalancheCleanupReady(context(1), lateSession, cleanedRound, firstTicket)
+check("a receipt from the prior round cannot release the new cleanup obligation",
+    state(1).awaitingCleanup and state(1).cleanupRound == cleanedRound
+        and state(1).cleanupTicket == nextTicket and nextTicket ~= firstTicket)
 confirmCleanup(1)
 confirmCleanup(2)
 
@@ -770,8 +775,11 @@ check("first cleanup leaves the second race and props owner intact", not state(1
     and state(3) == secondActive and grid.findSessionByParticipant(3).propOwnerID == 3)
 handlers.avalancheCreate(context(1), "Straight Up")
 check("departed player cannot create another arena until their own cleanup", state(1).errorCode == "prop_cleanup_pending")
-settleProps()
 grid.onPlayerDisconnect(1)
+handlers.avalancheCreate(context(1), "Straight Up")
+check("clearing disconnected cleanup still leaves the timed drain on the only free arena",
+    state(1).errorCode == "no_spatial_slot" and state(3) == secondActive)
+settleProps()
 handlers.avalancheCreate(context(1), "Straight Up")
 check("released horizontal slot is reusable", state(1).offsetX == 0 and state(1).sessionId ~= firstSession)
 finishCountdown(aTask)
@@ -793,7 +801,14 @@ check("old ACK cannot confirm a second departure in the same preview",
     state(2).awaitingCleanup and state(2).cleanupTicket == replacementTicket
         and previewTicket ~= replacementTicket)
 handlers.avalancheLeave(context(1), previewSession)
-confirmCleanup(1)
+local disconnectedTicket = state(1).cleanupTicket
+grid.onPlayerDisconnect(1)
+handlers.avalancheStateRequest(context(1))
+local afterDisconnect = state(1)
+handlers.avalancheCleanupReady(context(1), previewSession, 0, disconnectedTicket)
+check("disconnected client's ACK cannot release the other client or recreate a receipt",
+    state(1) == afterDisconnect and not state(1).awaitingCleanup
+        and state(2).cleanupTicket == replacementTicket)
 handlers.avalancheCreate(context(1), "Straight Up")
 check("closed preview keeps its slot until the last client removes it", state(1).errorCode == "no_spatial_slot")
 confirmCleanup(2)
