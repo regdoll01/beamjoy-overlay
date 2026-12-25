@@ -372,6 +372,56 @@ local function arenaReservationBounds(arena)
     return utils_activityBounds.fromOrientedBox(arena.bounds)
 end
 
+local REASON_TO_ERROR_CODE = {
+    occupied = "arenaOccupied",
+    draining = "arenaDraining",
+    overlap = "arenaOverlap",
+    unknownBounds = "arenaUnknownBounds",
+}
+
+local REASON_TO_SERVER_LANG = {
+    occupied = "football.error.arenaOccupied",
+    draining = "football.error.arenaDraining",
+    overlap = "football.error.arenaOverlap",
+    unknownBounds = "football.error.arenaUnknownBounds",
+}
+
+local REASON_FALLBACK_TEXT = {
+    occupied = "This football arena is currently occupied",
+    draining = "This football arena is clearing after the previous match",
+    overlap = "This football arena overlaps another active activity area",
+    unknownBounds = "This football arena has unknown boundaries and cannot run alongside another activity",
+}
+
+local function localizeServer(ctxt, key, fallback)
+    if services_lang and type(services_lang.get) == "function" then
+        local lang = ctxt.sender and ctxt.sender.lang or nil
+        local text = services_lang.get(key, lang)
+        if type(text) == "string" and #text > 0 and text ~= key then
+            return text
+        end
+    end
+    return fallback
+end
+
+local function pruneDrainingArenas(now)
+    local current = now or GetCurrentTime()
+    local changed = false
+    for sessionId, reservation in pairs(drainingArenas) do
+        if current >= reservation.releaseAt then
+            drainingArenas[sessionId] = nil
+            changed = true
+        end
+    end
+    return changed
+end
+
+local function notifyAvalancheLobbies()
+    if services_avalancheGrid and type(services_avalancheGrid.refreshLobbies) == "function" then
+        services_avalancheGrid.refreshLobbies()
+    end
+end
+
 local function drainArena(session)
     drainingArenas[session.id] = {
         arenaId = session.arena.id,
@@ -380,12 +430,88 @@ local function drainArena(session)
     }
 end
 
-local function conflictsWithArenaBounds(bounds, arenaId)
+local function classifyArenaUnavailableReason(arena)
+    if not arena then return nil end
+    local arenaId = arena.id
+    local bounds = arenaReservationBounds(arena)
     local now = GetCurrentTime()
-    for sessionId, reservation in pairs(drainingArenas) do
-        if now >= reservation.releaseAt then
-            drainingArenas[sessionId] = nil
-        elseif reservation.arenaId == arenaId or utils_activityBounds.overlaps(bounds, reservation.bounds) then
+    pruneDrainingArenas(now)
+
+    -- 1. Direct same-arena occupation takes precedence over indirect geometry conflicts.
+    if M.sessions:find(function(session)
+        return session.state ~= "FINISHED" and session.arena.id == arenaId
+    end) then
+        return "occupied"
+    end
+
+    -- 2. Direct same-arena drain takes precedence over indirect geometry conflicts.
+    for _, reservation in pairs(drainingArenas) do
+        if reservation.arenaId == arenaId then
+            return "draining"
+        end
+    end
+
+    -- 3. Indirect zone overlap (or unknown bounds fail-safe) against other Football sessions/drains.
+    local unknownConflict = false
+    M.sessions:forEach(function(session)
+        if session.state == "FINISHED" or session.arena.id == arenaId then return end
+        local otherBounds = arenaReservationBounds(session.arena)
+        if utils_activityBounds.overlaps(bounds, otherBounds) then
+            if not bounds or not otherBounds then
+                if unknownConflict ~= "overlap" then unknownConflict = true end
+            else
+                unknownConflict = "overlap"
+            end
+        end
+    end)
+    if unknownConflict == "overlap" then return "overlap" end
+
+    for _, reservation in pairs(drainingArenas) do
+        if reservation.arenaId ~= arenaId and utils_activityBounds.overlaps(bounds, reservation.bounds) then
+            if not bounds or not reservation.bounds then
+                unknownConflict = true
+            else
+                return "overlap"
+            end
+        end
+    end
+
+    -- 4. Indirect conflict against Avalanche slots.
+    if services_avalancheGrid and type(services_avalancheGrid.conflictsWithArenaBounds) == "function"
+        and services_avalancheGrid.conflictsWithArenaBounds(bounds) then
+        if not bounds then
+            unknownConflict = true
+        else
+            return "overlap"
+        end
+    end
+
+    if unknownConflict then return "unknownBounds" end
+    return nil
+end
+
+local function buildArenaAvailability()
+    local availability = {}
+    local arenas = services_football and type(services_football.getArenas) == "function"
+        and services_football.getArenas() or nil
+    if type(arenas) ~= "table" then return availability end
+    for _, arena in ipairs(arenas) do
+        if type(arena) == "table" and arena.id ~= nil then
+            local reason = classifyArenaUnavailableReason(arena)
+            availability[tostring(arena.id)] = {
+                arenaId = arena.id,
+                available = reason == nil,
+                reason = reason,
+            }
+        end
+    end
+    return availability
+end
+
+local function conflictsWithArenaBounds(bounds, arenaId)
+    pruneDrainingArenas(GetCurrentTime())
+    for _, reservation in pairs(drainingArenas) do
+        if reservation.arenaId == arenaId or utils_activityBounds.overlaps(bounds, reservation.bounds) then
             return true
         end
     end
@@ -670,6 +796,7 @@ local function removeSession(session)
     end)
     M.sessions[session.id] = nil
     pushSessionsList()
+    notifyAvalancheLobbies()
 end
 
 --- Resumes after the goal reset pause : the clock lost during the pause is handed back to the match.
@@ -710,6 +837,7 @@ local function endMatch(session, winner, reason)
     session.kickoffFreezeUntil = nil
     pushSessionUpdate(session)
     pushSessionsList()
+    notifyAvalancheLobbies()
     utils_async.delayTask(function()
         local live = M.sessions[session.id]
         if live then removeSession(live) end
@@ -1280,14 +1408,21 @@ pushSessionTick = function(session)
     end)
 end
 
-pushSessionsList = function()
+pushSessionsList = function(target)
+    pruneDrainingArenas(GetCurrentTime())
     local list = M.sessions:map(summarize):values()
-    communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "footballSessionsList", list)
+    local availability = buildArenaAvailability()
+    communications_tx.sendToPlayer(target or communications_tx.ALL_PLAYERS,
+        "footballSessionsList", list, availability)
 end
 
 --- 1 Hz tick : resolves the goal reset pause and publishes only changing match state. The full
 --- arena/roster snapshot is sent only when that data actually changes.
 local function onSlowUpdate()
+    if pruneDrainingArenas(GetCurrentTime()) then
+        pushSessionsList()
+        notifyAvalancheLobbies()
+    end
     M.sessions:forEach(function(session)
         if session.state == "COUNTDOWN" then
             pushSessionTick(session)
@@ -1307,8 +1442,7 @@ end
 -- Let a client request fresh state without rebroadcasting to every connected player.
 local function footballSessionsRequest(ctxt)
     if not ctxt.sender then return end
-    local list = M.sessions:map(summarize):values()
-    communications_tx.sendToPlayer(ctxt.senderID, "footballSessionsList", list)
+    pushSessionsList(ctxt.senderID)
 end
 
 local function footballSessionStatusRequest(ctxt)
@@ -1364,12 +1498,13 @@ local function footballStart(ctxt, arenaId, overrides)
     end
     local arena = services_football.getArena(arenaId)
     if not arena or not arena.enabled or not arena.ballModel or not arena.ballSpawn then return end
-    local bounds = arenaReservationBounds(arena)
-    if conflictsWithArenaBounds(bounds, arena.id) or (services_avalancheGrid
-        and services_avalancheGrid.conflictsWithArenaBounds(bounds)) then
+    local unavailableReason = classifyArenaUnavailableReason(arena)
+    if unavailableReason then
+        local langKey = REASON_TO_SERVER_LANG[unavailableReason]
+        local fallback = REASON_FALLBACK_TEXT[unavailableReason] or REASON_FALLBACK_TEXT.overlap
         communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
-            "This football arena overlaps a reserved activity area")
-        return nil, "arenaOverlap"
+            localizeServer(ctxt, langKey, fallback))
+        return nil, REASON_TO_ERROR_CODE[unavailableReason] or "arenaOverlap"
     end
     local arenaGoals = arena.goals or {}
     if not arenaGoals[1] or not arenaGoals[2] then return end
@@ -1413,6 +1548,7 @@ local function footballStart(ctxt, arenaId, overrides)
         session.settings.gridTimeout, sessionTaskKey(session, "gridTimeout"))
 
     pushSessionsList()
+    notifyAvalancheLobbies()
     pushSessionUpdate(session)
     services_crews.pullIn(ctxt.senderID, "football", session.id)
     return session.id
@@ -1627,6 +1763,8 @@ end
 local function onMapChanged()
     M.sessions:forEach(function(session) removeSession(session) end)
     drainingArenas = {}
+    pushSessionsList()
+    notifyAvalancheLobbies()
 end
 
 local function onInit()
@@ -1655,6 +1793,9 @@ M.onPlayerDisconnect = onPlayerDisconnect
 M.onMapChanged = onMapChanged
 
 M.conflictsWithArenaBounds = conflictsWithArenaBounds
+M.buildArenaAvailability = buildArenaAvailability
+M.classifyArenaUnavailableReason = classifyArenaUnavailableReason
+M.pushSessionsList = pushSessionsList
 M.findSessionByParticipant = findSessionByParticipant
 M.buildSettings = buildSettings
 M.footballStart = footballStart

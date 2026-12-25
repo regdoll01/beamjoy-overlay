@@ -74,6 +74,7 @@ bj-main-football .fball-card .name {
         font-weight: 600;
     }
     bj-main-football .fball-settings { display: flex; flex-direction: column; gap: 0.65em; }
+    bj-main-football .fball-arena-reason { color: #ffb0a8; }
     bj-main-football .start-actions { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.35em; }
 </style>
 
@@ -252,8 +253,12 @@ bj-main-football .fball-card .name {
                         {{'beamjoy.window.main.tabs.football.teamSpawns' | translate}}:
                         {{arena.team1SpawnCount || 0}} / {{arena.team2SpawnCount || 0}}
                     </span>
+                    <span class="bjr-muted fball-arena-reason" ng-if="arena.enabled && $ctrl.isArenaUnavailable(arena)">
+                        {{('beamjoy.window.main.tabs.football.arenaUnavailable.' + $ctrl.arenaUnavailableReason(arena)) | translate}}
+                    </span>
                 </span>
                 <button type="button" class="bjr-btn primary" ng-if="arena.enabled && !$ctrl.startingArena"
+                    ng-disabled="!$ctrl.canStartArena(arena)"
                     ng-click="$ctrl.start($event, arena)">
                     {{'beamjoy.window.main.tabs.football.start' | translate}}
                 </button>
@@ -300,7 +305,9 @@ bj-main-football .fball-card .name {
             </div>
             <div class="start-actions">
                 <button type="button" class="bjr-btn ghost" data-pad-b ng-click="$ctrl.cancelStart($event)">{{'beamjoy.common.cancel' | translate}}</button>
-                <button type="button" class="bjr-btn primary" data-pad-x ng-click="$ctrl.confirmStart($event)">{{'beamjoy.window.main.tabs.football.start' | translate}}</button>
+                <button type="button" class="bjr-btn primary" data-pad-x
+                    ng-disabled="!$ctrl.canStartArena($ctrl.startingArena)"
+                    ng-click="$ctrl.confirmStart($event)">{{'beamjoy.window.main.tabs.football.start' | translate}}</button>
             </div>
         </div>
         </div>
