@@ -143,7 +143,7 @@
     <p class="bjr-muted" ng-if="$ctrl.state.settings && !$ctrl.state.settings.enabled" style="margin: 0.3em 0">
         {{'beamjoy.window.main.tabs.avalanche.disabled' | translate}}
     </p>
-    <p class="avalanche-error note" ng-if="$ctrl.state.errorCode">
+    <p class="avalanche-error note" ng-if="$ctrl.state.errorCode && !($ctrl.externallyBlocked() && $ctrl.state.errorCode === 'no_spatial_slot')">
         {{('beamjoy.window.main.tabs.avalanche.errors.' + $ctrl.state.errorCode) | translate}}
     </p>
     <div class="bjr-card avalanche-card" ng-repeat="lobby in $ctrl.state.lobbies track by lobby.sessionId">

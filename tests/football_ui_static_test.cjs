@@ -91,8 +91,9 @@ check("client bridge forwards arenaAvailability as BJFootballArenaAvailability",
     && fbBridge.includes("normalizeArenaAvailability")
     && fbBridge.includes('"BJFootballArenaAvailability"'));
 check("Russian Football wording avoids ambiguous phrasing",
-    srvRu["football.error.arenaOverlap"].includes("зоной другого запущенного режима")
-    && ru["beamjoy.window.main.tabs.football.arenaUnavailable.unknownBounds"].includes("одновременно с другим режимом"));
+    srvRu["football.error.arenaOverlap"].includes("другой зарезервированной площадкой")
+    && srvRu["football.error.arenaUnknownBounds"].includes("одновременно с другой сессией")
+    && ru["beamjoy.window.main.tabs.football.arenaUnavailable.unknownBounds"].includes("одновременно с другой сессией"));
 
 let fbComponent;
 vm.runInNewContext(actJs, {
