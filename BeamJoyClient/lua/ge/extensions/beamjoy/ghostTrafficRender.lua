@@ -7,6 +7,8 @@ local LIGHT_DISTANCE, MAX_LIGHTS = 65, 8
 local tracks, objects, pool, hidden = {}, {}, {}, {}
 local lights = {}
 local time, snapshotTime = 0, 0
+local transform, right, forward, up, position
+local paints = { {0.72, 0.74, 0.76}, {0.28, 0.38, 0.55}, {0.64, 0.26, 0.20}, {0.30, 0.32, 0.33} }
 
 local function mix(a, b, t)
     return a + (b - a) * t
@@ -54,19 +56,42 @@ end
 
 local function acquire(id, shape)
     local object = table.remove(pool)
+    local isNew = not object
     if not object then
         object = createObject("TSStatic")
         object:setField("shapeName", 0, shape)
         object:setField("collisionType", 0, "None")
         object:setField("decalType", 0, "None")
         object.canSave = false
+        object.dynamic = true
         object.useInstanceRenderData = true
+    end
+    if isNew then
         object:registerObject("")
         local group = scenetree.findObject("MissionCleanup")
         if group then group:addObject(object) end
     end
+    if ColorF then
+        local rgb = paints[id % #paints + 1]
+        local color = ColorF(rgb[1], rgb[2], rgb[3], 1):asLinear4F()
+        object.instanceColor, object.instanceColor1, object.instanceColor2 = color, color, color
+    end
     objects[id] = object
     return object
+end
+
+local function place(object, x, y, z, hx, hy)
+    if not transform then
+        transform = MatrixF(true)
+        right, forward, up, position = vec3(0, 0, 0), vec3(0, 0, 0), vec3(0, 0, 1), vec3(0, 0, 0)
+    end
+    right.x, right.y, forward.x, forward.y = hy, -hx, hx, hy
+    position.x, position.y, position.z = x, y, z
+    transform:setColumn(0, right)
+    transform:setColumn(1, forward)
+    transform:setColumn(2, up)
+    transform:setColumn(3, position)
+    object:setTransform(transform)
 end
 
 local function updateLights(nearby)
@@ -115,7 +140,7 @@ local function update(dt, camera, shape)
                 if d2 <= RAY_DISTANCE ^ 2 then z = roads.profile(edge, s, lane) end
                 track.z = track.z and mix(track.z, z, math.min(1, dt * 12)) or z
                 local object = objects[id] or acquire(id, shape)
-                object:setPosRot(p.x, p.y, track.z, 0, 0, -math.sin(angle * 0.5), math.cos(angle * 0.5))
+                place(object, p.x, p.y, track.z, hx, hy)
                 object:setHidden(false)
                 if lightState and lightState.isNight and d2 <= LIGHT_DISTANCE ^ 2 then
                     nearby[#nearby + 1] = { x = p.x, y = p.y, z = track.z, hx = hx, hy = hy, d2 = d2 }

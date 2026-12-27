@@ -5,6 +5,7 @@ local roads, sim, render = require(base .. "Roads"), require(base .. "Sim"), req
 local rx, tx, objects, records, ids, trace = {}, {}, {}, {}, {}, {}
 local spawns, marks, ghostHides, ghostShows, inserted, removed = 0, 0, 0, 0, 0, 0
 local player
+RESET_PHYSICS = 7
 
 vec3 = function(x, y, z) return { x = x, y = y, z = z } end
 quat = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end
@@ -23,19 +24,33 @@ be = {
 
 local function makeVehicle(id, pos)
     local v = {
-        pos = pos, id = id, active = 1, alpha = 1,
+        pos = pos, id = id, active = 1, alpha = 1, speed = vec3(13.3, 0, 0),
         getID = function(self) return self.id end,
         getPosition = function(self) return self.pos end,
         getDirectionVector = function() return vec3(1, 0, 0) end,
-        getVelocity = function() return { length = function() return 10 end } end,
-        setPositionRotation = function(self, x, y, z) self.pos = vec3(x, y, z) end,
+        getVelocity = function(self) return { length = function() return math.abs(self.speed.x) end } end,
+        setPositionRotation = function(self, x, y, z)
+            self.pos = vec3(x, y, z)
+            trace[#trace + 1] = "teleport"
+        end,
+        requestReset = function(self, mode)
+            assert(mode == RESET_PHYSICS)
+            self.speed = vec3(0, 0, 0)
+            trace[#trace + 1] = "reset"
+        end,
         setActive = function(self, value)
             self.active = value
-            trace[#trace + 1] = { id, value }
+            trace[#trace + 1] = value == 1 and "activate" or "deactivate"
         end,
-        setMeshAlpha = function(self, value) self.alpha = value end,
+        setMeshAlpha = function(self, value)
+            self.alpha = value
+            trace[#trace + 1] = value == 0 and "hide" or "show"
+        end,
         getRefNodeId = function() return 0 end,
-        applyClusterVelocityScaleAdd = function(self, _, _, x, y, z) self.speed = vec3(x, y, z) end,
+        applyClusterVelocityScaleAdd = function(self, _, _, x, y, z)
+            self.speed = vec3(x, y, z)
+            trace[#trace + 1] = "impulse"
+        end,
         queueLuaCommand = function(self, cmd) self.ai = cmd end,
         delete = function(self) objects[self.id] = nil; self.deleted = true end,
     }
@@ -95,12 +110,18 @@ end
 local function last(event)
     for i = #tx, 1, -1 do if tx[i][1] == event then return tx[i] end end
 end
+local function count(event)
+    local n = 0
+    for _, packet in ipairs(tx) do if packet[1] == event then n = n + 1 end end
+    return n
+end
 
 local statics = {}
+MatrixF = function() return { setColumn = function() end } end
 createObject = function(kind)
     assert(kind == "TSStatic")
     local obj = {
-        setField = function() end, registerObject = function() end, setPosRot = function() end,
+        setField = function() end, registerObject = function() end, setTransform = function() end,
         setHidden = function(self, hidden)
             if hidden then ghostHides = ghostHides + 1 else ghostShows = ghostShows + 1 end
             self.hidden = hidden
@@ -125,7 +146,10 @@ assert(spawns == 1 and marks == 1 and not last("ghostTrafficPoolRegister"), "onl
 publishVehicle(1, "1-0")
 tick(0.1)
 local owner = objects[1]
-assert(owner.pos.z == -490 and owner.active == 0 and owner.ai == 'ai.setMode("disabled")')
+assert(owner.pos.z == -490 and owner.speed.x == 0 and owner.active == 1 and owner.ai == 'ai.setMode("disabled")')
+assert(not last("ghostTrafficPoolRegister"), "the slot is advertised after deactivation")
+tick(0.01)
+assert(owner.active == 0 and owner.speed.x == 0)
 assert(last("ghostTrafficPoolRegister")[3] == 0)
 rx.ghostTrafficRealState(5, { serverVID = "1-0", active = false })
 tick(1)
@@ -142,10 +166,25 @@ local remote = makeVehicle(20, vec3(25, 20, -490))
 publishVehicle(20, "2-0")
 tick(0.1)
 assert(remote.active == 0, "a parked notification survives remote spawn delay")
-local row1, row2 = { 100, 250, 200, 90, 90, 0 }, { 101, 400, 200, 90, 70, 0 }
+local row1, row2 = { 100, 250, 200, 90, 90, 0 }, { 101, 400, 200, 90, 570, 0 }
 drawSnapshot({ row1, row2 }, 1)
+rx.ghostTrafficPoolAvailability(5, 0)
+rx.ghostTrafficPoolAvailability(4, 2)
 tick(0.5)
-assert(#statics == 2 and last("ghostTrafficPromote"), "nearby ghosts request promotion")
+assert(#statics == 2 and not last("ghostTrafficPromote"), "an exhausted pool suppresses promotion requests")
+rx.ghostTrafficPoolAvailability(5, 2)
+tick(0.35)
+assert(count("ghostTrafficPromote") == 1 and last("ghostTrafficPromote")[3] == 100)
+tick(0.36)
+tick(0.36)
+assert(count("ghostTrafficPromote") == 1, "global cooldown also applies to different IDs")
+tick(0.36)
+assert(count("ghostTrafficPromote") == 2 and last("ghostTrafficPromote")[3] == 101)
+tick(1.1)
+assert(count("ghostTrafficPromote") == 2, "both IDs still have a per-ghost cooldown")
+drawSnapshot({ row1, row2 }, 2)
+tick(1.9)
+assert(count("ghostTrafficPromote") == 3 and last("ghostTrafficPromote")[3] == 100)
 local oldHide = ghostHides
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 1 })
 tick(0.01)
@@ -170,25 +209,37 @@ tick(0.01)
 assert(owner.active == 0 and owner.pos.z == -490, "failed surface lookup never activates owner underground")
 owner.active = 1
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
-assert(owner.active == 0 and owner.pos.z == -490, "demotion re-parks an owner that woke while marked parked")
+assert(owner.active == 1 and owner.pos.z == -490, "demotion re-parks an owner that woke while marked parked")
+tick(0.01)
+assert(owner.active == 0)
 roads.closest = savedClosest
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 3 })
+trace = {}
 tick(0.01)
-assert(owner.active == 1 and owner.pos.z > 10 and owner.speed.x == 7 and owner.alpha == 0)
-assert(owner.ai == 'ai.setMode("traffic")' and inserted == 1 and drivers[1].enableRespawn == false)
-assert(last("ghostTrafficPromoteAck")[3] == 101 and last("ghostTrafficPromoteAck")[4] == "1-0")
+assert(table.concat(trace, ",") == "activate,hide,reset,teleport")
+assert(owner.active == 1 and owner.pos.z == 10.35 and owner.speed.x == 0 and owner.alpha == 0)
+tick(0.04)
+assert(inserted == 0 and not last("ghostTrafficPromoteAck") and owner.speed.x == 0 and owner.alpha == 0)
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
+assert(owner.alpha == 1 and owner.speed.x == 0 and owner.pos.z == -490 and owner.active == 1)
 tick(0.11)
-assert(owner.alpha == 1)
--- A rematerialized owner gets a fresh reveal delay.
-local replacementOwner = makeVehicle(22, vec3(25, 20, -490))
-records["1-0"].gameVehicleID = 22
-roads.closest = savedClosest
--- Trigger a new promotion lease against the replacement object.
+assert(owner.active == 0 and inserted == 0 and not last("ghostTrafficPromoteAck"), "early demote cancels phase two")
+
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 4 })
 tick(0.01)
-assert(replacementOwner.alpha == 0, "replacement owner is hidden during promotion")
+tick(0.05)
+assert(owner.alpha == 0 and owner.speed.x == 0)
+tick(0.05)
+assert(owner.alpha == 1 and owner.speed.x == 25 and owner.ai == 'ai.setMode("traffic")')
+assert(inserted == 1 and drivers[1].enableRespawn == false)
+local ack = last("ghostTrafficPromoteAck")
+assert(ack[2] == 5 and ack[3] == 101 and ack[4] == "1-0" and ack[5] == 4 and ack[6] == 10)
+-- A rematerialized owner gets a fresh physics reset and reveal delay.
+owner = makeVehicle(1, vec3(25, 20, -490))
+tick(0.01)
+assert(owner.alpha == 0 and owner.speed.x == 0)
 tick(0.11)
-assert(replacementOwner.alpha == 1, "replacement owner is revealed after the delay")
+assert(owner.alpha == 1 and owner.speed.x == 25)
 rx.ghostTrafficPoolQuota(5, 1)
 tick(0.35)
 assert(not objects[2] and objects[1], "quota reductions delete only idle owned vehicles")
@@ -196,7 +247,9 @@ player = vec3(300, 20, 10)
 tick(1)
 assert(last("ghostTrafficDemote")[3] == 101)
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
-assert(owner.active == 0 and owner.pos.z == -490 and owner.ai == 'ai.setMode("disabled")' and removed == 1)
+assert(owner.active == 1 and owner.pos.z == -490 and owner.speed.x == 0 and owner.ai == 'ai.setMode("disabled")')
+tick(0.01)
+assert(owner.active == 0 and removed == 1)
 assert(spawns == 2, "promotions and demotions reuse existing vehicles")
 
 assert(roads.build())

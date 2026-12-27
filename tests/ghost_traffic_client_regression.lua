@@ -49,6 +49,12 @@ assert(rays == 0)
 
 local allocated, deleted = 0, 0
 local position
+MatrixF = function()
+    return { setColumn = function(self, index, value) self[index] = value end }
+end
+ColorF = function(r, g, b, a)
+    return { asLinear4F = function() return { r, g, b, a } end }
+end
 createObject = function(kind)
     assert(kind == "TSStatic")
     allocated = allocated + 1
@@ -56,16 +62,22 @@ createObject = function(kind)
         setField = function(_, name, _, value)
             if name == "collisionType" then assert(value == "None") end
         end,
-        registerObject = function() end,
-        setPosRot = function(_, x, y, z) position = { x, y, z } end,
-        setHidden = function() end,
+        registerObject = function(self)
+            assert(self.dynamic and self.useInstanceRenderData)
+        end,
+        setTransform = function(_, transform) position = transform[3] end,
+        setHidden = function(self, hidden)
+            if not hidden then
+                assert(self.instanceColor[4] == 1 and self.instanceColor1[4] == 1 and self.instanceColor2[4] == 1)
+            end
+        end,
         delete = function() deleted = deleted + 1 end,
     }
 end
 scenetree = { findObject = function() end }
 render.receive({ { 3, 0, 100, 359, 100, 0 } })
 render.update(0, vec3(0, 0, 3), "traffic.dae")
-assert(allocated == 1 and rays == 1 and position[3] == 3)
+assert(allocated == 1 and rays == 1 and position.z == 3)
 render.receive({ { 3, 80, 100, 1, 100, 0 } })
 render.update(1 / 6, vec3(0, 0, 3), "traffic.dae")
 local pose = render.getPose(3)
@@ -104,16 +116,90 @@ assert(spawnCalls == 1 and #bakeLogs > 0, "failed spawn is logged")
 bake.update(2, vec3(0, 0, 0), true)
 assert(spawnCalls == 2, "spawn retries after cooldown")
 bake.reset()
+
+local ffi = require("ffi")
+ffi.cdef("typedef struct { unsigned int materialId, startIndex, indexCount; } gpuPrimitive_t;")
+local vectors = {}
+function vectors:dot(v) return self.x * v.x + self.y * v.y + self.z * v.z end
+function vectors:cross(v)
+    return vec3(self.y * v.z - self.z * v.y, self.z * v.x - self.x * v.z, self.x * v.y - self.y * v.x)
+end
+function vectors:normalized()
+    local length = math.sqrt(self:dot(self))
+    return vec3(self.x / length, self.y / length, self.z / length)
+end
+local vectorMeta = { __index = vectors }
+vec3 = function(x, y, z) return setmetatable({ x = x, y = y, z = z }, vectorMeta) end
+local function buffer(values)
+    return function(_, target)
+        for i, value in ipairs(values) do target[i - 1] = value end
+    end
+end
+GPUMesh.bng_getGPUMesh = function()
+    return {
+        verticesCount = 3, normalsCount = 3, uv1Count = 3, indicesCount = 3,
+        flexmeshesCount = 1, propmeshesCount = 0,
+        verticesGet = buffer({ 0, -1, 0, 1, -1, 0, 0, 0, -1 }),
+        normalsGet = buffer({ 0, 0, 1, 0, 0, 1, 0, 0, 1 }),
+        uv1Get = buffer({ 0, 0.25, 1, 0, 0, 1 }), indicesGet = buffer({ 0, 1, 2 }),
+        flexmeshes = function()
+            return { meshName = "body", primitivesCount = 1,
+                primitivesGet = function(_, primitives) primitives[0].indexCount = 3 end }
+        end,
+        free = function() end,
+    }
+end
+spawn.spawnVehicle = function()
+    return {
+        getID = function() return 9 end, delete = function() end,
+        getMaterialNames = function() return { "traffic_paint" } end,
+        getDirectionVector = function() return vec3(0, 1, 0) end,
+        getDirectionVectorUp = function() return vec3(0, 0, 1) end,
+    }
+end
+local dae, shape
+FS.directoryCreate = function() end
+FS.fileExists = function(_, path) return path == shape or path:find("vivace_base_v1.dae", 1, true) ~= nil end
+writeFile = function(path, data) shape, dae = path, data end
+assert(bake.update(1, vec3(0, 0, 0), true) == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae")
+local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
+for _, name in ipairs({ "ghost1_2", "base00", "start01", "nulldetail1" }) do
+    assert(dae:find('name="' .. name .. '" type="NODE">' .. matrix, 1, true))
+end
+assert(dae:find('<material id="traffic_paint" name="traffic_paint">', 1, true))
+assert(dae:find('<triangles material="traffic_paint"', 1, true))
+assert(dae:find('symbol="traffic_paint" target="#traffic_paint"', 1, true))
+assert(dae:find("0.00000 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 1.00000 1.00000", 1, true))
+assert(dae:find("0.00000 0.75000 1.00000 1.00000 0.00000 0.00000", 1, true))
+bake.reset()
+local materialPath = "/vehicles/simple_traffic/main.materials.json"
+local loadedMaterial
+FS.findFiles = function() return { materialPath } end
+loadJsonMaterialsFile = function(path) loadedMaterial = path end
+assert(bake.update(0, nil, false) == shape and loadedMaterial == materialPath, "cache hit loads stock materials")
+
 local snapHandler, statePublishes = nil, 0
-local malformedPacket
-package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = { reset = function() end }
-package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = { reset = function() end }
-package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = { reset = function() end }
-package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = function() end }
+local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
+local function noop() end
+package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = { reset = noop, build = function() return true end }
+package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
+    reset = noop, setFoci = noop, restore = noop, advance = noop, snapshot = function() return {} end,
+    fill = function() return newIds end,
+}
+package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = { reset = noop, update = noop }
+package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, update = noop }
 AddEventHandler = function(_, callback) snapHandler = callback end
 jsonDecode = function() return malformedPacket end
+jsonEncode = function() return "[]" end
+TriggerServerEvent = noop
+getCameraPosition = noop
+be.getPlayerVehicle = noop
 beamjoy_communications = {
-    addHandler = function() return 1 end, removeHandler = function() end,
+    addHandler = function(name, callback) handlers[name] = callback; return name end,
+    removeHandler = noop,
+    send = function(name, gen, ids)
+        if name == "ghostTrafficMeta" then meta[#meta + 1] = { gen, ids } end
+    end,
 }
 beamjoy_communications_ui = {
     send = function(name) assert(name == "BJGhostTrafficState"); statePublishes = statePublishes + 1 end,
@@ -122,16 +208,31 @@ beamjoy_communications_ui = {
 beamjoy_ghostTrafficPool = require("ge/extensions/beamjoy/ghostTrafficPool")
 local ghostTraffic = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTraffic.lua")
 ghostTraffic.onInit()
-beamjoy_communications.addHandler = function(name, callback)
-    if name == "ghostTrafficState" then callback({ active = true, generation = 5, maxGhosts = 20 }) end
-    return 1
-end
-ghostTraffic.onInit()
+handlers.ghostTrafficState({ active = true, generation = 5, maxGhosts = 20 })
 for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "bad", 1, {} },
     { "snapshot", 5, 1, 1, "bad", {} } }) do
     malformedPacket = bad
     assert(pcall(snapHandler, "malformed"), "malformed snapshot fields are ignored")
 end
+handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {} })
+newIds = { 42, 42 }
+ghostTraffic.onUpdate(4)
+assert(#meta == 0)
+ghostTraffic.onUpdate(1)
+assert(#meta == 1 and meta[1][1] == 5 and #meta[1][2] == 1 and meta[1][2][1] == 42)
+ghostTraffic.onUpdate(6)
+assert(#meta == 1, "already sent IDs are never repeated in this generation")
+newIds = { 42, 43 }
+ghostTraffic.onUpdate(1)
+assert(#meta == 2 and #meta[2][2] == 1 and meta[2][2][1] == 43)
+newIds = { 44 }
+ghostTraffic.onUpdate(4)
+assert(#meta == 2, "new IDs wait until five seconds elapse since the previous batch")
+ghostTraffic.onUpdate(1)
+assert(#meta == 3 and meta[3][2][1] == 44)
+handlers.ghostTrafficHostAssign({ generation = 6, lastSnapshot = {}, foci = {} })
+ghostTraffic.onUpdate(5)
+assert(#meta == 4 and meta[4][1] == 6 and meta[4][2][1] == 44)
 ghostTraffic.onClientEndMission()
 assert(statePublishes > 0, "clear publishes inactive state")
 print("ghost traffic client regression PASS")

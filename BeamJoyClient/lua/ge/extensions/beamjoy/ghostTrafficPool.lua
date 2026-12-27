@@ -3,9 +3,12 @@ local M = { dependencies = { "beamjoy_vehicles" } }
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local MODEL, CONFIG, PLATE = "simple_traffic", "/vehicles/simple_traffic/vivace_base.pc", "BJGPOOL"
 local PARK_DEPTH, PROMOTE_DIST, DEMOTE_DIST = 500, 95, 135
+local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.09, 1, 4
 local generation, pending
 local quota, time, nextSpawn, nextScan = 0, 0, 0, 0
+local freeSlots, nextPromote, frame = 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
+local parkingVehicles = {}
 local render
 
 local function network()
@@ -21,7 +24,7 @@ local function vehicle(serverVID)
 end
 
 local function poseFromRow(row)
-    return { x = row[2] / 10, y = row[3] / 10, yaw = row[4], speed = row[5] / 10 }
+    return { x = row[2] / 10, y = row[3] / 10, yaw = row[4], speed = (row[5] or 0) / 10 }
 end
 
 local function surface(x, y, hx, hy, radius, profile)
@@ -32,28 +35,38 @@ local function surface(x, y, hx, hy, radius, profile)
     return z
 end
 
+local function resetPhysics(veh)
+    if veh.requestReset and RESET_PHYSICS ~= nil then
+        veh:requestReset(RESET_PHYSICS)
+    else
+        veh:queueLuaCommand("obj:requestReset(RESET_PHYSICS)")
+    end
+end
+
 local function park(entry, veh)
+    local id = veh:getID()
+    if parkingVehicles[id] then return end
     if entry.driving then
-        extensions.gameplay_traffic.removeTraffic(entry.id)
+        extensions.gameplay_traffic.removeTraffic(entry.driving)
         entry.driving = nil
     end
     veh.playerUsable, veh.uiState = false, 0
     veh:queueLuaCommand('ai.setMode("disabled")')
-    veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, 0, 0, 0)
+    resetPhysics(veh)
     local p = entry.parking
     veh:setPositionRotation(p.x, p.y, p.z, 0, 0, 0, 1)
     veh:setMeshAlpha(1, "")
-    veh:setActive(0)
+    parkingVehicles[id] = { vehicle = veh, after = frame + 1 }
 end
 
 local function hideParked(serverVID)
     local veh = vehicle(serverVID)
     local entry = owned[serverVID]
-    if entry and (not entry.parked or (veh and veh.active == 1)) then
-        local localVehicle = be:getObjectByID(entry.id)
+    if entry and (not entry.parked or (veh and (parkedServerVIDs[serverVID] ~= veh or veh.active == 1))) then
+        local localVehicle = veh or be:getObjectByID(entry.id)
         if localVehicle then park(entry, localVehicle) end
         entry.parked = true
-    elseif veh and parkedServerVIDs[serverVID] ~= veh then
+    elseif not entry and veh and parkedServerVIDs[serverVID] ~= veh then
         veh:setActive(0)
     end
     -- Keep the flag for queued remote spawns and rematerialized objects.
@@ -97,7 +110,9 @@ local function clear()
     end
     generation, pending = nil, nil
     quota, time, nextSpawn, nextScan = 0, 0, 0, 0
+    freeSlots, nextPromote, frame = 0, 0, 0
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
+    parkingVehicles = {}
 end
 
 local function spawnOne(pos)
@@ -146,9 +161,12 @@ local function updateInventory(pos, canSpawn)
                     park(pending, veh)
                     pending.serverVID, pending.parked = serverVID, true
                     owned[serverVID] = pending
+                    parkedServerVIDs[serverVID] = veh
                 end
-                pending.registerAt = time + 1
-                beamjoy_communications.send("ghostTrafficPoolRegister", generation, vid)
+                if not parkingVehicles[pending.id] then
+                    pending.registerAt = time + 1
+                    beamjoy_communications.send("ghostTrafficPoolRegister", generation, vid)
+                end
             end
         end
         return
@@ -167,26 +185,39 @@ local function promoteOwner(state, entry, veh)
     local p = poseFromRow(state.pose)
     local angle = math.rad(p.yaw)
     local hx, hy = math.sin(angle), math.cos(angle)
+    if not (math.abs(hx) <= 1 and math.abs(hy) <= 1 and math.abs(p.x) <= 1000000 and math.abs(p.y) <= 1000000) then return end
     local z = surface(p.x, p.y, hx, hy, 25, true)
-    if not z then return end
+    if not z or not (math.abs(z) <= 1000000) then return end
     local q = quatFromDir(vec3(-hx, -hy, 0), vec3(0, 0, 1))
     veh:setActive(1)
+    veh:setMeshAlpha(0, "")
+    resetPhysics(veh)
+    veh:setPositionRotation(p.x, p.y, z + 0.35, q.x, q.y, q.z, q.w)
     entry.parked = false
-    veh:setPositionRotation(p.x, p.y, z + 0.3, q.x, q.y, q.z, q.w)
-    veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, hx * p.speed, hy * p.speed, 0)
+    state.shown = false
+    state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z }
+end
+
+local function finishPromotion(state, entry, veh)
+    local launch = state.launch
+    local speed = launch.speed or 0
+    if speed == speed and math.abs(speed) < math.huge then
+        speed = math.max(0, math.min(speed, 25))
+        veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, launch.hx * speed, launch.hy * speed, 0)
+    end
     -- Register the driver with the game engine without its separate vehicle pool or respawns.
+    local id = veh:getID()
     local traffic = extensions.gameplay_traffic
-    map.request(entry.id, -1)
-    traffic.insertTraffic(entry.id, false, true)
-    local driver = traffic.getTrafficData()[entry.id]
+    if entry.driving and entry.driving ~= id then traffic.removeTraffic(entry.driving) end
+    map.request(id, -1)
+    traffic.insertTraffic(id, false, true)
+    local driver = traffic.getTrafficData()[id]
     if driver then driver.enableRespawn, driver.ignoreForceTeleport = false, true end
     veh.playerUsable, veh.uiState = false, 0
     veh:queueLuaCommand('ai.setMode("traffic")')
-    veh:setMeshAlpha(0, "")
-    state.shown = false
-    entry.parked, state.showAt = false, time + 0.1
-    entry.driving = true
-    beamjoy_communications.send("ghostTrafficPromoteAck", generation, state.ghostId, state.serverVID, state.lease, z)
+    veh:setMeshAlpha(1, "")
+    state.shown, entry.driving = true, id
+    beamjoy_communications.send("ghostTrafficPromoteAck", generation, state.ghostId, state.serverVID, state.lease, launch.roadZ)
 end
 
 local function validPosition(veh)
@@ -201,20 +232,15 @@ end
 local function updateReal()
     for serverVID, state in pairs(active) do
         local veh, entry = vehicle(serverVID), owned[serverVID]
-        if veh then
+        if veh and not parkingVehicles[veh:getID()] then
             if state.vehicle ~= veh then
-                state.vehicle = veh
-                if entry then
-                    promoteOwner(state, entry, veh)
-                else
-                    veh:setActive(1)
-                end
-            elseif entry and not state.showAt then
-                promoteOwner(state, entry, veh)
+                state.vehicle, state.launch, state.shown = veh, nil, nil
+                if not entry then veh:setActive(1) end
             end
-            if entry and state.showAt and not state.shown and time >= state.showAt then
-                veh:setMeshAlpha(1, "")
-                state.shown = true
+            if entry and not state.launch then
+                promoteOwner(state, entry, veh)
+            elseif entry and not state.shown and time >= state.launch.at and validPosition(veh) then
+                finishPromotion(state, entry, veh)
             end
             if not state.hidden and (not entry or state.shown) and validPosition(veh) then
                 render.hideGhost(state.ghostId)
@@ -254,13 +280,15 @@ local function scan(pos)
     for id, untilTime in pairs(requested) do
         if untilTime <= time then requested[id] = nil end
     end
-    local nearest
-    for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
-        if not requested[ghost.id] and (not nearest or ghost.distance < nearest.distance) then nearest = ghost end
-    end
-    if nearest then
-        requested[nearest.id] = time + 1.5
-        beamjoy_communications.send("ghostTrafficPromote", generation, nearest.id)
+    if freeSlots > 0 and time >= nextPromote then
+        local nearest
+        for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
+            if not requested[ghost.id] and (not nearest or ghost.distance < nearest.distance) then nearest = ghost end
+        end
+        if nearest then
+            requested[nearest.id], nextPromote = time + GHOST_COOLDOWN, time + PROMOTE_INTERVAL
+            beamjoy_communications.send("ghostTrafficPromote", generation, nearest.id)
+        end
     end
     for serverVID, state in pairs(active) do
         if owned[serverVID] and state.shown and state.vehicle then
@@ -284,7 +312,14 @@ end
 function M.update(dt, pos, camera, roadReady, canSpawn)
     if not generation then return end
     time = time + dt
+    frame = frame + 1
     updateReal()
+    for id, parking in pairs(parkingVehicles) do
+        if frame >= parking.after then
+            if be:getObjectByID(id) == parking.vehicle then parking.vehicle:setActive(0) end
+            parkingVehicles[id] = nil
+        end
+    end
     updateInventory(pos or camera, canSpawn)
     if roadReady and pos and time >= nextScan then
         nextScan = time + 0.35
@@ -295,6 +330,7 @@ end
 function M.handlers()
     return {
         ghostTrafficPoolQuota = function(gen, count) if gen == generation then quota = count end end,
+        ghostTrafficPoolAvailability = function(gen, count) if gen == generation then freeSlots = count end end,
         ghostTrafficRealState = onRealState,
         ghostTrafficPoolRemove = function(gen, serverVID)
             if gen == generation then parkedServerVIDs[serverVID] = nil end
