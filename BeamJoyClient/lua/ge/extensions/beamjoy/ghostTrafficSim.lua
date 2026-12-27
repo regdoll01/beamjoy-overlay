@@ -19,6 +19,7 @@ local function applyDriverProfile(id, ghost)
     ghost.tHead = T_HEAD * (0.80 + hash01(id, 3) * 0.50)
     ghost.aMax = A_MAX * (0.78 + hash01(id, 4) * 0.44)
     ghost.stillT = 0
+    ghost.edgeVisit = 0
     return ghost
 end
 
@@ -162,10 +163,8 @@ local function ghostPose(ghost)
         if d > 0 then
             local x0, y0 = edgePointLat(pe, pe.length - d, edgeLaneLat(pe, pe.length - d, l0))
             local x3, y3 = edgePointLat(pf, d, edgeLaneLat(pf, d, l2))
-            local chord = math.sqrt((x3 - x0) ^ 2 + (y3 - y0) ^ 2)
-            local straight = math.abs(pe.dx * pf.dy - pe.dy * pf.dx) < 0.02
-                and math.abs((x3 - x0) * pe.dy - (y3 - y0) * pe.dx) < 0.01
-            local h = straight and (d * (2 / 3)) or math.max(0.05, chord * 0.42)
+            -- Handle length 2d/3 guarantees |dB/ds| == 1 identically at t = 0 and t = 1 (exact C1).
+            local h = (2 * d) / 3
             local x1, y1 = x0 + pe.dx * h, y0 + pe.dy * h
             local x2, y2 = x3 - pf.dx * h, y3 - pf.dy * h
             local t = ps / (2 * d)
@@ -288,13 +287,17 @@ local function signalStop(ghost, nextEdge, dt)
         ghost.signDone, ghost.signWait = nil, 0
         return nil, nil
     end
+    local baseVisit = ghost.edgeVisit or 0
+    if ghost.signDone and ghost.signDone.visit < baseVisit then
+        ghost.signDone, ghost.signWait = nil, 0
+    end
     local plan = ghost.plan
     local dist = -ghost.s
     local count = (plan and #plan > 0) and #plan or (nextEdge and 1 or 0)
-    local sawSignDone = false
     for k = 0, count do
         local pe = k == 0 and ghost.edge or ((plan and plan[k]) or nextEdge)
         if not pe or dist > 60 then break end
+        local visit = baseVisit + k
         local ok, list = pcall(function()
             local row = signals[pe.from]
             return row and row[pe.to]
@@ -309,15 +312,14 @@ local function signalStop(ghost, nextEdge, dt)
                         local d = dist + sl - 3.5
                         if d > -1.5 then
                             if action == 3 then
-                                if ghost.signDone == sd then
-                                    sawSignDone = true
-                                else
+                                local done = ghost.signDone
+                                if not (done and done.sign == sd and done.edge == pe and done.visit == visit) then
                                     local stopWaitDist = (ghost.s0 or STOP_GAP_GHOST) + 2
                                     if ghost.speed < 0.3 and d < stopWaitDist then
                                         ghost.signWait = (ghost.signWait or 0) + (dt or 0)
                                         if ghost.signWait > STOP_SIGN_WAIT then
-                                            ghost.signDone, ghost.signWait = sd, 0
-                                            sawSignDone = true
+                                            ghost.signDone = { sign = sd, edge = pe, visit = visit }
+                                            ghost.signWait = 0
                                         else
                                             return math.max(0, d), "stop"
                                         end
@@ -334,9 +336,6 @@ local function signalStop(ghost, nextEdge, dt)
             end
         end
         dist = dist + pe.length
-    end
-    if ghost.signDone and not sawSignDone then
-        ghost.signDone, ghost.signWait = nil, 0
     end
     return nil, nil
 end
@@ -550,6 +549,10 @@ local function move(ghost, dt, grid, position, occupancy)
         ghost.s = ghost.s - ghost.edge.length
         ghost.prevEdge, ghost.prevLane = ghost.edge, ghost.lane
         ghost.edge, ghost.lane = edge, math.min(ghost.lane, #edge.lanes)
+        ghost.edgeVisit = (ghost.edgeVisit or 0) + 1
+        if ghost.signDone and ghost.signDone.visit < ghost.edgeVisit then
+            ghost.signDone, ghost.signWait = nil, 0
+        end
         if ghost.plan then table.remove(ghost.plan, 1) end
         ghost.nextEdge = nil
         ensureNextEdge(ghost)
@@ -656,6 +659,10 @@ local function snapshot()
     return rows
 end
 
+M.pose = function(id)
+    local ghost = ghosts[id]
+    if ghost then return ghostPose(ghost) end
+end
 M.advance = advance
 M.fill = fill
 M.snapshot = snapshot

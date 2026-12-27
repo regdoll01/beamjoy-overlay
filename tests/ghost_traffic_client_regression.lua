@@ -384,10 +384,21 @@ sim.restore({ { 1, 399, 0, 90, 0, 0 } })
 for _ = 1, 320 do sim.advance(0.15) end
 assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")
 
--- Bezier continuity across ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
+-- Bezier continuity and exact C1 derivative |dB/ds| == 1 across ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
 local function yawDelta(a, b)
     local d = (b - a + 180) % 360 - 180
     return math.abs(d)
+end
+local function assertC1At(startX, startY, startYaw, startSpeed, label)
+    local eps = 1e-5
+    local dt = eps / (startSpeed / 10)
+    local x0, y0 = sim.pose(1)
+    assert(x0 and y0)
+    sim.advance(dt)
+    local x1, y1 = sim.pose(1)
+    local actualDs = math.sqrt((x1 - x0) ^ 2 + (y1 - y0) ^ 2)
+    local ratio = actualDs / eps
+    assert(math.abs(ratio - 1) < 0.01, label .. " |dB/ds| ~= 1 (got " .. tostring(ratio) .. ")")
 end
 nodes = {
     a = { pos = vec3(-50, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "++" } } },
@@ -396,7 +407,16 @@ nodes = {
 }
 assert(roads.build())
 sim.reset()
--- Lane 2 of ++ at y = +2.0 m (left lane), transitioning to single + lane.
+-- Exact entry (s = 50 - 6 = 44 -> x = -6) and exit (s = 6 -> y = 6) for ++ -> + (90 deg, d = 6).
+for _, pt in ipairs({ { -6.001, 2.0, 90, 100, "++->+ before entry" }, { -5.999, 2.0, 90, 100, "++->+ after entry" } }) do
+    sim.restore({ { 1, math.floor(pt[1] * 10 + 0.5), math.floor(pt[2] * 10 + 0.5), pt[3], pt[4], 0 } })
+    assertC1At(pt[1], pt[2], pt[3], pt[4], pt[5])
+end
+sim.reset()
+-- Check exact s-stepping right at blendDist = 6 entry boundary (x = -6.0).
+sim.restore({ { 1, -60, 20, 90, 100, 0 } })
+assertC1At(-6.0, 2.0, 90, 100, "++->+ at entry")
+-- Full run across ++ -> + transition.
 sim.restore({ { 1, -100, 20, 90, 100, 0 } })
 local prevRow = states()[1]
 local maxPosStep, maxYawStep = 0, 0
@@ -419,19 +439,30 @@ nodes = {
 }
 assert(roads.build())
 sim.reset()
-sim.restore({ { 1, -50, 0, 90, 80, 0 } })
-prevRow = states()[1]
-maxPosStep, maxYawStep = 0, 0
-for _ = 1, 200 do
-    sim.advance(0.01)
-    local row = states()[1]
-    assert(row)
-    local dx, dy = (row[2] - prevRow[2]) / 10, (row[3] - prevRow[3]) / 10
-    maxPosStep = math.max(maxPosStep, math.sqrt(dx * dx + dy * dy))
-    maxYawStep = math.max(maxYawStep, yawDelta(prevRow[4], row[4]))
-    prevRow = row
+-- For 0.6 m next edge, blendDist = 0.27 m, so entry starts at s = 29.73 (x = -0.27) and exit ends at y = 0.27.
+sim.restore({ { 1, -3, 0, 90, 100, 0 } })
+local eps = 1e-5
+local checkedShortBefore, checkedShortAfter = false, false
+for _ = 1, 600 do
+    local px, py = sim.pose(1)
+    local sp = states()[1][5] / 10
+    if not checkedShortBefore and px >= -0.2702 and px < -0.27001 then
+        sim.advance(eps / sp)
+        local qx, qy = sim.pose(1)
+        local ratio = math.sqrt((qx - px) ^ 2 + (qy - py) ^ 2) / eps
+        assert(math.abs(ratio - 1) < 0.01, "short 0.6 m edge before entry |dB/ds| ~= 1 (got " .. tostring(ratio) .. ")")
+        checkedShortBefore = true
+    elseif checkedShortBefore and not checkedShortAfter and px >= -0.27 and px <= -0.26995 then
+        sim.advance(eps / sp)
+        local qx, qy = sim.pose(1)
+        local ratio = math.sqrt((qx - px) ^ 2 + (qy - py) ^ 2) / eps
+        assert(math.abs(ratio - 1) < 0.01, "short 0.6 m edge after entry |dB/ds| ~= 1 (got " .. tostring(ratio) .. ")")
+        checkedShortAfter = true
+        break
+    end
+    sim.advance((px < -0.2705) and 0.0005 or 0.000005)
 end
-assert(maxPosStep < 0.5 and maxYawStep <= 30, "short 0.6 m edge (+ -> ++) exits Bezier smoothly without 75 deg yaw snap")
+assert(checkedShortBefore and checkedShortAfter, "short 0.6 m edge C1 entry check completed on both sides")
 
 -- fill() validates spawn ring against published Bezier pose (focus at (0, 140.1)).
 nodes = {
@@ -483,7 +514,40 @@ for _ = 1, 600 do
 end
 assert(passStops[1] >= 10 and passStops[2] >= 10, "STOP sign re-arms and stops the ghost on repeated passes")
 
--- Shared 160 rays/frame budget across pre-render profile calls and render.update(), plus no partial roll caching.
+-- Short 20 m two-way loop where the same STOP sign stays inside the lookahead horizon.
+nodes = {
+    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", lanes = "-+" } } },
+    b = { pos = vec3(20, 0, 3), radius = 4 },
+}
+assert(roads.build())
+sim.reset()
+sim.setSignals({ a = { b = { { action = 3, pos = vec3(11, 0, 3) } } } })
+sim.restore({ { 1, 10, -20, 90, 80, 0 } })
+local shortStops = { 0, 0, 0 }
+local shortPass, inForward = 1, true
+for _ = 1, 600 do
+    sim.advance(0.1)
+    local row = states()[1]
+    assert(row)
+    local x, yaw, spd = row[2] / 10, row[4], row[5] / 10
+    local forwardLeg = yaw > 45 and yaw < 135
+    if forwardLeg then
+        if not inForward then
+            shortPass = shortPass + 1
+            inForward = true
+        end
+        if shortPass <= 3 and x >= 3 and x <= 10 and spd <= 0.3 then
+            shortStops[shortPass] = shortStops[shortPass] + 1
+        end
+    else
+        inForward = false
+    end
+    if shortPass >= 3 and not forwardLeg then break end
+end
+assert(shortStops[1] >= 10 and shortStops[2] >= 10 and shortStops[3] >= 10,
+    "STOP sign on 20 m two-way loop stops on passes 1, 2, and 3")
+
+-- Shared 160 rays/frame budget across pre-render profile calls and render.update() (saturates budget!).
 nodes = {
     a = { pos = vec3(-20, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
     b = { pos = vec3(200, 0, 3), radius = 4 },
@@ -492,7 +556,7 @@ assert(roads.build())
 render.reset()
 local sharedRays = 0
 local origCast = castRayStatic
-castRayStatic = function(origin)
+castRayStatic = function()
     sharedRays = sharedRays + 1
     return 3
 end
@@ -500,11 +564,13 @@ roads.beginFrame()
 local preEdge = roads.closest(0, 0, 1, 0, 10)
 roads.profile(preEdge, 0, 1)
 assert(sharedRays == 3, "pre-render profile consumes 3 rays from shared budget")
+-- Place 45 distinct cars strictly inside 70 m so render wants 180 rays and would hit 163 if it reset budget.
 local crowd = {}
-for i = 1, 40 do crowd[i] = { i, i * 40, 0, 90, 0, 0 } end
+for i = 1, 45 do crowd[i] = { i, math.floor((i - 1) * 1.1 * 10 + 0.5), 0, 90, 0, 0 } end
 render.receive(crowd)
-render.update(0.1, vec3(0, 10, 3), "traffic.dae")
-assert(sharedRays <= roads.RAYS_PER_FRAME, "combined profile + render rays never exceed RAYS_PER_FRAME")
+render.update(0.1, vec3(25, 0, 3), "traffic.dae")
+assert(sharedRays == 159,
+    "saturated budget stays at 159 (3 pre-render + 39*4 render; reset would hit 163, got " .. tostring(sharedRays) .. ")")
 render.reset()
 
 -- Incomplete bank roll sample (3 rays left, bridge check consumes 2 for zm) must NOT be cached.
