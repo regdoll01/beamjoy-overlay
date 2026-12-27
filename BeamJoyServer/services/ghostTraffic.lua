@@ -231,7 +231,6 @@ local function onSlowUpdate()
     services_ghostTrafficPool.slowUpdate(foci)
 end
 
-local maxRealVehicles
 local function copySelection(values, valueType)
     local result = {}
     if type(values) == "table" then
@@ -264,13 +263,14 @@ local function settingsChanged()
         or modelSettings.smartSelection ~= selection.smartSelection
     modelSettings = selection
     local changed = enabled ~= active or maxGhosts ~= config.ghostMaxGhosts
-        or maxRealVehicles ~= config.ghostMaxRealVehicles or (active and selectionChanged)
+        or (active and selectionChanged)
     local publish = changed and (active or enabled)
     enabled, maxGhosts = active, config.ghostMaxGhosts
-    maxRealVehicles = config.ghostMaxRealVehicles
     if publish then
         reset()
         onSlowUpdate()
+    elseif active then
+        services_ghostTrafficPool.setLimit(config.ghostMaxRealVehicles)
     end
 end
 

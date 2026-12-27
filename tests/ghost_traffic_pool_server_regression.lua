@@ -111,9 +111,9 @@ local availabilityUpdates = count("ghostTrafficPoolAvailability")
 register(1, 1)
 assert(count("ghostTrafficPoolAvailability") == availabilityUpdates, "re-registering a slot leaves availability unchanged")
 ready(2)
-assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 0)
-available(0)
-assert(not spawn(2, 1, "BJGPOOL"), "revoked quota is not reusable before native deletion")
+assert(last("ghostTrafficPoolQuota", 1)[4] == 3 and last("ghostTrafficPoolQuota", 2)[4] == 0)
+available(3, 2)
+assert(not spawn(2, 1, "BJGPOOL"), "the new player uses the existing shared pool")
 delete(1, 3)
 assert(last("ghostTrafficPoolQuota", 2)[4] == 1 and spawn(2, 1, "BJGPOOL"))
 register(2, 1)
@@ -411,5 +411,63 @@ do
     assert(choice.active and choice.ghostId == 114 and choice.serverVID == "2-10")
     local resume = last("ghostTrafficSimResume")
     assert(resume[4] == 111 and resume[9] == 2, "urgent promotion uses a safe match and preserves the victim config")
+end
+
+do
+    delete(1, 10); delete(1, 11); delete(2, 10)
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxRealVehicles = 4
+    services_ghostTraffic.settingsChanged()
+    ready(1)
+    local generation = gen()
+    for vid = 1, 4 do
+        assert(spawn(1, vid, "BJGPOOL"))
+        register(1, vid)
+    end
+
+    local quotas = count("ghostTrafficPoolQuota")
+    local removals = count("ghostTrafficPoolRemove")
+    ready(2)
+    assert(count("ghostTrafficPoolQuota") == quotas + 1, "joining only sends a quota to the new player")
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 4 and last("ghostTrafficPoolQuota", 2)[4] == 0)
+    available(4, 2)
+    assert(count("ghostTrafficPoolRemove") == removals)
+    for vid = 1, 4 do assert(services_ghostTrafficPool.ownsVehicle(1, vid)) end
+    assert(not spawn(2, 1, "BJGPOOL"))
+    local quotaMessage = last("ghostTrafficPoolQuota", 2)
+    local denied = last("ghostTrafficPoolDenied", 2)
+    assert(count("ghostTrafficPoolQuota") == quotas + 2 and quotaMessage[3] == generation and quotaMessage[4] == 0)
+    assert(denied and denied[3] == generation, "denied spawn resyncs quota and notifies the requester")
+
+    raw[1][0] = at(0, 0)
+    clock = clock + 100
+    snapshot({ { 121, 200, 0, 0, 50, 1 }, { 122, 300, 0, 0, 50, 1 } }, clock)
+    local busy = {}
+    for _, id in ipairs({ 121, 122 }) do
+        rx.ghostTrafficPromote(context(1), generation, id)
+        local state = last("ghostTrafficRealState", -1)[4]
+        assert(state.active and state.ghostId == id)
+        local vid = tonumber(state.serverVID:match("%-(%d+)$"))
+        raw[1][vid] = at(state.pose[2] / 10, state.pose[3] / 10)
+        rx.ghostTrafficPromoteAck(context(1), generation, id, state.serverVID, state.lease, 10)
+        busy[vid] = true
+    end
+    traffic.ghostMaxRealVehicles = 2
+    services_ghostTraffic.settingsChanged()
+    assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 2)
+    assert(last("ghostTrafficPoolQuota", 2)[4] == 0 and not spawn(2, 1, "BJGPOOL"))
+    for vid = 1, 4 do
+        if not busy[vid] then delete(1, vid) end
+    end
+    assert(count("ghostTrafficPoolRemove") == removals + 2)
+    for vid in pairs(busy) do assert(services_ghostTrafficPool.ownsVehicle(1, vid)) end
+    for _, id in ipairs({ 121, 122 }) do assert(ghosts()[id].mode == "REAL") end
+
+    services_ghostTraffic.onPlayerDisconnect(2)
+    traffic.ghostMaxRealVehicles = 4
+    services_ghostTraffic.settingsChanged()
+    ready(2)
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 2)
+    assert(spawn(2, 1, "BJGPOOL") and spawn(2, 2, "BJGPOOL") and not spawn(2, 3, "BJGPOOL"))
 end
 print("ghost traffic pool server regression PASS")

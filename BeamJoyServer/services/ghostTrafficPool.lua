@@ -58,45 +58,58 @@ local function publishAvailability(pid)
     end
 end
 
--- A quota is the total inventory allowed for an owner, including their active slots.
+-- Keep existing inventory in the shared pool unless the limit shrinks.
 -- Native spawns in flight and retiring cars still occupy capacity until BeamMP deletes them.
 local function rebalance(readyPID)
     if not host then return end
-    local ordered, targets, counts = {}, {}, {}
-    local physical, busy = 0, 0
+    local ordered, targets, busy = {}, {}, {}
+    local physical, totalCurrent = 0, 0
     for pid in pairs(ready) do
         ordered[#ordered + 1] = pid
-        targets[pid], counts[pid] = 0, 0
-    end
-    table.sort(ordered, function(a, b) return ready[a] < ready[b] end)
-    for _, slot in pairs(vehicles) do
-        physical = physical + 1
-        if slot.generation == generation and targets[slot.pid] then
-            counts[slot.pid] = counts[slot.pid] + 1
-            if slot.ghostId then
-                targets[slot.pid], busy = targets[slot.pid] + 1, busy + 1
-            end
-        end
+        targets[pid], busy[pid] = 0, 0
     end
     if #ordered == 0 then return end
-    for _ = busy + 1, limit do
+    table.sort(ordered, function(a, b)
+        if ready[a] == ready[b] then return a < b end
+        return ready[a] < ready[b]
+    end)
+    for _, slot in pairs(vehicles) do
+        physical = physical + 1
+        if slot.generation == generation and ready[slot.pid] then
+            targets[slot.pid] = targets[slot.pid] + 1
+            totalCurrent = totalCurrent + 1
+            if slot.ghostId ~= nil then busy[slot.pid] = busy[slot.pid] + 1 end
+        end
+    end
+    for _ = limit + 1, totalCurrent do
+        local most
+        for _, pid in ipairs(ordered) do
+            if targets[pid] > busy[pid] and (not most or targets[pid] >= targets[most]) then most = pid end
+        end
+        if not most then break end
+        targets[most] = targets[most] - 1
+    end
+    for _ = physical + 1, limit do
         local least = ordered[1]
         for _, pid in ipairs(ordered) do
             if targets[pid] < targets[least] then least = pid end
         end
         targets[least] = targets[least] + 1
     end
-    local spare = math.max(0, limit - physical)
     for _, pid in ipairs(ordered) do
-        local extra = math.min(spare, math.max(0, targets[pid] - counts[pid]))
-        local quota = math.min(counts[pid], targets[pid]) + extra
-        spare = spare - extra
+        local quota = targets[pid]
         if quota ~= quotas[pid] then
             quotas[pid] = quota
             send(pid, "ghostTrafficPoolQuota", quota)
         end
     end
     publishAvailability(readyPID)
+end
+
+local function setLimit(maxReal)
+    if limit == maxReal then return end
+    limit = maxReal
+    rebalance()
 end
 
 local function readPose(slot, fallback)
@@ -175,13 +188,19 @@ end
 
 local function denySpawn(player, jbeam, data)
     if not hasPoolPlate(data) then return false end
-    if not isPoolSpawn(jbeam, data) then return true end
+    local pid = player.playerID
     local owned, total = 0, 0
     for _, slot in pairs(vehicles) do
         total = total + 1
-        if slot.pid == player.playerID and slot.generation == generation then owned = owned + 1 end
+        if slot.pid == pid and slot.generation == generation then owned = owned + 1 end
     end
-    return not host or owned >= (quotas[player.playerID] or 0) or total >= limit
+    local quota = quotas[pid] or 0
+    local denied = not host or owned >= quota or total >= limit or not allowedModels[jbeam]
+    if denied and host and ready[pid] then
+        send(pid, "ghostTrafficPoolQuota", quota)
+        send(pid, "ghostTrafficPoolDenied")
+    end
+    return denied
 end
 
 local function admitSpawn(player, jbeam, data, vid)
@@ -412,6 +431,7 @@ end
 
 M.reset = reset
 M.setCatalog = setCatalog
+M.setLimit = setLimit
 M.rebalance = rebalance
 M.clientReady = clientReady
 M.slowUpdate = slowUpdate

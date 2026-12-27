@@ -23,6 +23,7 @@ local HOLD_OFF_CMD = ' for k, m in pairs(package.loaded) do if type(k) == "strin
 local HOLD_ON_CMD = ' if gtHoldV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = gtHoldV end end gtHoldV = nil end'
 local generation, pending
 local quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
+local spawnBackoff = 0
 local freeSlots, nextPromote, frame = 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
 local parkingVehicles, pendingRev = {}, {}
@@ -437,9 +438,11 @@ local function onRealState(gen, state)
             requested[state.ghostId] = time + 5
         end
         active[serverVID] = nil
-        if owned[serverVID] then
-            owned[serverVID].registered = true
-            cancelPendingRev(owned[serverVID].id, serverVID)
+        local entry = owned[serverVID]
+        if entry then
+            if not entry.registered then spawnBackoff = 0 end
+            entry.registered = true
+            cancelPendingRev(entry.id, serverVID)
         end
         hideParked(serverVID, state.slotSeq)
     end
@@ -468,6 +471,7 @@ local function clear()
     end
     generation, pending = nil, nil
     quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
+    spawnBackoff = 0
     freeSlots, nextPromote, frame = 0, 0, 0
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
     parkingVehicles, pendingRev = {}, {}
@@ -506,6 +510,11 @@ local function spawnOne(pos, cfgIdx)
     return { id = id, cfgIdx = cfgIdx, parking = p, untilTime = time + 20, registerAt = time }
 end
 
+local function backOffSpawn()
+    spawnBackoff = math.min(30, math.max(5, 2 * spawnBackoff))
+    nextSpawn = math.max(nextSpawn, time + spawnBackoff)
+end
+
 local function updateInventory(pos, canSpawn)
     local count = 0
     for serverVID, entry in pairs(owned) do
@@ -522,12 +531,15 @@ local function updateInventory(pos, canSpawn)
     end
     if pending then
         local veh = be:getObjectByID(pending.id)
-        if pending.registered or not veh then
-            if not veh and not pending.registered then configRetry[pending.cfgIdx] = time + CONFIG_RETRY end
+        local expired = time >= pending.untilTime
+        if pending.registered then
             pending = nil
-        elseif count + (pending.serverVID and 0 or 1) > quota or time >= pending.untilTime then
-            if time >= pending.untilTime then configRetry[pending.cfgIdx] = time + CONFIG_RETRY end
-            veh:delete()
+        elseif pending.denied or not veh or expired or count + (pending.serverVID and 0 or 1) > quota then
+            if not pending.denied and (not veh or expired) then
+                configRetry[pending.cfgIdx] = time + CONFIG_RETRY
+                backOffSpawn()
+            end
+            if veh then veh:delete() end
             if pending.serverVID then owned[pending.serverVID] = nil end
             pending = nil
         else
@@ -1183,6 +1195,11 @@ end
 function M.handlers()
     return {
         ghostTrafficPoolQuota = function(gen, count) if gen == generation then quota = count end end,
+        ghostTrafficPoolDenied = function(gen)
+            if gen ~= generation then return end
+            backOffSpawn()
+            if pending and not pending.serverVID then pending.denied = true end
+        end,
         ghostTrafficPoolAvailability = function(gen, count) if gen == generation then freeSlots = count end end,
         ghostTrafficRealState = onRealState,
         ghostTrafficPoolRemove = function(gen, serverVID, ghostId, pose, forgotten, slotSeq)
