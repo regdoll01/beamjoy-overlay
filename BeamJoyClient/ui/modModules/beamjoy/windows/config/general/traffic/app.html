@@ -8,32 +8,36 @@
         </td>
     </tr>
     <tr>
-        <td class="text-right">{{"beamjoy.ghostTraffic.toggle"|translate}}</td>
+        <td class="text-right" title="{{'beamjoy.ghostTraffic.toggleHint'|translate}}">{{"beamjoy.ghostTraffic.toggle"|translate}}</td>
         <td><bj-toggle ng-model="$ctrl.useGhost"></bj-toggle></td>
     </tr>
     <tbody ng-show="$ctrl.useGhost">
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.maxGhosts"|translate}}</td>
-            <td><bj-slider ng-model="$ctrl.data.ghostMaxGhosts" min="0" max="300" hard-min="0" hard-max="300" step="1"></bj-slider></td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.maxGhostsHint'|translate}}">{{"beamjoy.ghostTraffic.maxGhosts"|translate}}</td>
+            <td><bj-slider ng-model="$ctrl.data.ghostMaxGhosts" min="0" max="1000" hard-min="0" hard-max="1000" step="1"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.ghostsPerPlayer"|translate}}</td>
-            <td><bj-slider ng-model="$ctrl.data.ghostGhostsPerPlayer" min="0" max="300" hard-min="0" hard-max="300" step="1"></bj-slider></td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.autoDistributeHint'|translate}}">{{"beamjoy.ghostTraffic.autoDistribute"|translate}}</td>
+            <td><bj-toggle ng-model="$ctrl.data.ghostAutoDistribute"></bj-toggle></td>
+        </tr>
+        <tr ng-hide="$ctrl.data.ghostAutoDistribute">
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.ghostsPerPlayerHint'|translate}}">{{"beamjoy.ghostTraffic.ghostsPerPlayer"|translate}}</td>
+            <td><bj-slider ng-model="$ctrl.data.ghostGhostsPerPlayer" min="0" max="1000" hard-min="0" hard-max="1000" step="1"></bj-slider></td>
         </tr>
         <tr>
             <td class="text-right" title="{{'beamjoy.ghostTraffic.realVehiclesWarning'|translate}}">{{"beamjoy.ghostTraffic.maxRealVehicles"|translate}}</td>
-            <td title="{{'beamjoy.ghostTraffic.realVehiclesWarning'|translate}}"><bj-slider ng-model="$ctrl.data.ghostMaxRealVehicles" min="1" max="25" hard-min="1" hard-max="25" step="1"></bj-slider></td>
+            <td title="{{'beamjoy.ghostTraffic.realVehiclesWarning'|translate}}"><bj-slider ng-model="$ctrl.data.ghostMaxRealVehicles" min="1" max="50" hard-min="1" hard-max="50" step="1"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right" title="{{'beamjoy.ghostTraffic.realVehiclesWarning'|translate}}">{{"beamjoy.ghostTraffic.realPerPlayer"|translate}}</td>
-            <td title="{{'beamjoy.ghostTraffic.realVehiclesWarning'|translate}}"><bj-slider ng-model="$ctrl.data.ghostRealPerPlayer" min="1" max="25" hard-min="1" hard-max="25" step="1"></bj-slider></td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.realPerPlayerHint'|translate}}">{{"beamjoy.ghostTraffic.realPerPlayer"|translate}}</td>
+            <td title="{{'beamjoy.ghostTraffic.realPerPlayerHint'|translate}}"><bj-slider ng-model="$ctrl.data.ghostRealPerPlayer" min="1" max="50" hard-min="1" hard-max="50" step="1"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.spawnRadius"|translate}}</td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.spawnRadiusHint'|translate}}">{{"beamjoy.ghostTraffic.spawnRadius"|translate}}</td>
             <td><bj-slider ng-model="$ctrl.data.ghostSpawnRadius" min="200" max="600" hard-min="200" hard-max="600" step="1"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.promoteDist"|translate}}</td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.promoteDistHint'|translate}}">{{"beamjoy.ghostTraffic.promoteDist"|translate}}</td>
             <td><bj-slider ng-model="$ctrl.data.ghostPromoteDist" min="45" max="180" hard-min="45" hard-max="180" step="1"></bj-slider></td>
         </tr>
         <tr>
@@ -41,7 +45,7 @@
             <td title="{{'beamjoy.ghostTraffic.minDistHint'|translate}}"><bj-slider ng-model="$ctrl.data.ghostMinDist" min="0" max="500" hard-min="0" hard-max="500" step="1"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.aggression"|translate}}</td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.aggressionHint'|translate}}">{{"beamjoy.ghostTraffic.aggression"|translate}}</td>
             <td><bj-slider ng-model="$ctrl.data.ghostAggression" min="0.1" max="1" hard-min="0.1" hard-max="1" step="0.05"></bj-slider></td>
         </tr>
         <tr>
@@ -49,15 +53,15 @@
             <td title="{{'beamjoy.ghostTraffic.overtakeHint'|translate}}"><bj-slider ng-model="$ctrl.data.ghostOvertake" min="0" max="1" hard-min="0" hard-max="1" step="0.05"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.lampScale"|translate}}</td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.lampScaleHint'|translate}}">{{"beamjoy.ghostTraffic.lampScale"|translate}}</td>
             <td><bj-slider ng-model="$ctrl.data.ghostLampScale" min="10" max="300" hard-min="10" hard-max="300" step="1"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.lampDist"|translate}}</td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.lampDistHint'|translate}}">{{"beamjoy.ghostTraffic.lampDist"|translate}}</td>
             <td><bj-slider ng-model="$ctrl.data.ghostLampDist" min="50" max="500" hard-min="50" hard-max="500" step="1"></bj-slider></td>
         </tr>
         <tr>
-            <td class="text-right">{{"beamjoy.ghostTraffic.allowServices"|translate}}</td>
+            <td class="text-right" title="{{'beamjoy.ghostTraffic.allowServicesHint'|translate}}">{{"beamjoy.ghostTraffic.allowServices"|translate}}</td>
             <td><bj-toggle ng-model="$ctrl.data.ghostAllowServices"></bj-toggle></td>
         </tr>
     </tbody>

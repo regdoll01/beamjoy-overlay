@@ -9,10 +9,10 @@ assert.match(markup, /<bj-toggle ng-model="\$ctrl\.useGhost">/);
 assert.match(markup, /<tbody ng-show="!\$ctrl\.useGhost">/);
 const ghostSection = markup.match(/<tbody ng-show="\$ctrl\.useGhost">([\s\S]*?)<\/tbody>/)[1];
 const ranges = [
-    ["ghostMaxGhosts", 0, 300, 1, 299],
-    ["ghostGhostsPerPlayer", 0, 300, 1, 38],
-    ["ghostMaxRealVehicles", 1, 25, 1, 25],
-    ["ghostRealPerPlayer", 1, 25, 1, 7],
+    ["ghostMaxGhosts", 0, 1000, 1, 1000],
+    ["ghostGhostsPerPlayer", 0, 1000, 1, 38],
+    ["ghostMaxRealVehicles", 1, 50, 1, 50],
+    ["ghostRealPerPlayer", 1, 50, 1, 7],
     ["ghostSpawnRadius", 200, 600, 1, 580],
     ["ghostPromoteDist", 45, 180, 1, 145],
     ["ghostMinDist", 0, 500, 1, 200],
@@ -23,13 +23,37 @@ const ranges = [
 ];
 for (const [key, min, max, step] of ranges) {
     const slider = ghostSection.match(new RegExp('<bj-slider ng-model="\\$ctrl\\.data\\.' + key + '"[^>]*>'))[0];
-    for (const [attribute, value] of Object.entries({ min, max, step })) {
+    for (const [attribute, value] of Object.entries({ min, max, "hard-min": min, "hard-max": max, step })) {
         assert.ok(slider.includes(` ${attribute}="${value}"`), `${key} ${attribute}`);
     }
 }
 assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostAllowServices">/);
-assert.match(ghostSection, /title="[^"]+realVehiclesWarning/);
-assert.match(ghostSection, /title="[^"]+overtakeHint/);
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostAutoDistribute">/);
+assert.match(ghostSection, /<tr ng-hide="\$ctrl\.data\.ghostAutoDistribute">(?:(?!<\/tr>)[\s\S])*ghostGhostsPerPlayer/);
+const hints = {
+    toggle: "toggleHint",
+    maxGhosts: "maxGhostsHint",
+    autoDistribute: "autoDistributeHint",
+    ghostsPerPlayer: "ghostsPerPlayerHint",
+    maxRealVehicles: "realVehiclesWarning",
+    realPerPlayer: "realPerPlayerHint",
+    spawnRadius: "spawnRadiusHint",
+    promoteDist: "promoteDistHint",
+    minDist: "minDistHint",
+    aggression: "aggressionHint",
+    overtake: "overtakeHint",
+    lampScale: "lampScaleHint",
+    lampDist: "lampDistHint",
+    allowServices: "allowServicesHint",
+};
+for (const [label, hint] of Object.entries(hints)) {
+    const cell = markup.match(new RegExp(`<td[^>]*>\\{\\{"beamjoy\\.ghostTraffic\\.${label}"\\|translate\\}\\}</td>`))[0];
+    assert.ok(cell.includes(`title="{{'beamjoy.ghostTraffic.${hint}'|translate}}"`), label);
+}
+for (const locale of ["ru_RU", "en-US"]) {
+    const translations = fs.readFileSync(`BeamJoyClient/beamjoy_locales/${locale}.json`, "utf8");
+    for (const hint of Object.values(hints)) assert.ok(translations.includes(`"beamjoy.ghostTraffic.${hint}":`), hint);
+}
 const modelSection = Array.from(markup.matchAll(/(<tbody[^>]*>)([\s\S]*?)<\/tbody>/g))
     .find(([, , body]) => body.includes("$ctrl.data.models"));
 assert.ok(modelSection);
@@ -67,22 +91,27 @@ registered.controller.call(
 assert.equal(controller.data.backend, "native");
 assert.equal(controller.data.ghostMaxGhosts, 120);
 assert.equal(controller.data.ghostMaxRealVehicles, 10);
+assert.equal(controller.default.ghostAutoDistribute, false);
 assert.equal(controller.default.ghostAllowServices, true);
 controller.useGhost = true;
 watchers.forEach((watch) => watch());
 assert.equal(controller.data.backend, "ghost");
 for (const [key, , , , value] of ranges) controller.data[key] = String(value);
 controller.data.ghostAllowServices = 0;
+controller.data.ghostAutoDistribute = 1;
 controller.save();
 assert.equal(sent[1][0], "BJTrafficSettings");
 assert.equal(sent[1][1][0].backend, "ghost");
 for (const [key, , , , value] of ranges) assert.equal(sent[1][1][0][key], value, key);
 assert.equal(sent[1][1][0].ghostAllowServices, false);
+assert.equal(sent[1][1][0].ghostAutoDistribute, true);
 controller.useGhost = false;
 watchers.forEach((watch) => watch());
+controller.data.ghostAutoDistribute = 0;
 controller.save();
 assert.equal(sent.at(-1)[1][0].backend, "native");
 assert.equal(sent.at(-1)[1][0].ghostAggression, 0.65);
+assert.equal(sent.at(-1)[1][0].ghostAutoDistribute, false);
 
 const modelLabels = {
     simple_traffic: "Stock",

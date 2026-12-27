@@ -138,6 +138,15 @@ local function place(object, x, y, z, hx, hy, pitch, roll)
     object:setTransform(transform)
 end
 
+local function filterHighCorner(z, adjacent1, adjacent2, opposite)
+    if z > math.max(adjacent1, adjacent2, opposite) + 0.35 then
+        -- The other three corners define the expected height on a graded or banked road.
+        local expected = adjacent1 + adjacent2 - opposite
+        if z > expected + 0.35 then return expected end
+    end
+    return z
+end
+
 local function sampleNearPose(x, y, edgeZ, hx, hy)
     if not roads.surface then return nil end
     if roads.getRayBudget and roads.getRayBudget() < 8 then return nil end
@@ -148,6 +157,8 @@ local function sampleNearPose(x, y, edgeZ, hx, hy)
     local zrl = roads.surface(x - fx - rx, y - fy - ry, edgeZ)
     local zrr = roads.surface(x - fx + rx, y - fy + ry, edgeZ)
     if not (zfl and zfr and zrl and zrr) then return nil end
+    zfl, zfr, zrl, zrr = filterHighCorner(zfl, zfr, zrl, zrr), filterHighCorner(zfr, zfl, zrr, zrl),
+        filterHighCorner(zrl, zfl, zrr, zfr), filterHighCorner(zrr, zfr, zrl, zfl)
     local z = (zfl + zfr + zrl + zrr) * 0.25
     local fr, rr = zfr - zfl, zrr - zrl
     local bankOK = math.abs(fr - rr) < 0.2 + 0.15 * math.abs(fr)

@@ -8,6 +8,7 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
         const ghostDefaults = {
             backend: "native",
             ghostMaxGhosts: 120,
+            ghostAutoDistribute: false,
             ghostGhostsPerPlayer: 120,
             ghostMaxRealVehicles: 10,
             ghostRealPerPlayer: 10,
@@ -180,6 +181,7 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
                 if (typeof ghostDefaults[key] === "number") this.data[key] = Number(this.data[key]);
             });
             this.data.ghostAllowServices = Boolean(this.data.ghostAllowServices);
+            this.data.ghostAutoDistribute = Boolean(this.data.ghostAutoDistribute);
             this.data.enabled = Boolean(this.data.enabled);
             this.data.smartSelection = Boolean(this.data.smartSelection);
             this.data.amount = Number(this.data.amount);

@@ -57,10 +57,13 @@ end
 assert(svc.getConfig().backend == "native" and not svc.isActive())
 assert(svc.getConfig().ghostMaxGhosts == 120 and svc.getConfig().ghostMaxRealVehicles == 10)
 assert(svc.validateSettings({ backend = "ghost", ghostMaxGhosts = 0, ghostMaxRealVehicles = 1 }))
-assert(svc.validateSettings({ ghostMaxGhosts = 300, ghostMaxRealVehicles = 25 }))
+local maxSettings = { ghostMaxGhosts = 1000, ghostGhostsPerPlayer = 1000, ghostMaxRealVehicles = 50,
+    ghostRealPerPlayer = 50, ghostAutoDistribute = true }
+local validatedMax = svc.validateSettings(maxSettings)
+for key, value in pairs(maxSettings) do assert(validatedMax[key] == value, key) end
 local ranges = {
-    ghostGhostsPerPlayer = { 0, 300, 120 },
-    ghostRealPerPlayer = { 1, 25, 10 },
+    ghostGhostsPerPlayer = { 0, 1000, 120 },
+    ghostRealPerPlayer = { 1, 50, 10 },
     ghostSpawnRadius = { 200, 600, 340 },
     ghostPromoteDist = { 45, 180, 95 },
     ghostMinDist = { 0, 500, 0 },
@@ -92,8 +95,12 @@ end
 assert(svc.getConfig().ghostAllowServices and svc.validateSettings({ ghostAllowServices = true }).ghostAllowServices)
 assert(svc.validateSettings({ ghostAllowServices = false }).ghostAllowServices == false)
 assert(not svc.validateSettings({ ghostAllowServices = "false" }))
-for _, invalid in ipairs({ { backend = "other" }, { ghostMaxGhosts = 301 }, { ghostMaxGhosts = -1 },
-    { ghostMaxGhosts = 5.5 }, { ghostMaxRealVehicles = 0 }, { ghostMaxRealVehicles = 26 },
+assert(svc.getConfig().ghostAutoDistribute == false)
+assert(svc.validateSettings({ ghostAutoDistribute = false }).ghostAutoDistribute == false)
+assert(not svc.validateSettings({ ghostAutoDistribute = "true" }))
+for _, invalid in ipairs({ { backend = "other" }, { ghostMaxGhosts = 1001 }, { ghostMaxGhosts = -1 },
+    { ghostGhostsPerPlayer = 1001 }, { ghostRealPerPlayer = 51 },
+    { ghostMaxGhosts = 5.5 }, { ghostMaxRealVehicles = 0 }, { ghostMaxRealVehicles = 51 },
     { ghostMaxRealVehicles = "25" } }) do
     assert(svc.validateSettings(invalid) == nil)
 end
@@ -340,12 +347,14 @@ conf.ghostSpawnRadius, conf.ghostPromoteDist, conf.ghostMaxGhosts = 600, 135, 30
 conf.ghostGhostsPerPlayer, conf.ghostRealPerPlayer, conf.ghostMaxRealVehicles = 15, 2, 4
 conf.ghostLampScale, conf.ghostLampDist = 80, 225
 conf.ghostAggression, conf.ghostOvertake, conf.ghostMinDist = 0.65, 0, 140
+conf.ghostAutoDistribute = true
 svc.settingsChanged()
 local updated
 for i = #messages, 1, -1 do
     if messages[i][2] == "ghostTrafficState" then updated = messages[i][3]; break end
 end
 assert(updated.generation == settingsGen and not updated.reset and updated.catalogConfirmed)
+assert(updated.settings.ghostAutoDistribute == true)
 assert(updated.catalog[1].config == "bastion_taxi")
 for key, value in pairs(svc.getConfig()) do
     if key:match("^ghost") then assert(updated.settings[key] == value, key) end
@@ -359,6 +368,40 @@ svc.settingsChanged()
 local _, filtered = lastAssignment()
 assert(filtered.generation > settingsGen and not filtered.catalogConfirmed and #filtered.lastSnapshot == 0)
 assert(filtered.settings.ghostAllowServices == false and filtered.settings.ghostSpawnRadius == 600)
+do
+    conf.ghostMaxGhosts = 1000
+    svc.settingsChanged()
+    clock = clock + 1
+    local largeGen = filtered.generation
+    local ids, chunks = {}, {}
+    for i = 1, 1000 do
+        local part = math.ceil(i / 50)
+        local chunk = chunks[part] or {}
+        local id = 2147483647 - i
+        chunk[#chunk + 1] = { id, -9000000, -9000000, 359, 1000, 1 }
+        chunks[part], ids[i] = chunk, id
+    end
+    packets = {}
+    for part, chunk in ipairs(chunks) do
+        send(1, largeGen, 1, part, 20, chunk)
+        if part < 20 then assert(not next(svc.getSnapshot()) and #packets == 0) end
+    end
+    assert(#packets == 20 and svc.getSnapshot()[ids[1000]], "relay accepts 1000 rows in 20 bounded packets")
+    for _, id in ipairs(ids) do assert(svc.getSnapshot()[id], id) end
+    local complete = svc.getSnapshot()
+    for part, chunk in ipairs(chunks) do send(1, largeGen, 2, part, 21, chunk) end
+    send(1, largeGen, 2, 21, 21, { { 1, -9000000, -9000000, 0, 0, 1 } })
+    assert(svc.getSnapshot() == complete and #packets == 20, "a 21-part frame cannot replace the snapshot")
+    local host = { senderID = 1, sender = players[1] }
+    ids[1001] = 1
+    local messageCount = #messages
+    callbacks.ghostTrafficMeta(host, largeGen, ids)
+    assert(#messages == messageCount, "metadata rejects more than 1000 IDs")
+    ids[1001] = nil
+    callbacks.ghostTrafficMeta(host, largeGen, ids)
+    assert(#messages == messageCount + 1 and messages[#messages][2] == "ghostTrafficMeta"
+        and #messages[#messages][4] == 1000, "metadata accepts 1000 IDs")
+end
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
 conf.backend = "native"

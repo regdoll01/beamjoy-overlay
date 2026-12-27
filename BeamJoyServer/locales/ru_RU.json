@@ -1,7 +1,7 @@
 {
     "beamjoy.ghostTraffic.modesDisabled": "Игровые режимы недоступны, пока включён Ghost Traffic.",
     "beamjoy.ghostTraffic.modeActive": "Завершите активные режимы перед включением Ghost Traffic.",
-    "beamjoy.ghostTraffic.invalidSettings": "Проверьте настройки Ghost Traffic. Допустимо от 0 до 300 призраков и от 1 до 25 физических машин.",
+    "beamjoy.ghostTraffic.invalidSettings": "Проверьте настройки Ghost Traffic. Допустимо от 0 до 1000 призраков и от 1 до 50 физических машин.",
     "error.escort.alreadyInSession": "Вы уже участвуете в раунде «Эскорт»",
     "error.escort.arenaFull": "В лобби «Эскорт» нет свободных мест",
     "chat.command.escort.command": "/escort <join|leave|ready|cancel>",
