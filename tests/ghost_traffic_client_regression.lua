@@ -88,6 +88,72 @@ assert(edge and edge.dx > 0)
 sim.advance(0.1)
 assert(rays == 0)
 
+do
+    local startX, startY, sharedEdge, sharedSlice
+    for x = -590, 510, 50 do
+        local edge, _, lane = roads.closest(x, 12, 1, 0, 10)
+        sharedEdge = edge
+        sharedSlice = (sharedEdge.id + lane) % 4 + 1
+        if sharedSlice > 1 then startX, startY = x, 12; break end
+    end
+    assert(startX)
+    local rows = {}
+    for id = 1, 4 do rows[id] = { id, (startX + (id - 1) * 9) * 10, startY * 10, 90, 100, 1 } end
+    local otherX
+    for x = -590, 510, 50 do
+        local otherEdge, _, otherLane = roads.closest(x, 36, 1, 0, 10)
+        if (otherEdge.id + otherLane) % 4 + 1 ~= sharedSlice then otherX = x; break end
+    end
+    assert(otherX)
+    rows[5] = { 5, otherX * 10, 360, 90, 100, 1 }
+
+    sim.restore(rows)
+    local before = {}
+    for id = 1, #rows do before[id] = sim.pose(id) end
+    local moved = {}
+    local leaderMovedFirst = false
+    sim.setSignals(setmetatable({}, { __index = function(_, node)
+        if node == sharedEdge.from and sim.pose(4) > before[4] and sim.pose(1) == before[1] then
+            leaderMovedFirst = true
+        end
+    end }))
+    for slice = 1, 4 do
+        sim.advanceStep(0.1, slice, 4)
+        for id = 1, #rows do
+            local x = sim.pose(id)
+            if x ~= before[id] then
+                assert(not moved[id], "each ghost moves only once per cycle")
+                moved[id], before[id] = slice, x
+            end
+        end
+    end
+    assert(leaderMovedFirst, "the lane leader moves before the follower")
+    for id = 1, 4 do assert(moved[id] == sharedSlice, "a lane moves together") end
+    assert(moved[5] and moved[5] ~= sharedSlice, "another lane advances in its own slice")
+    sim.setSignals(nil)
+
+    sim.restore(rows)
+    sim.advanceStep(0.1, 1, 4)
+    local pausedX = sim.pose(2)
+    sim.pause(2)
+    sim.resume(3, 999990, 999990, 90, 100, 1)
+    sim.resume(4, (startX + 29) * 10, startY * 10, 90, 100, 1)
+    local resumedX = sim.pose(4)
+    for slice = 2, 4 do sim.advanceStep(0.1, slice, 4) end
+    assert(sim.pose(1) > startX and sim.pose(2) == pausedX and not sim.pose(3) and sim.pose(4) == resumedX,
+        "cached slices skip paused, removed and replaced ghosts")
+    for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
+    assert(sim.pose(4) > resumedX, "the next cycle indexes the replacement ghost")
+
+    sim.restore({ rows[5] })
+    sim.advance(0.1)
+    local atomicX = sim.pose(5)
+    sim.restore({ rows[5] })
+    for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
+    assert(sim.pose(5) == atomicX and atomicX > otherX, "the atomic step still advances immediately by the full dt")
+    sim.reset()
+end
+
 nodes = {
     a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
     b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
@@ -223,6 +289,7 @@ for _, row in ipairs(sim.snapshot()) do
 end
 
 local allocated, deleted, renderDataUpdates = 0, 0, 0
+local shown, transformed = 0, 0
 local position, lastTransform
 MatrixF = function()
     return { setColumn = function(self, index, value) self[index] = { x = value.x, y = value.y, z = value.z } end }
@@ -241,12 +308,14 @@ createObject = function(kind)
             assert(self.dynamic and self.useInstanceRenderData)
         end,
         setTransform = function(_, transform)
+            transformed = transformed + 1
             lastTransform = transform
             position = transform[3]
         end,
         updateInstanceRenderData = function() renderDataUpdates = renderDataUpdates + 1 end,
         setHidden = function(self, hidden)
             if not hidden then
+                shown = shown + 1
                 assert(self.instanceColor[4] == 1 and self.instanceColor1[4] == 1 and self.instanceColor2[4] == 1)
             end
         end,
@@ -282,6 +351,50 @@ assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survive
 render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+do
+    local closest, profile = roads.closest, roads.profile
+    local searches, profiles, polls, cameraReads = 0, 0, 0, 0
+    roads.closest = function(...)
+        searches = searches + 1
+        return closest(...)
+    end
+    roads.profile = function(...)
+        profiles = profiles + 1
+        return profile(...)
+    end
+    core_environment = { getLightState = function() polls = polls + 1; return { isNight = false } end }
+    local heading, camera = 2, vec3(-100, 12, 3)
+    getCameraForward = function() cameraReads = cameraReads + 1; return vec3(heading, 0, 1) end
+    local initialShown, initialAllocated = shown, allocated
+    roads.beginFrame()
+    render.receive({ { 1, 0, 120, 90, 0, 1 } })
+    render.update(0, camera, "traffic.dae")
+    render.receive({ { 1, 3, 120, 90, 0, 1 } })
+    render.update(0.1, camera, "traffic.dae")
+    render.update(0.1, camera, "traffic.dae")
+    assert(searches == 1 and profiles == 1 and shown == initialShown + 1 and polls == 1,
+        "small movements reuse the road, profile and visibility across snapshots")
+    heading = -2
+    local previousTransforms = transformed
+    render.receive({ { 1, 3, 120, 90, 0, 1 }, { 2, 20, 120, 90, 0, 1 } })
+    render.update(0.1, camera, "traffic.dae")
+    assert(searches == 1 and transformed == previousTransforms and allocated == initialAllocated + 1,
+        "behind-camera ghosts skip road lookups, transforms and new object acquisition")
+    heading = 2
+    render.update(0.25, camera, "traffic.dae")
+    assert(searches == 2 and transformed == previousTransforms + 2 and shown == initialShown + 2
+        and allocated == initialAllocated + 2 and polls == 2 and cameraReads == 5,
+        "the existing slot stays visible and a new slot is acquired on return to view")
+    render.hideGhost(1)
+    render.showGhost(1)
+    render.update(0, camera, "traffic.dae")
+    assert(shown == initialShown + 3 and allocated == initialAllocated + 2, "a pooled slot is shown once again")
+    render.reset()
+    render.update(0, camera, "traffic.dae")
+    assert(polls == 3, "reset clears the cached light state")
+    render.reset()
+    roads.closest, roads.profile, core_environment, getCameraForward = closest, profile, nil, nil
+end
 do
     local surface = roads.surface
     local corner = 0
@@ -1195,7 +1308,10 @@ package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
     reset = noop, setCatalog = noop, setFoci = noop, restore = noop, setSettings = noop,
     setObstacles = function() obstacleUpdates = obstacleUpdates + 1 end,
     setSignals = function() signalUpdates = signalUpdates + 1 end,
-    advance = function(dt) simSteps[#simSteps + 1] = dt end,
+    advanceStep = function(dt, slice, slices)
+        assert(slices == 4)
+        simSteps[#simSteps + 1] = { dt, slice }
+    end,
     snapshot = function()
         local rows = {}
         for _, id in ipairs(snapshotIds) do rows[#rows + 1] = { id, 0, 0, 0, 0, 1 } end
@@ -1306,21 +1422,28 @@ end
 handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {}, selection = selection })
 snapshotIds = { 42 }
 callOrder = {}
-ghostTraffic.onUpdate(4)
+ghostTraffic.onUpdate(4, 0.02)
 assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
     "onUpdate resets ray budget once before pool and render updates")
 assert(poolPos == ownPos and poolVehicle == ownVehicle and renderPos == cameraPos,
     "spectating uses the own vehicle for the pool and camera position for rendering")
-assert(#simSteps == 1 and simSteps[1] == 0.15 and obstacleUpdates == 1 and signalUpdates == 1,
-    "a long frame advances once with a capped step and one obstacle and signal update")
+assert(#simSteps == 1 and simSteps[1][1] == 0.02 and simSteps[1][2] == 1
+    and obstacleUpdates == 1 and signalUpdates == 1, "the first slice uses dtSim and refreshes obstacles")
 ghostTraffic.onUpdate(0, 0.02)
 ghostTraffic.onUpdate(0, 0.02)
-assert(#simSteps == 1 and obstacleUpdates == 1 and signalUpdates == 1, "short frames accumulate without simulation work")
 ghostTraffic.onUpdate(0, 0.02)
-assert(#simSteps == 2 and math.abs(simSteps[2] - 0.06) < 1e-6 and obstacleUpdates == 2 and signalUpdates == 2,
-    "simulation advances by the accumulated dtSim once it reaches the threshold")
-ghostTraffic.onUpdate(0, 0.04)
-assert(#simSteps == 2, "a step clears the accumulator")
+assert(#simSteps == 4 and obstacleUpdates == 1 and signalUpdates == 1, "obstacles are refreshed once per cycle")
+for slice = 2, 4 do
+    assert(simSteps[slice][2] == slice and math.abs(simSteps[slice][1] - slice * 0.02) < 1e-6,
+        "each slice gets the time elapsed since it last ran")
+end
+ghostTraffic.onUpdate(0, 0.02)
+assert(simSteps[5][2] == 1 and math.abs(simSteps[5][1] - 0.08) < 1e-6 and obstacleUpdates == 2)
+ghostTraffic.onUpdate(0, 0.20)
+assert(simSteps[6][2] == 2 and simSteps[6][1] == 0.15, "a long interval caps the simulation step")
+for _ = 1, 4 do ghostTraffic.onUpdate(0, 0) end
+assert(simSteps[10][2] == 2 and math.abs(simSteps[10][1] - 0.11) < 1e-6,
+    "the next visit to a slice picks up the time left by a capped step")
 assert(#catalogs == 1 and catalogs[1][1] == 5 and #catalogs[1][2] == 8)
 local firstCatalog, present, modelWeights = catalogs[1][2], {}, {}
 for _, entry in ipairs(firstCatalog) do
@@ -1397,23 +1520,33 @@ assert(#catalogs == 6 and fillLimit == 16 and fillPerPlayer == 2 and renderSetti
 assert(fillAutoDistribute == true, "host passes the automatic distribution setting to the simulation")
 do
     local configs = {}
-    for _, family in ipairs({ "bastion", "covet", "etkc", "etki", "roamer", "sunburst2", "van", "vivace" }) do
-        for trim = 1, (family == "etkc" or family == "etki") and 30 or 2 do
+    for _, family in ipairs({ "bastion", "covet", "etkc", "etki", "roamer", "pickup", "van", "vivace" }) do
+        for trim = 1, (family == "etkc" or family == "etki") and 4 or 2 do
             local path = "/vehicles/simple_traffic/" .. family .. "_" .. trim .. ".pc"
             configs[#configs + 1], existing[path] = path, true
         end
     end
     files["/vehicles/simple_traffic/"] = configs
-    handlers.ghostTrafficHostAssign({ generation = 13, lastSnapshot = {}, foci = {},
-        selection = { models = { "simple_traffic" }, smartSelection = false } })
-    ghostTraffic.onUpdate(1)
-    local choices = catalogs[7][2]
-    assert(#choices == 8)
-    local families = {}
-    for _, entry in ipairs(choices) do
-        local family = entry.config:match("^([^_/]+)")
-        assert(not families[family], "a second trim must not displace a family")
-        families[family] = true
+    jsonReadFile = function(path)
+        if path:find("info_van_2", 1, true) then return { Population = 200 } end
+        return { Population = 100 }
+    end
+    for index, smart in ipairs({ false, true }) do
+        handlers.ghostTrafficHostAssign({ generation = 12 + index, lastSnapshot = {}, foci = {},
+            selection = { models = { "simple_traffic" }, smartSelection = smart } })
+        ghostTraffic.onUpdate(1)
+        local choices = catalogs[6 + index][2]
+        assert(#choices == 8)
+        local families = {}
+        for _, entry in ipairs(choices) do
+            local family = entry.config:match("^([^_/]+)")
+            assert(not families[family], "a second trim must not displace a family")
+            families[family] = true
+        end
+        if smart then
+            assert(choices[1].config == "van_2" and choices[1].weight > choices[2].weight,
+                "smart selection ranks the best-weighted family and trim first")
+        end
     end
 end
 do
@@ -1423,19 +1556,58 @@ do
         for i, item in ipairs(value) do items[i] = compactJson(item) end
         return "[" .. table.concat(items, ",") .. "]"
     end
-    local parts, encodedRows = 0, 0
+    local packets, encoded
     jsonEncode = function(packet)
-        assert(packet[3] == parts + 1 and packet[4] == 20 and #packet[5] == 50)
-        encodedRows = encodedRows + #packet[5]
+        assert(not encoded, "encoding is paced along with transmission")
+        encoded = packet
         return compactJson(packet)
     end
     TriggerServerEvent = function(event, data)
         assert(event == "BJGhostTrafficSnap" and #data < 3800)
-        parts = parts + 1
+        packets[#packets + 1], encoded = encoded, nil
     end
+    packets, snapshotIds = {}, {}
+    for i = 1, 201 do snapshotIds[i] = i end
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 2 and packets[1][4] == 5, "a five-part snapshot starts with two chunks")
+    ghostTraffic.onUpdate(0.02)
+    assert(#packets == 4)
+    ghostTraffic.onUpdate(0.02)
+    assert(#packets == 5)
+    for part, packet in ipairs(packets) do
+        assert(packet[2] == packets[1][2] and packet[3] == part, "paced chunks arrive in order")
+    end
+    assert(#packets[5][5] == 1)
+    ghostTraffic.onUpdate(0.2)
+    local superseded = packets[6][2]
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 9 and packets[8][2] == superseded + 1 and packets[8][3] == 1,
+        "a new sequence supersedes unsent chunks")
+    ghostTraffic.onClientEndMission()
+    handlers.ghostTrafficHostAssign({ generation = 20, lastSnapshot = {}, foci = {} })
+    ghostTraffic.onUpdate(0)
+    assert(#packets == 9, "clearing and reassigning discards pending chunks")
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 11 and packets[10][1] == 20)
+    handlers.ghostTrafficState({ active = true, generation = 21 })
+    handlers.ghostTrafficHostAssign({ generation = 21, lastSnapshot = {}, foci = {} })
+    ghostTraffic.onUpdate(0)
+    assert(#packets == 11, "a generation change discards pending chunks")
+
+    packets = {}
     for i = 1, 1001 do snapshotIds[i] = 2147483647 - i end
-    ghostTraffic.onUpdate(5)
-    assert(parts == 20 and encodedRows == 1000, "client caps the snapshot at 1000 rows")
+    ghostTraffic.onUpdate(5.01)
+    assert(#packets == 4, "a twenty-part snapshot starts with four chunks")
+    for _ = 1, 4 do
+        local sent = #packets
+        ghostTraffic.onUpdate(0.04)
+        assert(#packets > sent and #packets - sent <= 4, "a large snapshot keeps draining across frames")
+    end
+    assert(#packets == 20, "all twenty chunks arrive within one snapshot interval")
+    for part, packet in ipairs(packets) do
+        assert(packet[2] == packets[1][2] and packet[3] == part and packet[4] == 20 and #packet[5] == 50,
+            "the client sends at most 1000 rows in order")
+    end
     assert(#meta[#meta][2] == 300, "client keeps the metadata batches capped at 300 IDs")
 end
 ghostTraffic.onClientEndMission()

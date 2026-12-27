@@ -556,19 +556,21 @@ assert(sim.snapshot()[1][2] > position, "resumed car advances on its new lane")
 
 local hostObstacle = makeVehicle(21, vec3(60, 20, 10))
 hostObstacle.speed.x = 0
-rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
-tick(0.15)
-assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host reads active vehicles from the scene")
+local function stoppedAtObstacle()
+    rx.ghostTrafficSimPause(5, 100)
+    -- Refresh obstacles before the ghost rejoins the lane, then let it complete a slice.
+    for _ = 1, 4 do tick(0.02) end
+    rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
+    for _ = 1, 8 do tick(0.02) end
+    for _, row in ipairs(sim.snapshot()) do
+        if row[1] == 100 then return row[2] == 550 and row[5] == 0 end
+    end
+end
+assert(stoppedAtObstacle(), "host reads active vehicles from the scene")
 hostObstacle:delete()
 packet = { "foci", 5, 1, 1, 1, { { 2, 60, 20 } } }
 receive("foci")
-rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
-tick(0.15)
-local stoppedAtFocus = false
-for _, row in ipairs(sim.snapshot()) do
-    if row[1] == 100 then stoppedAtFocus = row[2] == 550 and row[5] == 0 end
-end
-assert(stoppedAtFocus, "host also uses foci with no scene vehicle")
+assert(stoppedAtObstacle(), "host also uses foci with no scene vehicle")
 
 service.onClientEndMission()
 assert(owner.deleted and not next(drivers) and not next(sim.snapshot()))
