@@ -1,0 +1,310 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+local M = {}
+local MODEL, PLATE = "simple_traffic", "BJGPOOL"
+local PROMOTE_DIST, DEMOTE_DIST = 95, 135
+local ACK_TIMEOUT, COOLDOWN = 3, 5
+local generation, host, limit, ready, foci, clock
+local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
+local lease = 0
+
+local function now()
+    return clock:GetCurrent()
+end
+
+local function finite(n, bound)
+    return type(n) == "number" and math.abs(n) <= bound
+end
+
+local function distanceSquared(pos, pose)
+    return (pos[1] - pose[2] / 10) ^ 2 + (pos[2] - pose[3] / 10) ^ 2
+end
+
+local function send(pid, event, ...)
+    communications_tx.sendToPlayer(pid, event, generation, ...)
+end
+
+local function realState(slot, active, pid, pose)
+    send(pid or communications_tx.ALL_PLAYERS, "ghostTrafficRealState", {
+        ghostId = slot.ghostId, serverVID = slot.serverVID, ownerPID = slot.pid,
+        active = active, pose = pose, lease = slot.lease,
+    })
+end
+
+-- A quota is the total inventory allowed for an owner, including their active slots.
+-- Native spawns in flight and retiring cars still occupy capacity until BeamMP deletes them.
+local function rebalance()
+    if not host then return end
+    local ordered, targets, counts = {}, {}, {}
+    local physical, busy = 0, 0
+    for pid in pairs(ready) do
+        ordered[#ordered + 1] = pid
+        targets[pid], counts[pid] = 0, 0
+    end
+    table.sort(ordered, function(a, b) return ready[a] < ready[b] end)
+    for _, slot in pairs(vehicles) do
+        physical = physical + 1
+        if slot.generation == generation and targets[slot.pid] then
+            counts[slot.pid] = counts[slot.pid] + 1
+            if slot.ghostId then
+                targets[slot.pid], busy = targets[slot.pid] + 1, busy + 1
+            end
+        end
+    end
+    if #ordered == 0 then return end
+    for _ = busy + 1, limit do
+        local least = ordered[1]
+        for _, pid in ipairs(ordered) do
+            if targets[pid] < targets[least] then least = pid end
+        end
+        targets[least] = targets[least] + 1
+    end
+    local spare = math.max(0, limit - physical)
+    for _, pid in ipairs(ordered) do
+        local extra = math.min(spare, math.max(0, targets[pid] - counts[pid]))
+        local quota = math.min(counts[pid], targets[pid]) + extra
+        spare = spare - extra
+        if quota ~= quotas[pid] then
+            quotas[pid] = quota
+            send(pid, "ghostTrafficPoolQuota", quota)
+        end
+    end
+end
+
+local function readPose(slot, fallback)
+    local ok, raw, err = pcall(MP.GetPositionRaw, slot.pid, slot.vid)
+    local pos = ok and type(raw) == "table" and raw.pos
+    if (err ~= nil and err ~= "") or type(pos) ~= "table" then return nil end
+    local x, y, z = pos.x or pos[1], pos.y or pos[2], pos.z or pos[3]
+    if not finite(x, 1000000) or not finite(y, 1000000) or not finite(z, 1000000)
+        or (x == 0 and y == 0 and z == 0) then return nil end
+    if not slot.lastPose and slot.roadZ and math.abs(slot.roadZ - z) > 60 then return nil end
+    local yaw, speed = fallback[4], fallback[5]
+    local q = raw.rot
+    if type(q) == "table" then
+        local qx, qy, qz, qw = q.x or q[1], q.y or q[2], q.z or q[3], q.w or q[4]
+        if finite(qx, 1) and finite(qy, 1) and finite(qz, 1) and finite(qw, 1) then
+            yaw = math.floor(math.deg((math.atan2 or math.atan)(
+                2 * (qw * qz - qx * qy), 2 * (qx ^ 2 + qz ^ 2) - 1)) + 0.5) % 360
+        end
+    end
+    local v = raw.vel
+    if type(v) == "table" then
+        local vx, vy = v.x or v[1], v.y or v[2]
+        if finite(vx, 1000) and finite(vy, 1000) then
+            speed = math.min(1000, math.floor(math.sqrt(vx ^ 2 + vy ^ 2) * 10 + 0.5))
+        end
+    end
+    return { fallback[1], math.floor(x * 10 + 0.5), math.floor(y * 10 + 0.5), yaw, speed, fallback[6] }
+end
+
+local function release(slot, pose)
+    local id = slot.ghostId
+    local ghost = services_ghostTraffic.getSnapshot()[id]
+    pose = pose or slot.lastPose or slot.pose
+    if ghost then ghost.mode, ghost.pose = "GHOST", pose end
+    occupied[id], cooldowns[id] = nil, now() + COOLDOWN
+    realState(slot, false, nil, pose)
+    if host then send(host, "ghostTrafficSimResume", id, pose[2], pose[3], pose[4], pose[5]) end
+    slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
+end
+
+local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePoses)
+    if preservePoses then
+        for id, slot in pairs(occupied) do
+            local ghost = services_ghostTraffic.getSnapshot()[id]
+            if ghost then
+                ghost.mode = "GHOST"
+                ghost.pose = (not slot.deadline and readPose(slot, slot.lastPose or slot.pose)) or slot.lastPose or slot.pose
+            end
+        end
+    end
+    generation, host, limit, ready, foci = gen, hostPID, maxReal, readyPlayers, positions
+    quotas, occupied, cooldowns = {}, {}, {}
+    -- Keep native admissions across generation changes until deletion is confirmed.
+    -- They cannot register or be picked for a new promotion.
+    for _, slot in pairs(vehicles) do
+        slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
+    end
+end
+
+local function isPoolSpawn(jbeam, data)
+    return jbeam == MODEL and type(data.vcf) == "table" and data.vcf.licenseName == PLATE
+end
+
+local function denySpawn(player, jbeam, data)
+    if not isPoolSpawn(jbeam, data) then return false end
+    local owned, total = 0, 0
+    for _, slot in pairs(vehicles) do
+        total = total + 1
+        if slot.pid == player.playerID and slot.generation == generation then owned = owned + 1 end
+    end
+    return not host or owned >= (quotas[player.playerID] or 0) or total >= limit
+end
+
+local function admitSpawn(player, jbeam, data, vid)
+    if not isPoolSpawn(jbeam, data) then return false end
+    local pid = player.playerID
+    local serverVID = pid .. "-" .. vid
+    vehicles[serverVID] = { generation = generation, serverVID = serverVID, pid = pid, vid = vid,
+        admittedAt = now() }
+    return true
+end
+
+local function authorized(ctxt, gen)
+    return host and gen == generation and ctxt.sender and ready[ctxt.senderID]
+end
+
+local function register(ctxt, gen, vid)
+    if not authorized(ctxt, gen) or not finite(vid, 2147483647) or vid < 0 or vid % 1 ~= 0 then return end
+    local slot = vehicles[ctxt.senderID .. "-" .. vid]
+    if not slot or slot.generation ~= gen or slot.ghostId then return end
+    if slot.registered then return realState(slot, false, slot.pid) end
+    local own = MP.GetPlayerVehicles(ctxt.senderID)
+    if type(own) ~= "table" or not (own[vid] or own[tostring(vid)]) then return end
+    slot.registered = true
+    realState(slot, false)
+end
+
+local function promote(ctxt, gen, id)
+    if not authorized(ctxt, gen) or not finite(id, 2147483647) then return end
+    local ghost = services_ghostTraffic.getSnapshot()[id]
+    local pid = ctxt.senderID
+    services_ghostTraffic.refreshFoci()
+    local focus = foci[pid]
+    if not ghost or ghost.mode ~= "GHOST" or (cooldowns[id] or 0) > now() or not focus
+        or distanceSquared(focus, ghost.pose) >= PROMOTE_DIST ^ 2 then return end
+
+    local counts, best, bestDistance = {}, nil, nil
+    for _, slot in pairs(vehicles) do
+        if slot.generation == gen then counts[slot.pid] = (counts[slot.pid] or 0) + 1 end
+    end
+    for _, slot in pairs(vehicles) do
+        if slot.generation == gen and slot.registered and not slot.ghostId and counts[slot.pid] <= (quotas[slot.pid] or 0) then
+            local ownerFocus = foci[slot.pid]
+            local distance = slot.pid == pid and -1 or ownerFocus and distanceSquared(ownerFocus, ghost.pose)
+            if distance and (not best or distance < bestDistance or
+                (distance == bestDistance and slot.serverVID < best.serverVID)) then
+                best, bestDistance = slot, distance
+            end
+        end
+    end
+    if not best then return end
+    lease = lease + 1
+    best.ghostId, best.deadline, best.pose, best.lease = id, now() + ACK_TIMEOUT, ghost.pose, lease
+    occupied[id], ghost.mode = best, "PROMOTING"
+    send(host, "ghostTrafficSimPause", id)
+    realState(best, true, nil, best.pose)
+end
+
+local function acknowledge(ctxt, gen, id, serverVID, token, roadZ)
+    if not authorized(ctxt, gen) or not finite(id, 2147483647) then return end
+    local slot = occupied[id]
+    if not slot or slot.pid ~= ctxt.senderID or slot.serverVID ~= serverVID or
+        slot.lease ~= token or not slot.deadline or now() >= slot.deadline then return end
+    slot.deadline, slot.roadZ = nil, finite(roadZ, 1000000) and roadZ or nil
+    services_ghostTraffic.setGhostMode(id, "REAL")
+end
+
+local function checkDistance(slot, fallback)
+    local pose = readPose(slot, fallback or slot.lastPose or slot.pose)
+    if not pose then return end
+    slot.lastPose = pose
+    if not next(foci) then return end
+    for _, pos in pairs(foci) do
+        if distanceSquared(pos, pose) <= DEMOTE_DIST ^ 2 then return end
+    end
+    release(slot, pose)
+end
+
+local function demote(ctxt, gen, id, x, y, yaw, speed)
+    if not authorized(ctxt, gen) or not finite(id, 2147483647) then return end
+    local slot = occupied[id]
+    if not slot or slot.pid ~= ctxt.senderID or slot.deadline then return end
+    services_ghostTraffic.refreshFoci()
+    local fallback
+    if finite(x, 10000000) and finite(y, 10000000) and finite(yaw, 359) and yaw >= 0
+        and finite(speed, 1000) and speed >= 0 and yaw % 1 == 0 and speed % 1 == 0 then
+        fallback = { id, x, y, yaw, speed, slot.pose[6] }
+    end
+    checkDistance(slot, fallback)
+end
+
+local function slowUpdate(positions)
+    foci = positions
+    local time = now()
+    for key, slot in pairs(vehicles) do
+        -- A spawn can be vetoed by another BeamMP plugin after our admission hook.
+        if slot.generation ~= generation or (not slot.registered and time - slot.admittedAt > 20) then
+            local own = MP.GetPlayerVehicles(slot.pid)
+            if not own or not (own[slot.vid] or own[tostring(slot.vid)]) then vehicles[key] = nil end
+        end
+    end
+    if not host then return end
+    for id, untilTime in pairs(cooldowns) do
+        if time >= untilTime then cooldowns[id] = nil end
+    end
+    for _, slot in pairs(occupied) do
+        if not slot.deadline then checkDistance(slot) end
+    end
+    rebalance()
+end
+
+local function remove(slot)
+    if slot.generation == generation then
+        if slot.ghostId then
+            release(slot, not slot.deadline and readPose(slot, slot.lastPose or slot.pose) or nil)
+        end
+        send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", slot.serverVID)
+    end
+    vehicles[slot.serverVID] = nil
+end
+
+local function onVehicleDeleted(pid, vid)
+    local slot = vehicles[pid .. "-" .. vid]
+    if slot then remove(slot); rebalance() end
+end
+
+local function disconnect(pid)
+    quotas[pid] = nil
+    for _, slot in pairs(vehicles) do
+        if slot.pid == pid then remove(slot) end
+    end
+end
+
+local function clientReady(pid)
+    if not host then return end
+    for _, slot in pairs(vehicles) do
+        if slot.generation == generation and slot.registered then
+            local pose = slot.ghostId and (slot.lastPose or slot.pose)
+            realState(slot, pose ~= nil, pid, pose)
+        end
+    end
+    rebalance()
+end
+
+function M.onInit()
+    clock = MP.CreateTimer()
+    communications_rx.addHandler("ghostTrafficPoolRegister", register)
+    communications_rx.addHandler("ghostTrafficPromote", promote)
+    communications_rx.addHandler("ghostTrafficPromoteAck", acknowledge)
+    communications_rx.addHandler("ghostTrafficDemote", demote)
+end
+
+function M.onUpdate()
+    if not next(occupied) then return end
+    local time = now()
+    for _, slot in pairs(occupied) do
+        if slot.deadline and time >= slot.deadline then release(slot) end
+    end
+end
+
+M.reset = reset
+M.rebalance = rebalance
+M.clientReady = clientReady
+M.slowUpdate = slowUpdate
+M.disconnect = disconnect
+M.onVehicleDeleted = onVehicleDeleted
+M.denySpawn = denySpawn
+M.admitSpawn = admitSpawn
+M.ownsVehicle = function(pid, vid) return vehicles[pid .. "-" .. vid] ~= nil end
+return M

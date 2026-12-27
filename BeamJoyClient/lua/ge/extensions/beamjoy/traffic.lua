@@ -1048,6 +1048,7 @@ end
 
 ---@param vid integer
 local function onBJVehicleInstantiated(vid)
+    if beamjoy_ghostTrafficPool and beamjoy_ghostTrafficPool.ownsLocal(vid) then return end
     local mpVeh = beamjoy_vehicles.vehicles[vid]
     if mpVeh and mpVeh.isLocal then
         if mpVeh.isAi and not M.vehs:includes(vid) then

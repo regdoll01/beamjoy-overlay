@@ -119,7 +119,7 @@ local function position(player)
 end
 
 local function refreshFoci()
-    foci = {}
+    for pid in pairs(foci) do foci[pid] = nil end
     for _, player in pairs(services_players.players) do
         if ready[player.playerID] then foci[player.playerID] = position(player) end
     end
@@ -166,10 +166,14 @@ local function assignHost(playerID, fullReset)
     hostPID, lastReceived, incoming = playerID, GetCurrentTime(), nil
     generation, sequence = generation + 1, 0
     relayed, metaSecond = 0, nil
+    local pool = services_ghostTrafficPool
+    pool.reset(generation, hostPID, getConfig().ghostMaxRealVehicles, ready, foci, not fullReset)
+    for _, ghost in pairs(snapshot) do ghost.mode = "GHOST" end
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficState", state(fullReset))
     if hostPID then
         communications_tx.sendToPlayer(hostPID, "ghostTrafficHostAssign",
             { generation = generation, lastSnapshot = rowsFor(), foci = listFoci(), maxGhosts = maxGhosts })
+        pool.rebalance()
     end
 end
 
@@ -198,14 +202,17 @@ local function onSlowUpdate()
     end
     chooseHost()
     if hostPID then emit(hostPID, "foci", listFoci()) end
+    services_ghostTrafficPool.slowUpdate(foci)
 end
 
+local maxRealVehicles
 local function settingsChanged()
     local config = getConfig()
     local active = isActive()
-    local changed = enabled ~= active or maxGhosts ~= config.ghostMaxGhosts
+    local changed = enabled ~= active or maxGhosts ~= config.ghostMaxGhosts or maxRealVehicles ~= config.ghostMaxRealVehicles
     local publish = changed and (active or enabled)
     enabled, maxGhosts = active, config.ghostMaxGhosts
+    maxRealVehicles = config.ghostMaxRealVehicles
     if publish then
         reset()
         onSlowUpdate()
@@ -229,11 +236,13 @@ local function clientReady(ctxt)
         communications_tx.sendToPlayer(pid, "ghostTrafficState", state())
         refreshFoci()
         chooseHost()
+        services_ghostTrafficPool.clientReady(pid)
     end
 end
 
 local function onPlayerDisconnect(playerID)
     ready[playerID], foci[playerID], retryAt[playerID] = nil, nil, nil
+    services_ghostTrafficPool.disconnect(playerID)
     if not enabled then return end
     if not next(ready) then
         reset()
@@ -242,6 +251,7 @@ local function onPlayerDisconnect(playerID)
         chooseHost()
         if not hostPID then assignHost(nil) end
     end
+    services_ghostTrafficPool.rebalance()
 end
 
 local function validRow(row)
@@ -282,8 +292,16 @@ local function onSnapshot(playerID, data)
             total = total + 1
             if total > maxGhosts or nextSnapshot[id] then incoming = nil; return end
             local previous = snapshot[id]
-            nextSnapshot[id] = { mode = previous and previous.mode or "GHOST", pose = row,
+            local locked = previous and previous.mode ~= "GHOST"
+            nextSnapshot[id] = { mode = previous and previous.mode or "GHOST", pose = locked and previous.pose or row,
                 model = "simple_traffic", paint = 1 }
+        end
+    end
+    for id, ghost in pairs(snapshot) do
+        if ghost.mode ~= "GHOST" and not nextSnapshot[id] then
+            total = total + 1
+            if total > maxGhosts then incoming = nil; return end
+            nextSnapshot[id] = ghost
         end
     end
     snapshot, sequence, lastReceived, incoming = nextSnapshot, seq, now, nil
@@ -329,6 +347,7 @@ M.validateSettings = validateSettings
 M.isActive = isActive
 M.getConfig = getConfig
 M.getSnapshot = function() return snapshot end
+M.refreshFoci = refreshFoci
 M.setGhostMode = setGhostMode
 M.rejectModeEvent = rejectModeEvent
 M.rejectModeCommand = rejectModeCommand

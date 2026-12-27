@@ -55,6 +55,10 @@ local function isAi(model)
 end
 
 local function onInit()
+    if services_ghostTrafficPool then
+        addModeOwnedSpawnDenyPredicate(services_ghostTrafficPool.denySpawn)
+        addModeOwnedSpawnPredicate(services_ghostTrafficPool.admitSpawn)
+    end
     communications_rx.addHandler("updateCurrentVehicle", M.updateCurrentVehicle)
     communications_rx.addHandler("deletePlayerVehicles", M.deletePlayerVehicles)
     communications_rx.addHandler("deleteVehicle", M.deleteVehicle)
@@ -167,6 +171,7 @@ end
 ---@param vehDataStr string
 ---@return integer? reject
 local function onVehicleEdited(playerID, vehID, vehDataStr)
+    if services_ghostTrafficPool and services_ghostTrafficPool.ownsVehicle(playerID, vehID) then return 1 end
     local s, e = vehDataStr:find('%{')
     vehDataStr = s and vehDataStr:sub(s) or ""
     local data = utils_json.parse(vehDataStr)
@@ -235,12 +240,13 @@ end
 ---@param playerID integer
 ---@param vehID integer
 local function onVehicleDeleted(playerID, vehID)
+    local nativeID = tonumber(vehID)
+    if nativeID == nil then return end
+    if services_ghostTrafficPool then services_ghostTrafficPool.onVehicleDeleted(playerID, nativeID) end
     local playerName = MP.GetPlayerName(playerID)
     local player = services_players.players[playerName]
     if not player then return 1 end
 
-    local nativeID = tonumber(vehID)
-    if nativeID == nil then return end
     local vehicles = player.vehicles
     local registered = vehicles[nativeID]
     if registered then

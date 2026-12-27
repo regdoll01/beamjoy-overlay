@@ -119,6 +119,7 @@ beamjoy_communications_ui = {
     send = function(name) assert(name == "BJGhostTrafficState"); statePublishes = statePublishes + 1 end,
     addHandler = function() end,
 }
+beamjoy_ghostTrafficPool = require("ge/extensions/beamjoy/ghostTrafficPool")
 local ghostTraffic = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTraffic.lua")
 ghostTraffic.onInit()
 beamjoy_communications.addHandler = function(name, callback)
