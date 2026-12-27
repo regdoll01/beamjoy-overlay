@@ -10,6 +10,7 @@ local LAT_ACC = 3.0
 local STOP_SIGN_WAIT, STUCK_TIME = 1.2, 45
 local ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
 local configWeights, totalWeight = { 1 }, 1
+local cycleGrid, cyclePositions, cycleOccupancy
 
 local function hash01(id, salt)
     return (id * 0.6180339887 + salt * 0.3819660113) % 1
@@ -99,6 +100,7 @@ end
 
 local function restore(rows)
     ghosts, nextId = {}, 0
+    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
     for _, row in ipairs(rows or {}) do
         local id = row[1]
         ghosts[id] = project(id, row[2], row[3], row[4], row[5], row[6], 25)
@@ -227,7 +229,7 @@ local function indexPositions()
     for id, ghost in pairs(ghosts) do
         if not ghost.paused then
             local x, y, hx, hy = ghostPose(ghost)
-            local position = { id = id, x = x, y = y, hx = hx, hy = hy, speed = ghost.speed }
+            local position = { id = id, x = x, y = y, hx = hx, hy = hy, speed = ghost.speed, s = ghost.s }
             positions[ghost] = position
             insert(position)
         end
@@ -381,7 +383,7 @@ local function signalStop(ghost, nextEdge, dt)
     return nil, nil
 end
 
-local function trafficLimit(grid, position, desired, reach, state)
+local function trafficLimit(grid, position, desired, reach, state, cachedPositions)
     local x, y, hx, hy = position.x, position.y, position.hx, position.hy
     local r = reach + 2
     for ix = math.floor((x - r) / CELL), math.floor((x + r) / CELL) do
@@ -391,7 +393,9 @@ local function trafficLimit(grid, position, desired, reach, state)
                 local cell = column[iy]
                 if cell then
                     for _, other in ipairs(cell) do
-                        if other ~= position then
+                        local live = cachedPositions and other.id and ghosts[other.id]
+                        if other ~= position and (not cachedPositions or not other.id
+                            or (live and not live.paused and cachedPositions[live] == other)) then
                             local dx, dy = other.x - x, other.y - y
                             local ahead = dx * hx + dy * hy
                             local isReal = not other.id
@@ -443,7 +447,7 @@ local function trafficLimit(grid, position, desired, reach, state)
     return desired
 end
 
-local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state)
+local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state, cachedPositions)
     local nextEdge = ensureNextEdge(ghost)
     local toEnd = ghost.edge.length - ghost.s
     if nextEdge and toEnd < reach then
@@ -451,6 +455,16 @@ local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state)
         local lanes = occupancy[nextEdge]
         local queue = lanes and lanes[nextLane]
         local nextLeader = queue and queue[1]
+        if queue and cachedPositions then
+            nextLeader = nil
+            for _, candidate in ipairs(queue) do
+                if ghosts[cachedPositions[candidate].id] == candidate and not candidate.paused
+                    and candidate.edge == nextEdge then
+                    nextLeader = candidate
+                    break
+                end
+            end
+        end
         if nextLeader and nextLeader ~= ghost then
             local gap = toEnd + nextLeader.s
             considerConstraint(state, gap, nextLeader.speed, false, STOP_GAP_GHOST, MIN_GAP_GHOST)
@@ -510,13 +524,13 @@ local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state)
     return nextEdge
 end
 
-local function move(ghost, dt, grid, position, occupancy)
+local function move(ghost, dt, grid, position, occupancy, cachedPositions)
     local v = ghost.speed
     local reach = math.max(LOOK_AHEAD, math.min(MAX_LOOK_AHEAD, 12 + v * 1.8))
     local state = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
     local baseSpeed = ghost.edge.speed * (ghost.v0mul or 1) * (0.85 + 0.5 * AGGRESSION)
-    local desired = trafficLimit(grid, position, baseSpeed, reach, state)
-    local nextEdge = nextEdgeLimit(ghost, occupancy, grid, position, reach, state)
+    local desired = trafficLimit(grid, position, baseSpeed, reach, state, cachedPositions)
+    local nextEdge = nextEdgeLimit(ghost, occupancy, grid, position, reach, state, cachedPositions)
     local isBend = false
     if desired > 0 and ghost.plan then
         local prevE, dist = ghost.edge, ghost.edge.length - ghost.s
@@ -536,8 +550,11 @@ local function move(ghost, dt, grid, position, occupancy)
         end
     end
     local leader = ghost.leader
+    local leaderS
     if leader then
-        considerConstraint(state, leader.s - ghost.s, leader.speed, false, STOP_GAP_GHOST, MIN_GAP_GHOST)
+        -- A leader that just crossed the boundary has an s measured on its new edge.
+        leaderS = cachedPositions and leader.edge ~= ghost.edge and cachedPositions[leader].s or leader.s
+        considerConstraint(state, leaderS - ghost.s, leader.speed, false, STOP_GAP_GHOST, MIN_GAP_GHOST)
     end
     local sigD, sigKind = signalStop(ghost, nextEdge, dt)
     if sigD then
@@ -580,7 +597,7 @@ local function move(ghost, dt, grid, position, occupancy)
     local step = math.min(nextSpeed * dt, math.max(0, state.gap - state.minGap))
     if dt > 0 then ghost.speed = step / dt else ghost.speed = nextSpeed end
     ghost.s = ghost.s + step
-    if leader then ghost.s = math.max(0, math.min(ghost.s, leader.s - MIN_GAP_GHOST)) end
+    if leaderS then ghost.s = math.max(0, math.min(ghost.s, leaderS - MIN_GAP_GHOST)) end
     while ghost.s >= ghost.edge.length do
         local edge = ensureNextEdge(ghost)
         if not edge then
@@ -615,7 +632,16 @@ local function move(ghost, dt, grid, position, occupancy)
     ghost.lat = curLat + ghost.latV * dt
 end
 
+local function removeStuck()
+    for id, ghost in pairs(ghosts) do
+        if not ghost.paused and (ghost.stillT or 0) > STUCK_TIME then
+            ghosts[id] = nil
+        end
+    end
+end
+
 local function advance(dt)
+    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
     local grid, positions = indexPositions()
     local occupancy = laneOccupancy()
     for _, lanes in pairs(occupancy) do
@@ -626,10 +652,33 @@ local function advance(dt)
             end
         end
     end
-    for id, ghost in pairs(ghosts) do
-        if not ghost.paused and (ghost.stillT or 0) > STUCK_TIME then
-            ghosts[id] = nil
+    removeStuck()
+end
+
+local function advanceStep(dt, slice, slices)
+    if slice == 1 or not cycleGrid then
+        cycleGrid, cyclePositions = indexPositions()
+        cycleOccupancy = laneOccupancy()
+    end
+    for edge, lanes in pairs(cycleOccupancy) do
+        for lane, queue in pairs(lanes) do
+            if (edge.id + lane) % slices + 1 == slice then
+                local leader
+                for i = #queue, 1, -1 do
+                    local ghost = queue[i]
+                    local position = cyclePositions[ghost]
+                    if ghosts[position.id] == ghost and not ghost.paused then
+                        ghost.leader = leader
+                        move(ghost, dt, cycleGrid, position, cycleOccupancy, cyclePositions)
+                        leader = ghost
+                    end
+                end
+            end
         end
+    end
+    if slice == slices then
+        removeStuck()
+        cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
     end
 end
 
@@ -749,6 +798,7 @@ M.pose = function(id)
     if ghost then return ghostPose(ghost) end
 end
 M.advance = advance
+M.advanceStep = advanceStep
 M.fill = fill
 M.snapshot = snapshot
 M.restore = restore
@@ -774,6 +824,7 @@ M.setObstacles = function(list) obstacles = list or {} end
 M.setSignals = function(mapSignals) signals = type(mapSignals) == "table" and mapSignals or nil end
 M.reset = function()
     ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
+    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
     setCatalog()
 end
 return M
