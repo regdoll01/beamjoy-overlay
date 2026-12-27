@@ -3,7 +3,8 @@ local M = { dependencies = { "beamjoy_vehicles" } }
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local MODEL, CONFIG, PLATE = "simple_traffic", "/vehicles/simple_traffic/vivace_base.pc", "BJGPOOL"
 local PARK_DEPTH, PROMOTE_DIST, DEMOTE_DIST = 500, 95, 135
-local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.09, 1, 4
+local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.12, 1, 4
+local DEMOTE_COOLDOWN = 4.0
 local generation, pending
 local quota, time, nextSpawn, nextScan = 0, 0, 0, 0
 local freeSlots, nextPromote, frame = 0, 0, 0
@@ -30,7 +31,8 @@ end
 local function surface(x, y, hx, hy, radius, profile)
     local edge, s, lane = roads.closest(x, y, hx, hy, radius)
     if not edge then return nil end
-    if profile then return roads.profile(edge, s, lane) end
+    local height = profile and roads.profile(edge, s, lane)
+    if height and math.abs(height) <= 1000000 then return height end
     local _, _, z = roads.point(edge, s, lane)
     return z
 end
@@ -78,6 +80,7 @@ local function onRealState(gen, state)
     local serverVID, previous = state.serverVID, active[state.serverVID]
     if state.active then
         if previous and previous.lease == state.lease then return end
+        state.wasParked = parkedServerVIDs[serverVID] ~= nil or (previous and previous.wasParked)
         parkedServerVIDs[serverVID] = nil
         active[serverVID] = state
     else
@@ -181,18 +184,41 @@ local function updateInventory(pos, canSpawn)
     end
 end
 
-local function promoteOwner(state, entry, veh)
-    local p = poseFromRow(state.pose)
+local function promotionPose(row)
+    local p = poseFromRow(row)
     local angle = math.rad(p.yaw)
     local hx, hy = math.sin(angle), math.cos(angle)
     if not (math.abs(hx) <= 1 and math.abs(hy) <= 1 and math.abs(p.x) <= 1000000 and math.abs(p.y) <= 1000000) then return end
     local z = surface(p.x, p.y, hx, hy, 25, true)
     if not z or not (math.abs(z) <= 1000000) then return end
+    return p, z, hx, hy
+end
+
+local function placeOnRoad(veh, p, z, hx, hy)
     local q = quatFromDir(vec3(-hx, -hy, 0), vec3(0, 0, 1))
-    veh:setActive(1)
-    veh:setMeshAlpha(0, "")
     resetPhysics(veh)
     veh:setPositionRotation(p.x, p.y, z + 0.35, q.x, q.y, q.z, q.w)
+end
+
+local function wakeObserver(state, veh)
+    local p, z, hx, hy = promotionPose(state.pose)
+    if not p then return false end
+    local current = veh:getPosition()
+    if state.wasParked or veh.active == 0 or (current and current.z < z - PARK_DEPTH / 2) then
+        -- Place the parked car before BeamMP starts applying the owner's motion.
+        placeOnRoad(veh, p, z, hx, hy)
+    end
+    veh:setActive(1)
+    state.wasParked = nil
+    return true
+end
+
+local function promoteOwner(state, entry, veh)
+    local p, z, hx, hy = promotionPose(state.pose)
+    if not p then return end
+    veh:setActive(1)
+    veh:setMeshAlpha(0, "")
+    placeOnRoad(veh, p, z, hx, hy)
     entry.parked = false
     state.shown = false
     state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z }
@@ -233,16 +259,15 @@ local function updateReal()
     for serverVID, state in pairs(active) do
         local veh, entry = vehicle(serverVID), owned[serverVID]
         if veh and not parkingVehicles[veh:getID()] then
-            if state.vehicle ~= veh then
+            if state.vehicle ~= veh and (entry or wakeObserver(state, veh)) then
                 state.vehicle, state.launch, state.shown = veh, nil, nil
-                if not entry then veh:setActive(1) end
             end
             if entry and not state.launch then
                 promoteOwner(state, entry, veh)
             elseif entry and not state.shown and time >= state.launch.at and validPosition(veh) then
                 finishPromotion(state, entry, veh)
             end
-            if not state.hidden and (not entry or state.shown) and validPosition(veh) then
+            if state.vehicle == veh and not state.hidden and (not entry or state.shown) and validPosition(veh) then
                 render.hideGhost(state.ghostId)
                 state.hidden = true
             end
@@ -296,7 +321,7 @@ local function scan(pos)
             local p, dir = veh:getPosition(), veh:getDirectionVector()
             capReal(veh, state, p, dir)
             if (p.x - pos.x) ^ 2 + (p.y - pos.y) ^ 2 > DEMOTE_DIST ^ 2 and time >= (state.demoteAt or 0) then
-                state.demoteAt = time + 1
+                state.demoteAt = time + DEMOTE_COOLDOWN
                 beamjoy_communications.send("ghostTrafficDemote", generation, state.ghostId,
                     round(p.x * 10), round(p.y * 10), round(math.deg(math.atan2(dir.x, dir.y))) % 360,
                     math.min(1000, round(veh:getVelocity():length() * 10)))
