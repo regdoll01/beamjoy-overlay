@@ -2,7 +2,7 @@
 local M = {}
 local TEMP_NAME = "BJGhostTrafficBakeSource"
 local DIRECTORY = "/settings/beamjoy/ghostTraffic"
-local CACHE_SUFFIX = "_v5.dae"
+local CACHE_SUFFIX = "_v6.dae"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local IDENTITY = "<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>"
 local LOD_SIZES = { 110, 45, 18 }
@@ -12,6 +12,8 @@ local SKIP_MAT = { "invisible", "_dmg", "licenseplate" }
 local NEAR_ONLY_MESH = { "interior", "seat", "dash", "steer" }
 local FAR_KEEP_MAT = { "paint", "glass", "wheel", "main", "cargobox", ".skin.", "tire" }
 local FAR_SKIP_MESH = { "light", "mirror", "badge", "licenseplate", "hubcap", "grille", "wiper", "antenna", "frame" }
+local FAR_SKIP_MAT = { "badge", "decal", "logo", "emblem", "indicator", "light", "mirror", "underbody", "licenseplate",
+    "chrome", "raceparts_light" }
 local TINY_KEEP_MAT = { "paint", "glass", "wheel", "cargobox", ".skin.", "tire" }
 local WHEEL_MESH = { "tire", "tyre", "wheel" }
 local NOT_WHEEL_MESH = { "spare" }
@@ -31,10 +33,12 @@ local function matches(value, patterns)
 end
 
 local function lastLOD(mesh, material)
-    if matches(mesh, NEAR_ONLY_MESH) or matches(mesh, FAR_SKIP_MESH) or not matches(material, FAR_KEEP_MAT) then
-        return 1
+    if matches(mesh, NEAR_ONLY_MESH) or matches(mesh, FAR_SKIP_MESH) then return 1 end
+    if matches(material, FAR_KEEP_MAT) then
+        return matches(material, TINY_KEEP_MAT) and 3 or 2
     end
-    return matches(material, TINY_KEEP_MAT) and 3 or 2
+    if matches(material, FAR_SKIP_MAT) then return 1 end
+    return 3
 end
 
 local function source(id, axis, values, width, names)
