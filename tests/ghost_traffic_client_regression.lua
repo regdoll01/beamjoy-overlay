@@ -1211,7 +1211,7 @@ assert(bake.update(1, vec3(0, 0, 0), true).default == nil and removedSource,
 bake.reset()
 spawn.spawnVehicle = spawnValidSource
 local baked = bake.update(1, vec3(0, 0, 0), true)
-assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v4%.dae$"))
+assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v5%.dae$"))
 local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
 for _, name in ipairs({ "base00", "start01", "nulldetail4" }) do
     assert(dae:find('id="' .. name .. '" name="' .. name .. '" type="NODE">' .. matrix, 1, true))
@@ -1257,12 +1257,12 @@ assert(partial[2] == cached and partial.default == cached and partial[1] == nil 
 for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
 assert(invalidReads == 5 and partial[1] == nil and partial[3] == nil)
 bake.update(1, vec3(0, 0, 0), true)
-assert(partial[3] and partial[3]:match("sub~van_v4%.dae$") and partial.default == cached)
+assert(partial[3] and partial[3]:match("sub~van_v5%.dae$") and partial.default == cached)
 assert(materialsLoaded["/vehicles/agenty_traffic_fixture/main.materials.json"] == 1)
 assert(materialsLoaded["/vehicles/simple_traffic/main.materials.json"] == 1)
 
 -- A cached stock shell keeps traffic visible when the host's third-party catalog is unavailable.
-local fallbackPath = "/settings/beamjoy/ghostTraffic/simple.traffic_vivace_base_v4.dae"
+local fallbackPath = "/settings/beamjoy/ghostTraffic/simple.traffic_vivace_base_v5.dae"
 local missingCatalog = { { model = "agenty_traffic_fixture", config = "missing" } }
 bake.reset()
 bake.setCatalog(missingCatalog)
