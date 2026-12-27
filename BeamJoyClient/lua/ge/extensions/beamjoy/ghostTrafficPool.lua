@@ -7,6 +7,7 @@ local catalog, heights, configRetry, nextConfig = DEFAULT_CATALOG, {}, {}, 1
 local CONFIG_RETRY = 15
 local PARK_DEPTH, PROMOTE_DIST, DEMOTE_DIST = 500, 95, 135
 local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.12, 1, 4
+local URGENT_PROMOTE_INTERVAL, URGENT_GHOST_COOLDOWN = 0.25, 1.5
 local DEMOTE_COOLDOWN, CAP_INTERVAL = 4.5, 0.12
 local PAINTS = { { 0.72, 0.74, 0.76 }, { 0.28, 0.38, 0.55 }, { 0.64, 0.26, 0.20 }, { 0.30, 0.32, 0.33 } }
 local PAINT_FINISH = { metallic = 0.4, roughness = 0.6, clearcoat = 1, clearcoatRoughness = 0.05 }
@@ -24,7 +25,7 @@ local HOLD_ON_CMD = ' if gtHoldV ~= nil then for k, m in pairs(package.loaded) d
 local generation, pending
 local quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
 local spawnBackoff = 0
-local freeSlots, nextPromote, frame = 0, 0, 0
+local freeSlots, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
 local parkingVehicles, pendingRev = {}, {}
 local releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
@@ -419,6 +420,10 @@ local function hideParked(serverVID, incomingSlotSeq)
     parkedServerVIDs[serverVID] = veh or true
 end
 
+local function deferPromotion(id, cooldown)
+    requested[id] = { normal = time + cooldown, urgent = time + URGENT_GHOST_COOLDOWN }
+end
+
 local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
@@ -435,7 +440,7 @@ local function onRealState(gen, state)
     else
         if state.ghostId then
             render.showGhost(state.ghostId, state.pose and poseFromRow(state.pose))
-            requested[state.ghostId] = time + 5
+            deferPromotion(state.ghostId, 5)
         end
         active[serverVID] = nil
         local entry = owned[serverVID]
@@ -472,7 +477,7 @@ local function clear()
     generation, pending = nil, nil
     quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
     spawnBackoff = 0
-    freeSlots, nextPromote, frame = 0, 0, 0
+    freeSlots, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
     parkingVehicles, pendingRev = {}, {}
     releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
@@ -486,8 +491,9 @@ local function selectConfig()
     local best, least = nil, math.huge
     for offset = 0, #catalog - 1 do
         local index = (nextConfig + offset - 1) % #catalog + 1
-        local count = counts[index] or 0
-        if count < least and time >= (configRetry[index] or 0) then best, least = index, count end
+        local weight = tonumber(catalog[index].weight) or 100
+        local ratio = (counts[index] or 0) / math.max(1, weight)
+        if ratio < least and time >= (configRetry[index] or 0) then best, least = index, ratio end
     end
     if best then nextConfig = best % #catalog + 1 end
     return best
@@ -702,7 +708,7 @@ local function updateShell(state, entry, veh)
     local len = dir and math.sqrt(dir.x * dir.x + dir.y * dir.y) or 0
     if len > 0.1 then hx, hy = dir.x / len, dir.y / len end
     local h = restHeight(entry, veh)
-    render.setShell(state.ghostId, p.x, p.y, p.z - h, hx, hy, entry.cfgIdx)
+    render.setShell(state.ghostId, p.x, p.y, p.z - h, hx, hy, state.pose[6] or entry.cfgIdx)
 end
 
 local function promoteOwner(state, entry, veh)
@@ -719,7 +725,7 @@ local function promoteOwner(state, entry, veh)
     state.learnAt, state.lastLearnSpeed, state.steadySince = nil, nil, nil
     state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z }
     if render and render.setShell then
-        render.setShell(state.ghostId, p.x, p.y, z, hx, hy, entry.cfgIdx)
+        render.setShell(state.ghostId, p.x, p.y, z, hx, hy, p.cfgIdx or entry.cfgIdx)
     end
 end
 
@@ -1037,7 +1043,7 @@ end
 
 -- Urgent candidates (on a collision course with the focus) skip the 16 m / 28 m spacing and are
 -- only refused when the car bodies would physically overlap.
-local OVERLAP_DIST, URGENT_SCORE = 5.2, 45
+local OVERLAP_DIST, URGENT_SCORE = 4.2, 45
 
 local function clearForPromotion(pose, vehicles, urgent)
     local angle = math.rad(pose.yaw or 0)
@@ -1070,13 +1076,22 @@ local function relevance(focus, dx, dy, d, gvx, gvy)
     local fx, fy = focus.fx, focus.fy
     local along = dx * fx + dy * fy
     local lat = math.abs(dx * fy - dy * fx)
-    if lat < 4 and along > -7 then
-        local closing = (focus.vx * fx + focus.vy * fy) - (gvx * fx + gvy * fy)
-        return math.max(0, along) - math.max(0, closing) * 3
+    local score, atBumper = d + 30, false
+    local rvx, rvy = gvx - focus.vx, gvy - focus.vy
+    if along > -7 and (lat < 4 or lat < 6 and along > 0) then
+        local closing = -(rvx * fx + rvy * fy)
+        score = math.max(0, along) - math.max(0, closing) * 3
+        atBumper = lat < 4 and along >= 0 and along < 15 and closing > 0
     elseif lat < 7 and math.abs(along) < 10 then
-        return 8
+        score = 8
     end
-    return d + 30
+    -- The dot product is negative when the ghost's relative velocity closes the gap.
+    local approach = dx * rvx + dy * rvy
+    if math.abs(gvx) + math.abs(gvy) > 1 and approach < 0 then
+        local ttc = (dx * dx + dy * dy) / -approach
+        if ttc <= 2.5 then score = math.min(score, ttc * 10) end
+    end
+    return score, atBumper
 end
 M.relevance = relevance
 
@@ -1098,28 +1113,36 @@ local function playerFocus(pos, ownVehicle)
 end
 
 local function scan(pos, ownVehicle)
-    for id, untilTime in pairs(requested) do
-        if untilTime <= time then requested[id] = nil end
+    for id, retry in pairs(requested) do
+        if retry.normal <= time then requested[id] = nil end
     end
-    if time >= nextPromote then
+    local allowUrgent, allowNormal = time >= nextUrgentPromote, time >= nextPromote and freeSlots > 0
+    if allowUrgent or allowNormal then
         local vehicles = collectVehicles(true)
         local focus = playerFocus(pos, ownVehicle)
-        local best, bestScore, bestUrgent
+        local best, bestScore, bestUrgent, bestAtBumper
         for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
-            if not requested[ghost.id] then
-                local p = ghost.pose
-                local angle = math.rad(p.yaw or 0)
-                local speed = p.speed or 0
-                local score = relevance(focus, p.x - pos.x, p.y - pos.y, math.sqrt(ghost.distance),
-                    math.sin(angle) * speed, math.cos(angle) * speed)
-                local urgent = score < URGENT_SCORE
-                if (not best or score < bestScore) and clearForPromotion(p, vehicles, urgent) then
-                    best, bestScore, bestUrgent = ghost, score, urgent
-                end
+            local p = ghost.pose
+            local angle, speed = math.rad(p.yaw or 0), p.speed or 0
+            local score, atBumper = relevance(focus, p.x - pos.x, p.y - pos.y, math.sqrt(ghost.distance),
+                math.sin(angle) * speed, math.cos(angle) * speed)
+            local urgent = score < URGENT_SCORE
+            local retry = requested[ghost.id]
+            local eligible = urgent and allowUrgent and (not retry or time >= retry.urgent)
+                or not urgent and allowNormal and not retry
+            local higherPriority = not best or atBumper and not bestAtBumper
+                or atBumper == bestAtBumper and score < bestScore
+            if eligible and higherPriority and clearForPromotion(p, vehicles, urgent) then
+                best, bestScore, bestUrgent, bestAtBumper = ghost, score, urgent, atBumper
             end
         end
-        if best and (freeSlots > 0 or bestUrgent) then
-            requested[best.id], nextPromote = time + GHOST_COOLDOWN, time + PROMOTE_INTERVAL
+        if best then
+            deferPromotion(best.id, bestUrgent and URGENT_GHOST_COOLDOWN or GHOST_COOLDOWN)
+            if bestUrgent then
+                nextUrgentPromote = time + URGENT_PROMOTE_INTERVAL
+            else
+                nextPromote = time + PROMOTE_INTERVAL
+            end
             beamjoy_communications.send("ghostTrafficPromote", generation, best.id, bestUrgent)
         end
     end
@@ -1187,7 +1210,7 @@ function M.update(dt, pos, _, roadReady, canSpawn, ownVehicle)
         updateCaps()
     end
     if roadReady and pos and time >= nextScan then
-        nextScan = time + 0.35
+        nextScan = time + 0.15
         scan(pos, ownVehicle)
     end
 end
@@ -1247,7 +1270,7 @@ function M.handlers()
                 local targetGhost = ghostId or (prev and prev.ghostId)
                 if targetGhost and render then
                     render.showGhost(targetGhost, pose and poseFromRow(pose))
-                    requested[targetGhost] = time + 5
+                    deferPromotion(targetGhost, 5)
                 end
             end
         end,
