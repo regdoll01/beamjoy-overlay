@@ -311,8 +311,8 @@ do
     end
     assert(leases[70].serverVID == "1-1" and leases[71].serverVID == "1-2" and leases[72].serverVID == "2-1")
     available(0)
-    -- 1-1 at 80 m (own), 1-2 at 90 m (own), 2-1 at 130 m from its player (farthest, foreign).
-    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+    -- 1-1 at 80 m (own), 1-2 at 90 m (own), 2-1 at 125 m from its player (farthest, foreign).
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 375)
 
     rx.ghostTrafficPromote(context(1), gen(), 80, true)
     assert(ghosts()[80].mode == "GHOST", "slots still in PROMOTING are never preempted")
@@ -333,7 +333,7 @@ do
     raw[1][1], raw[1][2], raw[2][1] = at(14, 0), at(15, 0), at(0, 485)
     rx.ghostTrafficPromote(context(1), gen(), 80, true)
     assert(ghosts()[80].mode == "GHOST", "slots at or within 15 m of any player are not preempted")
-    raw[1][1], raw[1][2], raw[2][1] = at(15, 0), at(-16, 0), at(0, 370)
+    raw[1][1], raw[1][2], raw[2][1] = at(15, 0), at(-16, 0), at(0, 375)
 
     -- A stale known position at 85 m is not enough to preempt when the fresh MP read fails.
     raw[1][1], raw[1][2], raw[2][1] = nil, nil, nil
@@ -343,7 +343,7 @@ do
     assert(ghosts()[80].mode == "GHOST" and count("ghostTrafficSimResume") == resumesBeforeStaleRead
         and count("ghostTrafficRealState") == stateBeforeStaleRead,
         "urgent promotion cannot preempt using a stale pose after MP position read fails")
-    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 375)
 
     local resumes = count("ghostTrafficSimResume")
     rx.ghostTrafficPromote(context(1), gen(), 80, true)
@@ -506,5 +506,52 @@ do
     ready(2)
     assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 2)
     assert(spawn(2, 1, "BJGPOOL") and spawn(2, 2, "BJGPOOL") and not spawn(2, 3, "BJGPOOL"))
+end
+do
+    for pid = 1, 2 do
+        for vid = 1, 4 do
+            if services_ghostTrafficPool.ownsVehicle(pid, vid) then delete(pid, vid) end
+        end
+    end
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPerPlayer = 5, 3
+    traffic.ghostPromoteDist = 60
+    services_ghostTraffic.settingsChanged()
+    ready(1)
+    local generation = gen()
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 3, "a sole owner cannot use spare slots above their quota")
+    for vid = 1, 3 do
+        assert(spawn(1, vid, "BJGPOOL"))
+        register(1, vid)
+    end
+    assert(not spawn(1, 4, "BJGPOOL"))
+
+    raw[1][0] = at(0, 0)
+    clock = clock + 100
+    snapshot({ { 201, 700, 0, 90, 50, 1 } }, clock)
+    rx.ghostTrafficPromote(context(1), generation, 201)
+    assert(ghosts()[201].mode == "GHOST", "normal promotion now stops at 60 m")
+    rx.ghostTrafficPromote(context(1), generation, 201, true)
+    assert(ghosts()[201].mode == "PROMOTING", "urgent promotion extends the updated radius by 15 m")
+    local lease = last("ghostTrafficRealState", -1)[4]
+    rx.ghostTrafficPromoteAck(context(1), generation, 201, lease.serverVID, lease.lease, 10)
+    local busyVID = tonumber(lease.serverVID:match("%-(%d+)$"))
+    raw[1][busyVID] = at(84, 0)
+    services_ghostTrafficPool.slowUpdate({ [1] = { 0, 0 } })
+    assert(ghosts()[201].mode == "REAL")
+
+    traffic.ghostMaxGhosts, traffic.ghostRealPerPlayer = 0, 1
+    services_ghostTraffic.settingsChanged()
+    assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 1)
+    snapshot({}, clock + 1)
+    assert(ghosts()[201].mode == "REAL", "the lease survives even when the new ghost budget is zero")
+    for vid = 1, 3 do if vid ~= busyVID then delete(1, vid) end end
+    assert(services_ghostTrafficPool.ownsVehicle(1, busyVID) and not spawn(1, 4, "BJGPOOL"))
+    available(0)
+    raw[1][busyVID] = at(86, 0)
+    services_ghostTrafficPool.slowUpdate({ [1] = { 0, 0 } })
+    assert(ghosts()[201].mode == "GHOST", "85 m is the updated demotion threshold")
+    snapshot({}, clock + 2)
+    assert(not ghosts()[201], "the next frame can remove the released ghost")
 end
 print("ghost traffic pool server regression PASS")

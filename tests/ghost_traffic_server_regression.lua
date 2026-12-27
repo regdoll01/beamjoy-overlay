@@ -58,6 +58,34 @@ assert(svc.getConfig().backend == "native" and not svc.isActive())
 assert(svc.getConfig().ghostMaxGhosts == 120 and svc.getConfig().ghostMaxRealVehicles == 10)
 assert(svc.validateSettings({ backend = "ghost", ghostMaxGhosts = 0, ghostMaxRealVehicles = 1 }))
 assert(svc.validateSettings({ ghostMaxGhosts = 300, ghostMaxRealVehicles = 25 }))
+local ranges = {
+    ghostGhostsPerPlayer = { 0, 300, 120 },
+    ghostRealPerPlayer = { 1, 25, 10 },
+    ghostSpawnRadius = { 200, 600, 340 },
+    ghostPromoteDist = { 45, 180, 95 },
+    ghostMinDist = { 0, 500, 0 },
+    ghostAggression = { 0.10, 1.00, 0.30, 0.42 },
+    ghostOvertake = { 0.00, 1.00, 0.30, 0.42 },
+    ghostLampScale = { 10, 300, 25 },
+    ghostLampDist = { 50, 500, 100 },
+}
+for key, range in pairs(ranges) do
+    local min, max, default, fraction = unpack(range)
+    assert(svc.getConfig()[key] == default, key)
+    for _, value in ipairs({ min, max, fraction }) do
+        assert(svc.validateSettings({ [key] = value })[key] == value, key)
+    end
+    for _, value in ipairs({ min - 0.01, max + 0.01, tostring(min), 0 / 0, math.huge, false }) do
+        assert(not svc.validateSettings({ [key] = value }), key)
+    end
+    if not fraction then assert(not svc.validateSettings({ [key] = min + 0.5 }), key) end
+    services_config.data.Traffic[key] = "invalid"
+    assert(svc.getConfig()[key] == default, key)
+    services_config.data.Traffic[key] = nil
+end
+assert(svc.getConfig().ghostAllowServices and svc.validateSettings({ ghostAllowServices = true }).ghostAllowServices)
+assert(svc.validateSettings({ ghostAllowServices = false }).ghostAllowServices == false)
+assert(not svc.validateSettings({ ghostAllowServices = "false" }))
 for _, invalid in ipairs({ { backend = "other" }, { ghostMaxGhosts = 301 }, { ghostMaxGhosts = -1 },
     { ghostMaxGhosts = 5.5 }, { ghostMaxRealVehicles = 0 }, { ghostMaxRealVehicles = 26 },
     { ghostMaxRealVehicles = "25" } }) do
@@ -288,6 +316,37 @@ assert(#packets == 0 and svc.getSnapshot()[8], "drops the ninth complete snapsho
 clock = clock + 1
 send(1, settingsGen, 9, 1, 1, { ninth })
 assert(#packets == 1 and svc.getSnapshot()[9], "resumes relay in the next second")
+
+local catalog = { { model = "simple_traffic", config = "bastion_taxi", weight = 100 } }
+callbacks.ghostTrafficCatalog({ senderID = 1, sender = players[1] }, settingsGen, catalog)
+local outerRow = { 10, -8993750, -9000000, 0, 0, 0 } -- 625 m from the host focus
+packets = {}
+send(1, settingsGen, 10, 1, 1, { outerRow })
+assert(#packets == 1 and not packets[1][2]:find(encode(outerRow), 1, true))
+
+conf.ghostSpawnRadius, conf.ghostPromoteDist, conf.ghostMaxGhosts = 600, 135, 30
+conf.ghostGhostsPerPlayer, conf.ghostRealPerPlayer, conf.ghostMaxRealVehicles = 15, 2, 4
+conf.ghostLampScale, conf.ghostLampDist = 80, 225
+conf.ghostAggression, conf.ghostOvertake, conf.ghostMinDist = 0.65, 0, 140
+svc.settingsChanged()
+local updated
+for i = #messages, 1, -1 do
+    if messages[i][2] == "ghostTrafficState" then updated = messages[i][3]; break end
+end
+assert(updated.generation == settingsGen and not updated.reset and updated.catalogConfirmed)
+assert(updated.catalog[1].config == "bastion_taxi")
+for key, value in pairs(svc.getConfig()) do
+    if key:match("^ghost") then assert(updated.settings[key] == value, key) end
+end
+packets = {}
+send(1, settingsGen, 11, 1, 1, { outerRow })
+assert(#packets == 1 and packets[1][2]:find(encode(outerRow), 1, true), "625 m is inside the enlarged AOI")
+
+conf.ghostAllowServices = false
+svc.settingsChanged()
+local _, filtered = lastAssignment()
+assert(filtered.generation > settingsGen and not filtered.catalogConfirmed and #filtered.lastSnapshot == 0)
+assert(filtered.settings.ghostAllowServices == false and filtered.settings.ghostSpawnRadius == 600)
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
 conf.backend = "native"

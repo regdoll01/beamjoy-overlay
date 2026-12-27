@@ -4,9 +4,32 @@ const vm = require("node:vm");
 
 const dir = "BeamJoyClient/ui/modModules/beamjoy/windows/config/general/traffic/";
 const markup = fs.readFileSync(dir + "app.html", "utf8");
-assert.match(markup, /ng-model="\$ctrl\.data\.ghostMaxRealVehicles" min="1" max="25"/);
-assert.match(markup, /title="[^"]+realVehiclesWarning/);
-assert.match(markup, /ng-model="\$ctrl\.data\.ghostMaxGhosts" min="0" max="300"/);
+assert.doesNotMatch(markup, /<bj-select[^>]+ng-model="\$ctrl\.data\.backend"/);
+assert.match(markup, /<bj-toggle ng-model="\$ctrl\.useGhost">/);
+assert.match(markup, /<tbody ng-show="!\$ctrl\.useGhost">/);
+const ghostSection = markup.match(/<tbody ng-show="\$ctrl\.useGhost">([\s\S]*?)<\/tbody>/)[1];
+const ranges = [
+    ["ghostMaxGhosts", 0, 300, 1, 299],
+    ["ghostGhostsPerPlayer", 0, 300, 1, 38],
+    ["ghostMaxRealVehicles", 1, 25, 1, 25],
+    ["ghostRealPerPlayer", 1, 25, 1, 7],
+    ["ghostSpawnRadius", 200, 600, 1, 580],
+    ["ghostPromoteDist", 45, 180, 1, 145],
+    ["ghostMinDist", 0, 500, 1, 200],
+    ["ghostAggression", 0.1, 1, 0.05, 0.65],
+    ["ghostOvertake", 0, 1, 0.05, 0],
+    ["ghostLampScale", 10, 300, 1, 80],
+    ["ghostLampDist", 50, 500, 1, 275],
+];
+for (const [key, min, max, step] of ranges) {
+    const slider = ghostSection.match(new RegExp('<bj-slider ng-model="\\$ctrl\\.data\\.' + key + '"[^>]*>'))[0];
+    for (const [attribute, value] of Object.entries({ min, max, step })) {
+        assert.ok(slider.includes(` ${attribute}="${value}"`), `${key} ${attribute}`);
+    }
+}
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostAllowServices">/);
+assert.match(ghostSection, /title="[^"]+realVehiclesWarning/);
+assert.match(ghostSection, /title="[^"]+overtakeHint/);
 const modelSection = Array.from(markup.matchAll(/(<tbody[^>]*>)([\s\S]*?)<\/tbody>/g))
     .find(([, , body]) => body.includes("$ctrl.data.models"));
 assert.ok(modelSection);
@@ -25,22 +48,34 @@ vm.runInNewContext(fs.readFileSync(dir + "app.js", "utf8"), {
 const sent = [];
 const controller = {};
 let receiveSettings;
+const watchers = [];
 registered.controller.call(
     controller,
-    { $on(name, callback) { receiveSettings = callback; }, $watch() {} },
-    { send: (...args) => sent.push(args) },
-    { instant: (key) => key }
+    {
+        $on(name, callback) { receiveSettings = callback; },
+        $watch(get, changed) { watchers.push(() => changed(get())); },
+    },
+    { send: (...args) => sent.push(structuredClone(args)) }
 );
 assert.equal(controller.data.backend, "native");
 assert.equal(controller.data.ghostMaxGhosts, 120);
 assert.equal(controller.data.ghostMaxRealVehicles, 10);
-assert.deepEqual(Array.from(controller.backendOptions, (item) => item.value), ["native", "ghost"]);
-controller.data.backend = "ghost";
-controller.data.ghostMaxRealVehicles = "25";
+assert.equal(controller.default.ghostAllowServices, true);
+controller.useGhost = true;
+watchers.forEach((watch) => watch());
+assert.equal(controller.data.backend, "ghost");
+for (const [key, , , , value] of ranges) controller.data[key] = String(value);
+controller.data.ghostAllowServices = 0;
 controller.save();
 assert.equal(sent[1][0], "BJTrafficSettings");
 assert.equal(sent[1][1][0].backend, "ghost");
-assert.equal(sent[1][1][0].ghostMaxRealVehicles, 25);
+for (const [key, , , , value] of ranges) assert.equal(sent[1][1][0][key], value, key);
+assert.equal(sent[1][1][0].ghostAllowServices, false);
+controller.useGhost = false;
+watchers.forEach((watch) => watch());
+controller.save();
+assert.equal(sent.at(-1)[1][0].backend, "native");
+assert.equal(sent.at(-1)[1][0].ghostAggression, 0.65);
 
 const modelLabels = {
     simple_traffic: "Stock",
@@ -51,6 +86,12 @@ const stop = { stopPropagation() {} };
 receiveSettings(null, { models: modelLabels, data: {
     ...controller.data, backend: "ghost", models: ["simple_traffic"], weights: { simple_traffic: 100 },
 } });
+assert.equal(controller.useGhost, true);
+controller.useGhost = false;
+watchers.forEach((watch) => watch());
+controller.cancel();
+assert.equal(controller.useGhost, true);
+assert.equal(controller.data.backend, "ghost");
 assert.equal(controller.hideModels, false);
 assert.equal(controller.showSmartSelection, true);
 controller.data.smartSelection = true;

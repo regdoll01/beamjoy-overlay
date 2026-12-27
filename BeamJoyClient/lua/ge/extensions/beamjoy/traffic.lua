@@ -8,7 +8,17 @@ local M = {
         enabled = false,
         backend = "native",
         ghostMaxGhosts = 120,
+        ghostGhostsPerPlayer = 120,
         ghostMaxRealVehicles = 10,
+        ghostRealPerPlayer = 10,
+        ghostSpawnRadius = 340,
+        ghostPromoteDist = 95,
+        ghostMinDist = 0,
+        ghostAggression = 0.30,
+        ghostOvertake = 0.30,
+        ghostLampScale = 25,
+        ghostLampDist = 100,
+        ghostAllowServices = true,
         amount = 0,
         total = 20,
         maxPerPlayer = 10,
@@ -902,7 +912,17 @@ local function saveAndSend(payload)
         beamjoy_communications.send("trafficSettings", {
             backend = newData.backend,
             ghostMaxGhosts = newData.ghostMaxGhosts,
+            ghostGhostsPerPlayer = newData.ghostGhostsPerPlayer,
             ghostMaxRealVehicles = newData.ghostMaxRealVehicles,
+            ghostRealPerPlayer = newData.ghostRealPerPlayer,
+            ghostSpawnRadius = newData.ghostSpawnRadius,
+            ghostPromoteDist = newData.ghostPromoteDist,
+            ghostMinDist = newData.ghostMinDist,
+            ghostAggression = newData.ghostAggression,
+            ghostOvertake = newData.ghostOvertake,
+            ghostLampScale = newData.ghostLampScale,
+            ghostLampDist = newData.ghostLampDist,
+            ghostAllowServices = newData.ghostAllowServices,
             enabled = newData.enabled,
             amount = newData.total,
             maxPerPlayer = newData.maxPerPlayer,
@@ -935,7 +955,17 @@ local function sendSettingsToUI()
             data = {
                 backend = M.data.backend,
                 ghostMaxGhosts = M.data.ghostMaxGhosts,
+                ghostGhostsPerPlayer = M.data.ghostGhostsPerPlayer,
                 ghostMaxRealVehicles = M.data.ghostMaxRealVehicles,
+                ghostRealPerPlayer = M.data.ghostRealPerPlayer,
+                ghostSpawnRadius = M.data.ghostSpawnRadius,
+                ghostPromoteDist = M.data.ghostPromoteDist,
+                ghostMinDist = M.data.ghostMinDist,
+                ghostAggression = M.data.ghostAggression,
+                ghostOvertake = M.data.ghostOvertake,
+                ghostLampScale = M.data.ghostLampScale,
+                ghostLampDist = M.data.ghostLampDist,
+                ghostAllowServices = M.data.ghostAllowServices,
                 enabled = M.data.enabled,
                 amount = M.data.total,
                 maxPerPlayer = M.data.maxPerPlayer,
@@ -1228,8 +1258,18 @@ end
 
 local function retrieveCache(cache)
     cache.backend = cache.backend or "native"
-    cache.ghostMaxGhosts = cache.ghostMaxGhosts or 120
-    cache.ghostMaxRealVehicles = cache.ghostMaxRealVehicles or 10
+    if cache.ghostMaxGhosts == nil then cache.ghostMaxGhosts = 120 end
+    if cache.ghostGhostsPerPlayer == nil then cache.ghostGhostsPerPlayer = 120 end
+    if cache.ghostMaxRealVehicles == nil then cache.ghostMaxRealVehicles = 10 end
+    if cache.ghostRealPerPlayer == nil then cache.ghostRealPerPlayer = 10 end
+    if cache.ghostSpawnRadius == nil then cache.ghostSpawnRadius = 340 end
+    if cache.ghostPromoteDist == nil then cache.ghostPromoteDist = 95 end
+    if cache.ghostMinDist == nil then cache.ghostMinDist = 0 end
+    if cache.ghostAggression == nil then cache.ghostAggression = 0.30 end
+    if cache.ghostOvertake == nil then cache.ghostOvertake = 0.30 end
+    if cache.ghostLampScale == nil then cache.ghostLampScale = 25 end
+    if cache.ghostLampDist == nil then cache.ghostLampDist = 100 end
+    if cache.ghostAllowServices == nil then cache.ghostAllowServices = true end
     if cache.backend == "ghost" then
         cache.amount, cache.parkedAmount = 0, 0
     end

@@ -102,8 +102,6 @@ local function onBJRequestCache(caches, targetID)
     local native = ghost.backend == "native"
     caches.traffic = {
         backend = ghost.backend,
-        ghostMaxGhosts = ghost.ghostMaxGhosts,
-        ghostMaxRealVehicles = ghost.ghostMaxRealVehicles,
         enabled = conf.enabled,
         amount = native and M.playerBalancer[targetID] or 0,
         total = conf.amount,
@@ -118,6 +116,9 @@ local function onBJRequestCache(caches, targetID)
         plateShape = conf.plateShape,
         plateDesign = conf.plateDesign,
     }
+    for key, value in pairs(ghost) do
+        if key:match("^ghost") then caches.traffic[key] = value end
+    end
     caches.pursuitFugitives = M.pursuitFugitives
 end
 
@@ -179,9 +180,10 @@ local function rxSettings(ctxt, settings)
     end
     local conf = getConf()
     conf.backend = ghost.backend
-    conf.ghostMaxGhosts = ghost.ghostMaxGhosts
-    conf.ghostMaxRealVehicles = ghost.ghostMaxRealVehicles
-    conf.enabled = settings.enabled
+    for key, value in pairs(ghost) do
+        if key:match("^ghost") then conf[key] = value end
+    end
+    if type(settings.enabled) == "boolean" then conf.enabled = settings.enabled end
     conf.amount = tonumber(settings.amount) or conf.amount
     conf.maxPerPlayer = tonumber(settings.maxPerPlayer) or conf.maxPerPlayer
     if type(settings.models) == "table" then conf.models = settings.models end
