@@ -266,5 +266,14 @@ do
     available(0)
     rem = last("ghostTrafficPoolRemove", -1)
     assert(rem and rem[4] == "1-2" and rem[5] == nil and rem[7] == true)
+
+    -- Forget on an unregistered (pending) slot immediately frees capacity for limit=1 without 20s stall.
+    assert(spawn(1, 1, "BJGPOOL"))
+    assert(services_ghostTrafficPool.ownsVehicle(1, 1))
+    assert(not spawn(1, 2, "BJGPOOL"), "limit 1 blocks second spawn while pending slot exists")
+    rx.ghostTrafficPoolForget(context(1), gen(), 1)
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 1))
+    assert(spawn(1, 1, "BJGPOOL"), "reused vid=1 spawns immediately after forgetting pending slot")
+    delete(1, 1)
 end
 print("ghost traffic pool server regression PASS")

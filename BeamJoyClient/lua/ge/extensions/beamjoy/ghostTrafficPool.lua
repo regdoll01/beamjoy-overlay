@@ -164,15 +164,11 @@ end
 
 local function restoreVehicleState(entry, veh)
     if not (entry and veh) then return end
-    local restore = ""
     if entry.holdOff then
-        restore = restore .. HOLD_ON_CMD
+        veh:queueLuaCommand(HOLD_ON_CMD)
     end
     if entry.quieted then
-        restore = restore .. QUIET_RESTORE_CMD
-    end
-    if restore ~= "" then
-        veh:queueLuaCommand(restore)
+        veh:queueLuaCommand(QUIET_RESTORE_CMD)
     end
     entry.holdOff, entry.quieted = nil, nil
 end
@@ -191,11 +187,9 @@ local function updatePendingRev()
                     if entry then entry.quieted = nil end
                 end
             elseif isActive then
+                veh:queueLuaCommand(REV_CMD)
                 if p.last then
-                    veh:queueLuaCommand(REV_CMD .. HOLD_ON_CMD .. QUIET_RESTORE_CMD)
-                    entry.holdOff, entry.quieted = nil, nil
-                else
-                    veh:queueLuaCommand(REV_CMD)
+                    restoreVehicleState(entry, veh)
                 end
             elseif p.last and veh and entry and (entry.holdOff or entry.quieted) then
                 restoreVehicleState(entry, veh)
@@ -324,8 +318,38 @@ local function park(entry, veh)
     parkingVehicles[id] = { vehicle = veh, after = frame + 1 }
 end
 
+local function isReleasedServerVID(serverVID, veh)
+    local rel = releasedServerVIDs[serverVID]
+    if not rel then return false end
+    local target = veh or vehicle(serverVID)
+    if not target then
+        if rel.id == nil and rel.veh == nil and time >= (rel.untilTime or 0) then
+            releasedServerVIDs[serverVID] = nil
+            return false
+        end
+        return true
+    end
+    local id = target.getID and target:getID()
+    if rel.veh and target ~= rel.veh then
+        releasedServerVIDs[serverVID] = nil
+        return false
+    end
+    if rel.id ~= nil and id ~= nil and id ~= rel.id then
+        releasedServerVIDs[serverVID] = nil
+        return false
+    end
+    if rel.id == nil and rel.veh == nil then
+        if time >= (rel.untilTime or 0) then
+            releasedServerVIDs[serverVID] = nil
+            return false
+        end
+        return true
+    end
+    return true
+end
+
 local function hideParked(serverVID)
-    if releasedServerVIDs[serverVID] then return end
+    if isReleasedServerVID(serverVID) then return end
     local veh = vehicle(serverVID)
     local entry = owned[serverVID]
     if entry and (not entry.parked or (veh and (parkedServerVIDs[serverVID] ~= veh or isVehicleActive(veh)))) then
@@ -342,7 +366,7 @@ end
 local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
-    if releasedServerVIDs[serverVID] then return end
+    if isReleasedServerVID(serverVID) then return end
     if state.active then
         if previous and previous.lease == state.lease then return end
         state.wasParked = parkedServerVIDs[serverVID] ~= nil or (previous and previous.wasParked)
@@ -433,6 +457,10 @@ local function updateInventory(pos, canSpawn)
             local serverVID = record and record.serverVehicleString
             local vid = serverVID and tonumber(serverVID:match("^%d+%-(%d+)$"))
             if vid and time >= pending.registerAt then
+                local rel = releasedServerVIDs[serverVID]
+                if rel and (rel.id ~= pending.id or (rel.veh and rel.veh ~= veh)) then
+                    releasedServerVIDs[serverVID] = nil
+                end
                 if not pending.parked then
                     park(pending, veh)
                     pending.serverVID, pending.parked = serverVID, true
@@ -719,6 +747,11 @@ local function releasePlayerVehicle()
     if not foundEntry and pending and pending.id == pid then
         foundEntry = pending
         foundServerVID = pending.serverVID
+        if not foundServerVID then
+            local mp = network()
+            local record = mp and mp.getVehicleByGameID and mp.getVehicleByGameID(pid)
+            foundServerVID = record and record.serverVehicleString
+        end
     end
     if not foundEntry then return end
     local state = foundServerVID and active[foundServerVID]
@@ -737,7 +770,7 @@ local function releasePlayerVehicle()
     parkingVehicles[pid] = nil
     releasedVehicles[pid] = true
     if foundServerVID then
-        releasedServerVIDs[foundServerVID] = true
+        releasedServerVIDs[foundServerVID] = { id = pid, veh = veh }
         owned[foundServerVID] = nil
         active[foundServerVID] = nil
         parkedServerVIDs[foundServerVID] = nil
@@ -773,6 +806,8 @@ local function updateReal()
                     state.learnAt = time + LEARN_INTERVAL
                     learnPose(state, entry, veh)
                 end
+            elseif entry and state.shown then
+                state.steadySince, state.lastLearnSpeed = nil, nil
             end
             if state.vehicle == veh and not state.hidden and (not entry or state.shown) and validPosition(veh) then
                 render.hideGhost(state.ghostId)
@@ -1000,7 +1035,17 @@ function M.handlers()
             end
             parkedServerVIDs[serverVID] = nil
             if forgotten then
-                releasedServerVIDs[serverVID] = true
+                local remoteVeh = vehicle(serverVID)
+                if remoteVeh then
+                    local remoteId = remoteVeh.getID and remoteVeh:getID()
+                    if remoteId then parkingVehicles[remoteId] = nil end
+                    releasedServerVIDs[serverVID] = { id = remoteId, veh = remoteVeh }
+                    if not isVehicleActive(remoteVeh) then
+                        remoteVeh:setActive(1)
+                    end
+                elseif not releasedServerVIDs[serverVID] then
+                    releasedServerVIDs[serverVID] = { untilTime = time + 2 }
+                end
                 local targetGhost = ghostId or (prev and prev.ghostId)
                 if targetGhost and render then
                     render.showGhost(targetGhost, pose and poseFromRow(pose))

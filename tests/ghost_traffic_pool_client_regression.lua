@@ -722,13 +722,27 @@ do
     tick(0.01)
     assert(math.abs((car.pos.z - baseZ) - learnedUp) < 1e-6, "learnPose resets steady window on invalid height measurement")
     tick(0.13)
+    -- Inactivity gap (1.5s with getActive()==false) resets steadySince.
+    car.pos = vec3(25, 20, baseZ - 1.0)
+    car.speed = vec3(8, 0, 0)
+    tick(0.3) -- starts steadySince
+    car:setActive(0)
+    tick(1.5)
+    car:setActive(1)
+    tick(0.3) -- only 0.3s active since reactivation
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = true, pose = fastRow, lease = 8 })
+    tick(0.01)
+    assert(math.abs((car.pos.z - baseZ) - learnedUp) < 1e-6, "learnPose resets steady window while vehicle is inactive")
+    tick(0.13)
     -- Drive steadily below road to verify lower clamp -0.35.
     car.pos = vec3(25, 20, baseZ - 1.0)
     car.speed = vec3(8, 0, 0)
     for _ = 1, 150 do tick(0.3) end
     rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
     tick(0.01)
-    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 8 })
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 9 })
     tick(0.01)
     local learnedDown = car.pos.z - baseZ
     assert(learnedDown < -0.25 and learnedDown >= -0.35, "learnPose clamps negative hOff at -0.35 and restHeight keeps it")
@@ -747,7 +761,7 @@ do
     tick(0.01)
     assert(car:getActive() == false and car.speed.x == 0, "repaired parked vehicle deactivates cleanly with zero speed")
     -- Paint cache cleared after RESET_ALL so next promote repaints even with same ghostId 103.
-    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 9 })
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 10 })
     tick(0.01)
     assert(#car.paintCalls == paintCountBeforeRepair + 1, "repair clears paint cache so next promote repaints")
     -- Damage via map.objects triggers hidden repair on park too.
@@ -759,7 +773,7 @@ do
     map.objects[301] = nil
     tick(0.01)
     -- Unworn vehicle still uses RESET_PHYSICS on park.
-    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 10 })
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 11 })
     tick(0.01)
     tick(0.13)
     car.resets = {}
@@ -769,7 +783,7 @@ do
     -- Damage via beamjoy_vehicles.vehicles[id].damages triggers repair on promoteOwner.
     beamjoy_vehicles.vehicles[301] = { isAi = true, damages = 80 }
     car.resets = {}
-    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 11 })
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 12 })
     tick(0.01)
     assert(car.resets[#car.resets] == RESET_ALL, "beamjoy_vehicles damage > 30 triggers RESET_ALL before promote")
     beamjoy_vehicles.vehicles[301] = nil
@@ -814,18 +828,25 @@ do
             origEmit = origEmit,
             shiftLogic = shiftLogic,
             advance = function(dt) veClock = veClock + dt end,
-            execAll = function(cmds, fromIdx)
+            execAll = function(cmds, fromIdx, allowErrors)
+                local errors = 0
                 for i = fromIdx, #cmds do
                     local fn, err = loadstring(cmds[i])
                     assert(fn, "VE command failed to compile: " .. tostring(err))
                     setfenv(fn, env)
-                    fn()
+                    if allowErrors then
+                        local ok = pcall(fn)
+                        if not ok then errors = errors + 1 end
+                    else
+                        fn()
+                    end
                 end
+                return errors
             end,
         }
     end
 
-    -- 5a. Lagging VE clock (0.8s elapsed in VE when GE fires 1.2s final step) MUST still restore VE state.
+    -- 5a. Lagging VE clock (0.8s elapsed) + erroring setGearIndex inside REV_CMD MUST still restore VE state.
     rx.ghostTrafficPoolQuota(8, 1)
     tick(1)
     local car3 = objects[302]
@@ -837,6 +858,18 @@ do
     rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = true, pose = fastRow, lease = 1 })
     tick(0.01)
     local sb = makeVeSandbox()
+    sb.env.powertrain = {
+        getDevice = function(name)
+            if name == "mainEngine" then return { outputAV1 = 100, maxAV = 600, idleAV = 80 } end
+            if name == "gearbox" then
+                return {
+                    outputAV1 = 100, gearIndex = 1, maxGearIndex = 3,
+                    gearRatios = { 3.5, 2.0, 1.5 },
+                    setGearIndex = function() error("simulated setGearIndex failure") end,
+                }
+            end
+        end,
+    }
     mark = #car3.cmds + 1
     tick(0.13)
     sb.execAll(car3.cmds, mark)
@@ -845,11 +878,12 @@ do
     mark = #car3.cmds + 1
     sb.advance(0.8) -- VE clock lags behind GE's 1.3s!
     tick(1.3)
-    sb.execAll(car3.cmds, mark)
-    assert(sb.env.particlefilter.nodeCollision == sb.origEmit, "final step restores particlefilter.nodeCollision")
+    local revErrs = sb.execAll(car3.cmds, mark, true)
+    assert(revErrs >= 1, "simulated setGearIndex error actually fired in VE sandbox")
+    assert(sb.env.particlefilter.nodeCollision == sb.origEmit, "final step restores particlefilter.nodeCollision even if REV_CMD throws")
     assert(sb.env.particlefilter.gtEmit == nil and sb.env.particlefilter.gtQuiet == nil)
     assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 3,
-        "HOLD_ON_CMD restores auto-brake threshold even when VE clock only advanced 0.8s")
+        "HOLD_ON_CMD restores auto-brake threshold even when VE clock lagged and REV_CMD threw")
 
     -- 5b. recoverVisual restores VE state immediately when records[serverVID].isSpawned == false.
     rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
@@ -909,8 +943,67 @@ do
     tick(0.05)
     assert(remotePlayerCar:getActive() == true, "observer ignores stale active=false after forgotten remove")
 
+    -- Observer reused serverVID: a new remote vehicle object with same serverVID "9-2" works normally.
+    remotePlayerCar:delete()
+    local remoteReused = makePolishVehicle(406, vec3(55, 20, 10))
+    publishVehicle(406, "9-2")
+    rx.ghostTrafficRealState(8, { ghostId = 106, serverVID = "9-2", active = false, pose = fastRow })
+    tick(0.05)
+    assert(remoteReused:getActive() == false, "observer parks newly spawned vehicle reusing serverVID")
+    rx.ghostTrafficRealState(8, { ghostId = 106, serverVID = "9-2", active = true, pose = fastRow, lease = 2 })
+    tick(0.05)
+    assert(remoteReused:getActive() == true, "observer wakes newly spawned vehicle reusing serverVID")
+
+    -- Observer reverse order: stale active=false arrives BEFORE PoolRemove(..., true) -> wakes frozen car!
+    local remoteFrozen = makePolishVehicle(407, vec3(55, 20, 10))
+    publishVehicle(407, "9-3")
+    rx.ghostTrafficRealState(8, { ghostId = 108, serverVID = "9-3", active = false, pose = fastRow })
+    tick(0.05)
+    assert(remoteFrozen:getActive() == false, "pre-condition: stale active=false deactivated remote car")
+    rx.ghostTrafficPoolRemove(8, "9-3", 108, fastRow, true)
+    tick(0.05)
+    assert(remoteFrozen:getActive() == true, "forgotten remove wakes car frozen by earlier active=false")
+
+    -- Owner reused serverVID: replacement car spawned under same "8-0" registers, parks, and promotes cleanly.
+    be.getPlayerVehicleID = nil
+    rx.ghostTrafficPoolQuota(8, 1)
+    tick(1)
+    local reusedOwnerId = nextId
+    local reusedOwner = objects[reusedOwnerId]
+    assert(reusedOwner and reusedOwnerId ~= 302)
+    tx = {}
+    publishVehicle(reusedOwnerId, "8-0")
+    tick(0.1)
+    tick(0.01)
+    local regMsg = last("ghostTrafficPoolRegister")
+    assert(regMsg and regMsg[2] == 8 and regMsg[3] == 0, "replacement reusing serverVID registers cleanly")
+    rx.ghostTrafficRealState(8, { serverVID = "8-0", active = false })
+    assert(reusedOwner:getActive() == false and reusedOwner.pos.z == -490)
+    rx.ghostTrafficRealState(8, { ghostId = 109, serverVID = "8-0", active = true, pose = fastRow, lease = 4 })
+    tick(0.01)
+    assert(reusedOwner.alpha == 0 and reusedOwner.pos.z == 10, "replacement reusing serverVID promotes cleanly")
+    tick(0.13)
+    assert(reusedOwner.alpha == 1 and reusedOwner:getActive() == true)
+
+    -- Player enters pending vehicle when BeamMP record already exists but pending.serverVID is still nil.
+    rx.ghostTrafficPoolQuota(8, 2)
+    tick(1)
+    local pendingId = nextId
+    local pendingCar = objects[pendingId]
+    assert(pendingCar and pendingId ~= reusedOwnerId)
+    publishVehicle(pendingId, "8-5") -- BeamMP record exists before updateInventory assigns pending.serverVID
+    tx = {}
+    be.getPlayerVehicleID = function(_, idx) return idx == 0 and pendingId or -1 end
+    tick(0.05)
+    local pendingForget = last("ghostTrafficPoolForget")
+    assert(pendingForget and pendingForget[2] == 8 and pendingForget[3] == 5,
+        "player takeover in pending reads serverVID from MPVehicleGE and sends ghostTrafficPoolForget")
+    assert(beamjoy_ghostTrafficPool.ownsLocal(pendingId) == false)
+    be.getPlayerVehicleID = nil
+
     service.onClientEndMission()
     assert(not car3.deleted, "clear does not delete vehicle taken over by player")
+    assert(not pendingCar.deleted, "clear does not delete player-entered pending vehicle")
 
     -- 5c. clear() restores VE state even if the vehicle was not actively driving (e.g. still parked/holding state).
     service.onInit()
