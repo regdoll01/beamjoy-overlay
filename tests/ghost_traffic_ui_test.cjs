@@ -52,8 +52,15 @@ const watchers = [];
 registered.controller.call(
     controller,
     {
-        $on(name, callback) { receiveSettings = callback; },
-        $watch(get, changed) { watchers.push(() => changed(get())); },
+        $on(name, callback) {
+            assert.equal(name, "BJTrafficSettings");
+            receiveSettings = callback;
+            return () => { receiveSettings = undefined; };
+        },
+        $watch(get, changed) {
+            watchers.push(() => changed(get()));
+            return () => { watchers.pop(); };
+        },
     },
     { send: (...args) => sent.push(structuredClone(args)) }
 );
@@ -111,3 +118,6 @@ assert.equal(settings.backend, "ghost");
 assert.deepEqual(Array.from(settings.models), Object.keys(modelLabels));
 assert.deepEqual({ ...settings.weights }, { simple_traffic: 100, agenty_traffic_fixture: 50, "vehGroup:regional": 10 });
 assert.equal(settings.smartSelection, false);
+controller.$onDestroy();
+assert.equal(receiveSettings, undefined);
+assert.equal(watchers.length, 0);

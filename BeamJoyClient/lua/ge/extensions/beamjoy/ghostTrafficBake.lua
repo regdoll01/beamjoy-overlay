@@ -146,6 +146,10 @@ local function capture(mesh, veh)
                     local output = byLOD[lod] or { positions = {}, normals = {}, uvs = {}, indices = {} }
                     byLOD[lod], groups[material] = output, byLOD
                     local remap = {}
+                    if primitive.startIndex < 0 or primitive.indexCount < 0
+                        or primitive.startIndex + primitive.indexCount > gpu.indicesCount then
+                        error("invalid GPU index range")
+                    end
                     for index = primitive.startIndex, primitive.startIndex + primitive.indexCount - 1 do
                         local vid = indices[index]
                         if vid >= count then error("invalid GPU mesh index") end
@@ -332,7 +336,7 @@ local function update(dt, pos, canStart)
     end
     elapsed = elapsed + dt
     if elapsed < 0.75 then return shapes end
-    local okMesh, mesh = pcall(GPUMesh.bng_getGPUMesh, vehicle:getID())
+    local okMesh, mesh = pcall(function() return GPUMesh.bng_getGPUMesh(vehicle:getID()) end)
     if not okMesh or not mesh or mesh.verticesCount == 0 then
         if okMesh and mesh then mesh:free() end
         if not okMesh or elapsed > 5 then finishAttempt(item) end

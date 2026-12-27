@@ -1467,4 +1467,93 @@ do
         "weights 100 and 10 produce ten common cars and one rare car, with rotation breaking ties")
     service.onExtensionUnloaded()
 end
+do
+    local pool, gen, id, serverVID = beamjoy_ghostTrafficPool, 15, 4500, "15-1"
+    local focus = vec3(5, 20, 10)
+    local shell, playerID
+    local function step(dt, canSpawn)
+        pool.update(dt, focus, nil, true, canSpawn)
+    end
+    be.getPlayerVehicleID = function() return playerID or -1 end
+    spawn.spawnVehicle = function(_, _, pos) return makeVehicle(id, pos) end
+    assert(roads.build())
+    pool.start(gen, {
+        nearby = function() return {} end,
+        hideGhost = function() end, showGhost = function() end,
+        setShell = function(_, x) shell = x end,
+    })
+    local handlers = pool.handlers()
+    handlers.ghostTrafficPoolQuota(gen, 1)
+    local function register(seq)
+        step(1, true)
+        publishVehicle(id, serverVID)
+        step(0.1)
+        step(0.01)
+        handlers.ghostTrafficRealState(gen, { serverVID = serverVID, active = false, slotSeq = seq })
+        return objects[id]
+    end
+    local function promote(lease)
+        handlers.ghostTrafficRealState(gen, { serverVID = serverVID, active = true, slotSeq = 51,
+            ghostId = lease, lease = lease, pose = { lease, 250, 200, 90, 80, 1 } })
+        step(0.01)
+    end
+
+    local car = register(51)
+    promote(1)
+    assert(car.alpha == 0)
+    local position, direction, velocity = car.getPosition, car.getDirectionVector, car.getVelocity
+    local positionReads = 0
+    car.getPosition = function(self)
+        positionReads = positionReads + 1
+        if positionReads ~= 2 then return position(self) end
+    end
+    step(0.2)
+    assert(car.alpha == 1 and last("ghostTrafficPromoteAck")[3] == 1,
+        "a position lost during finalization still completes the handoff visibly")
+
+    local demotes = count("ghostTrafficDemote")
+    car.pos.x = focus.x + 250
+    car.getPosition = function() end
+    step(0.2)
+    car.getPosition = position
+    car.getDirectionVector = function() end
+    step(0.2)
+    assert(count("ghostTrafficDemote") == demotes, "scan skips missing position or direction")
+    car.getDirectionVector, car.getVelocity = direction, function() end
+    step(0.2)
+    assert(count("ghostTrafficDemote") == demotes + 1 and last("ghostTrafficDemote")[7] == 0)
+    car.getVelocity = velocity
+
+    handlers.ghostTrafficRealState(gen, { serverVID = serverVID, active = false, slotSeq = 51 })
+    step(0.2)
+    promote(2)
+    assert(car.alpha == 0 and shell)
+    car.getPosition = function() end
+    step(1.5)
+    assert(car.alpha == 0, "promotion can still settle before its deadline")
+    step(0.2)
+    assert(car.alpha == 1 and not shell, "timeout restores the mesh and removes the shell")
+    car.getPosition = position
+    step(0.2)
+    assert(car.alpha == 1 and last("ghostTrafficPromoteAck")[3] == 1, "timed-out lease does not hide the car again")
+
+    playerID = id
+    step(0.1)
+    assert(not pool.ownsLocal(id))
+    playerID = nil
+    local replacement = register(52)
+    assert(replacement ~= car and pool.ownsLocal(id))
+    handlers.ghostTrafficPoolRemove(gen, serverVID, nil, nil, true, 51)
+    assert(pool.ownsLocal(id), "late removal leaves a replacement slot owned")
+    local forgets = count("ghostTrafficPoolForget")
+    playerID = id
+    step(0.1)
+    assert(not pool.ownsLocal(id) and count("ghostTrafficPoolForget") == forgets + 1,
+        "a different vehicle reusing the local ID can be taken over")
+    playerID = nil
+    register(53)
+    handlers.ghostTrafficPoolRemove(gen, serverVID, nil, nil, true, 53)
+    assert(not pool.ownsLocal(id), "removal of the current slot clears ownership")
+    pool.clear()
+end
 print("ghost traffic pool client regression PASS")

@@ -112,7 +112,7 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             }
         };
         beamjoyStore.send("BJRequestTrafficSettings");
-        $rootScope.$on("BJTrafficSettings", (_, payload) => {
+        const offSettings = $rootScope.$on("BJTrafficSettings", (_, payload) => {
             this.default = Object.assign({}, ghostDefaults, payload.data);
             if (!Array.isArray(this.default.models)) this.default.models = [];
             this.modelLabels = payload.models;
@@ -141,7 +141,7 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             updateDirty();
             this.init = true;
         });
-        $rootScope.$watch(
+        const offWatch = $rootScope.$watch(
             () => [this.useGhost, this.data],
             () => {
                 updateBackend();
@@ -151,6 +151,10 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             },
             true
         );
+        this.$onDestroy = () => {
+            if (typeof offSettings === "function") offSettings();
+            if (typeof offWatch === "function") offWatch();
+        };
         this.addModel = (evt) => {
             evt.stopPropagation();
             this.data.models.push(this.selectedModel);

@@ -140,7 +140,7 @@ end
 
 local function sampleNearPose(x, y, edgeZ, hx, hy)
     if not roads.surface then return nil end
-    if roads.getRayBudget and roads.getRayBudget() < 4 then return nil end
+    if roads.getRayBudget and roads.getRayBudget() < 8 then return nil end
     local fx, fy = hx * AX, hy * AX
     local rx, ry = hy * HW, -hx * HW
     local zfl = roads.surface(x + fx - rx, y + fy - ry, edgeZ)

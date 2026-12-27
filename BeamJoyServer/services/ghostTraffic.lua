@@ -103,8 +103,12 @@ local function validateSettings(values)
             config[key] = value
         end
     end
+    if config.ghostMinDist >= config.ghostSpawnRadius then
+        return nil, "beamjoy.ghostTraffic.invalidSettings"
+    end
     local backend = values.backend or config.backend
-    if backend == "ghost" and (config.backend ~= "ghost" or values.enabled) and hasActiveMode() then
+    if type(values.enabled) == "boolean" then config.enabled = values.enabled end
+    if backend == "ghost" and config.enabled and (config.backend ~= backend or values.enabled == true) and hasActiveMode() then
         return nil, "beamjoy.ghostTraffic.modeActive"
     end
     config.backend = backend
