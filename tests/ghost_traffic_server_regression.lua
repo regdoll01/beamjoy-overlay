@@ -58,6 +58,40 @@ assert(svc.getConfig().backend == "native" and not svc.isActive())
 assert(svc.getConfig().ghostMaxGhosts == 120 and svc.getConfig().ghostMaxRealVehicles == 10)
 assert(svc.validateSettings({ backend = "ghost", ghostMaxGhosts = 0, ghostMaxRealVehicles = 1 }))
 assert(svc.validateSettings({ ghostMaxGhosts = 300, ghostMaxRealVehicles = 25 }))
+local ranges = {
+    ghostGhostsPerPlayer = { 0, 300, 120 },
+    ghostRealPerPlayer = { 1, 25, 10 },
+    ghostSpawnRadius = { 200, 600, 340 },
+    ghostPromoteDist = { 45, 180, 95 },
+    ghostMinDist = { 0, 500, 0 },
+    ghostAggression = { 0.10, 1.00, 0.30, 0.42 },
+    ghostOvertake = { 0.00, 1.00, 0.30, 0.42 },
+    ghostLampScale = { 10, 300, 25 },
+    ghostLampDist = { 50, 500, 100 },
+}
+for key, range in pairs(ranges) do
+    local min, max, default, fraction = unpack(range)
+    local values = key == "ghostMinDist" and { ghostSpawnRadius = 600 } or {}
+    assert(svc.getConfig()[key] == default, key)
+    for _, value in ipairs({ min, max, fraction }) do
+        values[key] = value
+        assert(svc.validateSettings(values)[key] == value, key)
+    end
+    for _, value in ipairs({ min - 0.01, max + 0.01, tostring(min), 0 / 0, math.huge, false }) do
+        assert(not svc.validateSettings({ [key] = value }), key)
+    end
+    if not fraction then assert(not svc.validateSettings({ [key] = min + 0.5 }), key) end
+    services_config.data.Traffic[key] = "invalid"
+    assert(svc.getConfig()[key] == default, key)
+    services_config.data.Traffic[key] = nil
+end
+for _, minDist in ipairs({ 200, 300 }) do
+    local config, reason = svc.validateSettings({ ghostMinDist = minDist, ghostSpawnRadius = 200 })
+    assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
+end
+assert(svc.getConfig().ghostAllowServices and svc.validateSettings({ ghostAllowServices = true }).ghostAllowServices)
+assert(svc.validateSettings({ ghostAllowServices = false }).ghostAllowServices == false)
+assert(not svc.validateSettings({ ghostAllowServices = "false" }))
 for _, invalid in ipairs({ { backend = "other" }, { ghostMaxGhosts = 301 }, { ghostMaxGhosts = -1 },
     { ghostMaxGhosts = 5.5 }, { ghostMaxRealVehicles = 0 }, { ghostMaxRealVehicles = 26 },
     { ghostMaxRealVehicles = "25" } }) do
@@ -74,6 +108,12 @@ for _, name in ipairs(grids) do
 end
 services_avalancheGrid = { hasSessions = function() return true end }
 assert(not svc.validateSettings({ backend = "ghost" }))
+local disabledGhost = svc.validateSettings({ backend = "ghost", enabled = false })
+assert(disabledGhost.backend == "ghost" and disabledGhost.enabled == false)
+services_config.data.Traffic.backend, services_config.data.Traffic.enabled = "ghost", false
+local enabledGhost, reason = svc.validateSettings({ enabled = true })
+assert(enabledGhost == nil and reason == "beamjoy.ghostTraffic.modeActive")
+services_config.data.Traffic.backend, services_config.data.Traffic.enabled = nil, true
 services_avalancheGrid = nil
 
 svc.onSlowUpdate()
@@ -165,7 +205,12 @@ send(2, gen, 2, 1, 1, {})
 send(1, gen, 2, 1, 1, {})
 assert(svc.getSnapshot()[150])
 
-clock = clock + 4
+clock = clock + 5
+svc.onSlowUpdate()
+local currentHost, currentAssignment = lastAssignment()
+assert(currentHost == 1 and currentAssignment.generation == assignment.generation,
+    "five seconds of host silence do not reset the generation")
+clock = clock + 5
 svc.onSlowUpdate()
 local nextPID, nextAssignment = lastAssignment()
 assert(nextPID == 3 and nextAssignment.generation > assignment.generation)
@@ -203,25 +248,54 @@ for _, packet in ipairs(packets) do
     if packet[1] == 1 and not packet[2]:match("%[%]%]$") then preserved = true end
 end
 assert(preserved, "transient GetPositionRaw failure keeps last known focus and AOI stream")
--- Removing the player's last non-AI vehicle (empty or AI-only) clears lastFoci immediately.
+-- Keep the last focus while a vehicle is being replaced, then expire both focus and AOI cache.
 MP.GetPositionRaw = originalGetPos
 players[1].vehicles = {}
+clock = clock + 3
 packets = {}
 svc.onSlowUpdate()
-local clearedFoci = false
-for _, packet in ipairs(packets) do
-    if packet[1] == 1 and packet[2]:match('"foci"') and packet[2]:match("%[%]%]$") then clearedFoci = true end
+local function assertFocus(suffix)
+    for _, packet in ipairs(packets) do
+        if packet[1] == 1 and packet[2]:match('^%["foci"') then
+            assert(packet[2]:sub(-#suffix) == suffix, "unexpected host foci: " .. packet[2])
+            return
+        end
+    end
+    error("host did not receive a focus update")
 end
-assert(clearedFoci, "deleting last ordinary vehicle clears focus and lastFoci")
+assertFocus("[[1,-900000,-900000]]]")
+assert(svc.getSnapshot()[5], "the ghost snapshot survives a short vehicle replacement")
+send(1, assignment.generation, 6, 1, 1, { { 5, -9000000, -9000000, 0, 0, 0 } })
 players[1].vehicles = { [1] = { isAi = true } }
+clock = clock + 8
 packets = {}
 svc.onSlowUpdate()
-local aiOnlyCleared = false
-for _, packet in ipairs(packets) do
-    if packet[1] == 1 and packet[2]:match('"foci"') and packet[2]:match("%[%]%]$") then aiOnlyCleared = true end
-end
-assert(aiOnlyCleared, "AI-only vehicle list does not preserve stale player focus")
+assertFocus("[]]")
+local distant = { 6, 9000000, -9000000, 0, 0, 0 }
+send(1, assignment.generation, 7, 1, 1, { distant })
+assert(packets[#packets][2]:find(encode(distant), 1, true), "expired lastFoci no longer filters the AOI stream")
+
+-- A disconnect clears grace immediately, including if the player reconnects without a vehicle.
 players[1].vehicles = { [0] = {} }
+connect(3)
+svc.refreshFoci()
+players[1].vehicles = {}
+svc.onPlayerDisconnect(1)
+local reconnectHost, reconnectAssignment = lastAssignment()
+assert(reconnectHost == 3 and #reconnectAssignment.foci == 1 and reconnectAssignment.foci[1][1] == 3,
+    "a disconnected player is removed from the focus list immediately")
+connect(1)
+packets = {}
+send(3, reconnectAssignment.generation, 1, 1, 1, { distant })
+local reconnected = false
+for _, packet in ipairs(packets) do
+    if packet[1] == 1 and packet[2]:find(encode(distant), 1, true) then reconnected = true end
+end
+assert(reconnected, "reconnecting without a vehicle does not restore stale lastFoci")
+svc.onPlayerDisconnect(3)
+players[1].vehicles = { [0] = {} }
+pid, assignment = lastAssignment()
+assert(pid == 1)
 local settingsGen = assignment.generation
 for _, change in ipairs({
     function() conf.models = { "agenty_traffic_fixture" } end,
@@ -238,6 +312,53 @@ for _, change in ipairs({
     local _, unchanged = lastAssignment()
     assert(unchanged.generation == settingsGen, "unchanged model settings do not rebuild the generation")
 end
+clock = clock + 1
+for seq = 1, 8 do
+    local row = { seq, -9000000, -9000000, 0, 0, 0 }
+    packets = {}
+    send(1, settingsGen, seq, 1, 2, { row })
+    assert(#packets == 0, "an incomplete snapshot must not relay")
+    send(1, settingsGen, seq, 2, 2, { { 100, -9000000, -9000000, 0, 0, 0 } })
+    assert(#packets == 1 and packets[1][2]:find(encode(row), 1, true), "relays complete snapshot " .. seq)
+end
+packets = {}
+local ninth = { 9, -9000000, -9000000, 0, 0, 0 }
+send(1, settingsGen, 9, 1, 1, { ninth })
+assert(#packets == 0 and svc.getSnapshot()[8], "drops the ninth complete snapshot in the same second")
+clock = clock + 1
+send(1, settingsGen, 9, 1, 1, { ninth })
+assert(#packets == 1 and svc.getSnapshot()[9], "resumes relay in the next second")
+
+local catalog = { { model = "simple_traffic", config = "bastion_taxi", weight = 100 } }
+callbacks.ghostTrafficCatalog({ senderID = 1, sender = players[1] }, settingsGen, catalog)
+local outerRow = { 10, -8993750, -9000000, 0, 0, 0 } -- 625 m from the host focus
+packets = {}
+send(1, settingsGen, 10, 1, 1, { outerRow })
+assert(#packets == 1 and not packets[1][2]:find(encode(outerRow), 1, true))
+
+conf.ghostSpawnRadius, conf.ghostPromoteDist, conf.ghostMaxGhosts = 600, 135, 30
+conf.ghostGhostsPerPlayer, conf.ghostRealPerPlayer, conf.ghostMaxRealVehicles = 15, 2, 4
+conf.ghostLampScale, conf.ghostLampDist = 80, 225
+conf.ghostAggression, conf.ghostOvertake, conf.ghostMinDist = 0.65, 0, 140
+svc.settingsChanged()
+local updated
+for i = #messages, 1, -1 do
+    if messages[i][2] == "ghostTrafficState" then updated = messages[i][3]; break end
+end
+assert(updated.generation == settingsGen and not updated.reset and updated.catalogConfirmed)
+assert(updated.catalog[1].config == "bastion_taxi")
+for key, value in pairs(svc.getConfig()) do
+    if key:match("^ghost") then assert(updated.settings[key] == value, key) end
+end
+packets = {}
+send(1, settingsGen, 11, 1, 1, { outerRow })
+assert(#packets == 1 and packets[1][2]:find(encode(outerRow), 1, true), "625 m is inside the enlarged AOI")
+
+conf.ghostAllowServices = false
+svc.settingsChanged()
+local _, filtered = lastAssignment()
+assert(filtered.generation > settingsGen and not filtered.catalogConfirmed and #filtered.lastSnapshot == 0)
+assert(filtered.settings.ghostAllowServices == false and filtered.settings.ghostSpawnRadius == 600)
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
 conf.backend = "native"

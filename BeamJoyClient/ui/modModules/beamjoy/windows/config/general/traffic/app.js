@@ -1,14 +1,28 @@
 angular.module("beamjoy").component("bjConfigGeneralTraffic", {
     templateUrl:
         "/ui/modModules/beamjoy/windows/config/general/traffic/app.html",
-    controller: function ($rootScope, beamjoyStore, $translate) {
+    controller: function ($rootScope, beamjoyStore) {
         this.init = false;
         this.dirty = false;
-        this.data = {
-            enabled: false,
+        this.useGhost = false;
+        const ghostDefaults = {
             backend: "native",
             ghostMaxGhosts: 120,
+            ghostGhostsPerPlayer: 120,
             ghostMaxRealVehicles: 10,
+            ghostRealPerPlayer: 10,
+            ghostSpawnRadius: 340,
+            ghostPromoteDist: 95,
+            ghostMinDist: 0,
+            ghostAggression: 0.30,
+            ghostOvertake: 0.30,
+            ghostLampScale: 25,
+            ghostLampDist: 100,
+            ghostAllowServices: true,
+        };
+        this.data = {
+            ...ghostDefaults,
+            enabled: false,
             amount: 0,
             maxPerPlayer: 0,
             models: ["simple_traffic"],
@@ -27,12 +41,10 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
         this.hideRemoveModel = false;
         this.showSmartSelection = false;
         this.showRarity = false;
-        this.default = {};
-
-        this.backendOptions = [
-            { value: "native", label: $translate.instant("beamjoy.ghostTraffic.native") },
-            { value: "ghost", label: "Ghost Traffic" },
-        ];
+        this.default = angular.copy(this.data);
+        const updateBackend = () => {
+            this.data.backend = this.useGhost ? "ghost" : "native";
+        };
 
         this.plateFrontUsageOptions = [
             { value: "normal", label: "Normal" },
@@ -100,12 +112,8 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             }
         };
         beamjoyStore.send("BJRequestTrafficSettings");
-        $rootScope.$on("BJTrafficSettings", (_, payload) => {
-            this.default = Object.assign({
-                backend: "native",
-                ghostMaxGhosts: 120,
-                ghostMaxRealVehicles: 10,
-            }, payload.data);
+        const offSettings = $rootScope.$on("BJTrafficSettings", (_, payload) => {
+            this.default = Object.assign({}, ghostDefaults, payload.data);
             if (!Array.isArray(this.default.models)) this.default.models = [];
             this.modelLabels = payload.models;
             this.hideModels = Object.values(payload.models).length <= 1;
@@ -118,6 +126,7 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             if (!this.dirty) {
                 // apply form data if not dirty
                 this.data = angular.copy(this.default);
+                this.useGhost = this.data.backend === "ghost";
             }
             if (this.data.models.some((m) => payload.models[m] === undefined)) {
                 // sanitize invalid traffic models
@@ -132,15 +141,20 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             updateDirty();
             this.init = true;
         });
-        $rootScope.$watch(
-            () => this.data,
+        const offWatch = $rootScope.$watch(
+            () => [this.useGhost, this.data],
             () => {
+                updateBackend();
                 if (!this.init) return;
                 updateShowSmartSelection();
                 updateDirty();
             },
             true
         );
+        this.$onDestroy = () => {
+            if (typeof offSettings === "function") offSettings();
+            if (typeof offWatch === "function") offWatch();
+        };
         this.addModel = (evt) => {
             evt.stopPropagation();
             this.data.models.push(this.selectedModel);
@@ -161,8 +175,13 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
         };
         this.save = () => {
             this.dirty = false;
-            this.data.ghostMaxGhosts = Number(this.data.ghostMaxGhosts);
-            this.data.ghostMaxRealVehicles = Number(this.data.ghostMaxRealVehicles);
+            updateBackend();
+            Object.keys(ghostDefaults).forEach((key) => {
+                if (typeof ghostDefaults[key] === "number") this.data[key] = Number(this.data[key]);
+            });
+            this.data.ghostAllowServices = Boolean(this.data.ghostAllowServices);
+            this.data.enabled = Boolean(this.data.enabled);
+            this.data.smartSelection = Boolean(this.data.smartSelection);
             this.data.amount = Number(this.data.amount);
             this.data.maxPerPlayer = Number(this.data.maxPerPlayer);
             this.data.parkedAmount = Number(this.data.parkedAmount);
@@ -170,7 +189,8 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             beamjoyStore.send("BJTrafficSettings", [this.data]);
         };
         this.cancel = () => {
-            this.data = Object.assign({}, this.default);
+            this.data = angular.copy(this.default);
+            this.useGhost = this.data.backend === "ghost";
         };
     },
 });

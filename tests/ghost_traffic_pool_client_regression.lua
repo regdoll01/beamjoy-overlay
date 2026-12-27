@@ -4,13 +4,13 @@ local base = "ge/extensions/beamjoy/ghostTraffic"
 local roads, sim, render = require(base .. "Roads"), require(base .. "Sim"), require(base .. "Render")
 local rx, tx, objects, records, ids, trace = {}, {}, {}, {}, {}, {}
 local spawns, marks, ghostHides, ghostShows, inserted, removed = 0, 0, 0, 0, 0, 0
-local player
+local player, camera
 RESET_PHYSICS = 7
 
 vec3 = function(x, y, z) return { x = x, y = y, z = z } end
 quat = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end
 quatFromDir = function() return quat(0, 0, 0, 1) end
-getCameraPosition = function() return player end
+getCameraPosition = function() return camera or player end
 castRayStatic = function() return 3 end
 local nodes = {
     a = { pos = vec3(-100, 20, 10), radius = 4, links = { b = { inNode = "a" } } },
@@ -20,7 +20,9 @@ map = { getMap = function() return { nodes = nodes } end, request = function() e
 local sceneVehicles = {}
 be = {
     getObjectByID = function(_, id) return objects[id] end,
-    getPlayerVehicle = function() return player and { getPosition = function() return player end } end,
+    getPlayerVehicle = function()
+        return player and { getID = function() return 1000 end, getPosition = function() return player end }
+    end,
     getObjectCount = function()
         sceneVehicles = {}
         for _, veh in pairs(objects) do sceneVehicles[#sceneVehicles + 1] = veh end
@@ -80,7 +82,11 @@ end
 local drivers = {}
 extensions = {
     MPVehicleGE = {
-        getVehicleByGameID = function(id) return records[ids[id]] end,
+        getVehicleByGameID = function(id)
+            if id == 1000 and player then return { isLocal = true } end
+            return records[ids[id]]
+        end,
+        getVehicles = function() return records end,
         getVehicleByServerID = function(serverVID) return records[serverVID] end,
     },
     gameplay_traffic = {
@@ -104,7 +110,7 @@ jsonReadFile = function(path)
 end
 spawn = { spawnVehicle = function(model, config, pos, _, options)
     assert(model == "simple_traffic" and type(config.parts) == "table" and config.licenseName == "BJGPOOL")
-    assert(options.licenseText == config.licenseName and options.autoEnterVehicle == false and pos.z == -490)
+    assert(options.licenseText == config.licenseName and options.autoEnterVehicle == false and pos.z == (player or camera).z - 500)
     spawns = spawns + 1
     return makeVehicle(spawns, pos)
 end }
@@ -162,8 +168,16 @@ local stock = { { model = "simple_traffic", config = "vivace_base", weight = 100
 rx.ghostTrafficState({ active = true, generation = 5, catalogConfirmed = true, catalog = stock })
 rx.ghostTrafficPoolQuota(4, 25)
 rx.ghostTrafficPoolQuota(5, 2)
-player = vec3(5, 20, 10)
 local function tick(dt) service.onUpdate(dt, dt) end
+camera = vec3(900, 900, 50)
+local savedNearby = render.nearby
+render.nearby = function() error("no pool scan without an own vehicle") end
+beamjoy_ghostTrafficPool.update(1, nil, camera, true, true)
+assert(spawns == 0, "pool update without a position ignores the camera argument")
+tick(1)
+assert(spawns == 0, "free camera cannot spawn pool vehicles")
+render.nearby, camera = savedNearby, nil
+player = vec3(5, 20, 10)
 tick(1)
 tick(1)
 assert(spawns == 1 and marks == 1 and not last("ghostTrafficPoolRegister"), "only one unresolved spawn at a time")
@@ -184,6 +198,15 @@ tick(0.1)
 rx.ghostTrafficRealState(5, { serverVID = "1-1", active = false })
 for _ = 1, 4 do tick(1) end
 assert(spawns == 2, "steady quota does not spawn repeatedly")
+local parkedPosition = owner.pos
+player, camera = nil, vec3(900, 900, 50)
+rx.ghostTrafficPoolQuota(5, 0)
+render.nearby = function() error("no pool scan without an own vehicle") end
+tick(1)
+assert(spawns == 2 and objects[1] == owner and owner.pos == parkedPosition and objects[2],
+    "no focus leaves existing parked slots in place")
+rx.ghostTrafficPoolQuota(5, 2)
+render.nearby, player, camera = savedNearby, vec3(5, 20, 10), nil
 
 -- Verify collectVehicles relies on veh:getActive() and beamjoy_vehicles.vehicles[vid].isAi.
 do
@@ -325,16 +348,46 @@ assert(owner.alpha == 1 and owner.speed.x == 0 and owner.pos.z == -490 and owner
 tick(0.11)
 assert(owner:getActive() == false and inserted == 0 and not last("ghostTrafficPromoteAck"), "early demote cancels phase two")
 
+do
+    local fastPose = { 101, 400, 200, 90, 200, 0 }
+    for _, scenario in ipairs({
+        { roadZ = 10.5, x = 41.2, z = 10.5 },
+        { x = 40, z = 10 },
+        { roadZ = 12, x = 40, z = 10 },
+    }) do
+        roads.closest = function(x, y, hx, hy, radius)
+            if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
+            if x <= 40 then return { height = 10 } end
+            if scenario.roadZ then return { height = scenario.roadZ } end
+        end
+        roads.profile = function(edge, s, lane)
+            if edge.height then return edge.height end
+            return savedProfile(edge, s, lane)
+        end
+        rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = fastPose, lease = 3 })
+        tick(0.01)
+        assert(math.abs(owner.pos.x - scenario.x) < 1e-6 and owner.pos.y == 20 and owner.pos.z == scenario.z,
+            "owner leads by 1.2 m only when the road continues at a safe height")
+        rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = fastPose })
+        tick(0.01)
+    end
+    roads.closest, roads.profile = savedClosest, savedProfile
+end
+
 oldHide = ghostHides
 local savedSetShell = render.setShell
 local shellCalls = {}
-render.setShell = function(id, x, y, z, hx, hy)
-    shellCalls[#shellCalls + 1] = { id = id, x = x }
-    return savedSetShell(id, x, y, z, hx, hy)
+render.setShell = function(id, x, y, z, hx, hy, cfgIdx)
+    shellCalls[#shellCalls + 1] = { id = id, x = x, cfgIdx = cfgIdx }
+    return savedSetShell(id, x, y, z, hx, hy, cfgIdx)
 end
-rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 4 })
+local shellPose = { row2[1], row2[2], row2[3], row2[4], row2[5], 2 }
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = shellPose, lease = 4 })
 tick(0.01)
 assert(owner.alpha == 0 and shellCalls[#shellCalls] and shellCalls[#shellCalls].x ~= nil, "shell attaches during stabilization")
+assert(shellCalls[1].cfgIdx == 2, "initial shell uses the server pose config")
+tick(0.01)
+assert(#shellCalls > 1 and shellCalls[#shellCalls].cfgIdx == 2, "shell updates use the server pose config")
 -- Losing the BeamMP record mid-stabilization must clear the shell and restore mesh alpha.
 records["1-0"].isSpawned = false
 tick(0.01)
@@ -371,7 +424,7 @@ assert(owner.alpha == 1 and owner.speed.x == 25)
 for _, gap in ipairs({ 24, 13 }) do
     owner = makeVehicle(1, vec3(25, 20, -490))
     tick(0.01)
-    blocker = makeVehicle(21, vec3(40 + gap, 20, 10))
+    blocker = makeVehicle(21, vec3(owner.pos.x + gap, 20, 10))
     blocker.speed.x = 0
     tick(0.13)
     local expected = gap == 24 and 12.5 or 0
@@ -511,7 +564,11 @@ packet = { "foci", 5, 1, 1, 1, { { 2, 60, 20 } } }
 receive("foci")
 rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
 tick(0.15)
-assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host also uses foci with no scene vehicle")
+local stoppedAtFocus = false
+for _, row in ipairs(sim.snapshot()) do
+    if row[1] == 100 then stoppedAtFocus = row[2] == 550 and row[5] == 0 end
+end
+assert(stoppedAtFocus, "host also uses foci with no scene vehicle")
 
 service.onClientEndMission()
 assert(owner.deleted and not next(drivers) and not next(sim.snapshot()))
@@ -1127,8 +1184,9 @@ do
         }
     end
     local playerCar = sceneCar(1000, 0, 0, 20)
+    local selectedCar = playerCar
     be = {
-        getPlayerVehicle = function() return playerCar end,
+        getPlayerVehicle = function() return selectedCar end,
         getObjectCount = function() return #scene end,
         getObject = function(_, index) return scene[index + 1] end,
         getObjectByID = function() end,
@@ -1144,9 +1202,9 @@ do
         pool.start(7, { nearby = function() return nearby end })
         pool.handlers().ghostTrafficPoolAvailability(7, free)
         scene = { playerCar }
-        return pool
+        return pool, nearby
     end
-    local function step(pool) pool.update(0.4, vec3(0, 0, 10), nil, true, false) end
+    local function step(pool, ownVehicle) pool.update(0.4, vec3(0, 0, 10), nil, true, false, ownVehicle) end
     local function promotes()
         local list = {}
         for _, packet in ipairs(tx) do if packet[1] == "ghostTrafficPromote" then list[#list + 1] = packet end end
@@ -1159,15 +1217,22 @@ do
     local ahead = pool.relevance(focus, 12, 0, 12, 0, 0)
     local beside = pool.relevance(focus, 0, 5, 5, 0, 0)
     local behind = pool.relevance(focus, -40, 0, 40, 0, 0)
-    assert(ahead == 12 - 20 * 3 and beside == 8 and behind == 70, "relevance branches follow the original formula")
+    assert(ahead == 12 - 20 * 3 and beside == 8 and behind == 70)
     assert(ahead < beside and beside < behind)
+    assert(pool.relevance(focus, 12, 5, 13, 0, 0) == ahead, "the forward corridor includes lateral offsets up to 6 m")
     assert(pool.relevance(focus, 12, 0, 12, 20, 0) == 12, "no closing speed: plain along-track distance")
+    assert(pool.relevance(focus, 30, 40, 50, 0, -30) < 45, "crossing ghost with TTC <= 2.5 s is urgent")
+    assert(pool.relevance(focus, 30, 40, 50, 0, 30) >= 45, "a receding ghost at the same position is not urgent")
 
     -- scan(): picks the collision-course ghost, not the nearest one.
     pool = newPool(1, { { id = 1, x = 0, y = 5 }, { id = 2, x = 12, y = 0 } })
     step(pool)
     assert(#promotes() == 1 and promotes()[1][3] == 2 and promotes()[1][4] == true,
         "the ghost ahead on a collision course is promoted first and flagged urgent")
+
+    pool = newPool(0, { { id = 1, x = 60, y = 0, yaw = 270, speed = 50 }, { id = 2, x = 12, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 2, "a closing ghost at the bumper outranks a farther one")
 
     -- Exhausted pool: urgent ghost ignores the 16 m rule, still never overlaps a car body.
     pool = newPool(0, { { id = 3, x = 10, y = 0 } })
@@ -1178,9 +1243,32 @@ do
     step(pool); step(pool)
     assert(#promotes() == 1, "interval and per-ghost cooldown prevent repeated urgent requests")
 
-    pool = newPool(0, { { id = 4, x = 4, y = 0 } })
+    pool = newPool(0, { { id = 4, x = 3.5, y = 0 } })
     step(pool)
-    assert(#promotes() == 0, "urgent promotion still refuses a ghost overlapping a real car body (4 m)")
+    assert(#promotes() == 0, "urgent promotion refuses a ghost overlapping a real car body at 3.5 m")
+    pool = newPool(0, { { id = 4, x = 4.5, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][4] == true, "urgent promotion allows the almost-touching ghost at 4.5 m")
+
+    local nearby
+    pool, nearby = newPool(1, { { id = 7, x = -40, y = 0 } })
+    local function scanAfter(dt) pool.update(dt, vec3(0, 0, 10), nil, true, false, playerCar) end
+    scanAfter(0)
+    assert(#promotes() == 1 and promotes()[1][4] == false)
+    nearby[2] = { id = 8, distance = 144, pose = { x = 12, y = 0, yaw = 90 } }
+    scanAfter(0.15)
+    assert(#promotes() == 2 and promotes()[2][3] == 8 and promotes()[2][4] == true,
+        "the next scan can promote an urgent ghost while the ordinary interval is still active")
+    nearby[3] = { id = 9, distance = 169, pose = { x = 13, y = 0, yaw = 90 } }
+    scanAfter(0.125)
+    assert(#promotes() == 2)
+    scanAfter(0.125)
+    assert(#promotes() == 3 and promotes()[3][3] == 9 and promotes()[3][4] == true,
+        "another urgent request can be sent after 0.25 s")
+    nearby[1].distance, nearby[1].pose.x = 100, 10
+    scanAfter(1.125)
+    assert(promotes()[4][3] == 7 and promotes()[4][4] == true,
+        "a previously ordinary request can be retried urgently after 1.5 s")
 
     -- Non-urgent ghost with no free slot sends nothing; with a free slot it is flagged false.
     pool = newPool(0, { { id = 5, x = -40, y = 0 } })
@@ -1195,6 +1283,45 @@ do
     step(pool)
     assert(#promotes() == 0, "non-urgent ghost keeps the 16 m spacing")
 
+    selectedCar = sceneCar(1003, 900, 900, -20)
+    selectedCar.getDirectionVector = function() return vec3(-1, 0, 0) end
+    local aiCar = sceneCar(1004, 300, 300, 0)
+    aiCar.jbeam = "simple_traffic"
+    playerCar.jbeam = "unicycle"
+    local savedGetByGameID, savedGetVehicles = extensions.MPVehicleGE.getVehicleByGameID,
+        extensions.MPVehicleGE.getVehicles
+    local savedRegistry = beamjoy_vehicles.vehicles
+    local mpRecords = {
+        { gameVehicleID = 1003, isLocal = false },
+        { gameVehicleID = 1004, isLocal = true },
+        { gameVehicleID = 1005, isLocal = true },
+        { gameVehicleID = 1000, isLocal = true },
+    }
+    local localObjects = { [1000] = playerCar, [1003] = selectedCar, [1004] = aiCar }
+    be.getObjectByID = function(_, id) return localObjects[id] end
+    extensions.MPVehicleGE.getVehicles = function() return mpRecords end
+    extensions.MPVehicleGE.getVehicleByGameID = function(id)
+        for _, record in ipairs(mpRecords) do
+            if record.gameVehicleID == id then return record end
+        end
+    end
+    beamjoy_vehicles.vehicles = { [1004] = { isAi = true } }
+    local targets = { { id = 1, x = 0, y = 6 }, { id = 2, x = 12, y = 0 }, { id = 3, x = -40, y = 0 } }
+    pool = newPool(1, targets)
+    step(pool, playerCar)
+    assert(#promotes() == 1 and promotes()[1][3] == 2,
+        "pool ranks ghosts using the supplied own vehicle's direction and speed while spectating")
+    assert(pool.getOwnPlayerVehicle() == playerCar, "remote, AI and missing cars are skipped; own unicycle counts")
+    pool = newPool(1, targets)
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 1,
+        "without an explicit own vehicle, pool ignores the spectated vehicle's motion")
+    local mp = extensions.MPVehicleGE
+    extensions.MPVehicleGE = nil
+    assert(pool.getOwnPlayerVehicle() == selectedCar, "without BeamMP the current vehicle is the fallback")
+    extensions.MPVehicleGE = mp
+    extensions.MPVehicleGE.getVehicleByGameID, extensions.MPVehicleGE.getVehicles = savedGetByGameID, savedGetVehicles
+    beamjoy_vehicles.vehicles = savedRegistry
     be, tx, rx = savedBe, savedTx, savedRx
 end
 
@@ -1248,6 +1375,185 @@ do
     assert(#started == 3 and started[3].model == "simple_traffic", "a missing config does not block filling the pool")
     rx.ghostTrafficState({ active = true, generation = 11, reset = true, catalog = stock, catalogConfirmed = false })
     assert(started[1].v.deleted and started[2].v.deleted and started[3].v.deleted and not pool.ownsLocal(started[2].v.id))
+
+    local retryCatalog = { typed[1], typed[2] }
+    rx.ghostTrafficState({ active = true, generation = 12, reset = true, catalog = retryCatalog, catalogConfirmed = true })
+    assert(rx.ghostTrafficPoolDenied, "the client handles server spawn denials")
+    rx.ghostTrafficPoolQuota(12, 2)
+    tick(1)
+    assert(#started == 4)
+    local function expectRetryAfter(seconds)
+        local before = #started
+        tick(seconds - 1)
+        assert(#started == before, "backoff holds across all configs")
+        tick(1)
+        assert(#started == before + 1, "the next attempt starts after the backoff")
+    end
+
+    rx.ghostTrafficPoolDenied(12)
+    expectRetryAfter(5)
+    assert(started[4].v.deleted and started[5].model ~= started[4].model)
+    rx.ghostTrafficPoolDenied(12)
+    rx.ghostTrafficPoolQuota(12, 0)
+    tick(1)
+    rx.ghostTrafficPoolQuota(12, 2)
+    expectRetryAfter(9)
+
+    local unregistered = started[6].v
+    publishVehicle(unregistered.id, "12-1")
+    tick(0); tick(0)
+    local registrations = count("ghostTrafficPoolRegister")
+    assert(last("ghostTrafficPoolRegister")[2] == 12 and last("ghostTrafficPoolRegister")[3] == 1)
+    tick(19)
+    assert(count("ghostTrafficPoolRegister") == registrations + 1 and #started == 6)
+    tick(1)
+    assert(unregistered.deleted and count("ghostTrafficPoolRegister") == registrations + 1)
+    expectRetryAfter(20)
+    assert(count("ghostTrafficPoolRegister") == registrations + 1, "timed-out slot no longer registers")
+
+    rx.ghostTrafficPoolDenied(12)
+    expectRetryAfter(30)
+    rx.ghostTrafficPoolDenied(12)
+    expectRetryAfter(30)
+    local accepted = started[9].v
+    publishVehicle(accepted.id, "12-2")
+    rx.ghostTrafficPoolDenied(11)
+    tick(0); tick(0)
+    assert(last("ghostTrafficPoolRegister")[3] == 2 and not accepted.deleted)
+    rx.ghostTrafficRealState(12, { serverVID = "12-2", active = false })
+    tick(1); tick(0)
+    assert(#started == 10)
+    rx.ghostTrafficPoolDenied(12)
+    expectRetryAfter(5)
+
+    rx.ghostTrafficPoolDenied(12)
+    rx.ghostTrafficState({ active = true, generation = 13, reset = true, catalog = retryCatalog, catalogConfirmed = true })
+    rx.ghostTrafficPoolQuota(13, 1)
+    tick(1)
+    assert(#started == 12, "clearing the pool discards the previous spawn deadline")
+    rx.ghostTrafficPoolDenied(13)
+    expectRetryAfter(5)
     service.onExtensionUnloaded()
+end
+
+do
+    local firstID = 4000
+    local slotCount = 11
+    local spawnedModels = {}
+    spawn.spawnVehicle = function(model, _, pos)
+        spawnedModels[#spawnedModels + 1] = model
+        return makeVehicle(firstID + #spawnedModels, pos)
+    end
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 14, catalogConfirmed = true, catalog = {
+        stock[1], { model = "custom_fleet", config = "compact", weight = 10 },
+    } })
+    rx.ghostTrafficPoolQuota(14, slotCount)
+    for index = 1, slotCount do
+        tick(1)
+        local serverVID = "14-" .. index
+        assert(#spawnedModels == index)
+        publishVehicle(firstID + index, serverVID)
+        tick(0); tick(0)
+        assert(last("ghostTrafficPoolRegister")[3] == index)
+        rx.ghostTrafficRealState(14, { serverVID = serverVID, active = false })
+        tick(0)
+    end
+    local rareCount = 0
+    for _, model in ipairs(spawnedModels) do
+        if model == "custom_fleet" then rareCount = rareCount + 1 end
+    end
+    assert(rareCount == 1 and spawnedModels[1] == "simple_traffic" and spawnedModels[2] == "custom_fleet",
+        "weights 100 and 10 produce ten common cars and one rare car, with rotation breaking ties")
+    service.onExtensionUnloaded()
+end
+do
+    local pool, gen, id, serverVID = beamjoy_ghostTrafficPool, 15, 4500, "15-1"
+    local focus = vec3(5, 20, 10)
+    local shell, playerID
+    local function step(dt, canSpawn)
+        pool.update(dt, focus, nil, true, canSpawn)
+    end
+    be.getPlayerVehicleID = function() return playerID or -1 end
+    spawn.spawnVehicle = function(_, _, pos) return makeVehicle(id, pos) end
+    assert(roads.build())
+    pool.start(gen, {
+        nearby = function() return {} end,
+        hideGhost = function() end, showGhost = function() end,
+        setShell = function(_, x) shell = x end,
+    })
+    local handlers = pool.handlers()
+    handlers.ghostTrafficPoolQuota(gen, 1)
+    local function register(seq)
+        step(1, true)
+        publishVehicle(id, serverVID)
+        step(0.1)
+        step(0.01)
+        handlers.ghostTrafficRealState(gen, { serverVID = serverVID, active = false, slotSeq = seq })
+        return objects[id]
+    end
+    local function promote(lease)
+        handlers.ghostTrafficRealState(gen, { serverVID = serverVID, active = true, slotSeq = 51,
+            ghostId = lease, lease = lease, pose = { lease, 250, 200, 90, 80, 1 } })
+        step(0.01)
+    end
+
+    local car = register(51)
+    promote(1)
+    assert(car.alpha == 0)
+    local position, direction, velocity = car.getPosition, car.getDirectionVector, car.getVelocity
+    local positionReads = 0
+    car.getPosition = function(self)
+        positionReads = positionReads + 1
+        if positionReads ~= 2 then return position(self) end
+    end
+    step(0.2)
+    assert(car.alpha == 1 and last("ghostTrafficPromoteAck")[3] == 1,
+        "a position lost during finalization still completes the handoff visibly")
+
+    local demotes = count("ghostTrafficDemote")
+    car.pos.x = focus.x + 250
+    car.getPosition = function() end
+    step(0.2)
+    car.getPosition = position
+    car.getDirectionVector = function() end
+    step(0.2)
+    assert(count("ghostTrafficDemote") == demotes, "scan skips missing position or direction")
+    car.getDirectionVector, car.getVelocity = direction, function() end
+    step(0.2)
+    assert(count("ghostTrafficDemote") == demotes + 1 and last("ghostTrafficDemote")[7] == 0)
+    car.getVelocity = velocity
+
+    handlers.ghostTrafficRealState(gen, { serverVID = serverVID, active = false, slotSeq = 51 })
+    step(0.2)
+    promote(2)
+    assert(car.alpha == 0 and shell)
+    car.getPosition = function() end
+    step(1.5)
+    assert(car.alpha == 0, "promotion can still settle before its deadline")
+    step(0.2)
+    assert(car.alpha == 1 and not shell, "timeout restores the mesh and removes the shell")
+    car.getPosition = position
+    step(0.2)
+    assert(car.alpha == 1 and last("ghostTrafficPromoteAck")[3] == 1, "timed-out lease does not hide the car again")
+
+    playerID = id
+    step(0.1)
+    assert(not pool.ownsLocal(id))
+    playerID = nil
+    local replacement = register(52)
+    assert(replacement ~= car and pool.ownsLocal(id))
+    handlers.ghostTrafficPoolRemove(gen, serverVID, nil, nil, true, 51)
+    assert(pool.ownsLocal(id), "late removal leaves a replacement slot owned")
+    local forgets = count("ghostTrafficPoolForget")
+    playerID = id
+    step(0.1)
+    assert(not pool.ownsLocal(id) and count("ghostTrafficPoolForget") == forgets + 1,
+        "a different vehicle reusing the local ID can be taken over")
+    playerID = nil
+    register(53)
+    handlers.ghostTrafficPoolRemove(gen, serverVID, nil, nil, true, 53)
+    assert(not pool.ownsLocal(id), "removal of the current slot clears ownership")
+    pool.clear()
 end
 print("ghost traffic pool client regression PASS")

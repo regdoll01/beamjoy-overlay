@@ -1,14 +1,15 @@
 -- SPDX-License-Identifier: GPL-3.0-only
 local M = {}
 local EVENT = "BJGhostTrafficSnap"
-local AOI = 550
 local MAX_BYTES = 3799
 local PART_SIZE = 50
-local HOST_TIMEOUT = 4
+local MAX_RELAYS_PER_SEC = 8
+local HOST_TIMEOUT = 10
+local FOCUS_GRACE = 10
 local generation, sequence = 0, 0
 local hostPID, lastReceived, incoming
-local snapshot, foci, lastFoci, ready = {}, {}, {}, {}
-local enabled, maxGhosts
+local snapshot, foci, lastFoci, lastFociAt, ready = {}, {}, {}, {}, {}
+local enabled, settings
 local retryAt = {}
 local relaySecond, relayed, metaSecond = 0, 0, nil
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
@@ -32,18 +33,44 @@ local function integer(value, min, max)
     return type(value) == "number" and value >= min and value <= max and value % 1 == 0
 end
 
+local numericSettings = {
+    ghostMaxGhosts = { 120, 0, 300 },
+    ghostGhostsPerPlayer = { 120, 0, 300 },
+    ghostMaxRealVehicles = { 10, 1, 25 },
+    ghostRealPerPlayer = { 10, 1, 25 },
+    ghostSpawnRadius = { 340, 200, 600 },
+    ghostPromoteDist = { 95, 45, 180 },
+    ghostMinDist = { 0, 0, 500 },
+    ghostAggression = { 0.30, 0.10, 1.00, true },
+    ghostOvertake = { 0.30, 0.00, 1.00, true },
+    ghostLampScale = { 25, 10, 300 },
+    ghostLampDist = { 100, 50, 500 },
+}
+
+local function validNumber(value, rule)
+    if not rule[4] then return integer(value, rule[2], rule[3]) end
+    return type(value) == "number" and value >= rule[2] and value <= rule[3]
+end
+
+local function ghostSettings(config)
+    local result = { ghostAllowServices = config.ghostAllowServices ~= false }
+    for key, rule in pairs(numericSettings) do
+        local value = config[key]
+        result[key] = validNumber(value, rule) and value or rule[1]
+    end
+    return result
+end
+
 local function validPosition(value)
     return type(value) == "number" and math.abs(value) <= 1000000
 end
 
 local function getConfig()
-    local config = services_config.data.Traffic
-    return {
-        enabled = config.enabled == true,
-        backend = config.backend == "ghost" and "ghost" or "native",
-        ghostMaxGhosts = integer(config.ghostMaxGhosts, 0, 300) and config.ghostMaxGhosts or 120,
-        ghostMaxRealVehicles = integer(config.ghostMaxRealVehicles, 1, 25) and config.ghostMaxRealVehicles or 10,
-    }
+    local stored = services_config.data.Traffic
+    local config = ghostSettings(stored)
+    config.enabled = stored.enabled == true
+    config.backend = stored.backend == "ghost" and "ghost" or "native"
+    return config
 end
 
 local function hasActiveMode()
@@ -63,19 +90,29 @@ local function hasActiveMode()
         next(services_freeroamChallenges and services_freeroamChallenges.lanes or {}) ~= nil
 end
 
-local function validateSettings(settings)
+local function validateSettings(values)
     local config = getConfig()
-    for _, key in ipairs({ "backend", "ghostMaxGhosts", "ghostMaxRealVehicles" }) do
-        if settings[key] ~= nil then config[key] = settings[key] end
-    end
-    if (config.backend ~= "native" and config.backend ~= "ghost") or
-        not integer(config.ghostMaxGhosts, 0, 300) or
-        not integer(config.ghostMaxRealVehicles, 1, 25) then
+    if values.backend ~= nil and values.backend ~= "native" and values.backend ~= "ghost"
+        or values.ghostAllowServices ~= nil and type(values.ghostAllowServices) ~= "boolean" then
         return nil, "beamjoy.ghostTraffic.invalidSettings"
     end
-    if config.backend == "ghost" and (getConfig().backend ~= "ghost" or settings.enabled) and hasActiveMode() then
+    for key, rule in pairs(numericSettings) do
+        local value = values[key]
+        if value ~= nil then
+            if not validNumber(value, rule) then return nil, "beamjoy.ghostTraffic.invalidSettings" end
+            config[key] = value
+        end
+    end
+    if config.ghostMinDist >= config.ghostSpawnRadius then
+        return nil, "beamjoy.ghostTraffic.invalidSettings"
+    end
+    local backend = values.backend or config.backend
+    if type(values.enabled) == "boolean" then config.enabled = values.enabled end
+    if backend == "ghost" and config.enabled and (config.backend ~= backend or values.enabled == true) and hasActiveMode() then
         return nil, "beamjoy.ghostTraffic.modeActive"
     end
+    config.backend = backend
+    if values.ghostAllowServices ~= nil then config.ghostAllowServices = values.ghostAllowServices end
     return config
 end
 
@@ -128,19 +165,20 @@ local function position(player)
 end
 
 local function refreshFoci()
+    local now = GetCurrentTime()
     for pid in pairs(foci) do
-        if not ready[pid] then foci[pid], lastFoci[pid] = nil, nil end
+        if not ready[pid] then foci[pid], lastFoci[pid], lastFociAt[pid] = nil, nil, nil end
     end
     for _, player in pairs(services_players.players) do
         local pid = player.playerID
         if ready[pid] then
             local pos, hasVehicle = position(player)
             if pos then
-                foci[pid], lastFoci[pid] = pos, pos
-            elseif hasVehicle and lastFoci[pid] then
+                foci[pid], lastFoci[pid], lastFociAt[pid] = pos, pos, now
+            elseif lastFoci[pid] and (hasVehicle or (lastFociAt[pid] and now - lastFociAt[pid] <= FOCUS_GRACE)) then
                 foci[pid] = lastFoci[pid]
             else
-                foci[pid], lastFoci[pid] = nil, nil
+                foci[pid], lastFoci[pid], lastFociAt[pid] = nil, nil, nil
             end
         end
     end
@@ -155,14 +193,16 @@ end
 
 local function state(fullReset)
     return { active = enabled == true, generation = generation, hostPID = hostPID,
-        maxGhosts = maxGhosts, reset = fullReset, catalog = catalog, catalogConfirmed = catalogConfirmed }
+        maxGhosts = settings.ghostMaxGhosts, settings = settings,
+        reset = fullReset, catalog = catalog, catalogConfirmed = catalogConfirmed }
 end
 
 local function rowsFor(playerID)
     local rows, focus = {}, playerID and (foci[playerID] or lastFoci[playerID]) or nil
+    local aoi = math.max(300, settings.ghostSpawnRadius + 135) + 75
     for _, ghost in pairs(snapshot) do
         local row = ghost.pose
-        if not playerID or not focus or (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= AOI ^ 2 then
+        if not focus or (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= aoi ^ 2 then
             rows[#rows + 1] = row
         end
     end
@@ -188,13 +228,15 @@ local function assignHost(playerID, fullReset)
     generation, sequence = generation + 1, 0
     relayed, metaSecond = 0, nil
     local pool = services_ghostTrafficPool
-    pool.reset(generation, hostPID, getConfig().ghostMaxRealVehicles, ready, foci, not fullReset)
+    pool.reset(generation, hostPID, settings.ghostMaxRealVehicles, ready, foci, not fullReset,
+        settings.ghostRealPerPlayer, settings.ghostPromoteDist)
     pool.setCatalog(generation, catalog)
     for _, ghost in pairs(snapshot) do ghost.mode = "GHOST" end
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficState", state(fullReset))
     if hostPID then
         communications_tx.sendToPlayer(hostPID, "ghostTrafficHostAssign",
-            { generation = generation, lastSnapshot = rowsFor(), foci = listFoci(), maxGhosts = maxGhosts,
+            { generation = generation, lastSnapshot = rowsFor(), foci = listFoci(),
+                maxGhosts = settings.ghostMaxGhosts, settings = settings,
                 selection = modelSettings, catalog = catalog, catalogConfirmed = catalogConfirmed })
         pool.rebalance()
     end
@@ -229,7 +271,6 @@ local function onSlowUpdate()
     services_ghostTrafficPool.slowUpdate(foci)
 end
 
-local maxRealVehicles
 local function copySelection(values, valueType)
     local result = {}
     if type(values) == "table" then
@@ -249,9 +290,9 @@ local function sameValues(a, b)
 end
 
 local function settingsChanged()
-    local config = getConfig()
-    local active = isActive()
     local conf = services_config.data.Traffic
+    local config = ghostSettings(conf)
+    local active = conf.enabled == true and conf.backend == "ghost"
     local selection = {
         models = copySelection(conf.models or { "simple_traffic" }, "string"),
         weights = copySelection(conf.weights, "number"),
@@ -261,19 +302,22 @@ local function settingsChanged()
         or not sameValues(modelSettings.weights, selection.weights)
         or modelSettings.smartSelection ~= selection.smartSelection
     modelSettings = selection
-    local changed = enabled ~= active or maxGhosts ~= config.ghostMaxGhosts
-        or maxRealVehicles ~= config.ghostMaxRealVehicles or (active and selectionChanged)
-    local publish = changed and (active or enabled)
-    enabled, maxGhosts = active, config.ghostMaxGhosts
-    maxRealVehicles = config.ghostMaxRealVehicles
-    if publish then
+    local resetNeeded = enabled ~= active or (active and (selectionChanged
+        or settings.ghostAllowServices ~= config.ghostAllowServices))
+    local publishReset = resetNeeded and (active or enabled)
+    local changed = not settings or not sameValues(settings, config)
+    enabled, settings = active, config
+    if publishReset then
         reset()
         onSlowUpdate()
+    elseif active and changed then
+        services_ghostTrafficPool.setSettings(config.ghostMaxRealVehicles, config.ghostRealPerPlayer, config.ghostPromoteDist)
+        communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficState", state())
     end
 end
 
 local function onMapChanged()
-    ready, foci, lastFoci = {}, {}, {}
+    ready, foci, lastFoci, lastFociAt = {}, {}, {}, {}
     if enabled then reset() end
 end
 
@@ -294,7 +338,7 @@ local function clientReady(ctxt)
 end
 
 local function onPlayerDisconnect(playerID)
-    ready[playerID], foci[playerID], lastFoci[playerID], retryAt[playerID] = nil, nil, nil, nil
+    ready[playerID], foci[playerID], lastFoci[playerID], lastFociAt[playerID], retryAt[playerID] = nil, nil, nil, nil, nil
     services_ghostTrafficPool.disconnect(playerID)
     if not enabled then return end
     if not next(ready) then
@@ -342,7 +386,7 @@ local function onSnapshot(playerID, data)
     if not enabled or playerID ~= hostPID or type(data) ~= "string" or #data > MAX_BYTES then return end
     local now = GetCurrentTime()
     if now ~= relaySecond then relaySecond, relayed = now, 0 end
-    if relayed >= 5 then return end
+    if relayed >= MAX_RELAYS_PER_SEC then return end
     local ok, packet = pcall(utils_json.parse, data)
     if not ok or type(packet) ~= "table" then return end
     local gen, seq, part, count, rows = packet[1], packet[2], packet[3], packet[4], packet[5]
@@ -362,24 +406,26 @@ local function onSnapshot(playerID, data)
     incoming.parts[part] = cleanRows
     incoming.received = incoming.received + 1
     if incoming.received ~= count then return end
-    local nextSnapshot, total = {}, 0
+    local nextSnapshot, total, unlocked = {}, 0, 0
     for _, chunk in ipairs(incoming.parts) do
         for _, row in ipairs(chunk) do
             local id = row[1]
             total = total + 1
-            if total > maxGhosts or nextSnapshot[id] then incoming = nil; return end
+            if total > 300 or nextSnapshot[id] then incoming = nil; return end
             local previous = snapshot[id]
             local locked = previous and previous.mode ~= "GHOST"
+            if not locked then unlocked = unlocked + 1 end
             nextSnapshot[id] = { mode = previous and previous.mode or "GHOST", pose = locked and previous.pose or row }
         end
     end
     for id, ghost in pairs(snapshot) do
         if ghost.mode ~= "GHOST" and not nextSnapshot[id] then
             total = total + 1
-            if total > maxGhosts then incoming = nil; return end
             nextSnapshot[id] = ghost
         end
     end
+    -- A lower limit can leave more leased real vehicles than the new ghost budget.
+    if total > settings.ghostMaxGhosts and unlocked > 0 then incoming = nil; return end
     snapshot, sequence, lastReceived, incoming = nextSnapshot, seq, now, nil
     relayed = relayed + 1
     for pid in pairs(ready) do emit(pid, "snapshot", rowsFor(pid)) end

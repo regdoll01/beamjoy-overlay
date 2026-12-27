@@ -2,6 +2,7 @@
 local M = {}
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local KEEP, SPAWN_MIN, SPAWN, DESPAWN = 120, 140, 340, 420
+local MIN_DIST, AGGRESSION = 0, 0.30
 local CELL, LOOK_AHEAD, MAX_LOOK_AHEAD = 25, 36, 72
 local STOP_GAP_REAL, STOP_GAP_GHOST, MIN_GAP_GHOST = 7.5, 6.5, 6.0
 local A_MAX, B_COMF, T_HEAD = 2.5, 3.0, 1.1
@@ -513,7 +514,7 @@ local function move(ghost, dt, grid, position, occupancy)
     local v = ghost.speed
     local reach = math.max(LOOK_AHEAD, math.min(MAX_LOOK_AHEAD, 12 + v * 1.8))
     local state = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
-    local baseSpeed = ghost.edge.speed * (ghost.v0mul or 1)
+    local baseSpeed = ghost.edge.speed * (ghost.v0mul or 1) * (0.85 + 0.5 * AGGRESSION)
     local desired = trafficLimit(grid, position, baseSpeed, reach, state)
     local nextEdge = nextEdgeLimit(ghost, occupancy, grid, position, reach, state)
     local isBend = false
@@ -632,22 +633,31 @@ local function advance(dt)
     end
 end
 
-local function fill(limit)
+local function fill(limit, perPlayer)
+    perPlayer = perPlayer or limit
     local counts, candidates, spawned = {}, {}, {}
-    local total = 0
+    local unpaused, total = {}, 0
     for id, ghost in pairs(ghosts) do
-        local x, y = roads.point(ghost.edge, ghost.s, ghost.lane)
+        local x, y = ghostPose(ghost)
         local index, d2 = nearest(x, y)
-        if ghost.paused then
-            total = total + 1
-        elseif d2 > DESPAWN ^ 2 then
+        if not ghost.paused and d2 > DESPAWN ^ 2 then
             ghosts[id] = nil
         else
-            counts[index] = (counts[index] or 0) + 1
+            if index then counts[index] = (counts[index] or 0) + 1 end
             total = total + 1
+            if not ghost.paused then unpaused[#unpaused + 1] = { id = id, d2 = d2 } end
         end
     end
-    if total >= limit or #foci == 0 then return spawned end
+    if total > limit then
+        table.sort(unpaused, function(a, b)
+            if a.d2 == b.d2 then return a.id > b.id end
+            return a.d2 > b.d2
+        end)
+        for i = 1, math.min(total - limit, #unpaused) do ghosts[unpaused[i].id] = nil end
+    end
+    if total >= limit or #foci == 0 or perPlayer == 0 then return spawned end
+    local keepDist = math.max(KEEP, MIN_DIST)
+    local spawnMinDist = math.max(SPAWN_MIN, MIN_DIST)
     for i, focus in ipairs(foci) do candidates[i] = roads.nearby(focus[2], focus[3], SPAWN) end
     -- Give each occupied area an opportunity. Overlapping bubbles share the same ID space.
     for attempt = 1, math.min(64, (limit - total) * 8) do
@@ -655,7 +665,8 @@ local function fill(limit)
         local index, count
         for i, choices in ipairs(candidates) do
             local populated = counts[i] or 0
-            if #choices > 0 and (not count or populated < count or (populated == count and (i + attempt) % #foci == 0)) then
+            if #choices > 0 and populated < perPlayer
+                and (not count or populated < count or (populated == count and (i + attempt) % #foci == 0)) then
                 index, count = i, populated
             end
         end
@@ -663,7 +674,7 @@ local function fill(limit)
         -- If the emptiest focus has little suitable road, still try its neighbours.
         if attempt % 3 == 0 then index = (attempt / 3 - 1) % #foci + 1 end
         local list = candidates[index]
-        if #list > 0 then
+        if #list > 0 and (counts[index] or 0) < perPlayer then
             local edge = list[math.random(#list)]
             local s, lane = math.random() * edge.length, math.random(#edge.lanes)
             local candidate = {
@@ -673,7 +684,8 @@ local function fill(limit)
             ensureNextEdge(candidate)
             local x, y = ghostPose(candidate)
             local closestFocus, d2 = nearest(x, y)
-            local clear = d2 >= SPAWN_MIN ^ 2 and d2 > KEEP ^ 2 and d2 < SPAWN ^ 2
+            local clear = (counts[closestFocus] or 0) < perPlayer
+                and d2 >= spawnMinDist ^ 2 and d2 > keepDist ^ 2 and d2 < SPAWN ^ 2
             if clear then
                 for _, obstacle in ipairs(obstacles) do
                     if (x - obstacle.x) ^ 2 + (y - obstacle.y) ^ 2 < 15 ^ 2 then clear = false; break end
@@ -729,6 +741,14 @@ M.resume = function(id, x, y, yaw, speed, cfgIdx)
 end
 M.setFoci = setFoci
 M.setCatalog = setCatalog
+M.setSettings = function(settings)
+    local s = settings or {}
+    SPAWN = s.ghostSpawnRadius or 340
+    KEEP = s.ghostSpawnRadius and math.floor(SPAWN * 0.35 + 0.5) or 120
+    SPAWN_MIN = s.ghostSpawnRadius and math.floor(SPAWN * 0.41 + 0.5) or 140
+    DESPAWN = SPAWN + 80
+    MIN_DIST, AGGRESSION = math.min(s.ghostMinDist or 0, SPAWN - 20), s.ghostAggression or 0.30
+end
 M.setObstacles = function(list) obstacles = list or {} end
 M.setSignals = function(mapSignals) signals = type(mapSignals) == "table" and mapSignals or nil end
 M.reset = function()

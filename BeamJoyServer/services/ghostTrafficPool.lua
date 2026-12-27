@@ -3,9 +3,9 @@ local M = {}
 local PLATE = "BJGPOOL"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local catalog, allowedModels = DEFAULT_CATALOG, { simple_traffic = true }
-local PROMOTE_DIST, DEMOTE_DIST = 95, 135
-local ACK_TIMEOUT, COOLDOWN = 3, 5
+local ACK_TIMEOUT, COOLDOWN, URGENT_COOLDOWN = 3, 5, 1.5
 local generation, host, limit, ready, foci, clock
+local perPlayerLimit, promoteDist, demoteDist
 local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
 local lease, freeSlots, slotSeq = 0, nil, 0
 
@@ -58,45 +58,69 @@ local function publishAvailability(pid)
     end
 end
 
--- A quota is the total inventory allowed for an owner, including their active slots.
+-- Keep existing inventory in the shared pool unless the limit shrinks.
 -- Native spawns in flight and retiring cars still occupy capacity until BeamMP deletes them.
 local function rebalance(readyPID)
     if not host then return end
-    local ordered, targets, counts = {}, {}, {}
-    local physical, busy = 0, 0
+    local ordered, targets, busy = {}, {}, {}
+    local physical, totalCurrent = 0, 0
     for pid in pairs(ready) do
         ordered[#ordered + 1] = pid
-        targets[pid], counts[pid] = 0, 0
-    end
-    table.sort(ordered, function(a, b) return ready[a] < ready[b] end)
-    for _, slot in pairs(vehicles) do
-        physical = physical + 1
-        if slot.generation == generation and targets[slot.pid] then
-            counts[slot.pid] = counts[slot.pid] + 1
-            if slot.ghostId then
-                targets[slot.pid], busy = targets[slot.pid] + 1, busy + 1
-            end
-        end
+        targets[pid], busy[pid] = 0, 0
     end
     if #ordered == 0 then return end
-    for _ = busy + 1, limit do
-        local least = ordered[1]
-        for _, pid in ipairs(ordered) do
-            if targets[pid] < targets[least] then least = pid end
+    table.sort(ordered, function(a, b)
+        if ready[a] == ready[b] then return a < b end
+        return ready[a] < ready[b]
+    end)
+    for _, slot in pairs(vehicles) do
+        physical = physical + 1
+        if slot.generation == generation and ready[slot.pid] then
+            targets[slot.pid] = targets[slot.pid] + 1
+            totalCurrent = totalCurrent + 1
+            if slot.ghostId ~= nil then busy[slot.pid] = busy[slot.pid] + 1 end
         end
+    end
+    for _, pid in ipairs(ordered) do
+        local target = math.max(busy[pid], math.min(targets[pid], perPlayerLimit))
+        totalCurrent = totalCurrent - (targets[pid] - target)
+        targets[pid] = target
+    end
+    for _ = limit + 1, totalCurrent do
+        local most
+        for _, pid in ipairs(ordered) do
+            if targets[pid] > busy[pid] and (not most or targets[pid] >= targets[most]) then most = pid end
+        end
+        if not most then break end
+        targets[most] = targets[most] - 1
+    end
+    for _ = physical + 1, limit do
+        local least
+        for _, pid in ipairs(ordered) do
+            if targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then least = pid end
+        end
+        if not least then break end
         targets[least] = targets[least] + 1
     end
-    local spare = math.max(0, limit - physical)
     for _, pid in ipairs(ordered) do
-        local extra = math.min(spare, math.max(0, targets[pid] - counts[pid]))
-        local quota = math.min(counts[pid], targets[pid]) + extra
-        spare = spare - extra
+        local quota = targets[pid]
         if quota ~= quotas[pid] then
             quotas[pid] = quota
             send(pid, "ghostTrafficPoolQuota", quota)
         end
     end
     publishAvailability(readyPID)
+end
+
+local function configure(maxReal, perPlayer, distance)
+    limit, perPlayerLimit, promoteDist = maxReal, perPlayer or maxReal, distance or 95
+    demoteDist = math.max(promoteDist + 25, math.floor(promoteDist * 1.35 + 0.5))
+end
+
+local function setSettings(maxReal, perPlayer, distance)
+    local quotasChanged = limit ~= maxReal or perPlayerLimit ~= perPlayer
+    configure(maxReal, perPlayer, distance)
+    if quotasChanged then rebalance() end
 end
 
 local function readPose(slot, fallback)
@@ -139,7 +163,7 @@ local function release(slot, pose, silent)
     return pose
 end
 
-local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePoses)
+local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePoses, perPlayer, distance)
     if preservePoses then
         for id, slot in pairs(occupied) do
             local ghost = services_ghostTraffic.getSnapshot()[id]
@@ -149,7 +173,8 @@ local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePos
             end
         end
     end
-    generation, host, limit, ready, foci = gen, hostPID, maxReal, readyPlayers, positions
+    generation, host, ready, foci = gen, hostPID, readyPlayers, positions
+    configure(maxReal, perPlayer, distance)
     quotas, occupied, cooldowns = {}, {}, {}
     freeSlots = nil
     -- Keep native admissions across generation changes until deletion is confirmed.
@@ -175,13 +200,19 @@ end
 
 local function denySpawn(player, jbeam, data)
     if not hasPoolPlate(data) then return false end
-    if not isPoolSpawn(jbeam, data) then return true end
+    local pid = player.playerID
     local owned, total = 0, 0
     for _, slot in pairs(vehicles) do
         total = total + 1
-        if slot.pid == player.playerID and slot.generation == generation then owned = owned + 1 end
+        if slot.pid == pid and slot.generation == generation then owned = owned + 1 end
     end
-    return not host or owned >= (quotas[player.playerID] or 0) or total >= limit
+    local quota = quotas[pid] or 0
+    local denied = not host or owned >= quota or total >= limit or not allowedModels[jbeam]
+    if denied and host and ready[pid] then
+        send(pid, "ghostTrafficPoolQuota", quota)
+        send(pid, "ghostTrafficPoolDenied")
+    end
+    return denied
 end
 
 local function admitSpawn(player, jbeam, data, vid)
@@ -215,14 +246,15 @@ end
 
 -- A REAL slot is only preempted when it is far from every player and clearly farther than the
 -- urgent ghost, and not freshly promoted (avoids flip-flopping slots).
-local PREEMPT_MIN_AGE, PREEMPT_MIN_DIST, PREEMPT_MARGIN = 2, 55, 25
+local PREEMPT_MIN_AGE, PREEMPT_MIN_DIST, PREEMPT_MARGIN = 1, 15, 15
 
 --- Picks the REAL slot to give back to the ghost sim for an urgent promotion, or nil.
---- Prefers the same config, then a local slot, then the farthest from every focus.
 local function findVictim(pid, ghostDist2, wantCfg)
     local time, victim, victimPose, victimRank, victimD2 = now(), nil, nil, nil, nil
+    local margin = ghostDist2 <= PREEMPT_MIN_DIST ^ 2 and 8 or PREEMPT_MARGIN
     for _, slot in pairs(vehicles) do
         if slot.generation == generation and slot.ghostId and not slot.deadline
+            and (not wantCfg or slot.cfgIdx == wantCfg)
             and occupied[slot.ghostId] == slot and time - (slot.promotedAt or 0) >= PREEMPT_MIN_AGE then
             local pose = readPose(slot)
             if pose then
@@ -231,8 +263,8 @@ local function findVictim(pid, ghostDist2, wantCfg)
                     local d2 = distanceSquared(pos, pose)
                     if not minD2 or d2 < minD2 then minD2 = d2 end
                 end
-                if minD2 and minD2 > PREEMPT_MIN_DIST ^ 2 and minD2 > ghostDist2 + PREEMPT_MARGIN ^ 2 then
-                    local rank = (slot.cfgIdx == wantCfg and 2 or 0) + (slot.pid == pid and 1 or 0)
+                if minD2 and minD2 > PREEMPT_MIN_DIST ^ 2 and minD2 > ghostDist2 + margin ^ 2 then
+                    local rank = slot.pid == pid and 1 or 0
                     if not victim or rank > victimRank
                         or (rank == victimRank and (minD2 > victimD2
                             or (minD2 == victimD2 and slot.serverVID < victim.serverVID))) then
@@ -245,39 +277,55 @@ local function findVictim(pid, ghostDist2, wantCfg)
     return victim, victimPose
 end
 
-local function promote(ctxt, gen, id, urgent)
-    urgent = urgent == true
-    if not authorized(ctxt, gen) or (freeSlots == 0 and not urgent) or not finite(id, 2147483647) then return end
-    local ghost = services_ghostTraffic.getSnapshot()[id]
-    local pid = ctxt.senderID
-    services_ghostTraffic.refreshFoci()
-    local focus = foci[pid]
-    if not ghost or ghost.mode ~= "GHOST" or (cooldowns[id] or 0) > now() or not focus
-        or distanceSquared(focus, ghost.pose) >= PROMOTE_DIST ^ 2 then return end
-
-    local wantCfg = (ghost.pose[6] and ghost.pose[6] >= 1) and ghost.pose[6] or 1
+local function findIdle(pid, pose, wantCfg)
     local counts, best, bestRank, bestDistance = slotCounts(), nil, nil, nil
     for _, slot in pairs(vehicles) do
-        if isIdle(slot, counts) then
+        if (not wantCfg or slot.cfgIdx == wantCfg) and isIdle(slot, counts) then
             local ownerFocus = foci[slot.pid]
-            local rank = (slot.cfgIdx == wantCfg and 2 or 0) + (slot.pid == pid and 1 or 0)
-            local distance = ownerFocus and distanceSquared(ownerFocus, ghost.pose)
+            local rank = slot.pid == pid and 1 or 0
+            local distance = ownerFocus and distanceSquared(ownerFocus, pose)
             if distance and (not best or rank > bestRank or rank == bestRank and
                 (distance < bestDistance or (distance == bestDistance and slot.serverVID < best.serverVID))) then
                 best, bestRank, bestDistance = slot, rank, distance
             end
         end
     end
+    return best
+end
+
+local function promote(ctxt, gen, id, urgent)
+    urgent = urgent == true
+    if not authorized(ctxt, gen) or (freeSlots == 0 and not urgent) or not finite(id, 2147483647) then return end
+    local ghost = services_ghostTraffic.getSnapshot()[id]
+    local pid, time = ctxt.senderID, now()
+    services_ghostTraffic.refreshFoci()
+    local focus = foci[pid]
+    local cooldownOffset = urgent and COOLDOWN - URGENT_COOLDOWN or 0
+    if not ghost or ghost.mode ~= "GHOST" or time < (cooldowns[id] or 0) - cooldownOffset or not focus then
+        return
+    end
+    local ghostDist2 = distanceSquared(focus, ghost.pose)
+    local maxDistance = urgent and promoteDist + 15 or promoteDist
+    if ghostDist2 >= maxDistance ^ 2 then return end
+
+    local wantCfg = (ghost.pose[6] and ghost.pose[6] >= 1) and ghost.pose[6] or 1
+    local best = findIdle(pid, ghost.pose, wantCfg)
     if not best then
         if not urgent then return end
-        local victim, victimPose = findVictim(pid, distanceSquared(focus, ghost.pose), wantCfg)
-        if not victim then return end
-        release(victim, victimPose)
-        best = victim
+        local victimPose
+        best, victimPose = findVictim(pid, ghostDist2, wantCfg)
+        if not best then best = findIdle(pid, ghost.pose) end
+        if not best then best, victimPose = findVictim(pid, ghostDist2) end
+        if not best then return end
+        if victimPose then release(best, victimPose) end
+    end
+    local pose = ghost.pose
+    if best.cfgIdx ~= wantCfg then
+        pose = { pose[1], pose[2], pose[3], pose[4], pose[5], best.cfgIdx }
     end
     lease = lease + 1
-    best.ghostId, best.deadline, best.pose, best.lease = id, now() + ACK_TIMEOUT, ghost.pose, lease
-    best.promotedAt = now()
+    best.ghostId, best.deadline, best.pose, best.lease = id, time + ACK_TIMEOUT, pose, lease
+    best.promotedAt = time
     occupied[id], ghost.mode = best, "PROMOTING"
     send(host, "ghostTrafficSimPause", id)
     realState(best, true, nil, best.pose)
@@ -299,7 +347,7 @@ local function checkDistance(slot, fallback)
     slot.lastPose = pose
     if not next(foci) then return end
     for _, pos in pairs(foci) do
-        if distanceSquared(pos, pose) <= DEMOTE_DIST ^ 2 then return end
+        if distanceSquared(pos, pose) <= demoteDist ^ 2 then return end
     end
     release(slot, pose)
 end
@@ -412,6 +460,7 @@ end
 
 M.reset = reset
 M.setCatalog = setCatalog
+M.setSettings = setSettings
 M.rebalance = rebalance
 M.clientReady = clientReady
 M.slowUpdate = slowUpdate

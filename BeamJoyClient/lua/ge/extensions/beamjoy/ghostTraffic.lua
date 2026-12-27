@@ -6,18 +6,27 @@ local sim = require(base .. "Sim")
 local render = require(base .. "Render")
 local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
-local INTERVAL = 1 / 3
+local INTERVAL = 1 / 5
 local META_INTERVAL, META_LIMIT = 5, 300
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
-local maxGhosts, restorePending = 120, false
+local settings, restorePending = {}, false
 local frames, received, metadata = {}, {}, {}
 local foci = {}
 local handlers, listening = {}, false
-local pendingMeta, seenMeta, metaElapsed = {}, {}, 0
+local seenMeta, metaElapsed = {}, 0
+local stateRequestHandler
 local catalog, catalogSent, catalogConfirmed
 local pendingCatalog, pendingCatalogGeneration
+local SERVICE_CONFIGS = { "_taxi", "delivery", "cargobox", "pickup_d45", "beamcom", "turboburger" }
+
+local function isServiceConfig(config)
+    for _, name in ipairs(SERVICE_CONFIGS) do
+        if config:find(name, 1, true) then return true end
+    end
+    return false
+end
 
 local function vehicleModel(model)
     return type(model) == "string" and #model <= 64 and model:match("^[%w_%-]+$")
@@ -68,6 +77,7 @@ local function buildCatalog(native, selection)
                 end
                 local cfg = configKey(model, config)
                 if not eligibleType(modelTypes[model]) or not cfg or cfg:lower():match("_parked$") then return end
+                if model == "simple_traffic" and settings.ghostAllowServices == false and isServiceConfig(cfg:lower()) then return end
                 local pair = model .. ":" .. cfg
                 if byKey[pair] or not FS:fileExists(directory .. cfg .. ".pc") then return end
                 local subdir, name = cfg:match("^(.*)/(.-)$")
@@ -204,6 +214,13 @@ local function publishState()
     beamjoy_communications_ui.send("BJGhostTrafficState", active)
 end
 
+local function applySettings(values, maxGhosts)
+    settings = values or { ghostMaxGhosts = maxGhosts or settings.ghostMaxGhosts }
+    sim.setSettings(values)
+    render.setSettings(values)
+    beamjoy_ghostTrafficPool.setSettings(values)
+end
+
 local function acceptState(state)
     if state.generation < generation then return end
     if state.generation > generation then
@@ -211,7 +228,7 @@ local function acceptState(state)
         assignment, seq, elapsed = nil, 0, 0
         foci = {}
         frames, received, metadata = {}, {}, {}
-        pendingMeta, seenMeta, metaElapsed = {}, {}, 0
+        seenMeta, metaElapsed = {}, 0
         sim.reset()
         catalog, catalogSent, catalogConfirmed = nil, false, false
         restorePending = false
@@ -228,7 +245,7 @@ local function acceptState(state)
         acceptCatalog(pendingCatalogGeneration, pendingCatalog)
         pendingCatalog, pendingCatalogGeneration = nil, nil
     end
-    maxGhosts = state.maxGhosts or maxGhosts
+    applySettings(state.settings, state.maxGhosts)
     if not active then
         beamjoy_ghostTrafficPool.clear()
         bake.reset()
@@ -247,7 +264,9 @@ local function hostAssign(data)
     if data.generation < generation then return end
     if data.generation > generation then
         acceptState({ active = true, generation = data.generation, maxGhosts = data.maxGhosts, reset = data.reset,
-            catalog = data.catalog, catalogConfirmed = data.catalogConfirmed })
+            settings = data.settings, catalog = data.catalog, catalogConfirmed = data.catalogConfirmed })
+    else
+        applySettings(data.settings, data.maxGhosts)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
     assignment, restorePending, seq, elapsed = data, true, 0, 0
@@ -287,6 +306,16 @@ end
 
 local function sendSnapshot()
     local rows = sim.snapshot()
+    local liveMeta, batch = {}, {}
+    for _, row in ipairs(rows) do
+        local id = row[1]
+        if seenMeta[id] then
+            liveMeta[id] = true
+        elseif metaElapsed >= META_INTERVAL and #batch < META_LIMIT then
+            batch[#batch + 1] = id
+        end
+    end
+    seenMeta = liveMeta
     local partSize = 50
     local count = math.max(1, math.ceil(#rows / partSize))
     seq = seq + 1
@@ -297,6 +326,11 @@ local function sendSnapshot()
         end
         local data = jsonEncode({ generation, seq, part, count, chunk })
         if #data < 3800 then TriggerServerEvent(EVENT, data) end
+    end
+    if #batch > 0 then
+        -- Retry from the next snapshot until the server echoes the metadata.
+        beamjoy_communications.send("ghostTrafficMeta", generation, batch)
+        metaElapsed = 0
     end
 end
 
@@ -337,7 +371,7 @@ end
 local function onUpdate(dt, dtSim)
     if not active then return end
     local cameraPosition = getCameraPosition()
-    local playerVehicle = be:getPlayerVehicle(0)
+    local playerVehicle = beamjoy_ghostTrafficPool.getOwnPlayerVehicle()
     local pos = playerVehicle and playerVehicle:getPosition()
     local roadReady = roads.build()
     if roadReady and roads.beginFrame then roads.beginFrame() end
@@ -349,7 +383,8 @@ local function onUpdate(dt, dtSim)
     end
     local canBake = roadReady and native and native.data.backend == "ghost" and native.isNativeIdle()
     local shapes = catalog and bake.update(dt, pos or cameraPosition, canBake) or {}
-    beamjoy_ghostTrafficPool.update(dt, pos, cameraPosition, roadReady, canBake and catalogConfirmed and shapes.default ~= nil)
+    beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady,
+        canBake and catalogConfirmed and shapes.default ~= nil, playerVehicle)
     if assignment then
         if roadReady and restorePending then
             restorePending = false
@@ -360,26 +395,13 @@ local function onUpdate(dt, dtSim)
             sim.advance(math.min(dtSim or dt, 0.15))
         end
         elapsed = elapsed + dt
+        metaElapsed = metaElapsed + dt
         if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
-            local ids = roadReady and catalog and sim.fill(maxGhosts) or {}
-            for _, id in ipairs(ids) do
-                if not seenMeta[id] then
-                    seenMeta[id] = true
-                    pendingMeta[#pendingMeta + 1] = id
-                end
+            if roadReady and catalog then
+                sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer)
             end
             sendSnapshot()
-        end
-        metaElapsed = metaElapsed + dt
-        if metaElapsed >= META_INTERVAL and #pendingMeta > 0 then
-            local batch, remaining = {}, {}
-            for i, id in ipairs(pendingMeta) do
-                local target = i <= META_LIMIT and batch or remaining
-                target[#target + 1] = id
-            end
-            beamjoy_communications.send("ghostTrafficMeta", generation, batch)
-            pendingMeta, metaElapsed = remaining, 0
         end
     end
     if roadReady then render.update(dt, cameraPosition, shapes) end
@@ -391,9 +413,10 @@ local function clear()
     pendingCatalog, pendingCatalogGeneration = nil, nil
     frames, received, metadata = {}, {}, {}
     foci = {}
-    pendingMeta, seenMeta, metaElapsed = {}, {}, 0
+    seenMeta, metaElapsed = {}, 0
     sim.reset()
     beamjoy_ghostTrafficPool.clear()
+    applySettings(nil, 120)
     render.reset()
     roads.reset()
     bake.reset()
@@ -409,7 +432,10 @@ local function onInit()
     handlers[2] = beamjoy_communications.addHandler("ghostTrafficHostAssign", hostAssign)
     handlers[3] = beamjoy_communications.addHandler("ghostTrafficMeta", function(gen, ids, model, paint)
         if gen == generation and type(model) == "string" and type(ids) == "table" then
-            for _, id in ipairs(ids) do metadata[id] = { model = model, paint = paint } end
+            for _, id in ipairs(ids) do
+                metadata[id] = { model = model, paint = paint }
+                if assignment then seenMeta[id] = true end
+            end
         end
     end)
     handlers[4] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
@@ -425,13 +451,23 @@ local function onInit()
     handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimResume", function(gen, id, x, y, yaw, speed, cfgIdx)
         if assignment and gen == generation then sim.resume(id, x, y, yaw, speed, cfgIdx) end
     end)
-    beamjoy_communications_ui.addHandler("BJGhostTrafficStateRequest", publishState)
+    stateRequestHandler = beamjoy_communications_ui.addHandler("BJGhostTrafficStateRequest", publishState)
 end
 
 local function unload()
     clear()
     for _, id in ipairs(handlers) do beamjoy_communications.removeHandler(id) end
     handlers = {}
+    if stateRequestHandler then
+        local ui = beamjoy_communications_ui
+        if ui.removeHandler then
+            ui.removeHandler(stateRequestHandler)
+        elseif ui.handlers then
+            -- BeamJoy v2.0.1 exposes the handler registry directly.
+            ui.handlers[stateRequestHandler] = nil
+        end
+        stateRequestHandler = nil
+    end
     if listening and RemoveEventHandler then RemoveEventHandler(EVENT, HANDLER) end
     listening = false
 end
