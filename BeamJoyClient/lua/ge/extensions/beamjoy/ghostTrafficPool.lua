@@ -21,8 +21,8 @@ local QUIET_CMD = ' if particlefilter and particlefilter.nodeCollision and os.cl
 local QUIET_RESTORE_CMD = ' if particlefilter and particlefilter.gtEmit then particlefilter.nodeCollision = particlefilter.gtEmit particlefilter.gtEmit = nil particlefilter.gtQuiet = nil end'
 local SPIN_CMD = ' do local V = %.2f local L = obj:getDirectionVectorUp():cross(obj:getDirectionVector()) if wheels and wheels.wheels and v and v.data and v.data.nodes and physicsDt and physicsDt > 0 then local cen = {} for i, wd in pairs(wheels.wheels) do if wd.node1 and wd.node2 and wd.radius and wd.radius > 0 then cen[i] = (obj:getNodePosition(wd.node1) + obj:getNodePosition(wd.node2)) * 0.5 end end for _, n in pairs(v.data.nodes) do local wd = n.wheelID and wheels.wheels[n.wheelID] if wd and cen[n.wheelID] and n.nodeWeight then obj:applyForceVector(n.cid, L:cross(obj:getNodePosition(n.cid) - cen[n.wheelID]) * (V / wd.radius * n.nodeWeight / physicsDt)) end end end end'
 local REV_CMD = 'do local e, g = powertrain and powertrain.getDevice and powertrain.getDevice("mainEngine"), powertrain and powertrain.getDevice and powertrain.getDevice("gearbox") if e and g and e.outputAV1 and e.maxAV and e.idleAV and type(g.outputAV1) == "number" and g.gearRatios and (g.gearIndex or 0) >= 1 then local out, best = math.abs(g.outputAV1), nil for i = g.maxGearIndex or #g.gearRatios, 1, -1 do local r = g.gearRatios[i] if r and r > 0 and out * r >= e.idleAV * 1.7 then best = i break end end if best and best > g.gearIndex and g.setGearIndex then g:setGearIndex(best) end local w = math.min(out * math.abs(g.gearRatios[g.gearIndex] or 0), e.maxAV * 0.8) if w > e.outputAV1 then e.outputAV1 = w end end end'
-local HOLD_OFF_CMD = ' for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" and m.gearboxHandling.arcadeAutoBrakeAVThreshold then local h = m.gearboxHandling if gtHoldV == nil then gtHoldV = h.arcadeAutoBrakeAVThreshold end h.arcadeAutoBrakeAVThreshold = 0 end end'
-local HOLD_ON_CMD = ' if gtHoldV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = gtHoldV end end gtHoldV = nil end'
+local HOLD_OFF_CMD = ' for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" and m.gearboxHandling.arcadeAutoBrakeAVThreshold then local h = m.gearboxHandling if rawget(_G, "__bjGtHoldV") == nil then rawset(_G, "__bjGtHoldV", h.arcadeAutoBrakeAVThreshold) end h.arcadeAutoBrakeAVThreshold = 0 end end'
+local HOLD_ON_CMD = ' local holdV = rawget(_G, "__bjGtHoldV") if holdV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = holdV end end rawset(_G, "__bjGtHoldV", nil) end'
 local generation, pending
 local quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
 local spawnBackoff = 0
@@ -148,12 +148,16 @@ local function poseFromRow(row)
 end
 
 local function surface(x, y, hx, hy, radius, profile)
-    local edge, s, lane = roads.closest(x, y, hx, hy, radius)
+    local edge, s, lane = roads.closest(x, y, hx, hy, math.min(radius, 12))
+    if not edge and radius > 12 then edge, s, lane = roads.closest(x, y, hx, hy, radius) end
     if not edge then return nil end
+    local slope = edge.dz or (edge.length > 0 and (edge.b.z - edge.a.z) / edge.length or 0)
+    if not (math.abs(slope) < math.huge) then slope = 0 end
+    slope = math.max(-0.25, math.min(0.25, slope))
     local height = profile and roads.profile(edge, s, lane)
-    if height and math.abs(height) <= 1000000 then return height end
+    if height and math.abs(height) <= 1000000 then return height, slope end
     local _, _, z = roads.point(edge, s, lane)
-    return z
+    return z, slope
 end
 
 local function quietCmd()
@@ -593,9 +597,9 @@ local function promotionPose(row)
     local angle = math.rad(p.yaw)
     local hx, hy = math.sin(angle), math.cos(angle)
     if not (math.abs(hx) <= 1 and math.abs(hy) <= 1 and math.abs(p.x) <= 1000000 and math.abs(p.y) <= 1000000) then return end
-    local z = surface(p.x, p.y, hx, hy, 25, true)
+    local z, slope = surface(p.x, p.y, hx, hy, 25, true)
     if not z or not (math.abs(z) <= 1000000) then return end
-    return p, z, hx, hy
+    return p, z, hx, hy, slope
 end
 
 local function restHeight(entry, veh)
@@ -618,8 +622,9 @@ local function restHeight(entry, veh)
     return 0
 end
 
-local function placeOnRoad(veh, p, z, hx, hy, entry, repair)
-    local q = quatFromDir(vec3(-hx, -hy, 0), vec3(0, 0, 1))
+local function placeOnRoad(veh, p, z, hx, hy, entry, repair, slope)
+    local sl = (type(slope) == "number" and slope == slope) and math.max(-0.25, math.min(0.25, slope)) or 0
+    local q = quatFromDir(vec3(-hx, -hy, -sl), vec3(0, 0, 1))
     local h = restHeight(entry, veh)
     if repair then
         repairVehicle(entry, veh)
@@ -689,7 +694,7 @@ local function learnPose(state, entry, veh)
 end
 
 local function wakeObserver(state, veh)
-    local p, z, hx, hy = promotionPose(state.pose)
+    local p, z, hx, hy, slope = promotionPose(state.pose)
     if not p then return false end
     local current = veh:getPosition()
     local needsPlacement = state.wasParked or not isVehicleActive(veh)
@@ -697,7 +702,7 @@ local function wakeObserver(state, veh)
     veh:setActive(1)
     if needsPlacement then
         -- BeamNG only applies the reset and transform while physics is active.
-        placeOnRoad(veh, p, z, hx, hy)
+        placeOnRoad(veh, p, z, hx, hy, nil, nil, slope)
     end
     state.wasParked = nil
     return true
@@ -716,26 +721,27 @@ local function updateShell(state, entry, veh)
 end
 
 local function promoteOwner(state, entry, veh)
-    local p, z, hx, hy = promotionPose(state.pose)
+    local p, z, hx, hy, slope = promotionPose(state.pose)
     if not p then return end
     if p.speed > 0 and p.speed < math.huge then
         local lead = math.min(3.0, p.speed * PROMOTE_DELAY * 0.5)
         local lx, ly = p.x + hx * lead, p.y + hy * lead
-        local lz = surface(lx, ly, hx, hy, 25, true)
+        local lz, lslope = surface(lx, ly, hx, hy, 25, true)
         if lz and math.abs(lz) <= 1000000 and math.abs(lz - z) < 1.5 then
             p.x, p.y, z = lx, ly, lz
+            slope = lslope or slope
         end
     end
     cancelPendingRev(entry.id, state.serverVID)
     veh:setActive(1)
     veh:setMeshAlpha(0, "")
     local worn = isWorn(entry, veh)
-    placeOnRoad(veh, p, z, hx, hy, entry, worn)
+    placeOnRoad(veh, p, z, hx, hy, entry, worn, slope)
     paintCar(entry, veh, state.ghostId)
     entry.parked = false
     state.shown, state.shownAt, state.wornAsked = false, nil, nil
     state.learnAt, state.lastLearnSpeed, state.steadySince = nil, nil, nil
-    state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z }
+    state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z, slope = slope }
     if render and render.setShell then
         render.setShell(state.ghostId, p.x, p.y, z, hx, hy, p.cfgIdx or entry.cfgIdx)
     end
@@ -774,7 +780,13 @@ local function finishPromotion(state, entry, veh)
             end
         end
         appliedSpeed = speed * factor
-        veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, launch.hx * appliedSpeed, launch.hy * appliedSpeed, 0)
+        local sl = (type(launch.slope) == "number" and launch.slope == launch.slope)
+            and math.max(-0.25, math.min(0.25, launch.slope)) or 0
+        local fl = math.sqrt(1 + sl * sl)
+        local vx = hx * appliedSpeed / fl
+        local vy = hy * appliedSpeed / fl
+        local vz = sl * appliedSpeed / fl
+        veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, vx, vy, vz)
     end
     -- Register the driver with the game engine without its separate vehicle pool or respawns.
     local id = veh:getID()

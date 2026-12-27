@@ -4,7 +4,9 @@ local CELL = 100
 local PSTEP, PSIDE = 4, 0.9
 local MIN_REV_OFFSET = 1.3
 local RAYS_PER_FRAME = 160
+local MAX_HEIGHT_CACHE = 4000
 local graph, grid, edges, heights
+local heightCount = 0
 local rayBudget = RAYS_PER_FRAME
 local probe, downDir
 
@@ -18,6 +20,7 @@ end
 
 local function reset()
     graph, grid, edges, heights = nil, {}, {}, {}
+    heightCount = 0
     rayBudget = RAYS_PER_FRAME
 end
 reset()
@@ -190,10 +193,12 @@ local function surface(x, y, zg)
     local h, out = castGround(x, y, zg + 3, 7)
     if out then return nil, true end
     if not h or h < zg - 6 then return nil, false end
-    if h > zg + 0.8 then
-        local h2, out2 = castGround(x, y, zg + 1.2, 5.2)
+    if h > zg + 0.35 then
+        -- Start below low obstacles as well as overhead decks.
+        local start = math.min(zg + 0.9, h - 0.01)
+        local h2, out2 = castGround(x, y, start, start - zg + 4)
         if out2 then return h, true end
-        if h2 and h - h2 > 1.2 and h2 > zg - 1 then return h2, false end
+        if h2 and h - h2 > 0.35 and h2 > zg - 1 then return h2, false end
     end
     return h, false
 end
@@ -226,6 +231,10 @@ local function profile(edge, distance, lane)
             return z + (zc - zg), roll
         end
         entry = { off = zc - zg, roll = roll }
+        if heightCount >= MAX_HEIGHT_CACHE then
+            heights, heightCount = {}, 0
+        end
+        heightCount = heightCount + 1
         heights[key] = entry
     end
     local _, _, z = point(edge, distance, lane)

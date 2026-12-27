@@ -5,11 +5,15 @@ local roads, sim, render = require(base .. "Roads"), require(base .. "Sim"), req
 local rx, tx, objects, records, ids, trace = {}, {}, {}, {}, {}, {}
 local spawns, marks, ghostHides, ghostShows, inserted, removed = 0, 0, 0, 0, 0, 0
 local player, camera
+local placementDirection
 RESET_PHYSICS = 7
 
 vec3 = function(x, y, z) return { x = x, y = y, z = z } end
 quat = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end
-quatFromDir = function() return quat(0, 0, 0, 1) end
+quatFromDir = function(direction)
+    placementDirection = direction
+    return quat(0, 0, 0, 1)
+end
 getCameraPosition = function() return camera or player end
 castRayStatic = function() return 3 end
 local nodes = {
@@ -272,19 +276,32 @@ tick(1.9)
 assert(count("ghostTrafficPromote") == 3 and last("ghostTrafficPromote")[3] == 100)
 local oldHide = ghostHides
 local savedClosest, savedProfile = roads.closest, roads.profile
-roads.closest = function(x, y, hx, hy, radius)
-    if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
-end
+roads.closest = function() return nil end
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 1 })
 tick(0.01)
 assert(remote:getActive() == false and ghostHides == oldHide, "observer waits for a road before waking the parked car")
 roads.closest = savedClosest
-roads.profile = function() return 11 end
-trace = {}
-tick(0.01)
-assert(table.concat(trace, ",") == "activate,reset,teleport", "observer enables physics before resetting and placing the car")
-assert(remote:getActive() == true and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
-    and remote.pos.z == 11 and ghostHides == oldHide + 1, "observer places on road z without +0.35 bounce")
+do
+    local savedNodes = nodes
+    nodes = {
+        nearer = { pos = vec3(100, 31.5, 11), links = { nearEnd = { oneWay = true } } },
+        nearEnd = { pos = vec3(-100, 31.5, 11) },
+        farther = { pos = vec3(-100, 32.5, 13), links = { farEnd = { oneWay = true } } },
+        farEnd = { pos = vec3(100, 32.5, 13) },
+    }
+    assert(roads.build())
+    assert(roads.closest(25, 20, 1, 0, 12).from == "nearer"
+        and roads.closest(25, 20, 1, 0, 25).from == "farther",
+        "the wider search prefers the farther edge because of its heading")
+    roads.profile = function(edge) return edge.a.z end
+    trace = {}
+    tick(0.01)
+    assert(table.concat(trace, ",") == "activate,reset,teleport", "observer enables physics before resetting and placing the car")
+    assert(remote:getActive() == true and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
+        and remote.pos.z == 11 and ghostHides == oldHide + 1, "observer uses the same 12 m edge as the renderer")
+    nodes, roads.profile = savedNodes, savedProfile
+    assert(roads.build())
+end
 trace = {}
 tick(0.01)
 assert(#trace == 0, "observer wakes the same physical object only once")
@@ -356,9 +373,9 @@ do
         { roadZ = 12, x = 40, z = 10 },
     }) do
         roads.closest = function(x, y, hx, hy, radius)
-            if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
-            if x <= 40 then return { height = 10 } end
-            if scenario.roadZ then return { height = scenario.roadZ } end
+            if radius ~= 25 then return end
+            if x <= 40 then return { height = 10, dz = 0.1 } end
+            if scenario.roadZ then return { height = scenario.roadZ, dz = 0.15 } end
         end
         roads.profile = function(edge, s, lane)
             if edge.height then return edge.height end
@@ -368,6 +385,8 @@ do
         tick(0.01)
         assert(math.abs(owner.pos.x - scenario.x) < 1e-6 and owner.pos.y == 20 and owner.pos.z == scenario.z,
             "owner leads by 1.2 m only when the road continues at a safe height")
+        assert(placementDirection.z == (scenario.x > 40 and -0.15 or -0.1),
+            "owner pitches to match the accepted placement edge")
         rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = fastPose })
         tick(0.01)
     end
@@ -402,6 +421,7 @@ tick(0.05)
 assert(owner.alpha == 0 and owner.speed.x == 0 and ghostHides == oldHide, "owner waits beyond 0.10 seconds with shell visible")
 tick(0.021)
 assert(owner.alpha == 1 and ghostHides == oldHide + 1 and owner.speed.x == 25 and owner.ai == 'ai.setMode("traffic")')
+assert(placementDirection.z == 0 and owner.speed.z == 0, "flat roads keep level placement and horizontal launch")
 assert(inserted == 1 and drivers[1].enableRespawn == false)
 local ack = last("ghostTrafficPromoteAck")
 assert(ack[2] == 5 and ack[3] == 101 and ack[4] == "1-0" and ack[5] == 4 and ack[6] == 10)
@@ -416,11 +436,19 @@ tick(0.13)
 assert(owner.alpha == 1 and owner.speed.x == 25)
 -- A rematerialized owner gets a fresh physics reset and reveal delay and keeps measured restHeight.
 owner = makeVehicle(1, vec3(25, 20, -490))
+local launchEdge = savedClosest(40, 20, 1, 0, 12)
+launchEdge.dz = 0.15
 tick(0.01)
 assert(math.abs(owner.pos.z - 10.40) < 1e-6, "rematerialized owner reuses cached restHeight")
 assert(owner.alpha == 0 and owner.speed.x == 0)
+assert(placementDirection.z == -0.15, "sloped placement passes negative z to quatFromDir")
+launchEdge.dz = 0
 tick(0.13)
-assert(owner.alpha == 1 and owner.speed.x == 25)
+local velocity = owner.speed
+assert(owner.alpha == 1 and math.abs(velocity.z - 0.15 * 25 / math.sqrt(1 + 0.15 ^ 2)) < 1e-6,
+    "the delayed launch uses the slope saved at placement")
+assert(math.abs(math.sqrt(velocity.x ^ 2 + velocity.y ^ 2 + velocity.z ^ 2) - 25) < 1e-6,
+    "sloped launch preserves the total applied speed")
 for _, gap in ipairs({ 24, 13 }) do
     owner = makeVehicle(1, vec3(25, 20, -490))
     tick(0.01)
@@ -556,19 +584,21 @@ assert(sim.snapshot()[1][2] > position, "resumed car advances on its new lane")
 
 local hostObstacle = makeVehicle(21, vec3(60, 20, 10))
 hostObstacle.speed.x = 0
-rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
-tick(0.15)
-assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host reads active vehicles from the scene")
+local function stoppedAtObstacle()
+    rx.ghostTrafficSimPause(5, 100)
+    -- Refresh obstacles before the ghost rejoins the lane, then let it complete a slice.
+    for _ = 1, 4 do tick(0.02) end
+    rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
+    for _ = 1, 8 do tick(0.02) end
+    for _, row in ipairs(sim.snapshot()) do
+        if row[1] == 100 then return row[2] == 550 and row[5] == 0 end
+    end
+end
+assert(stoppedAtObstacle(), "host reads active vehicles from the scene")
 hostObstacle:delete()
 packet = { "foci", 5, 1, 1, 1, { { 2, 60, 20 } } }
 receive("foci")
-rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
-tick(0.15)
-local stoppedAtFocus = false
-for _, row in ipairs(sim.snapshot()) do
-    if row[1] == 100 then stoppedAtFocus = row[2] == 550 and row[5] == 0 end
-end
-assert(stoppedAtFocus, "host also uses foci with no scene vehicle")
+assert(stoppedAtObstacle(), "host also uses foci with no scene vehicle")
 
 service.onClientEndMission()
 assert(owner.deleted and not next(drivers) and not next(sim.snapshot()))
@@ -685,7 +715,7 @@ do
     assert(not hasCmd(car, "powertrain", mark), "final REV_CMD waits for 1.2s")
     tick(0.06)
     assert(hasCmd(car, "powertrain", mark), "final REV_CMD fires at 1.2s")
-    assert(hasCmd(car, "gtHoldV = nil", mark), "final REV step emits HOLD_ON_CMD")
+    assert(hasCmd(car, 'rawset(_G, "__bjGtHoldV", nil)', mark), "final REV step emits HOLD_ON_CMD")
     assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "final REV step restores particlefilter")
 
     -- Demote and re-promote with ghostId 104 (104 % 4 + 1 == 1): skips redundant repaint.
@@ -699,7 +729,7 @@ do
     -- Early demote before 0.1s cancels pending REV_CMD and forces HOLD_ON + QUIET_RESTORE on park.
     mark = #car.cmds + 1
     rx.ghostTrafficRealState(7, { ghostId = 104, serverVID = "7-0", active = false, pose = fastRow })
-    assert(hasCmd(car, "gtHoldV = nil", mark), "park restores arcadeAutoBrakeAVThreshold immediately")
+    assert(hasCmd(car, 'rawset(_G, "__bjGtHoldV", nil)', mark), "park restores arcadeAutoBrakeAVThreshold immediately")
     assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "park restores particlefilter immediately")
     assert(car.ai == 'ai.setMode("disabled")')
     tick(0.01)
@@ -869,6 +899,7 @@ do
         local env
         env = {
             math = math, type = type, pairs = pairs, ipairs = ipairs, string = string, tostring = tostring,
+            rawget = rawget, rawset = rawset,
             os = { clockhp = function() return veClock end },
             particlefilter = { nodeCollision = origEmit },
             package = { loaded = { ["controller/shiftLogic-automaticGearbox"] = shiftLogic } },
@@ -885,6 +916,11 @@ do
                 queueGameEngineLua = function() end,
             },
         }
+        env._G = env
+        setmetatable(env, {
+            __index = function(_, key) error("read of undeclared VE global " .. key) end,
+            __newindex = function(_, key) error("write of undeclared VE global " .. key) end,
+        })
         return {
             env = env,
             origEmit = origEmit,
@@ -937,6 +973,7 @@ do
     sb.execAll(car3.cmds, mark)
     assert(sb.env.particlefilter.nodeCollision ~= sb.origEmit, "QUIET_CMD wraps particlefilter.nodeCollision")
     assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 0, "HOLD_OFF_CMD zeroes auto-brake threshold")
+    assert(rawget(sb.env, "__bjGtHoldV") == 3, "HOLD_OFF_CMD saves the original threshold in the strict environment")
     mark = #car3.cmds + 1
     sb.advance(0.8) -- VE clock lags behind GE's 1.3s!
     tick(1.3)
@@ -946,6 +983,7 @@ do
     assert(sb.env.particlefilter.gtEmit == nil and sb.env.particlefilter.gtQuiet == nil)
     assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 3,
         "HOLD_ON_CMD restores auto-brake threshold even when VE clock lagged and REV_CMD threw")
+    assert(rawget(sb.env, "__bjGtHoldV") == nil, "HOLD_ON_CMD clears the saved threshold")
 
     -- 5b. recoverVisual restores VE state immediately when records[serverVID].isSpawned == false.
     rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })

@@ -7,10 +7,14 @@ local render = require(base .. "Render")
 local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
 local INTERVAL = 1 / 5
+local SIM_SLICES = 4
 local META_INTERVAL, META_LIMIT = 5, 300
+local MAX_SNAPSHOT_ROWS, SNAPSHOT_PART_SIZE = 1000, 50
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
+local simSlice, sliceDt = 1, {}
+local pendingChunks, nextChunk = {}, 1
 local settings, restorePending = {}, false
 local frames, received, metadata = {}, {}, {}
 local foci = {}
@@ -106,12 +110,41 @@ local function buildCatalog(native, selection)
                     if smart and a.weight ~= b.weight then return a.weight > b.weight end
                     return a.key < b.key
                 end)
-                if smart and candidates[1].weight > 0 then
+                local weighted = smart and candidates[1].weight > 0
+                if weighted then
                     while candidates[#candidates].weight <= 0 do
                         byKey[candidates[#candidates].key] = nil
                         table.remove(candidates)
                     end
-                else
+                end
+                if key == "simple_traffic" then
+                    local families, familyKeys, ordered = {}, {}, {}
+                    local rounds = 0
+                    for _, entry in ipairs(candidates) do
+                        if not weighted then entry.weight = 1 end
+                        local family = entry.config:match("^([^_/]+)") or entry.config
+                        if entry.config:find("/", 1, true) then family = entry.model .. ":" .. family end
+                        if not families[family] then
+                            families[family] = {}
+                            familyKeys[#familyKeys + 1] = family
+                        end
+                        local trims = families[family]
+                        trims[#trims + 1] = entry
+                        rounds = math.max(rounds, #trims)
+                    end
+                    table.sort(familyKeys, function(a, b)
+                        local wa, wb = families[a][1].weight, families[b][1].weight
+                        if weighted and wa ~= wb then return wa > wb end
+                        return a < b
+                    end)
+                    for round = 1, rounds do
+                        for _, family in ipairs(familyKeys) do
+                            local entry = families[family][round]
+                            if entry then ordered[#ordered + 1] = entry end
+                        end
+                    end
+                    candidates = ordered
+                elseif not weighted then
                     -- Visit the middle of each remaining range to spread picks across trims.
                     local ranges, ordered = { { 1, #candidates } }, {}
                     for _, range in ipairs(ranges) do
@@ -226,6 +259,8 @@ local function acceptState(state)
     if state.generation > generation then
         generation = state.generation
         assignment, seq, elapsed = nil, 0, 0
+        simSlice, sliceDt = 1, {}
+        pendingChunks, nextChunk = {}, 1
         foci = {}
         frames, received, metadata = {}, {}, {}
         seenMeta, metaElapsed = {}, 0
@@ -270,6 +305,8 @@ local function hostAssign(data)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
     assignment, restorePending, seq, elapsed = data, true, 0, 0
+    simSlice, sliceDt = 1, {}
+    pendingChunks, nextChunk = {}, 1
     setFoci(data.foci)
 end
 
@@ -307,8 +344,9 @@ end
 local function sendSnapshot()
     local rows = sim.snapshot()
     local liveMeta, batch = {}, {}
-    for _, row in ipairs(rows) do
-        local id = row[1]
+    local rowCount = math.min(#rows, MAX_SNAPSHOT_ROWS)
+    for i = 1, rowCount do
+        local id = rows[i][1]
         if seenMeta[id] then
             liveMeta[id] = true
         elseif metaElapsed >= META_INTERVAL and #batch < META_LIMIT then
@@ -316,22 +354,35 @@ local function sendSnapshot()
         end
     end
     seenMeta = liveMeta
-    local partSize = 50
-    local count = math.max(1, math.ceil(#rows / partSize))
+    local count = math.max(1, math.ceil(rowCount / SNAPSHOT_PART_SIZE))
     seq = seq + 1
+    pendingChunks, nextChunk = {}, 1
     for part = 1, count do
         local chunk = {}
-        for i = (part - 1) * partSize + 1, math.min(part * partSize, #rows) do
+        for i = (part - 1) * SNAPSHOT_PART_SIZE + 1, math.min(part * SNAPSHOT_PART_SIZE, rowCount) do
             chunk[#chunk + 1] = rows[i]
         end
-        local data = jsonEncode({ generation, seq, part, count, chunk })
-        if #data < 3800 then TriggerServerEvent(EVENT, data) end
+        pendingChunks[part] = { generation, seq, part, count, chunk }
     end
     if #batch > 0 then
         -- Retry from the next snapshot until the server echoes the metadata.
         beamjoy_communications.send("ghostTrafficMeta", generation, batch)
         metaElapsed = 0
     end
+end
+
+local function flushSnapshotChunks()
+    local count = #pendingChunks
+    local remaining = count - nextChunk + 1
+    if remaining == 0 then return end
+    -- Drain larger batches in at most three frames, including at low frame rates.
+    local budget = math.min(remaining, count > 4 and math.ceil(count / 3) or 1)
+    for _ = 1, budget do
+        local data = jsonEncode(pendingChunks[nextChunk])
+        if #data < 3800 then TriggerServerEvent(EVENT, data) end
+        nextChunk = nextChunk + 1
+    end
+    if nextChunk > #pendingChunks then pendingChunks, nextChunk = {}, 1 end
 end
 
 local function getSignals()
@@ -391,24 +442,31 @@ local function onUpdate(dt, dtSim)
             sim.restore(assignment.lastSnapshot)
         end
         if roadReady then
-            updateObstacles()
-            sim.advance(math.min(dtSim or dt, 0.15))
+            local stepDt = dtSim or dt
+            for slice = 1, SIM_SLICES do sliceDt[slice] = math.min(0.15, (sliceDt[slice] or 0) + stepDt) end
+            if simSlice == 1 then updateObstacles() end
+            sim.advanceStep(sliceDt[simSlice], simSlice, SIM_SLICES)
+            sliceDt[simSlice] = 0
+            simSlice = simSlice % SIM_SLICES + 1
         end
         elapsed = elapsed + dt
         metaElapsed = metaElapsed + dt
         if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
             if roadReady and catalog then
-                sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer)
+                sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute)
             end
             sendSnapshot()
         end
+        flushSnapshotChunks()
     end
     if roadReady then render.update(dt, cameraPosition, shapes) end
 end
 
 local function clear()
     active, generation, assignment = false, -1, nil
+    simSlice, sliceDt = 1, {}
+    pendingChunks, nextChunk = {}, 1
     catalog, catalogSent, catalogConfirmed = nil, false, false
     pendingCatalog, pendingCatalogGeneration = nil, nil
     frames, received, metadata = {}, {}, {}

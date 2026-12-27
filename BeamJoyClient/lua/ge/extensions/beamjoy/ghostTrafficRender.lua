@@ -8,7 +8,9 @@ local DEFAULT_BRIGHTNESS = 0.7
 local lampBrightness = DEFAULT_BRIGHTNESS
 local tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
 local lights = {}
+local lightState, lightStateAt = nil, -1
 local time, snapshotTime = 0, 0
+local frameNo = 0
 local transform, right, forward, up, position
 local paints = { {0.72, 0.74, 0.76}, {0.28, 0.38, 0.55}, {0.64, 0.26, 0.20}, {0.30, 0.32, 0.33} }
 local AX, HW, PITCH_MAX, BANK_MAX = 1.35, 0.78, 0.6, 4
@@ -17,7 +19,7 @@ local function mix(a, b, t)
     return a + (b - a) * t
 end
 
-local function pose(track)
+local function poseValues(track)
     local elapsed = time - track.at
     local target = track.target
     local span = track.span or FRAME
@@ -28,12 +30,13 @@ local function pose(track)
     local over = math.min(0.35, math.max(0, elapsed - span))
     local fade = math.max(0, over - 0.15)
     local extra = (over - fade * fade / 0.4) * target.speed
-    return {
-        x = mix(start.x, target.x, factor) + math.sin(angle) * extra,
-        y = mix(start.y, target.y, factor) + math.cos(angle) * extra,
-        yaw = yaw, speed = target.speed,
-        cfgIdx = target.cfgIdx,
-    }
+    return mix(start.x, target.x, factor) + math.sin(angle) * extra,
+        mix(start.y, target.y, factor) + math.cos(angle) * extra, yaw, target.speed, target.cfgIdx
+end
+
+local function pose(track)
+    local x, y, yaw, speed, cfgIdx = poseValues(track)
+    return { x = x, y = y, yaw = yaw, speed = speed, cfgIdx = cfgIdx }
 end
 
 local function release(id)
@@ -52,22 +55,23 @@ local function receive(rows)
         local id = row[1]
         local target = { x = row[2] / 10, y = row[3] / 10, yaw = row[4], speed = row[5] / 10, cfgIdx = row[6] }
         local previous = tracks[id]
-        local start = previous and pose(previous) or target
-        local dx, dy = target.x - start.x, target.y - start.y
-        if dx * dx + dy * dy > 25 * 25 then start = target end
         local measured = previous and (time - previous.at) or FRAME
         if not (measured > 0.01 and measured < 2.0) then measured = FRAME end
         measured = math.max(0.12, math.min(0.45, measured))
         local span = (previous and previous.span or FRAME) * 0.6 + measured * 0.4
-        nextTracks[id] = {
-            target = target,
-            start = start,
-            at = time,
-            span = span,
-            z = previous and previous.z,
-            pitch = previous and previous.pitch,
-            roll = previous and previous.roll,
-        }
+        local track, start = previous, target
+        if previous then
+            local x, y, yaw = poseValues(previous)
+            local dx, dy = target.x - x, target.y - y
+            if dx * dx + dy * dy <= 25 * 25 then
+                start = { x = x, y = y, yaw = yaw }
+            else
+                track = { z = previous.z, pitch = previous.pitch, roll = previous.roll }
+            end
+        end
+        track = track or {}
+        track.start, track.target, track.at, track.span = start, target, time, span
+        nextTracks[id] = track
     end
     for id in pairs(tracks) do
         if not nextTracks[id] then release(id) end
@@ -102,8 +106,9 @@ local function acquire(id, shape)
             object:updateInstanceRenderData()
         end
     end
-    objects[id] = { object = object, shape = shape }
-    return object
+    local slot = { object = object, shape = shape, hidden = true }
+    objects[id] = slot
+    return slot
 end
 
 local function place(object, x, y, z, hx, hy, pitch, roll)
@@ -138,6 +143,15 @@ local function place(object, x, y, z, hx, hy, pitch, roll)
     object:setTransform(transform)
 end
 
+local function filterHighCorner(z, adjacent1, adjacent2, opposite)
+    if z > math.max(adjacent1, adjacent2, opposite) + 0.35 then
+        -- The other three corners define the expected height on a graded or banked road.
+        local expected = adjacent1 + adjacent2 - opposite
+        if z > expected + 0.35 then return expected end
+    end
+    return z
+end
+
 local function sampleNearPose(x, y, edgeZ, hx, hy)
     if not roads.surface then return nil end
     if roads.getRayBudget and roads.getRayBudget() < 8 then return nil end
@@ -148,6 +162,8 @@ local function sampleNearPose(x, y, edgeZ, hx, hy)
     local zrl = roads.surface(x - fx - rx, y - fy - ry, edgeZ)
     local zrr = roads.surface(x - fx + rx, y - fy + ry, edgeZ)
     if not (zfl and zfr and zrl and zrr) then return nil end
+    zfl, zfr, zrl, zrr = filterHighCorner(zfl, zfr, zrl, zrr), filterHighCorner(zfr, zfl, zrr, zrl),
+        filterHighCorner(zrl, zfl, zrr, zfr), filterHighCorner(zrr, zfr, zrl, zfl)
     local z = (zfl + zfr + zrl + zrr) * 0.25
     local fr, rr = zfr - zfl, zrr - zrl
     local bankOK = math.abs(fr - rr) < 0.2 + 0.15 * math.abs(fr)
@@ -157,8 +173,8 @@ local function sampleNearPose(x, y, edgeZ, hx, hy)
 end
 
 local function updateLights(nearby)
-    table.sort(nearby, function(a, b) return a.d2 < b.d2 end)
-    local count = math.min(#nearby, MAX_LIGHTS)
+    if nearby then table.sort(nearby, function(a, b) return a.d2 < b.d2 end) end
+    local count = nearby and math.min(#nearby, MAX_LIGHTS) or 0
     for i = 1, count do
         local car = nearby[i]
         local light = lights[i]
@@ -183,43 +199,121 @@ local function updateLights(nearby)
     for i = count + 1, #lights do lights[i]:setField("isEnabled", 0, "false") end
 end
 
+local function roadValues(track, id, x, y, hx, hy, near)
+    local edge = track.roadEdge
+    if edge then
+        local dx, dy = x - track.roadX, y - track.roadY
+        local dist2 = dx * dx + dy * dy
+        local dot = hx * track.roadHx + hy * track.roadHy
+        local projectedS = track.roadS + dx * edge.dx + dy * edge.dy
+        if projectedS >= 0 and projectedS <= edge.length and ((dist2 < 0.25 and dot > 0.995)
+            or (not near and (frameNo + id) % 3 ~= 0 and dist2 < 4.0 and dot > 0.985)) then
+            local offset = (dx * hx + dy * hy) * track.roadSlope
+            return edge, track.roadS, track.roadLane, track.roadZ + offset, track.roadSlope, offset
+        end
+    end
+    local s, lane
+    edge, s, lane = roads.closest(x, y, hx, hy, 12)
+    if track.roadEdge ~= edge then track.nearZ = nil end
+    track.roadEdge, track.roadProfOk = edge, false
+    if not edge then return end
+    local _, _, z = roads.point(edge, s, lane)
+    local slope = edge.dz or (edge.length > 0 and (edge.b.z - edge.a.z) / edge.length or 0)
+    track.roadS, track.roadLane = s, lane
+    track.roadX, track.roadY, track.roadHx, track.roadHy = x, y, hx, hy
+    track.roadZ, track.roadSlope = z, slope
+    return edge, s, lane, z, slope, 0
+end
+
+local function profileValues(track, edge, s, lane)
+    if track.roadProfOk then return track.roadProfZ, track.roadProfRoll end
+    local budget = roads.getRayBudget and roads.getRayBudget()
+    local z, roll = roads.profile(edge, s, lane)
+    -- A profile may spend up to six rays. Retry samples that may have exhausted the budget.
+    if not budget or budget >= 6 or (budget >= 3 and roads.getRayBudget() > 0) then
+        track.roadProfZ, track.roadProfRoll, track.roadProfOk = z, roll, true
+    end
+    return z, roll
+end
+
+local function cameraForwardXY()
+    local direction = getCameraForward()
+    if direction then return direction.x, direction.y end
+end
+
 local function update(dt, camera, shapes)
+    frameNo = frameNo + 1
     time = time + dt
     if not camera or not shapes then return end
-    local lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
-    local nearby = {}
+    if time - lightStateAt >= 0.5 then
+        lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
+        lightStateAt = time
+    end
+    local nearby = lightState and lightState.isNight and {} or nil
+    local cfx, cfy
+    if getCameraForward then
+        local ok, x, y = pcall(cameraForwardXY)
+        if ok and type(x) == "number" and type(y) == "number" then
+            local length2 = x * x + y * y
+            if length2 > 1e-12 and length2 < math.huge then
+                local length = math.sqrt(length2)
+                cfx, cfy = x / length, y / length
+            end
+        end
+    end
     local rendered = {}
     local function drawCar(id, x, y, z, hx, hy, useProfile, cfgIdx)
         rendered[id] = true
-        local d2 = (x - camera.x) ^ 2 + (y - camera.y) ^ 2
+        local dx, dy = x - camera.x, y - camera.y
+        local d2 = dx * dx + dy * dy
         local index = cfgIdx and cfgIdx > 0 and cfgIdx or 1
         local shape = type(shapes) == "string" and shapes or shapes[index] or shapes.default
         if not shape or hidden[id] or d2 > VISIBLE ^ 2 then
             release(id)
             return
         end
+        if cfx and d2 > 30 * 30 and dx * cfx + dy * cfy < -0.25 * math.sqrt(d2) then return end
         local pt, rt = 0, 0
         local track = tracks[id]
         if z == nil then
-            local edge, s, lane = roads.closest(x, y, hx, hy, 12)
+            local near = d2 < NEAR_RAY_DISTANCE ^ 2
+            local edge, s, lane, edgeZ, slope, offset = roadValues(track, id, x, y, hx, hy, near)
             if not edge then
                 release(id)
                 return
             end
-            local _, _, edgeZ = roads.point(edge, s, lane)
-            local slope = edge.dz or (edge.length > 0 and (edge.b.z - edge.a.z) / edge.length or 0)
             local rmax = 0.5
-            if useProfile and d2 < NEAR_RAY_DISTANCE ^ 2 then
-                local nz, npt, nrt, nrmax = sampleNearPose(x, y, edgeZ, hx, hy)
+            if useProfile and near then
+                local nz, npt, nrt, nrmax
+                if track and track.nearZ ~= nil and (track.nearEdge ~= edge or math.abs(track.nearZ - edgeZ) > 1.5) then
+                    track.nearZ = nil
+                end
+                if track and track.nearZ ~= nil then
+                    local dx, dy = x - track.nearX, y - track.nearY
+                    local dist2 = dx * dx + dy * dy
+                    local dot = hx * track.nearHx + hy * track.nearHy
+                    local rayHalf = (frameNo + id) % 2 == 1
+                    if (dist2 < 0.25 and dot > 0.995) or (rayHalf and dist2 < 9 and dot > 0.97) then
+                        nz, npt, nrt, nrmax = track.nearZ, track.nearPt, track.nearRt, track.nearRmax
+                    end
+                end
+                if nz == nil then
+                    nz, npt, nrt, nrmax = sampleNearPose(x, y, edgeZ, hx, hy)
+                    if track and nz ~= nil then
+                        track.nearX, track.nearY, track.nearHx, track.nearHy = x, y, hx, hy
+                        track.nearZ, track.nearPt, track.nearRt, track.nearRmax = nz, npt, nrt, nrmax
+                        track.nearEdge = edge
+                    end
+                end
                 if nz then
                     z, pt, rt, rmax = nz, npt, nrt, nrmax
                 else
-                    local pz, prl = roads.profile(edge, s, lane)
-                    z, pt, rt, rmax = pz, slope, prl or 0, BANK_MAX
+                    local pz, prl = profileValues(track, edge, s, lane)
+                    z, pt, rt, rmax = pz + offset, slope, prl or 0, BANK_MAX
                 end
             elseif useProfile and d2 <= RAY_DISTANCE ^ 2 then
-                local pz, prl = roads.profile(edge, s, lane)
-                z, pt, rt, rmax = pz, slope, prl or 0, BANK_MAX
+                local pz, prl = profileValues(track, edge, s, lane)
+                z, pt, rt, rmax = pz + offset, slope, prl or 0, BANK_MAX
             else
                 z, pt, rt = edgeZ, slope, 0
             end
@@ -242,10 +336,13 @@ local function update(dt, camera, shapes)
             release(id)
             slot = nil
         end
-        local object = slot and slot.object or acquire(id, shape)
-        place(object, x, y, z, hx, hy, pt, rt)
-        object:setHidden(false)
-        if lightState and lightState.isNight and d2 <= LIGHT_DISTANCE ^ 2 then
+        slot = slot or acquire(id, shape)
+        place(slot.object, x, y, z, hx, hy, pt, rt)
+        if slot.hidden ~= false then
+            slot.object:setHidden(false)
+            slot.hidden = false
+        end
+        if nearby and d2 <= LIGHT_DISTANCE ^ 2 then
             nearby[#nearby + 1] = { x = x, y = y, z = z, hx = hx, hy = hy, d2 = d2 }
         end
     end
@@ -256,9 +353,9 @@ local function update(dt, camera, shapes)
         elseif hidden[id] or time - snapshotTime > 5 then
             release(id)
         else
-            local p = pose(track)
-            local angle = math.rad(p.yaw)
-            drawCar(id, p.x, p.y, nil, math.sin(angle), math.cos(angle), true, p.cfgIdx)
+            local x, y, yaw, _, cfgIdx = poseValues(track)
+            local angle = math.rad(yaw)
+            drawCar(id, x, y, nil, math.sin(angle), math.cos(angle), true, cfgIdx)
         end
     end
     for id, shell in pairs(shells) do
@@ -266,7 +363,7 @@ local function update(dt, camera, shapes)
             drawCar(id, shell.x, shell.y, shell.z, shell.hx, shell.hy, false, shell.cfgIdx)
         end
     end
-    if #nearby > 0 or #lights > 0 then updateLights(nearby) end
+    if (nearby and #nearby > 0) or #lights > 0 then updateLights(nearby) end
 end
 
 function M.setSettings(settings)
@@ -288,6 +385,8 @@ local function reset()
     tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
     lights = {}
     time, snapshotTime = 0, 0
+    frameNo = 0
+    lightState, lightStateAt = nil, -1
 end
 
 M.update = update

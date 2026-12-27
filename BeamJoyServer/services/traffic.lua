@@ -166,7 +166,7 @@ local function onSlowUpdate()
 end
 
 ---@param ctxt BJSContext
----@param settings {enabled: boolean, amount: integer, maxPerPlayer: integer, models: string[], weights: table<string, number>?, smartSelection: boolean?, parkedAmount: integer?, parkedMaxPerPlayer: integer?, plateFrontUsage: string?, plateShape: string?, plateDesign: string?}
+---@param settings {enabled: boolean, amount: integer, maxPerPlayer: integer, models: string[], weights: table<string, number>?, smartSelection: boolean?, parkedAmount: integer?, parkedMaxPerPlayer: integer?, plateFrontUsage: string?, plateShape: string?, plateDesign: string?, ghostAutoDistribute: boolean?}
 local function rxSettings(ctxt, settings)
     if not ctxt.sender or (not services_permissions.isStaff(ctxt.sender.playerName) and
             not services_permissions.hasAnyPermission(ctxt.senderID, BJ_PERMISSIONS.SetConfig)) then

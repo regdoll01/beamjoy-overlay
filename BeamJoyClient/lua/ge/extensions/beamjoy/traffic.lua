@@ -8,6 +8,7 @@ local M = {
         enabled = false,
         backend = "native",
         ghostMaxGhosts = 120,
+        ghostAutoDistribute = false,
         ghostGhostsPerPlayer = 120,
         ghostMaxRealVehicles = 10,
         ghostRealPerPlayer = 10,
@@ -912,6 +913,7 @@ local function saveAndSend(payload)
         beamjoy_communications.send("trafficSettings", {
             backend = newData.backend,
             ghostMaxGhosts = newData.ghostMaxGhosts,
+            ghostAutoDistribute = newData.ghostAutoDistribute,
             ghostGhostsPerPlayer = newData.ghostGhostsPerPlayer,
             ghostMaxRealVehicles = newData.ghostMaxRealVehicles,
             ghostRealPerPlayer = newData.ghostRealPerPlayer,
@@ -955,6 +957,7 @@ local function sendSettingsToUI()
             data = {
                 backend = M.data.backend,
                 ghostMaxGhosts = M.data.ghostMaxGhosts,
+                ghostAutoDistribute = M.data.ghostAutoDistribute,
                 ghostGhostsPerPlayer = M.data.ghostGhostsPerPlayer,
                 ghostMaxRealVehicles = M.data.ghostMaxRealVehicles,
                 ghostRealPerPlayer = M.data.ghostRealPerPlayer,
@@ -1259,6 +1262,7 @@ end
 local function retrieveCache(cache)
     cache.backend = cache.backend or "native"
     if cache.ghostMaxGhosts == nil then cache.ghostMaxGhosts = 120 end
+    if cache.ghostAutoDistribute == nil then cache.ghostAutoDistribute = false end
     if cache.ghostGhostsPerPlayer == nil then cache.ghostGhostsPerPlayer = 120 end
     if cache.ghostMaxRealVehicles == nil then cache.ghostMaxRealVehicles = 10 end
     if cache.ghostRealPerPlayer == nil then cache.ghostRealPerPlayer = 10 end
