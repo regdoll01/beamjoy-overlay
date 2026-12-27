@@ -48,8 +48,8 @@ end
 
 local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
 local directory = "/settings/beamjoy/ghostTraffic/"
-local configPath = directory .. "simple.traffic_etkc_eu_kc4_v5.dae"
-local fallbackPath = directory .. "simple.traffic_vivace_base_v5.dae"
+local configPath = directory .. "simple.traffic_etkc_eu_kc4_v6.dae"
+local fallbackPath = directory .. "simple.traffic_vivace_base_v6.dae"
 local catalog = { { model = "simple_traffic", config = "etkc_eu_kc4" } }
 local files
 extensions = { MPVehicleGE = { onVehicleSpawned = function() end } }
@@ -57,7 +57,7 @@ function quat() return {} end
 function jsonReadFile() return { parts = {} } end
 FS = {
     fileExists = function(_, path)
-        assert(path:match("_v5%.dae$"), "unexpected cache lookup: " .. path)
+        assert(path:match("_v6%.dae$"), "unexpected cache lookup: " .. path)
         return files[path] ~= nil
     end,
     directoryCreate = function() end,
@@ -116,4 +116,35 @@ dae = runBake({ -0.25, 0.5, 0.75 }, { { "body", "traffic_paint", 1, 2, 3 } }, {}
 assertZRange(dae, "traffic_paint", 0, 1)
 bake.setCatalog(catalog)
 local cached = bake.update(0, nil, false)
-assert(cached.default == fallbackPath and cached[1] == nil, "v5 fallback cache is reused")
+assert(cached.default == fallbackPath and cached[1] == nil, "v6 fallback cache is reused")
+
+local customPath = directory .. "agent.traffic_eu2_am5panda_base_v6.dae"
+local customCatalog = { { model = "agent_traffic", config = "eu2_am5panda_base" } }
+dae = runBake({ 0, 0.35, 1.2 }, {
+    { "body", "am5eunew1", 1, 2, 3 },
+    { "body", "am5eu2_white", 1, 2, 3 },
+    { "body", "am5expressc_camper", 1, 2, 3 },
+    { "body", "am5eu2_glass", 1, 2, 3 },
+    { "body", "am5eu2_lightglass", 1, 2, 3 },
+    { "wheel_fl", "tire_01a", 1, 2, 3 },
+    { "body", "am5eunew1_badges", 1, 2, 3 },
+    { "body", "am5eu2_mirror", 1, 2, 3 },
+    { "body", "am5eu2_underbody", 1, 2, 3 },
+    { "body", "am5eu2_rearlights_light", 1, 2, 3 },
+    { "body", "traffic_main", 1, 2, 3 },
+}, customCatalog, customPath)
+local levels = {}
+for lod, material in dae:gmatch('<node id="ghost%d+_L(%d+)"[^>]+>.-symbol="([^"]+)"') do
+    levels[material] = (levels[material] or "") .. " " .. lod
+end
+for _, material in ipairs({
+    "am5eunew1", "am5eu2_white", "am5expressc_camper", "am5eu2_glass", "am5eu2_lightglass", "tire_01a",
+}) do
+    assert(levels[material] == " 110 45 18", material .. " expected L110/L45/L18, got " .. tostring(levels[material]))
+end
+for _, material in ipairs({
+    "am5eunew1_badges", "am5eu2_mirror", "am5eu2_underbody", "am5eu2_rearlights_light",
+}) do
+    assert(levels[material] == " 110", material .. " expected L110 only, got " .. tostring(levels[material]))
+end
+assert(levels.traffic_main == " 110 45", "traffic_main expected L110/L45, got " .. tostring(levels.traffic_main))
