@@ -747,7 +747,7 @@ M.setSettings = function(settings)
     KEEP = s.ghostSpawnRadius and math.floor(SPAWN * 0.35 + 0.5) or 120
     SPAWN_MIN = s.ghostSpawnRadius and math.floor(SPAWN * 0.41 + 0.5) or 140
     DESPAWN = SPAWN + 80
-    MIN_DIST, AGGRESSION = s.ghostMinDist or 0, s.ghostAggression or 0.30
+    MIN_DIST, AGGRESSION = math.min(s.ghostMinDist or 0, SPAWN - 20), s.ghostAggression or 0.30
 end
 M.setObstacles = function(list) obstacles = list or {} end
 M.setSignals = function(mapSignals) signals = type(mapSignals) == "table" and mapSignals or nil end

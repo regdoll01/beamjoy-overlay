@@ -1086,7 +1086,7 @@ local function onBJVehicleInstantiated(vid)
             mpVeh.playerUsable = false
             mpVeh.uiState = 0
         end
-    elseif not mpVeh.isAi and M.vehs:includes(vid) then
+    elseif mpVeh and not mpVeh.isAi and M.vehs:includes(vid) then
         M.vehs:remove(vid)
         mpVeh.playerUsable = true
         mpVeh.uiState = 1

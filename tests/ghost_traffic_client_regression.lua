@@ -60,6 +60,11 @@ do
     sim.pause(kept)
     sim.fill(0, 0)
     assert(#sim.snapshot() == 1 and sim.snapshot()[1][1] == kept, "trimming preserves the active lease")
+    sim.reset()
+    sim.setSettings({ ghostSpawnRadius = 200, ghostMinDist = 300 })
+    sim.setFoci({ { 1, 0, 0 } })
+    for _ = 1, 30 do sim.fill(1) end
+    assert(#sim.snapshot() == 1, "legacy settings still allow spawning inside the radius")
     sim.setSettings()
     sim.reset()
 end
@@ -763,13 +768,16 @@ roads.beginFrame()
 local preEdge = roads.closest(0, 0, 1, 0, 10)
 roads.profile(preEdge, 0, 1)
 assert(sharedRays == 3, "pre-render profile consumes 3 rays from shared budget")
--- Place 45 distinct cars strictly inside 70 m so render wants 180 rays and would hit 163 if it reset budget.
+-- Spend another 12 rays before drawing to distinguish a shared budget from a renderer reset.
+for _ = 1, 12 do roads.surface(0, 0, 3) end
+assert(sharedRays == 15)
+-- Place 45 distinct cars strictly inside 70 m so rendering saturates the shared budget.
 local crowd = {}
 for i = 1, 45 do crowd[i] = { i, math.floor((i - 1) * 1.1 * 10 + 0.5), 0, 90, 0, 0 } end
 render.receive(crowd)
 render.update(0.1, vec3(25, 0, 3), "traffic.dae")
-assert(sharedRays == 159,
-    "saturated budget stays at 159 (3 pre-render + 39*4 render; reset would hit 163, got " .. tostring(sharedRays) .. ")")
+assert(sharedRays >= 153 and sharedRays <= 160 and sharedRays + roads.getRayBudget() == 160,
+    "renderer shares the frame budget and leaves room for double probes at each corner")
 render.reset()
 
 -- Incomplete bank roll sample (3 rays left, bridge check consumes 2 for zm) must NOT be cached.
@@ -881,6 +889,7 @@ local function buffer(values)
         for i, value in ipairs(values) do target[i - 1] = value end
     end
 end
+local invalidIndexRange, freedMeshes = false, 0
 GPUMesh.bng_getGPUMesh = function()
     local meshes = {
         { "body", 0 }, { "CABIN_INTERIOR", 1 }, { "ENGINE", 2 }, { "badmaterial", 3 },
@@ -896,11 +905,13 @@ GPUMesh.bng_getGPUMesh = function()
             local name, material = unpack(meshes[index + 1])
             return { meshName = name, primitivesCount = 1,
                 primitivesGet = function(_, primitives)
-                    primitives[0].indexCount = 3
+                    local outside = invalidIndexRange and material == 0
+                    primitives[0].startIndex = outside and 4 or 0
+                    primitives[0].indexCount = outside and 0 or 3
                     primitives[0].materialId = material
                 end }
         end,
-        free = function() end,
+        free = function() freedMeshes = freedMeshes + 1 end,
     }
 end
 spawn.spawnVehicle = function()
@@ -918,6 +929,23 @@ local dae, shape
 FS.directoryCreate = function() end
 FS.fileExists = function(_, path) return path == shape or path == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae" end
 writeFile = function(path, data) shape, dae = path, data end
+invalidIndexRange = true
+local rejected = bake.update(1, vec3(0, 0, 0), true)
+assert(rejected.default == nil and shape == nil and freedMeshes == 1, "invalid GPU range rejects the bake")
+bake.reset()
+invalidIndexRange = false
+local spawnValidSource = spawn.spawnVehicle
+local removedSource = false
+spawn.spawnVehicle = function()
+    return {
+        getID = function() error("bake source disappeared") end,
+        delete = function() removedSource = true end,
+    }
+end
+assert(bake.update(1, vec3(0, 0, 0), true).default == nil and removedSource,
+    "the bake handles a source that fails getID")
+bake.reset()
+spawn.spawnVehicle = spawnValidSource
 local baked = bake.update(1, vec3(0, 0, 0), true)
 assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v4%.dae$"))
 local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
@@ -1035,7 +1063,7 @@ assert(replacing[1] == shape and replacing.default == shape,
     "baked catalog default replaces the cached fallback")
 
 local snapHandler, statePublishes = nil, 0
-local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
+local malformedPacket, snapshotIds, handlers, meta = nil, {}, {}, {}
 local catalogs = {}
 local function noop() end
 local callOrder = {}
@@ -1046,10 +1074,13 @@ package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
     reset = noop, setCatalog = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop, setSettings = noop,
-    snapshot = function() return {} end,
+    snapshot = function()
+        local rows = {}
+        for _, id in ipairs(snapshotIds) do rows[#rows + 1] = { id, 0, 0, 0, 0, 1 } end
+        return rows
+    end,
     fill = function(limit, perPlayer)
         fillLimit, fillPerPlayer = limit, perPlayer
-        return newIds
     end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
@@ -1128,7 +1159,12 @@ local selection = {
 }
 beamjoy_communications_ui = {
     send = function(name) assert(name == "BJGhostTrafficState"); statePublishes = statePublishes + 1 end,
-    addHandler = function() end,
+    handlers = {},
+    addHandler = function(name, callback)
+        assert(name == "BJGhostTrafficStateRequest")
+        beamjoy_communications_ui.handlers[1] = callback
+        return 1
+    end,
 }
 beamjoy_ghostTrafficPool = require("ge/extensions/beamjoy/ghostTrafficPool")
 local origPoolUpdate = beamjoy_ghostTrafficPool.update
@@ -1146,7 +1182,7 @@ for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "
     assert(pcall(snapHandler, "malformed"), "malformed snapshot fields are ignored")
 end
 handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {}, selection = selection })
-newIds = { 42, 42 }
+snapshotIds = { 42 }
 callOrder = {}
 ghostTraffic.onUpdate(4)
 assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
@@ -1169,18 +1205,21 @@ assert(#meta == 0)
 ghostTraffic.onUpdate(1)
 assert(#meta == 1 and meta[1][1] == 5 and #meta[1][2] == 1 and meta[1][2][1] == 42)
 ghostTraffic.onUpdate(6)
-assert(#meta == 1, "already sent IDs are never repeated in this generation")
-newIds = { 42, 43 }
-ghostTraffic.onUpdate(1)
-assert(#meta == 2 and #meta[2][2] == 1 and meta[2][2][1] == 43)
-newIds = { 44 }
+assert(#meta == 2 and meta[2][2][1] == 42, "metadata is retried until the server echoes it")
+handlers.ghostTrafficMeta(5, { 42 }, "simple_traffic", 1)
+snapshotIds = { 42, 43 }
 ghostTraffic.onUpdate(4)
 assert(#meta == 2, "new IDs wait until five seconds elapse since the previous batch")
 ghostTraffic.onUpdate(1)
-assert(#meta == 3 and meta[3][2][1] == 44)
+assert(#meta == 3 and #meta[3][2] == 1 and meta[3][2][1] == 43)
+snapshotIds = {}
+ghostTraffic.onUpdate(1)
+snapshotIds = { 42 }
+ghostTraffic.onUpdate(4)
+assert(#meta == 4 and meta[4][2][1] == 42, "removed IDs are no longer marked as seen")
 handlers.ghostTrafficHostAssign({ generation = 6, lastSnapshot = {}, foci = {} })
 ghostTraffic.onUpdate(5)
-assert(#meta == 4 and meta[4][1] == 6 and meta[4][2][1] == 44)
+assert(#meta == 5 and meta[5][1] == 6 and meta[5][2][1] == 42)
 assert(#catalogs == 2 and #catalogs[2][2] == 2, "the host proposes at most once per generation")
 selection.models = { "vehGroup:regional", "agenty_traffic_fixture", "simple_traffic" }
 handlers.ghostTrafficHostAssign({ generation = 7, lastSnapshot = {}, foci = {}, selection = selection })
@@ -1223,5 +1262,8 @@ ghostTraffic.onUpdate(1)
 assert(#catalogs == 6 and fillLimit == 16 and fillPerPlayer == 2 and renderSettings.ghostLampScale == 40,
     "live state updates reach the existing host without rebuilding the catalog")
 ghostTraffic.onClientEndMission()
+assert(beamjoy_communications_ui.handlers[1])
+ghostTraffic.onExtensionUnloaded()
+assert(not beamjoy_communications_ui.handlers[1], "unload removes the state request handler from the upstream registry")
 assert(statePublishes > 0, "clear publishes inactive state")
 print("ghost traffic client regression PASS")

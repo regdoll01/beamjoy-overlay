@@ -71,9 +71,11 @@ local ranges = {
 }
 for key, range in pairs(ranges) do
     local min, max, default, fraction = unpack(range)
+    local values = key == "ghostMinDist" and { ghostSpawnRadius = 600 } or {}
     assert(svc.getConfig()[key] == default, key)
     for _, value in ipairs({ min, max, fraction }) do
-        assert(svc.validateSettings({ [key] = value })[key] == value, key)
+        values[key] = value
+        assert(svc.validateSettings(values)[key] == value, key)
     end
     for _, value in ipairs({ min - 0.01, max + 0.01, tostring(min), 0 / 0, math.huge, false }) do
         assert(not svc.validateSettings({ [key] = value }), key)
@@ -82,6 +84,10 @@ for key, range in pairs(ranges) do
     services_config.data.Traffic[key] = "invalid"
     assert(svc.getConfig()[key] == default, key)
     services_config.data.Traffic[key] = nil
+end
+for _, minDist in ipairs({ 200, 300 }) do
+    local config, reason = svc.validateSettings({ ghostMinDist = minDist, ghostSpawnRadius = 200 })
+    assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
 end
 assert(svc.getConfig().ghostAllowServices and svc.validateSettings({ ghostAllowServices = true }).ghostAllowServices)
 assert(svc.validateSettings({ ghostAllowServices = false }).ghostAllowServices == false)
@@ -102,6 +108,12 @@ for _, name in ipairs(grids) do
 end
 services_avalancheGrid = { hasSessions = function() return true end }
 assert(not svc.validateSettings({ backend = "ghost" }))
+local disabledGhost = svc.validateSettings({ backend = "ghost", enabled = false })
+assert(disabledGhost.backend == "ghost" and disabledGhost.enabled == false)
+services_config.data.Traffic.backend, services_config.data.Traffic.enabled = "ghost", false
+local enabledGhost, reason = svc.validateSettings({ enabled = true })
+assert(enabledGhost == nil and reason == "beamjoy.ghostTraffic.modeActive")
+services_config.data.Traffic.backend, services_config.data.Traffic.enabled = nil, true
 services_avalancheGrid = nil
 
 svc.onSlowUpdate()
