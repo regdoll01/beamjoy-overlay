@@ -105,6 +105,7 @@ local function readPose(slot, fallback)
     if not finite(x, 1000000) or not finite(y, 1000000) or not finite(z, 1000000)
         or (x == 0 and y == 0 and z == 0) then return nil end
     if not slot.lastPose and slot.roadZ and math.abs(slot.roadZ - z) > 60 then return nil end
+    fallback = fallback or slot.lastPose or slot.pose
     local yaw, speed = fallback[4], fallback[5]
     local q = raw.rot
     if type(q) == "table" then
@@ -207,7 +208,7 @@ local function findVictim(pid, ghostDist2)
     for _, slot in pairs(vehicles) do
         if slot.generation == generation and slot.ghostId and not slot.deadline
             and occupied[slot.ghostId] == slot and time - (slot.promotedAt or 0) >= PREEMPT_MIN_AGE then
-            local pose = readPose(slot, slot.lastPose or slot.pose) or slot.lastPose or slot.pose
+            local pose = readPose(slot)
             if pose then
                 local minD2
                 for _, pos in pairs(foci) do

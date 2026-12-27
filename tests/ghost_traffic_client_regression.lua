@@ -387,6 +387,10 @@ do
     ffi.cdef("typedef struct { double x, y, z; } bj_signal_vec3;")
     local function cdataPos(x, y, z) return ffi.new("bj_signal_vec3", x, y, z) end
     assert(type(cdataPos(0, 0, 0)) == "cdata", "fixture position is real cdata")
+    local malformedPos = ffi.new("int[2]")
+    sim.setSignals({ a = { b = { { action = 3, pos = malformedPos } } } })
+    sim.advance(0.15)
+    sim.setSignals(nil)
     nodes = {
         a = { pos = vec3(-40, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
         b = { pos = vec3(40, 0, 3) },

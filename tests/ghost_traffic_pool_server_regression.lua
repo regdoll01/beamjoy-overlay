@@ -335,6 +335,16 @@ do
     assert(ghosts()[80].mode == "GHOST", "slots within 55 m of any player are not preempted")
     raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
 
+    -- A stale known position at 85 m is not enough to preempt when the fresh MP read fails.
+    raw[1][1], raw[1][2], raw[2][1] = nil, nil, nil
+    local resumesBeforeStaleRead = count("ghostTrafficSimResume")
+    local stateBeforeStaleRead = count("ghostTrafficRealState")
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST" and count("ghostTrafficSimResume") == resumesBeforeStaleRead
+        and count("ghostTrafficRealState") == stateBeforeStaleRead,
+        "urgent promotion cannot preempt using a stale pose after MP position read fails")
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+
     local resumes = count("ghostTrafficSimResume")
     rx.ghostTrafficPromote(context(1), gen(), 80, true)
     local urgentState = last("ghostTrafficRealState", -1)[4]

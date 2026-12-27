@@ -294,7 +294,12 @@ end
 
 -- BeamNG returns signal positions as vec3 userdata (LuaJIT cdata), not as plain tables.
 local function hasXY(p)
-    return (type(p) == "table" or type(p) == "cdata") and type(p.x) == "number" and type(p.y) == "number"
+    if type(p) == "table" then return type(p.x) == "number" and type(p.y) == "number" end
+    if type(p) == "cdata" then
+        local ok, x, y = pcall(function() return p.x, p.y end)
+        return ok and type(x) == "number" and type(y) == "number"
+    end
+    return false
 end
 
 local function signalStop(ghost, nextEdge, dt)
