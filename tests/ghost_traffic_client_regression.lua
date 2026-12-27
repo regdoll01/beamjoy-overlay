@@ -950,6 +950,7 @@ local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
 local catalogs = {}
 local function noop() end
 local callOrder = {}
+local poolPos, poolVehicle, renderPos
 package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
     reset = noop, build = function() return true end,
     beginFrame = function() callOrder[#callOrder + 1] = "beginFrame" end,
@@ -961,15 +962,26 @@ package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
     reset = noop,
-    update = function() callOrder[#callOrder + 1] = "render" end,
+    nearby = function() return {} end,
+    update = function(_, camera)
+        renderPos = camera
+        callOrder[#callOrder + 1] = "render"
+    end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, setCatalog = noop, update = function() return {} end }
 AddEventHandler = function(_, callback) snapHandler = callback end
 jsonDecode = function() return malformedPacket end
 jsonEncode = function() return "[]" end
 TriggerServerEvent = noop
-getCameraPosition = noop
-be.getPlayerVehicle = noop
+local spectatedPos, ownPos, cameraPos = vec3(900, 900, 10), vec3(15, 20, 10), vec3(900, 900, 50)
+local ownVehicle = { getID = function() return 1 end, getPosition = function() return ownPos end }
+local spectatedVehicle = { getID = function() return 2 end, getPosition = function() return spectatedPos end }
+local mpVehicles = { [1] = { gameVehicleID = 1, isLocal = true }, [2] = { gameVehicleID = 2, isLocal = false } }
+extensions.MPVehicleGE.getVehicleByGameID = function(id) return mpVehicles[id] end
+extensions.MPVehicleGE.getVehicles = function() return mpVehicles end
+getCameraPosition = function() return cameraPos end
+be.getPlayerVehicle = function() return spectatedVehicle end
+be.getObjectByID = function(_, id) if id == 1 then return ownVehicle end end
 be.getObjectCount = function() return 0 end
 beamjoy_communications = {
     addHandler = function(name, callback) handlers[name] = callback; return name end,
@@ -1027,9 +1039,10 @@ beamjoy_communications_ui = {
 }
 beamjoy_ghostTrafficPool = require("ge/extensions/beamjoy/ghostTrafficPool")
 local origPoolUpdate = beamjoy_ghostTrafficPool.update
-beamjoy_ghostTrafficPool.update = function(...)
+beamjoy_ghostTrafficPool.update = function(dt, pos, camera, roadReady, canSpawn, vehicle)
+    poolPos, poolVehicle = pos, vehicle
     callOrder[#callOrder + 1] = "pool"
-    return origPoolUpdate(...)
+    return origPoolUpdate(dt, pos, camera, roadReady, canSpawn, vehicle)
 end
 local ghostTraffic = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTraffic.lua")
 ghostTraffic.onInit()
@@ -1045,6 +1058,8 @@ callOrder = {}
 ghostTraffic.onUpdate(4)
 assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
     "onUpdate resets ray budget once before pool and render updates")
+assert(poolPos == ownPos and poolVehicle == ownVehicle and renderPos == cameraPos,
+    "spectating uses the own vehicle for the pool and camera position for rendering")
 assert(#catalogs == 1 and catalogs[1][1] == 5 and #catalogs[1][2] == 8)
 local firstCatalog, present, modelWeights = catalogs[1][2], {}, {}
 for _, entry in ipairs(firstCatalog) do

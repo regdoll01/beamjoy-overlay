@@ -337,7 +337,7 @@ end
 local function onUpdate(dt, dtSim)
     if not active then return end
     local cameraPosition = getCameraPosition()
-    local playerVehicle = be:getPlayerVehicle(0)
+    local playerVehicle = beamjoy_ghostTrafficPool.getOwnPlayerVehicle()
     local pos = playerVehicle and playerVehicle:getPosition()
     local roadReady = roads.build()
     if roadReady and roads.beginFrame then roads.beginFrame() end
@@ -349,7 +349,8 @@ local function onUpdate(dt, dtSim)
     end
     local canBake = roadReady and native and native.data.backend == "ghost" and native.isNativeIdle()
     local shapes = catalog and bake.update(dt, pos or cameraPosition, canBake) or {}
-    beamjoy_ghostTrafficPool.update(dt, pos, cameraPosition, roadReady, canBake and catalogConfirmed and shapes.default ~= nil)
+    beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady,
+        canBake and catalogConfirmed and shapes.default ~= nil, playerVehicle)
     if assignment then
         if roadReady and restorePending then
             restorePending = false
