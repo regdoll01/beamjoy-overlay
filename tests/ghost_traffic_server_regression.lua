@@ -11,6 +11,7 @@ local inputs = {}
 utils_json = { stringifyRaw = encode, parse = function(input) return inputs[input] end }
 MP = {
     RegisterEvent = function(event, callback) registered[event] = callback end,
+    CreateTimer = function() return { GetCurrent = function() return clock end } end,
     GetPositionRaw = function(pid)
         return { pos = { pid == 2 and 900000 or -900000, -900000, 0 } }, ""
     end,
@@ -32,7 +33,10 @@ local players = {
     [3] = { playerID = 3, vehicles = { [0] = {} } },
 }
 services_players = { players = players }
+services_ghostTrafficPool = dofile("BeamJoyServer/services/ghostTrafficPool.lua")
 local svc = dofile("BeamJoyServer/services/ghostTraffic.lua")
+services_ghostTraffic = svc
+services_ghostTrafficPool.onInit()
 svc.onInit()
 local rx = _G[registered.BJGhostTrafficSnap]
 local function connect(pid)

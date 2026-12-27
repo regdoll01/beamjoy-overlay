@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: GPL-3.0-only
-local M = { dependencies = { "beamjoy_communications", "beamjoy_communications_ui" } }
+local M = { dependencies = { "beamjoy_communications", "beamjoy_communications_ui", "beamjoy_ghostTrafficPool" } }
 local base = "ge/extensions/beamjoy/ghostTraffic"
 local roads = require(base .. "Roads")
 local sim = require(base .. "Sim")
@@ -25,11 +25,15 @@ local function acceptState(state)
         frames, received, metadata = {}, {}, {}
         pendingMeta, metaElapsed = {}, 0
         sim.reset()
+        restorePending = false
+        beamjoy_ghostTrafficPool.clear()
         if state.reset then render.reset() end
+        if state.active then beamjoy_ghostTrafficPool.start(generation, render) end
     end
     active = state.active
     maxGhosts = state.maxGhosts or maxGhosts
     if not active then
+        beamjoy_ghostTrafficPool.clear()
         bake.reset()
         render.reset()
         roads.reset()
@@ -50,7 +54,7 @@ local function onPacket(data)
     if not active or type(data) ~= "string" or #data >= 3800 then return end
     local ok, packet = pcall(jsonDecode, data)
     if not ok or type(packet) ~= "table" then return end
-    local kind, gen, sequence, part, count, chunk = (table.unpack or unpack)(packet)
+    local kind, gen, sequence, part, count, chunk = packet[1], packet[2], packet[3], packet[4], packet[5], packet[6]
     if type(gen) ~= "number" or type(sequence) ~= "number" or type(part) ~= "number" or type(count) ~= "number" or gen ~= generation or (kind ~= "snapshot" and kind ~= "foci") or sequence % 1 ~= 0 or part % 1 ~= 0 or count % 1 ~= 0 or part < 1 or count < 1 or part > count or
         sequence <= (received[kind] or -1) or type(chunk) ~= "table" then return end
     local frame = frames[kind]
@@ -101,6 +105,7 @@ local function onUpdate(dt, dtSim)
     local native = beamjoy_traffic
     local canBake = roadReady and native and native.data.backend == "ghost" and native.isNativeIdle()
     local shape = bake.update(dt, pos or cameraPosition, canBake)
+    beamjoy_ghostTrafficPool.update(dt, pos, cameraPosition, roadReady, canBake and shape ~= nil)
     if assignment then
         if roadReady and restorePending then
             restorePending = false
@@ -132,6 +137,7 @@ local function clear()
     frames, received, metadata = {}, {}, {}
     pendingMeta, metaElapsed = {}, 0
     sim.reset()
+    beamjoy_ghostTrafficPool.clear()
     render.reset()
     roads.reset()
     bake.reset()
@@ -152,6 +158,15 @@ local function onInit()
     end)
     handlers[4] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
         uiHelpers.toastError(beamjoy_lang.translate(key))
+    end)
+    for name, handler in pairs(beamjoy_ghostTrafficPool.handlers()) do
+        handlers[#handlers + 1] = beamjoy_communications.addHandler(name, handler)
+    end
+    handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimPause", function(gen, id)
+        if assignment and gen == generation then sim.pause(id) end
+    end)
+    handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimResume", function(gen, id, x, y, yaw, speed)
+        if assignment and gen == generation then sim.resume(id, x, y, yaw, speed) end
     end)
     beamjoy_communications_ui.addHandler("BJGhostTrafficStateRequest", publishState)
 end

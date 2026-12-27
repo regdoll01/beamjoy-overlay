@@ -146,4 +146,16 @@ M.showGhost = function(id, p)
     if p then tracks[id] = { start = p, target = p, at = time } end
 end
 M.getPose = function(id) return tracks[id] and pose(tracks[id]) or nil end
+M.nearby = function(pos, radius)
+    local found = {}
+    if time - snapshotTime > 5 then return found end
+    for id, track in pairs(tracks) do
+        if not hidden[id] then
+            local p = pose(track)
+            local d2 = (p.x - pos.x) ^ 2 + (p.y - pos.y) ^ 2
+            if d2 < radius ^ 2 then found[#found + 1] = { id = id, pose = p, distance = d2 } end
+        end
+    end
+    return found
+end
 return M
