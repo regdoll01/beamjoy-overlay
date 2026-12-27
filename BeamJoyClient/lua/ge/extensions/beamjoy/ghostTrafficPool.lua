@@ -962,37 +962,92 @@ local function updateCaps()
     end
 end
 
-local function clearForPromotion(pose, vehicles)
+-- Urgent candidates (on a collision course with the focus) skip the 16 m / 28 m spacing and are
+-- only refused when the car bodies would physically overlap.
+local OVERLAP_DIST, URGENT_SCORE = 5.2, 45
+
+local function clearForPromotion(pose, vehicles, urgent)
     local angle = math.rad(pose.yaw or 0)
     local hx, hy = math.sin(angle), math.cos(angle)
     for _, other in ipairs(vehicles) do
         local dx, dy = other.x - pose.x, other.y - pose.y
-        if dx * dx + dy * dy < 16 ^ 2 then return false end
-        local ahead = dx * hx + dy * hy
-        local lateral = math.abs(dx * hy - dy * hx)
-        if ahead > 0 and ahead < 28 and lateral < 3.2 and (other.speed or 0) < 1.5 then
-            return false
+        if urgent then
+            if dx * dx + dy * dy < OVERLAP_DIST ^ 2 then return false end
+        else
+            if dx * dx + dy * dy < 16 ^ 2 then return false end
+            local ahead = dx * hx + dy * hy
+            local lateral = math.abs(dx * hy - dy * hx)
+            if ahead > 0 and ahead < 28 and lateral < 3.2 and (other.speed or 0) < 1.5 then
+                return false
+            end
         end
     end
     return true
+end
+
+--- Promotion priority of a ghost for the focus (lower is more urgent), after the original
+--- Ghost Traffic's real.lua: cars in the focus's path rank by time-to-contact, not distance.
+---@param focus {x: number, y: number, fx: number, fy: number, vx: number, vy: number}
+---@param dx number ghost - focus, X
+---@param dy number ghost - focus, Y
+---@param d number distance to the ghost
+---@param gvx number ghost velocity X
+---@param gvy number ghost velocity Y
+local function relevance(focus, dx, dy, d, gvx, gvy)
+    local fx, fy = focus.fx, focus.fy
+    local along = dx * fx + dy * fy
+    local lat = math.abs(dx * fy - dy * fx)
+    if lat < 4 and along > -7 then
+        local closing = (focus.vx * fx + focus.vy * fy) - (gvx * fx + gvy * fy)
+        return math.max(0, along) - math.max(0, closing) * 3
+    elseif lat < 7 and math.abs(along) < 10 then
+        return 8
+    end
+    return d + 30
+end
+M.relevance = relevance
+
+---@return {x: number, y: number, fx: number, fy: number, vx: number, vy: number}
+local function playerFocus(pos)
+    local focus = { x = pos.x, y = pos.y, fx = 0, fy = 1, vx = 0, vy = 0 }
+    local pv = be and type(be.getPlayerVehicle) == "function" and be:getPlayerVehicle(0)
+    if not pv then return focus end
+    local dir = type(pv.getDirectionVector) == "function" and pv:getDirectionVector()
+    if dir and type(dir.x) == "number" and type(dir.y) == "number" then
+        local length = math.sqrt(dir.x * dir.x + dir.y * dir.y)
+        if length > 0 then focus.fx, focus.fy = dir.x / length, dir.y / length end
+    end
+    local vel = type(pv.getVelocity) == "function" and pv:getVelocity()
+    if vel and type(vel.x) == "number" and type(vel.y) == "number" then
+        focus.vx, focus.vy = vel.x, vel.y
+    end
+    return focus
 end
 
 local function scan(pos)
     for id, untilTime in pairs(requested) do
         if untilTime <= time then requested[id] = nil end
     end
-    if freeSlots > 0 and time >= nextPromote then
+    if time >= nextPromote then
         local vehicles = collectVehicles(true)
-        local nearest
+        local focus = playerFocus(pos)
+        local best, bestScore, bestUrgent
         for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
-            if not requested[ghost.id] and (not nearest or ghost.distance < nearest.distance)
-                and clearForPromotion(ghost.pose, vehicles) then
-                nearest = ghost
+            if not requested[ghost.id] then
+                local p = ghost.pose
+                local angle = math.rad(p.yaw or 0)
+                local speed = p.speed or 0
+                local score = relevance(focus, p.x - pos.x, p.y - pos.y, math.sqrt(ghost.distance),
+                    math.sin(angle) * speed, math.cos(angle) * speed)
+                local urgent = score < URGENT_SCORE
+                if (not best or score < bestScore) and clearForPromotion(p, vehicles, urgent) then
+                    best, bestScore, bestUrgent = ghost, score, urgent
+                end
             end
         end
-        if nearest then
-            requested[nearest.id], nextPromote = time + GHOST_COOLDOWN, time + PROMOTE_INTERVAL
-            beamjoy_communications.send("ghostTrafficPromote", generation, nearest.id)
+        if best and (freeSlots > 0 or bestUrgent) then
+            requested[best.id], nextPromote = time + GHOST_COOLDOWN, time + PROMOTE_INTERVAL
+            beamjoy_communications.send("ghostTrafficPromote", generation, best.id, bestUrgent)
         end
     end
     for serverVID, state in pairs(active) do

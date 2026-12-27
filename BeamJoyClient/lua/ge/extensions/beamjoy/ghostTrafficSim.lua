@@ -292,6 +292,11 @@ local function considerConstraint(state, gap, leaderSpeed, isReal, stopGap, minG
     end
 end
 
+-- BeamNG returns signal positions as vec3 userdata (LuaJIT cdata), not as plain tables.
+local function hasXY(p)
+    return (type(p) == "table" or type(p) == "cdata") and type(p.x) == "number" and type(p.y) == "number"
+end
+
 local function signalStop(ghost, nextEdge, dt)
     if type(signals) ~= "table" then
         ghost.signDone, ghost.signWait = nil, 0
@@ -316,7 +321,7 @@ local function signalStop(ghost, nextEdge, dt)
             for _, sd in ipairs(list) do
                 if type(sd) == "table" then
                     local action = sd.action
-                    if (action == 1 or action == 2 or action == 3) and type(sd.pos) == "table" and sd.pos.x and sd.pos.y then
+                    if (action == 1 or action == 2 or action == 3) and hasXY(sd.pos) then
                         local sl = (sd.pos.x - pe.a.x) * pe.dx + (sd.pos.y - pe.a.y) * pe.dy
                         sl = math.max(0, math.min(pe.length, sl))
                         local d = dist + sl - 3.5

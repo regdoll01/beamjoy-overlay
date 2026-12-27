@@ -135,11 +135,31 @@ local function registerVehicle(vid, callback)
         return
     end
     core_jobsystem.create(function(job)
+        -- The game object can be deleted while this job sleeps (e.g. the Ghost Traffic pool
+        -- shrinks), and reading a field of a deleted object raises an engine error.
+        -- Re-read it after every sleep and drop the registration cleanly when it is gone.
+        local function gone(current)
+            if not current or current.isDeleted then
+                M.vehicles[vid] = nil
+                M.forcedAiVids[vid] = nil
+                return true
+            end
+            return false
+        end
+        local function findMpVeh()
+            return Table(MPVehicleGE.getVehicles())
+                :find(function(v) return v.gameVehicleID == vid end)
+        end
+
         local mpVeh
         repeat
-            mpVeh = Table(MPVehicleGE.getVehicles())
-                :find(function(v) return v.gameVehicleID == vid end)
+            mpVeh = findMpVeh()
             job.sleep(.01)
+            veh = be:getObjectByID(vid)
+            if not veh or (mpVeh and mpVeh.isDeleted) then
+                gone(nil)
+                return
+            end
         until mpVeh and mpVeh.jbeam == veh.jbeam
         mpVeh = mpVeh or {} -- fail safe
 
@@ -147,8 +167,15 @@ local function registerVehicle(vid, callback)
         while not owner do
             owner = beamjoy_players.players
                 :find(function(p) return p.playerID == mpVeh.ownerID end)
-            if not owner then job.sleep(.25) end
+            if not owner then
+                job.sleep(.25)
+                veh = be:getObjectByID(vid)
+                mpVeh = veh and findMpVeh()
+                if gone(veh and mpVeh) then return end
+            end
         end
+        veh = be:getObjectByID(vid)
+        if gone(veh and mpVeh) then return end
         local vtype = M.getType(veh.jbeam)
         local aiVeh = isAi(veh.jbeam) or M.forcedAiVids[vid] == true
         M.forcedAiVids[vid] = nil -- consumed; see M.forcedAiVids' own doc for why this must not linger

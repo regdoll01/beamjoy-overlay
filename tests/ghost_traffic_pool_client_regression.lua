@@ -1105,4 +1105,91 @@ do
     map.objects = nil
     ColorF, createVehiclePaint, RESET_ALL = nil, nil, nil
 end
+
+-- Relevance by collision course and urgent promotion when the pool is exhausted.
+do
+    local savedBe, savedTx, savedRx = be, tx, rx
+    local scene = {}
+    local function sceneCar(id, x, y, speed)
+        return {
+            getActive = function() return true end,
+            getID = function() return id end,
+            getPosition = function() return vec3(x, y, 10) end,
+            getDirectionVector = function() return vec3(1, 0, 0) end,
+            getVelocity = function()
+                return { x = speed, y = 0, z = 0, length = function() return math.abs(speed) end }
+            end,
+        }
+    end
+    local playerCar = sceneCar(1000, 0, 0, 20)
+    be = {
+        getPlayerVehicle = function() return playerCar end,
+        getObjectCount = function() return #scene end,
+        getObject = function(_, index) return scene[index + 1] end,
+        getObjectByID = function() end,
+    }
+    local function newPool(free, ghosts)
+        tx = {}
+        local pool = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficPool.lua")
+        local nearby = {}
+        for _, g in ipairs(ghosts) do
+            nearby[#nearby + 1] = { id = g.id, distance = g.x * g.x + g.y * g.y,
+                pose = { x = g.x, y = g.y, yaw = g.yaw or 90, speed = g.speed or 0 } }
+        end
+        pool.start(7, { nearby = function() return nearby end })
+        pool.handlers().ghostTrafficPoolAvailability(7, free)
+        scene = { playerCar }
+        return pool
+    end
+    local function step(pool) pool.update(0.4, vec3(0, 0, 10), nil, true, false) end
+    local function promotes()
+        local list = {}
+        for _, packet in ipairs(tx) do if packet[1] == "ghostTrafficPromote" then list[#list + 1] = packet end end
+        return list
+    end
+
+    -- relevance(): the car ahead on the focus's line ranks before nearer cars beside it.
+    local pool = newPool(1, {})
+    local focus = { x = 0, y = 0, fx = 1, fy = 0, vx = 20, vy = 0 }
+    local ahead = pool.relevance(focus, 12, 0, 12, 0, 0)
+    local beside = pool.relevance(focus, 0, 5, 5, 0, 0)
+    local behind = pool.relevance(focus, -40, 0, 40, 0, 0)
+    assert(ahead == 12 - 20 * 3 and beside == 8 and behind == 70, "relevance branches follow the original formula")
+    assert(ahead < beside and beside < behind)
+    assert(pool.relevance(focus, 12, 0, 12, 20, 0) == 12, "no closing speed: plain along-track distance")
+
+    -- scan(): picks the collision-course ghost, not the nearest one.
+    pool = newPool(1, { { id = 1, x = 0, y = 5 }, { id = 2, x = 12, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 2 and promotes()[1][4] == true,
+        "the ghost ahead on a collision course is promoted first and flagged urgent")
+
+    -- Exhausted pool: urgent ghost ignores the 16 m rule, still never overlaps a car body.
+    pool = newPool(0, { { id = 3, x = 10, y = 0 } })
+    scene = { playerCar, sceneCar(1001, 0, 0, 0) }
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 3 and promotes()[1][4] == true,
+        "urgent promote is sent with no free slots and ignores the 16 m radius")
+    step(pool); step(pool)
+    assert(#promotes() == 1, "interval and per-ghost cooldown prevent repeated urgent requests")
+
+    pool = newPool(0, { { id = 4, x = 4, y = 0 } })
+    step(pool)
+    assert(#promotes() == 0, "urgent promotion still refuses a ghost overlapping a real car body (4 m)")
+
+    -- Non-urgent ghost with no free slot sends nothing; with a free slot it is flagged false.
+    pool = newPool(0, { { id = 5, x = -40, y = 0 } })
+    step(pool)
+    assert(#promotes() == 0, "non-urgent ghost never requests a promotion when the pool is exhausted")
+    pool = newPool(1, { { id = 5, x = -40, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][4] == false)
+    -- Non-urgent ghosts still keep the 16 m spacing.
+    pool = newPool(1, { { id = 6, x = -40, y = 0 } })
+    scene = { playerCar, sceneCar(1002, -30, 0, 10) }
+    step(pool)
+    assert(#promotes() == 0, "non-urgent ghost keeps the 16 m spacing")
+
+    be, tx, rx = savedBe, savedTx, savedRx
+end
 print("ghost traffic pool client regression PASS")
