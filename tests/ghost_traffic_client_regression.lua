@@ -380,6 +380,43 @@ sim.restore({ { 1, -150, 0, 90, 0, 0 } })
 for _ = 1, 320 do sim.advance(0.15) end
 assert(states()[1] ~= nil, "ghost waiting at red signal is not removed as stuck")
 sim.setSignals(nil)
+
+-- BeamNG's core_trafficSignals returns sd.pos as a vec3 (LuaJIT cdata), not a table.
+do
+    local ffi = require("ffi")
+    ffi.cdef("typedef struct { double x, y, z; } bj_signal_vec3;")
+    local function cdataPos(x, y, z) return ffi.new("bj_signal_vec3", x, y, z) end
+    assert(type(cdataPos(0, 0, 0)) == "cdata", "fixture position is real cdata")
+    local malformedPos = ffi.new("int[2]")
+    sim.setSignals({ a = { b = { { action = 3, pos = malformedPos } } } })
+    sim.advance(0.15)
+    sim.setSignals(nil)
+    nodes = {
+        a = { pos = vec3(-40, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(40, 0, 3) },
+    }
+    assert(roads.build())
+
+    sim.reset()
+    sim.setSignals({ a = { b = { { action = 3, pos = cdataPos(-5, 0, 3) } } } })
+    sim.restore({ { 1, -180, 0, 90, 100, 0 } })
+    local held = 0
+    for _ = 1, 45 do
+        sim.advance(0.15)
+        local row = states()[1]
+        if row and row[5] <= 3 and row[2] < -40 then held = held + 1 end
+    end
+    assert(held >= 8, "cdata sd.pos: ghost holds at STOP sign (action = 3)")
+
+    sim.reset()
+    sim.setSignals({ a = { b = { { action = 2, pos = cdataPos(-5, 0, 3) } } } })
+    sim.restore({ { 1, -250, 0, 90, 120, 0 } })
+    for _ = 1, 50 do sim.advance(0.15) end
+    cars = states()
+    assert(cars[1] and cars[1][5] == 0 and cars[1][2] <= -80,
+        "cdata sd.pos: ghost stops at a red traffic signal")
+    sim.setSignals(nil)
+end
 sim.restore({ { 1, 399, 0, 90, 0, 0 } })
 for _ = 1, 320 do sim.advance(0.15) end
 assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")

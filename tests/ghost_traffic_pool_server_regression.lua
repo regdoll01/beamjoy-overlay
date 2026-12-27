@@ -288,4 +288,84 @@ do
         "re-admitting reused vid=1 receives a strictly higher slotSeq")
     delete(1, 1)
 end
+
+-- Urgent promotion preempts a far REAL slot when the pool is exhausted.
+do
+    services_ghostTraffic.onPlayerDisconnect(3)
+    traffic.ghostMaxRealVehicles = 3
+    services_ghostTraffic.settingsChanged()
+    raw[1][0], raw[2][0] = at(0, 0), at(0, 500)
+    ready(1)
+    ready(2)
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 1)
+    assert(spawn(1, 1, "BJGPOOL") and spawn(1, 2, "BJGPOOL") and spawn(2, 1, "BJGPOOL"))
+    register(1, 1); register(1, 2); register(2, 1)
+    available(3)
+    clock = clock + 100
+    snapshot({ { 70, 200, 0, 0, 50, 0 }, { 71, 250, 0, 0, 50, 0 }, { 72, 300, 0, 0, 50, 0 },
+        { 80, 60, 0, 0, 50, 0 }, { 81, 80, 0, 0, 50, 0 } }, clock)
+    local leases = {}
+    for _, id in ipairs({ 70, 71, 72 }) do
+        rx.ghostTrafficPromote(context(1), gen(), id)
+        leases[id] = last("ghostTrafficRealState", -1)[4]
+    end
+    assert(leases[70].serverVID == "1-1" and leases[71].serverVID == "1-2" and leases[72].serverVID == "2-1")
+    available(0)
+    -- 1-1 at 80 m (own), 1-2 at 90 m (own), 2-1 at 130 m from its player (farthest, foreign).
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST", "slots still in PROMOTING are never preempted")
+    for _, id in ipairs({ 70, 71, 72 }) do
+        rx.ghostTrafficPromoteAck(context(leases[id].ownerPID), gen(), id, leases[id].serverVID,
+            leases[id].lease, 10)
+        assert(ghosts()[id].mode == "REAL")
+    end
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST", "a slot younger than 2 s is not preempted")
+    advance(2)
+
+    rx.ghostTrafficPromote(context(1), gen(), 80)
+    rx.ghostTrafficPromote(context(1), gen(), 80, false)
+    rx.ghostTrafficPromote(context(1), gen(), 80, 1)
+    assert(ghosts()[80].mode == "GHOST", "without urgent == true an exhausted pool refuses promotion")
+
+    raw[1][1], raw[1][2], raw[2][1] = at(30, 0), at(50, 0), at(0, 450)
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST", "slots within 55 m of any player are not preempted")
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+
+    -- A stale known position at 85 m is not enough to preempt when the fresh MP read fails.
+    raw[1][1], raw[1][2], raw[2][1] = nil, nil, nil
+    local resumesBeforeStaleRead = count("ghostTrafficSimResume")
+    local stateBeforeStaleRead = count("ghostTrafficRealState")
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST" and count("ghostTrafficSimResume") == resumesBeforeStaleRead
+        and count("ghostTrafficRealState") == stateBeforeStaleRead,
+        "urgent promotion cannot preempt using a stale pose after MP position read fails")
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+
+    local resumes = count("ghostTrafficSimResume")
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    local urgentState = last("ghostTrafficRealState", -1)[4]
+    assert(ghosts()[80].mode == "PROMOTING" and urgentState.ghostId == 80 and urgentState.active
+        and urgentState.serverVID == "1-2" and urgentState.ownerPID == 1,
+        "urgent ghost takes the requester's own far slot, not the farthest foreign one")
+    assert(ghosts()[71].mode == "GHOST" and ghosts()[70].mode == "REAL" and ghosts()[72].mode == "REAL")
+    assert(count("ghostTrafficSimResume") == resumes + 1 and last("ghostTrafficSimResume")[4] == 71,
+        "the preempted ghost returns to the host simulation")
+    available(0)
+    rx.ghostTrafficPromote(context(1), gen(), 71, true)
+    assert(ghosts()[71].mode == "GHOST", "the preempted ghost keeps its cooldown")
+
+    rx.ghostTrafficPromoteAck(context(1), gen(), 80, urgentState.serverVID, urgentState.lease, 10)
+    assert(ghosts()[80].mode == "REAL")
+    advance(2)
+    raw[1][1], raw[1][2] = at(30, 0), at(6, 0)
+    rx.ghostTrafficPromote(context(1), gen(), 81, true)
+    local foreignState = last("ghostTrafficRealState", -1)[4]
+    assert(ghosts()[81].mode == "PROMOTING" and ghosts()[72].mode == "GHOST"
+        and foreignState.ghostId == 81 and foreignState.serverVID == "2-1" and foreignState.ownerPID == 2,
+        "with no eligible own slot the farthest foreign slot is preempted")
+end
 print("ghost traffic pool server regression PASS")

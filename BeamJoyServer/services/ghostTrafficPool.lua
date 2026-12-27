@@ -105,6 +105,7 @@ local function readPose(slot, fallback)
     if not finite(x, 1000000) or not finite(y, 1000000) or not finite(z, 1000000)
         or (x == 0 and y == 0 and z == 0) then return nil end
     if not slot.lastPose and slot.roadZ and math.abs(slot.roadZ - z) > 60 then return nil end
+    fallback = fallback or slot.lastPose or slot.pose
     local yaw, speed = fallback[4], fallback[5]
     local q = raw.rot
     if type(q) == "table" then
@@ -196,8 +197,41 @@ local function register(ctxt, gen, vid)
     publishAvailability()
 end
 
-local function promote(ctxt, gen, id)
-    if not authorized(ctxt, gen) or freeSlots == 0 or not finite(id, 2147483647) then return end
+-- A REAL slot is only preempted when it is far from every player and clearly farther than the
+-- urgent ghost, and not freshly promoted (avoids flip-flopping slots).
+local PREEMPT_MIN_AGE, PREEMPT_MIN_DIST, PREEMPT_MARGIN = 2, 55, 25
+
+--- Picks the REAL slot to give back to the ghost sim for an urgent promotion, or nil.
+--- Prefers the requester's own slot (no network re-sync), then the farthest from every focus.
+local function findVictim(pid, ghostDist2)
+    local time, victim, victimPose, victimLocal, victimD2 = now(), nil, nil, nil, nil
+    for _, slot in pairs(vehicles) do
+        if slot.generation == generation and slot.ghostId and not slot.deadline
+            and occupied[slot.ghostId] == slot and time - (slot.promotedAt or 0) >= PREEMPT_MIN_AGE then
+            local pose = readPose(slot)
+            if pose then
+                local minD2
+                for _, pos in pairs(foci) do
+                    local d2 = distanceSquared(pos, pose)
+                    if not minD2 or d2 < minD2 then minD2 = d2 end
+                end
+                if minD2 and minD2 > PREEMPT_MIN_DIST ^ 2 and minD2 > ghostDist2 + PREEMPT_MARGIN ^ 2 then
+                    local isLocal = slot.pid == pid
+                    if not victim or (isLocal and not victimLocal)
+                        or (isLocal == victimLocal and (minD2 > victimD2
+                            or (minD2 == victimD2 and slot.serverVID < victim.serverVID))) then
+                        victim, victimPose, victimLocal, victimD2 = slot, pose, isLocal, minD2
+                    end
+                end
+            end
+        end
+    end
+    return victim, victimPose
+end
+
+local function promote(ctxt, gen, id, urgent)
+    urgent = urgent == true
+    if not authorized(ctxt, gen) or (freeSlots == 0 and not urgent) or not finite(id, 2147483647) then return end
     local ghost = services_ghostTraffic.getSnapshot()[id]
     local pid = ctxt.senderID
     services_ghostTraffic.refreshFoci()
@@ -216,9 +250,16 @@ local function promote(ctxt, gen, id)
             end
         end
     end
-    if not best then return end
+    if not best then
+        if not urgent then return end
+        local victim, victimPose = findVictim(pid, distanceSquared(focus, ghost.pose))
+        if not victim then return end
+        release(victim, victimPose)
+        best = victim
+    end
     lease = lease + 1
     best.ghostId, best.deadline, best.pose, best.lease = id, now() + ACK_TIMEOUT, ghost.pose, lease
+    best.promotedAt = now()
     occupied[id], ghost.mode = best, "PROMOTING"
     send(host, "ghostTrafficSimPause", id)
     realState(best, true, nil, best.pose)
