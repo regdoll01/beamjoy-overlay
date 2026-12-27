@@ -162,13 +162,33 @@ local oldShow = ghostShows
 tick(0.01)
 assert(ghostShows > oldShow and #statics == 2, "demotion restores the pooled ghost")
 
+-- A failed road lookup must leave the owner parked, and a later demotion must park it again.
+local realVID, savedClosest = roads.closest, roads.closest
+roads.closest = function() return nil end
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 2 })
+tick(0.01)
+assert(owner.active == 0 and owner.pos.z == -490, "failed surface lookup never activates owner underground")
+owner.active = 1
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
+assert(owner.active == 0 and owner.pos.z == -490, "demotion re-parks an owner that woke while marked parked")
+roads.closest = savedClosest
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 3 })
 tick(0.01)
 assert(owner.active == 1 and owner.pos.z > 10 and owner.speed.x == 7 and owner.alpha == 0)
 assert(owner.ai == 'ai.setMode("traffic")' and inserted == 1 and drivers[1].enableRespawn == false)
 assert(last("ghostTrafficPromoteAck")[3] == 101 and last("ghostTrafficPromoteAck")[4] == "1-0")
 tick(0.11)
 assert(owner.alpha == 1)
+-- A rematerialized owner gets a fresh reveal delay.
+local replacementOwner = makeVehicle(22, vec3(25, 20, -490))
+records["1-0"].gameVehicleID = 22
+roads.closest = savedClosest
+-- Trigger a new promotion lease against the replacement object.
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 4 })
+tick(0.01)
+assert(replacementOwner.alpha == 0, "replacement owner is hidden during promotion")
+tick(0.11)
+assert(replacementOwner.alpha == 1, "replacement owner is revealed after the delay")
 rx.ghostTrafficPoolQuota(5, 1)
 tick(0.35)
 assert(not objects[2] and objects[1], "quota reductions delete only idle owned vehicles")

@@ -49,7 +49,7 @@ end
 local function hideParked(serverVID)
     local veh = vehicle(serverVID)
     local entry = owned[serverVID]
-    if entry and not entry.parked then
+    if entry and (not entry.parked or (veh and veh.active == 1)) then
         local localVehicle = be:getObjectByID(entry.id)
         if localVehicle then park(entry, localVehicle) end
         entry.parked = true
@@ -170,6 +170,8 @@ local function promoteOwner(state, entry, veh)
     local z = surface(p.x, p.y, hx, hy, 25, true)
     if not z then return end
     local q = quatFromDir(vec3(-hx, -hy, 0), vec3(0, 0, 1))
+    veh:setActive(1)
+    entry.parked = false
     veh:setPositionRotation(p.x, p.y, z + 0.3, q.x, q.y, q.z, q.w)
     veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, hx * p.speed, hy * p.speed, 0)
     -- Register the driver with the game engine without its separate vehicle pool or respawns.
@@ -181,6 +183,7 @@ local function promoteOwner(state, entry, veh)
     veh.playerUsable, veh.uiState = false, 0
     veh:queueLuaCommand('ai.setMode("traffic")')
     veh:setMeshAlpha(0, "")
+    state.shown = false
     entry.parked, state.showAt = false, time + 0.1
     entry.driving = true
     beamjoy_communications.send("ghostTrafficPromoteAck", generation, state.ghostId, state.serverVID, state.lease, z)
@@ -200,9 +203,12 @@ local function updateReal()
         local veh, entry = vehicle(serverVID), owned[serverVID]
         if veh then
             if state.vehicle ~= veh then
-                veh:setActive(1)
                 state.vehicle = veh
-                if entry then promoteOwner(state, entry, veh) end
+                if entry then
+                    promoteOwner(state, entry, veh)
+                else
+                    veh:setActive(1)
+                end
             elseif entry and not state.showAt then
                 promoteOwner(state, entry, veh)
             end
