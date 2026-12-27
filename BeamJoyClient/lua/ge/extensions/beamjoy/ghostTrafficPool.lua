@@ -24,6 +24,7 @@ local freeSlots, nextPromote, frame = 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
 local parkingVehicles, pendingRev = {}, {}
 local releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
+local lastSlotSeq, forgottenSlotSeq = {}, {}
 local render
 
 local function network()
@@ -322,51 +323,48 @@ local function park(entry, veh)
     parkingVehicles[id] = { vehicle = veh, after = frame + 1 }
 end
 
-local function isReleasedServerVID(serverVID, veh)
+local function isReleasedServerVID(serverVID, veh, incomingSlotSeq)
+    local fSeq = forgottenSlotSeq[serverVID]
+    if incomingSlotSeq ~= nil and fSeq ~= nil then
+        if incomingSlotSeq > fSeq then
+            -- Guaranteed to be a brand-new server slot reusing this serverVID.
+            releasedServerVIDs[serverVID] = nil
+            wakeServerVIDs[serverVID] = nil
+            return false
+        end
+        -- Guaranteed to be a stale packet from the forgotten slot.
+        return true
+    end
     local rel = releasedServerVIDs[serverVID]
     if not rel then return false end
     local record = mpRecord(serverVID)
     local recordId = record and record.gameVehicleID and record.gameVehicleID > 0 and record.gameVehicleID or nil
     if rel.id ~= nil and recordId and recordId ~= rel.id then
         releasedServerVIDs[serverVID] = nil
+        wakeServerVIDs[serverVID] = nil
         return false
     end
     local target = veh or vehicle(serverVID)
     if not target then
-        if rel.id ~= nil then
-            if (not recordId or recordId ~= rel.id) and not be:getObjectByID(rel.id) then
-                releasedServerVIDs[serverVID] = nil
-                return false
-            end
-            return true
-        end
-        if rel.veh == nil and time >= (rel.untilTime or 0) then
-            releasedServerVIDs[serverVID] = nil
-            return false
-        end
+        -- Do not clear releasedServerVIDs merely because record and target are temporarily nil.
         return true
     end
     local id = target.getID and target:getID()
     if rel.veh and target ~= rel.veh then
         releasedServerVIDs[serverVID] = nil
+        wakeServerVIDs[serverVID] = nil
         return false
     end
     if rel.id ~= nil and id ~= nil and id ~= rel.id then
         releasedServerVIDs[serverVID] = nil
+        wakeServerVIDs[serverVID] = nil
         return false
-    end
-    if rel.id == nil and rel.veh == nil then
-        if time >= (rel.untilTime or 0) then
-            releasedServerVIDs[serverVID] = nil
-            return false
-        end
-        return true
     end
     return true
 end
 
-local function hideParked(serverVID)
-    if isReleasedServerVID(serverVID) then return end
+local function hideParked(serverVID, incomingSlotSeq)
+    if isReleasedServerVID(serverVID, nil, incomingSlotSeq) then return end
     local veh = vehicle(serverVID)
     local entry = owned[serverVID]
     if entry and (not entry.parked or (veh and (parkedServerVIDs[serverVID] ~= veh or isVehicleActive(veh)))) then
@@ -383,7 +381,10 @@ end
 local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
-    if isReleasedServerVID(serverVID) then return end
+    if isReleasedServerVID(serverVID, nil, state.slotSeq) then return end
+    if state.slotSeq ~= nil then
+        lastSlotSeq[serverVID] = math.max(lastSlotSeq[serverVID] or 0, state.slotSeq)
+    end
     wakeServerVIDs[serverVID] = nil
     if state.active then
         if previous and previous.lease == state.lease then return end
@@ -400,7 +401,7 @@ local function onRealState(gen, state)
             owned[serverVID].registered = true
             cancelPendingRev(owned[serverVID].id, serverVID)
         end
-        hideParked(serverVID)
+        hideParked(serverVID, state.slotSeq)
     end
 end
 
@@ -431,6 +432,7 @@ local function clear()
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
     parkingVehicles, pendingRev = {}, {}
     releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
+    lastSlotSeq, forgottenSlotSeq = {}, {}
 end
 
 local function spawnOne(pos)
@@ -478,6 +480,7 @@ local function updateInventory(pos, canSpawn)
                 local rel = releasedServerVIDs[serverVID]
                 if rel and (rel.id ~= pending.id or (rel.veh and rel.veh ~= veh)) then
                     releasedServerVIDs[serverVID] = nil
+                    wakeServerVIDs[serverVID] = nil
                 end
                 if not pending.parked then
                     park(pending, veh)
@@ -788,7 +791,12 @@ local function releasePlayerVehicle()
     parkingVehicles[pid] = nil
     releasedVehicles[pid] = true
     if foundServerVID then
+        local fSeq = lastSlotSeq[foundServerVID]
+        if fSeq ~= nil then
+            forgottenSlotSeq[foundServerVID] = math.max(forgottenSlotSeq[foundServerVID] or 0, fSeq)
+        end
         releasedServerVIDs[foundServerVID] = { id = pid, veh = veh }
+        wakeServerVIDs[foundServerVID] = nil
         owned[foundServerVID] = nil
         active[foundServerVID] = nil
         parkedServerVIDs[foundServerVID] = nil
@@ -1007,7 +1015,9 @@ end
 
 local function updateDeferredWakes()
     for serverVID, wake in pairs(wakeServerVIDs) do
-        if active[serverVID] or parkedServerVIDs[serverVID] or time >= wake.untilTime then
+        if active[serverVID] or parkedServerVIDs[serverVID] then
+            wakeServerVIDs[serverVID] = nil
+        elseif wake.slotSeq and (lastSlotSeq[serverVID] or 0) > wake.slotSeq then
             wakeServerVIDs[serverVID] = nil
         else
             local veh = vehicle(serverVID)
@@ -1054,7 +1064,7 @@ function M.handlers()
         ghostTrafficPoolQuota = function(gen, count) if gen == generation then quota = count end end,
         ghostTrafficPoolAvailability = function(gen, count) if gen == generation then freeSlots = count end end,
         ghostTrafficRealState = onRealState,
-        ghostTrafficPoolRemove = function(gen, serverVID, ghostId, pose, forgotten)
+        ghostTrafficPoolRemove = function(gen, serverVID, ghostId, pose, forgotten, slotSeq)
             if gen ~= generation then return end
             local prev = active[serverVID]
             local entry = owned[serverVID]
@@ -1073,6 +1083,10 @@ function M.handlers()
             end
             parkedServerVIDs[serverVID] = nil
             if forgotten then
+                local fSeq = slotSeq or lastSlotSeq[serverVID]
+                if fSeq ~= nil then
+                    forgottenSlotSeq[serverVID] = math.max(forgottenSlotSeq[serverVID] or 0, fSeq)
+                end
                 local record = mpRecord(serverVID)
                 local recordId = record and record.gameVehicleID and record.gameVehicleID > 0 and record.gameVehicleID or nil
                 local remoteVeh = vehicle(serverVID)
@@ -1088,9 +1102,9 @@ function M.handlers()
                     if recordId then
                         releasedServerVIDs[serverVID] = { id = recordId }
                     elseif not releasedServerVIDs[serverVID] then
-                        releasedServerVIDs[serverVID] = { untilTime = time + 2 }
+                        releasedServerVIDs[serverVID] = {}
                     end
-                    wakeServerVIDs[serverVID] = { id = recordId, untilTime = time + 10 }
+                    wakeServerVIDs[serverVID] = { id = recordId, slotSeq = fSeq }
                 end
                 local targetGhost = ghostId or (prev and prev.ghostId)
                 if targetGhost and render then

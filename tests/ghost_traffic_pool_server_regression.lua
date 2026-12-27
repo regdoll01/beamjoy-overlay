@@ -244,11 +244,15 @@ do
     assert(count("ghostTrafficRealState") == realStateCount, "forget must NOT send ghostTrafficRealState(active=false)")
     assert(count("ghostTrafficSimResume") == resumeCount + 1, "forget resumes ghost simulation on host")
     local rem = last("ghostTrafficPoolRemove", -1)
-    assert(rem and rem[4] == "1-1" and rem[5] == 50 and rem[7] == true,
-        "forget broadcasts ghostTrafficPoolRemove with forgotten=true")
+    assert(rem and rem[4] == "1-1" and rem[5] == 50 and rem[7] == true and rem[8] == activeSlot.slotSeq,
+        "forget broadcasts ghostTrafficPoolRemove with forgotten=true and slotSeq")
+    assert(type(activeSlot.slotSeq) == "number" and activeSlot.slotSeq > 0, "realState carries positive slotSeq")
     available(0)
     assert(spawn(1, 2, "BJGPOOL"), "replacement spawn allowed immediately after forget under limit=1")
     register(1, 2)
+    local secondReg = last("ghostTrafficRealState", -1)[4]
+    assert(type(secondReg.slotSeq) == "number" and secondReg.slotSeq > activeSlot.slotSeq,
+        "slotSeq strictly increases for subsequent admitted slots")
     available(1)
 
     -- Moving far away and advancing time never reassigns or times out forgotten slot 1-1.
@@ -260,20 +264,28 @@ do
     rx.ghostTrafficPromoteAck(context(1), gen(), 50, "1-1", activeSlot.lease, 10)
     assert(ghosts()[50].mode == "GHOST", "late ACK for forgotten slot is ignored")
 
-    -- Forget on an idle (parked) slot drops availability and broadcasts forgotten=true.
+    -- Forget on an idle (parked) slot drops availability and broadcasts forgotten=true with slotSeq.
     rx.ghostTrafficPoolForget(context(1), gen(), 2)
     assert(not services_ghostTrafficPool.ownsVehicle(1, 2))
     available(0)
     rem = last("ghostTrafficPoolRemove", -1)
-    assert(rem and rem[4] == "1-2" and rem[5] == nil and rem[7] == true)
+    assert(rem and rem[4] == "1-2" and rem[5] == nil and rem[7] == true and rem[8] == secondReg.slotSeq)
 
-    -- Forget on an unregistered (pending) slot immediately frees capacity for limit=1 without 20s stall.
+    -- Forget on an unregistered (pending) slot immediately frees capacity and re-admit gets higher slotSeq.
     assert(spawn(1, 1, "BJGPOOL"))
     assert(services_ghostTrafficPool.ownsVehicle(1, 1))
     assert(not spawn(1, 2, "BJGPOOL"), "limit 1 blocks second spawn while pending slot exists")
     rx.ghostTrafficPoolForget(context(1), gen(), 1)
+    local pendingForget = last("ghostTrafficPoolRemove", -1)
+    assert(pendingForget and pendingForget[4] == "1-1" and pendingForget[7] == true
+        and type(pendingForget[8]) == "number" and pendingForget[8] > secondReg.slotSeq,
+        "forgetting pending slot includes strictly increasing slotSeq")
     assert(not services_ghostTrafficPool.ownsVehicle(1, 1))
     assert(spawn(1, 1, "BJGPOOL"), "reused vid=1 spawns immediately after forgetting pending slot")
+    register(1, 1)
+    local readmitState = last("ghostTrafficRealState", -1)[4]
+    assert(readmitState and readmitState.slotSeq > pendingForget[8],
+        "re-admitting reused vid=1 receives a strictly higher slotSeq")
     delete(1, 1)
 end
 print("ghost traffic pool server regression PASS")

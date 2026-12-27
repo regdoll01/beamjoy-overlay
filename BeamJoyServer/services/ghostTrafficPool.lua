@@ -5,7 +5,7 @@ local PROMOTE_DIST, DEMOTE_DIST = 95, 135
 local ACK_TIMEOUT, COOLDOWN = 3, 5
 local generation, host, limit, ready, foci, clock
 local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
-local lease, freeSlots = 0, nil
+local lease, freeSlots, slotSeq = 0, nil, 0
 
 local function now()
     return clock:GetCurrent()
@@ -26,7 +26,7 @@ end
 local function realState(slot, active, pid, pose)
     send(pid or communications_tx.ALL_PLAYERS, "ghostTrafficRealState", {
         ghostId = slot.ghostId, serverVID = slot.serverVID, ownerPID = slot.pid,
-        active = active, pose = pose, lease = slot.lease,
+        active = active, pose = pose, lease = slot.lease, slotSeq = slot.slotSeq,
     })
 end
 
@@ -174,8 +174,9 @@ local function admitSpawn(player, jbeam, data, vid)
     if not isPoolSpawn(jbeam, data) then return false end
     local pid = player.playerID
     local serverVID = pid .. "-" .. vid
+    slotSeq = slotSeq + 1
     vehicles[serverVID] = { generation = generation, serverVID = serverVID, pid = pid, vid = vid,
-        admittedAt = now() }
+        admittedAt = now(), slotSeq = slotSeq }
     return true
 end
 
@@ -283,7 +284,7 @@ local function remove(slot)
         if slot.ghostId then
             release(slot, not slot.deadline and readPose(slot, slot.lastPose or slot.pose) or nil)
         end
-        send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", slot.serverVID)
+        send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", slot.serverVID, nil, nil, false, slot.slotSeq)
     end
     vehicles[slot.serverVID] = nil
 end
@@ -299,8 +300,9 @@ local function forget(ctxt, gen, vid)
         local measured = not slot.deadline and readPose(slot, slot.lastPose or slot.pose) or nil
         pose = release(slot, measured, true)
     end
+    local seq = slot.slotSeq
     vehicles[serverVID] = nil
-    send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", serverVID, ghostId, pose, true)
+    send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", serverVID, ghostId, pose, true, seq)
     rebalance()
 end
 

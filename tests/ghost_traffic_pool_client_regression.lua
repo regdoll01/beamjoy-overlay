@@ -985,20 +985,51 @@ do
     assert(remoteLate:getActive() == true and math.abs(remoteLate.pos.z - 10) < 1e-6,
         "reused serverVID with late be:getObjectByID materialization wakes and places new car on road")
 
-    -- Observer deferred wake: active=false deactivates vehicle, PoolRemove(..., true) arrives while isSpawned=false,
-    -- then isSpawned returns to true -> deferred wake restores setActive(1) on the same vehicle!
+    -- Observer deferred wake (> 10s, no blind timeout): active=false deactivates vehicle,
+    -- PoolRemove(..., true, slotSeq) arrives while isSpawned=false, 15s pass, then isSpawned returns to true ->
+    -- deferred wake restores setActive(1) on the same vehicle!
     local remoteDelayed = makePolishVehicle(412, vec3(55, 20, 10))
     publishVehicle(412, "9-5")
-    rx.ghostTrafficRealState(8, { ghostId = 112, serverVID = "9-5", active = false, pose = fastRow })
+    rx.ghostTrafficRealState(8, { ghostId = 112, serverVID = "9-5", active = false, pose = fastRow, slotSeq = 20 })
     tick(0.05)
     assert(remoteDelayed:getActive() == false, "pre-condition: observer deactivated remote car")
     records["9-5"].isSpawned = false
-    rx.ghostTrafficPoolRemove(8, "9-5", 112, fastRow, true)
-    tick(0.05)
-    assert(remoteDelayed:getActive() == false, "still unstreamed while isSpawned==false")
+    rx.ghostTrafficPoolRemove(8, "9-5", 112, fastRow, true, 20)
+    tick(15)
+    assert(remoteDelayed:getActive() == false, "still unstreamed while isSpawned==false after 15s")
     records["9-5"].isSpawned = true
     tick(0.05)
-    assert(remoteDelayed:getActive() == true, "deferred wake activates same vehicle once isSpawned returns to true")
+    assert(remoteDelayed:getActive() == true, "deferred wake activates same vehicle even after >10s delay")
+
+    -- Temporary absence of both MPVehicleGE record and game object after Forget MUST NOT drop protection.
+    local remoteTemp = makePolishVehicle(413, vec3(55, 20, 10))
+    publishVehicle(413, "9-6")
+    rx.ghostTrafficRealState(8, { ghostId = 113, serverVID = "9-6", active = true, pose = fastRow, lease = 1, slotSeq = 30 })
+    tick(0.05)
+    rx.ghostTrafficPoolRemove(8, "9-6", 113, fastRow, true, 30)
+    local savedRec96, savedObj96 = records["9-6"], objects[413]
+    records["9-6"], objects[413] = nil, nil
+    -- Late stale active=false arrives while both record and object are temporarily nil.
+    rx.ghostTrafficRealState(8, { ghostId = 113, serverVID = "9-6", active = false, pose = fastRow, slotSeq = 30 })
+    rx.ghostTrafficRealState(8, { ghostId = 113, serverVID = "9-6", active = false, pose = fastRow })
+    tick(0.05)
+    -- Restore the exact same record and object -> must stay active!
+    records["9-6"], objects[413] = savedRec96, savedObj96
+    tick(0.05)
+    assert(remoteTemp:getActive() == true, "temporary nil record/object after Forget does not drop stale-state protection")
+
+    -- Reused serverVID with newer slotSeq while both record and object are still nil:
+    -- newer active=false & active=true are accepted and activate the new vehicle once materialized.
+    records["9-6"], objects[413] = nil, nil
+    rx.ghostTrafficRealState(8, { ghostId = 114, serverVID = "9-6", active = false, pose = fastRow, slotSeq = 31 })
+    rx.ghostTrafficRealState(8, { ghostId = 114, serverVID = "9-6", active = true, pose = fastRow, lease = 2, slotSeq = 31 })
+    tick(0.05)
+    local remoteNewSeq = makePolishVehicle(414, vec3(25, 20, -490))
+    remoteNewSeq:setActive(0)
+    publishVehicle(414, "9-6")
+    tick(0.05)
+    assert(remoteNewSeq:getActive() == true and math.abs(remoteNewSeq.pos.z - 10) < 1e-6,
+        "newer slotSeq clears forget guard even when record/object were nil at packet arrival")
 
     -- Owner reused serverVID: replacement car spawned under same "8-0" registers, parks, and promotes cleanly.
     be.getPlayerVehicleID = nil
