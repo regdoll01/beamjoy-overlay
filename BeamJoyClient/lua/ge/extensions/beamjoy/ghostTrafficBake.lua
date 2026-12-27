@@ -2,6 +2,7 @@
 local M = {}
 local TEMP_NAME = "BJGhostTrafficBakeSource"
 local DIRECTORY = "/settings/beamjoy/ghostTraffic"
+local CACHE_SUFFIX = "_v5.dae"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local IDENTITY = "<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>"
 local LOD_SIZES = { 110, 45, 18 }
@@ -12,6 +13,9 @@ local NEAR_ONLY_MESH = { "interior", "seat", "dash", "steer" }
 local FAR_KEEP_MAT = { "paint", "glass", "wheel", "main", "cargobox", ".skin.", "tire" }
 local FAR_SKIP_MESH = { "light", "mirror", "badge", "licenseplate", "hubcap", "grille", "wiper", "antenna", "frame" }
 local TINY_KEEP_MAT = { "paint", "glass", "wheel", "cargobox", ".skin.", "tire" }
+local WHEEL_MESH = { "tire", "tyre", "wheel" }
+local NOT_WHEEL_MESH = { "spare" }
+local WHEEL_MAT = { "tire", "tyre", "wheel" }
 local vehicle, elapsed, catalog
 local shapes, queue, loadedModels = {}, nil, {}
 local retryAt, retryClock, attempts, cursor = 0, 0, 0, 1
@@ -118,7 +122,7 @@ local function capture(mesh, veh)
     local forward, up = veh:getDirectionVector():normalized(), veh:getDirectionVectorUp():normalized()
     local right = forward:cross(up):normalized()
     up = right:cross(forward):normalized()
-    local bottom = math.huge
+    local bottom, tyreBottom = math.huge, math.huge
     local function readBuffers(gpu, pos, normal, uv, indices)
         gpu:verticesGet(pos)
         gpu:normalsGet(normal)
@@ -135,13 +139,16 @@ local function capture(mesh, veh)
         readBuffers(gpu, positions, normals, uvs, indices)
         for _, submesh in ipairs(submeshes) do
             local name = meshName(submesh)
+            local isWheel = matches(name, WHEEL_MESH) and not matches(name, NOT_WHEEL_MESH)
             local primitives = ffi.new("gpuPrimitive_t[?]", submesh.primitivesCount)
             submesh:primitivesGet(primitives)
             for i = 0, submesh.primitivesCount - 1 do
                 local primitive = primitives[i]
                 local material = names[primitive.materialId + 1]
-                if material and material:match("^[%w_.%-]+$") and not matches(material:lower(), SKIP_MAT) then
-                    local lod = lastLOD(name, material:lower())
+                local materialLower = material and material:lower()
+                if material and material:match("^[%w_.%-]+$") and not matches(materialLower, SKIP_MAT) then
+                    local isTyre = isWheel or matches(materialLower, WHEEL_MAT)
+                    local lod = lastLOD(name, materialLower)
                     local byLOD = groups[material] or {}
                     local output = byLOD[lod] or { positions = {}, normals = {}, uvs = {}, indices = {} }
                     byLOD[lod], groups[material] = output, byLOD
@@ -164,6 +171,7 @@ local function capture(mesh, veh)
                             remap[vid] = #output.positions / 3
                             local z = p:dot(up)
                             bottom = math.min(bottom, z)
+                            if isTyre and z < tyreBottom then tyreBottom = z end
                             append(output.positions, p:dot(right), p:dot(forward), z)
                             append(output.normals, n:dot(right), n:dot(forward), n:dot(up))
                             append(output.uvs, uvs[2 * vid], 1 - uvs[2 * vid + 1])
@@ -187,10 +195,12 @@ local function capture(mesh, veh)
             addGeometry(prop, { prop }, quat(q.x, q.y, q.z, q.w), vec3(prop.position.x, prop.position.y, prop.position.z))
         end
     end
+    local anchor = tyreBottom < math.huge and tyreBottom or bottom
+    if anchor == math.huge or anchor == -math.huge or anchor ~= anchor then anchor = 0 end
     for _, meshes in pairs(groups) do
         for _, output in pairs(meshes) do
             for i = 3, #output.positions, 3 do
-                output.positions[i] = string.format("%.5f", tonumber(output.positions[i]) - bottom)
+                output.positions[i] = string.format("%.5f", tonumber(output.positions[i]) - anchor)
             end
         end
     end
@@ -274,7 +284,7 @@ local function prepareQueue()
         -- Escape the separator inside the model and encode subdirectories in a flat cache.
         local safeModel = entry.model:gsub("_", ".")
         local safeConfig = entry.config:gsub("/", "~")
-        local path = DIRECTORY .. "/" .. safeModel .. "_" .. safeConfig .. "_v4.dae"
+        local path = DIRECTORY .. "/" .. safeModel .. "_" .. safeConfig .. CACHE_SUFFIX
         if FS:fileExists(path) then
             readyShape(index, path)
         else
@@ -283,7 +293,7 @@ local function prepareQueue()
     end
     if not catalogDefaultReady then
         local fallback = DEFAULT_CATALOG[1]
-        local fallbackPath = DIRECTORY .. "/simple.traffic_vivace_base_v4.dae"
+        local fallbackPath = DIRECTORY .. "/simple.traffic_vivace_base" .. CACHE_SUFFIX
         if FS:fileExists(fallbackPath) then
             if not loadedModels[fallback.model] and loadJsonMaterialsFile then
                 for _, path in ipairs(FS:findFiles("/vehicles/" .. fallback.model .. "/", "*.materials.json", -1, false, false) or {}) do
@@ -316,7 +326,7 @@ local function update(dt, pos, canStart)
             fallbackQueued = true
             queue[#queue + 1] = { fallback = true, model = DEFAULT_CATALOG[1].model,
                 config = DEFAULT_CATALOG[1].config,
-                path = DIRECTORY .. "/simple.traffic_vivace_base_v4.dae" }
+                path = DIRECTORY .. "/simple.traffic_vivace_base" .. CACHE_SUFFIX }
             item = queue[cursor]
         else
             return shapes
