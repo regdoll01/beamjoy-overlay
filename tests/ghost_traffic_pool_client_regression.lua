@@ -351,13 +351,17 @@ assert(owner:getActive() == false and inserted == 0 and not last("ghostTrafficPr
 oldHide = ghostHides
 local savedSetShell = render.setShell
 local shellCalls = {}
-render.setShell = function(id, x, y, z, hx, hy)
-    shellCalls[#shellCalls + 1] = { id = id, x = x }
-    return savedSetShell(id, x, y, z, hx, hy)
+render.setShell = function(id, x, y, z, hx, hy, cfgIdx)
+    shellCalls[#shellCalls + 1] = { id = id, x = x, cfgIdx = cfgIdx }
+    return savedSetShell(id, x, y, z, hx, hy, cfgIdx)
 end
-rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 4 })
+local shellPose = { row2[1], row2[2], row2[3], row2[4], row2[5], 2 }
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = shellPose, lease = 4 })
 tick(0.01)
 assert(owner.alpha == 0 and shellCalls[#shellCalls] and shellCalls[#shellCalls].x ~= nil, "shell attaches during stabilization")
+assert(shellCalls[1].cfgIdx == 2, "initial shell uses the server pose config")
+tick(0.01)
+assert(#shellCalls > 1 and shellCalls[#shellCalls].cfgIdx == 2, "shell updates use the server pose config")
 -- Losing the BeamMP record mid-stabilization must clear the shell and restore mesh alpha.
 records["1-0"].isSpawned = false
 tick(0.01)
@@ -1168,7 +1172,7 @@ do
         pool.start(7, { nearby = function() return nearby end })
         pool.handlers().ghostTrafficPoolAvailability(7, free)
         scene = { playerCar }
-        return pool
+        return pool, nearby
     end
     local function step(pool, ownVehicle) pool.update(0.4, vec3(0, 0, 10), nil, true, false, ownVehicle) end
     local function promotes()
@@ -1183,15 +1187,22 @@ do
     local ahead = pool.relevance(focus, 12, 0, 12, 0, 0)
     local beside = pool.relevance(focus, 0, 5, 5, 0, 0)
     local behind = pool.relevance(focus, -40, 0, 40, 0, 0)
-    assert(ahead == 12 - 20 * 3 and beside == 8 and behind == 70, "relevance branches follow the original formula")
+    assert(ahead == 12 - 20 * 3 and beside == 8 and behind == 70)
     assert(ahead < beside and beside < behind)
+    assert(pool.relevance(focus, 12, 5, 13, 0, 0) == ahead, "the forward corridor includes lateral offsets up to 6 m")
     assert(pool.relevance(focus, 12, 0, 12, 20, 0) == 12, "no closing speed: plain along-track distance")
+    assert(pool.relevance(focus, 30, 40, 50, 0, -30) < 45, "crossing ghost with TTC <= 2.5 s is urgent")
+    assert(pool.relevance(focus, 30, 40, 50, 0, 30) >= 45, "a receding ghost at the same position is not urgent")
 
     -- scan(): picks the collision-course ghost, not the nearest one.
     pool = newPool(1, { { id = 1, x = 0, y = 5 }, { id = 2, x = 12, y = 0 } })
     step(pool)
     assert(#promotes() == 1 and promotes()[1][3] == 2 and promotes()[1][4] == true,
         "the ghost ahead on a collision course is promoted first and flagged urgent")
+
+    pool = newPool(0, { { id = 1, x = 60, y = 0, yaw = 270, speed = 50 }, { id = 2, x = 12, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 2, "a closing ghost at the bumper outranks a farther one")
 
     -- Exhausted pool: urgent ghost ignores the 16 m rule, still never overlaps a car body.
     pool = newPool(0, { { id = 3, x = 10, y = 0 } })
@@ -1202,9 +1213,32 @@ do
     step(pool); step(pool)
     assert(#promotes() == 1, "interval and per-ghost cooldown prevent repeated urgent requests")
 
-    pool = newPool(0, { { id = 4, x = 4, y = 0 } })
+    pool = newPool(0, { { id = 4, x = 3.5, y = 0 } })
     step(pool)
-    assert(#promotes() == 0, "urgent promotion still refuses a ghost overlapping a real car body (4 m)")
+    assert(#promotes() == 0, "urgent promotion refuses a ghost overlapping a real car body at 3.5 m")
+    pool = newPool(0, { { id = 4, x = 4.5, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][4] == true, "urgent promotion allows the almost-touching ghost at 4.5 m")
+
+    local nearby
+    pool, nearby = newPool(1, { { id = 7, x = -40, y = 0 } })
+    local function scanAfter(dt) pool.update(dt, vec3(0, 0, 10), nil, true, false, playerCar) end
+    scanAfter(0)
+    assert(#promotes() == 1 and promotes()[1][4] == false)
+    nearby[2] = { id = 8, distance = 144, pose = { x = 12, y = 0, yaw = 90 } }
+    scanAfter(0.15)
+    assert(#promotes() == 2 and promotes()[2][3] == 8 and promotes()[2][4] == true,
+        "the next scan can promote an urgent ghost while the ordinary interval is still active")
+    nearby[3] = { id = 9, distance = 169, pose = { x = 13, y = 0, yaw = 90 } }
+    scanAfter(0.125)
+    assert(#promotes() == 2)
+    scanAfter(0.125)
+    assert(#promotes() == 3 and promotes()[3][3] == 9 and promotes()[3][4] == true,
+        "another urgent request can be sent after 0.25 s")
+    nearby[1].distance, nearby[1].pose.x = 100, 10
+    scanAfter(1.125)
+    assert(promotes()[4][3] == 7 and promotes()[4][4] == true,
+        "a previously ordinary request can be retried urgently after 1.5 s")
 
     -- Non-urgent ghost with no free slot sends nothing; with a free slot it is flagged false.
     pool = newPool(0, { { id = 5, x = -40, y = 0 } })
@@ -1369,6 +1403,38 @@ do
     assert(#started == 12, "clearing the pool discards the previous spawn deadline")
     rx.ghostTrafficPoolDenied(13)
     expectRetryAfter(5)
+    service.onExtensionUnloaded()
+end
+
+do
+    local firstID = 4000
+    local slotCount = 11
+    local spawnedModels = {}
+    spawn.spawnVehicle = function(model, _, pos)
+        spawnedModels[#spawnedModels + 1] = model
+        return makeVehicle(firstID + #spawnedModels, pos)
+    end
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 14, catalogConfirmed = true, catalog = {
+        stock[1], { model = "custom_fleet", config = "compact", weight = 10 },
+    } })
+    rx.ghostTrafficPoolQuota(14, slotCount)
+    for index = 1, slotCount do
+        tick(1)
+        local serverVID = "14-" .. index
+        assert(#spawnedModels == index)
+        publishVehicle(firstID + index, serverVID)
+        tick(0); tick(0)
+        assert(last("ghostTrafficPoolRegister")[3] == index)
+        rx.ghostTrafficRealState(14, { serverVID = serverVID, active = false })
+        tick(0)
+    end
+    local rareCount = 0
+    for _, model in ipairs(spawnedModels) do
+        if model == "custom_fleet" then rareCount = rareCount + 1 end
+    end
+    assert(rareCount == 1 and spawnedModels[1] == "simple_traffic" and spawnedModels[2] == "custom_fleet",
+        "weights 100 and 10 produce ten common cars and one rare car, with rotation breaking ties")
     service.onExtensionUnloaded()
 end
 print("ghost traffic pool client regression PASS")

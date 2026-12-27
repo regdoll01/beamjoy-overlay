@@ -322,18 +322,18 @@ do
         assert(ghosts()[id].mode == "REAL")
     end
     rx.ghostTrafficPromote(context(1), gen(), 80, true)
-    assert(ghosts()[80].mode == "GHOST", "a slot younger than 2 s is not preempted")
-    advance(2)
+    assert(ghosts()[80].mode == "GHOST", "a slot younger than 1 s is not preempted")
+    advance(1)
 
     rx.ghostTrafficPromote(context(1), gen(), 80)
     rx.ghostTrafficPromote(context(1), gen(), 80, false)
     rx.ghostTrafficPromote(context(1), gen(), 80, 1)
     assert(ghosts()[80].mode == "GHOST", "without urgent == true an exhausted pool refuses promotion")
 
-    raw[1][1], raw[1][2], raw[2][1] = at(30, 0), at(50, 0), at(0, 450)
+    raw[1][1], raw[1][2], raw[2][1] = at(14, 0), at(15, 0), at(0, 485)
     rx.ghostTrafficPromote(context(1), gen(), 80, true)
-    assert(ghosts()[80].mode == "GHOST", "slots within 55 m of any player are not preempted")
-    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+    assert(ghosts()[80].mode == "GHOST", "slots at or within 15 m of any player are not preempted")
+    raw[1][1], raw[1][2], raw[2][1] = at(15, 0), at(-16, 0), at(0, 370)
 
     -- A stale known position at 85 m is not enough to preempt when the fresh MP read fails.
     raw[1][1], raw[1][2], raw[2][1] = nil, nil, nil
@@ -350,7 +350,7 @@ do
     local urgentState = last("ghostTrafficRealState", -1)[4]
     assert(ghosts()[80].mode == "PROMOTING" and urgentState.ghostId == 80 and urgentState.active
         and urgentState.serverVID == "1-2" and urgentState.ownerPID == 1,
-        "urgent ghost takes the requester's own far slot, not the farthest foreign one")
+        "at age 1 s, urgent ghost can take its owner's slot just beyond 15 m")
     assert(ghosts()[71].mode == "GHOST" and ghosts()[70].mode == "REAL" and ghosts()[72].mode == "REAL")
     assert(count("ghostTrafficSimResume") == resumes + 1 and last("ghostTrafficSimResume")[4] == 71,
         "the preempted ghost returns to the host simulation")
@@ -361,7 +361,7 @@ do
     rx.ghostTrafficPromoteAck(context(1), gen(), 80, urgentState.serverVID, urgentState.lease, 10)
     assert(ghosts()[80].mode == "REAL")
     advance(2)
-    raw[1][1], raw[1][2] = at(30, 0), at(6, 0)
+    raw[1][1], raw[1][2] = at(15, 0), at(6, 0)
     rx.ghostTrafficPromote(context(1), gen(), 81, true)
     local foreignState = last("ghostTrafficRealState", -1)[4]
     assert(ghosts()[81].mode == "PROMOTING" and ghosts()[72].mode == "GHOST"
@@ -395,22 +395,59 @@ do
     available(3)
     clock = clock + 100
     snapshot({ { 111, 200, 0, 90, 50, 2 }, { 112, 250, 0, 90, 50, 2 },
-        { 113, 300, 0, 90, 50, 1 }, { 114, 50, 0, 90, 50, 2 } }, clock)
+        { 113, 300, 0, 90, 50, 1 }, { 114, 50, 0, 90, 50, 2 },
+        { 115, 70, 0, 90, 50, 2 }, { 116, 1000, 0, 90, 50, 1 } }, clock)
     local leases = {}
-    for _, id in ipairs({ 111, 112, 113 }) do
-        rx.ghostTrafficPromote(context(1), generation, id)
+    local function promoteAndAck(id, urgent)
+        rx.ghostTrafficPromote(context(1), generation, id, urgent)
         leases[id] = last("ghostTrafficRealState", -1)[4]
+        assert(leases[id].active and leases[id].ghostId == id and ghosts()[id].mode == "PROMOTING")
         rx.ghostTrafficPromoteAck(context(leases[id].ownerPID), generation, id, leases[id].serverVID, leases[id].lease, 10)
     end
-    assert(leases[111].serverVID == "2-10", "a matching remote config wins over a different local model")
-    assert(leases[112].serverVID == "1-10", "an idle config is available when no exact match remains")
-    advance(2)
-    raw[1][10], raw[1][11], raw[2][10] = at(90, 0), at(-100, 0), at(0, 400)
-    rx.ghostTrafficPromote(context(1), generation, 114, true)
-    local choice = last("ghostTrafficRealState", -1)[4]
-    assert(choice.active and choice.ghostId == 114 and choice.serverVID == "2-10")
+    promoteAndAck(111)
+    assert(leases[111].serverVID == "2-10", "ordinary promotion takes a matching remote config")
+    rx.ghostTrafficPromote(context(1), generation, 112)
+    assert(ghosts()[112].mode == "GHOST", "ordinary promotion refuses an idle slot of a different model")
+
+    advance(1)
+    raw[2][10] = at(0, 484)
+    promoteAndAck(114, true)
+    assert(leases[114].serverVID == "2-10" and leases[114].pose[6] == 2,
+        "urgent promotion preempts a matching victim before using a different idle model")
     local resume = last("ghostTrafficSimResume")
     assert(resume[4] == 111 and resume[9] == 2, "urgent promotion uses a safe match and preserves the victim config")
+
+    promoteAndAck(112, true)
+    assert(leases[112].serverVID == "1-10" and leases[112].pose[6] == 1 and ghosts()[112].pose[6] == 2,
+        "urgent fallback uses the idle slot's config in the outgoing pose without mutating the snapshot row")
+    promoteAndAck(113)
+    raw[1][10], raw[1][11], raw[2][10] = at(16, 0), at(-14, 0), at(0, 485)
+    advance(1)
+    promoteAndAck(115, true)
+    assert(leases[115].serverVID == "1-10" and leases[115].pose[6] == 1)
+    resume = last("ghostTrafficSimResume")
+    assert(resume[4] == 112 and resume[9] == 1 and ghosts()[112].pose[6] == 1,
+        "preempting a fallback resumes its ghost with the real slot's config")
+
+    raw[1][10] = at(250, 0)
+    rx.ghostTrafficDemote(context(1), generation, 115)
+    assert(ghosts()[115].mode == "GHOST" and ghosts()[115].pose[6] == 1)
+    rx.ghostTrafficPromote(context(1), generation, 112, true)
+    assert(ghosts()[112].mode == "GHOST", "urgent cooldown blocks immediate re-promotion")
+    advance(1)
+    rx.ghostTrafficPromote(context(1), generation, 112, true)
+    assert(ghosts()[112].mode == "GHOST", "urgent cooldown still applies after 1 s")
+    advance(1)
+    rx.ghostTrafficPromote(context(1), generation, 112)
+    assert(ghosts()[112].mode == "GHOST", "ordinary cooldown still applies after 2 s")
+    promoteAndAck(112, true)
+
+    raw[1][10] = at(250, 0)
+    rx.ghostTrafficDemote(context(1), generation, 112)
+    rx.ghostTrafficPromote(context(1), generation, 116)
+    assert(ghosts()[116].mode == "GHOST", "ordinary promotion keeps its 95 m limit")
+    promoteAndAck(116, true)
+    assert(leases[116].pose[6] == 1, "urgent promotion allows 15 m for snapshot lag")
 end
 
 do
