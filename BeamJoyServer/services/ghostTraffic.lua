@@ -4,6 +4,7 @@ local EVENT = "BJGhostTrafficSnap"
 local AOI = 550
 local MAX_BYTES = 3799
 local PART_SIZE = 50
+local MAX_RELAYS_PER_SEC = 8
 local HOST_TIMEOUT = 10
 local FOCUS_GRACE = 10
 local generation, sequence = 0, 0
@@ -344,7 +345,7 @@ local function onSnapshot(playerID, data)
     if not enabled or playerID ~= hostPID or type(data) ~= "string" or #data > MAX_BYTES then return end
     local now = GetCurrentTime()
     if now ~= relaySecond then relaySecond, relayed = now, 0 end
-    if relayed >= 5 then return end
+    if relayed >= MAX_RELAYS_PER_SEC then return end
     local ok, packet = pcall(utils_json.parse, data)
     if not ok or type(packet) ~= "table" then return end
     local gen, seq, part, count, rows = packet[1], packet[2], packet[3], packet[4], packet[5]

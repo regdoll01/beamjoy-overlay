@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-only
 local M = {}
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
-local FRAME = 1 / 3
+local FRAME = 1 / 5
 local VISIBLE, RAY_DISTANCE, NEAR_RAY_DISTANCE = 475, 160, 70
 local LIGHT_DISTANCE, MAX_LIGHTS = 65, 8
 local tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
@@ -18,11 +18,14 @@ end
 local function pose(track)
     local elapsed = time - track.at
     local target = track.target
-    local factor = math.min(1, elapsed / FRAME)
+    local span = track.span or FRAME
+    local factor = math.max(0, math.min(1, elapsed / span))
     local start = track.start
     local yaw = start.yaw + ((target.yaw - start.yaw + 180) % 360 - 180) * factor
     local angle = math.rad(yaw)
-    local extra = math.min(0.6, math.max(0, elapsed - FRAME)) * target.speed
+    local over = math.min(0.35, math.max(0, elapsed - span))
+    local fade = math.max(0, over - 0.15)
+    local extra = (over - fade * fade / 0.4) * target.speed
     return {
         x = mix(start.x, target.x, factor) + math.sin(angle) * extra,
         y = mix(start.y, target.y, factor) + math.cos(angle) * extra,
@@ -47,10 +50,18 @@ local function receive(rows)
         local id = row[1]
         local target = { x = row[2] / 10, y = row[3] / 10, yaw = row[4], speed = row[5] / 10, cfgIdx = row[6] }
         local previous = tracks[id]
+        local start = previous and pose(previous) or target
+        local dx, dy = target.x - start.x, target.y - start.y
+        if dx * dx + dy * dy > 25 * 25 then start = target end
+        local measured = previous and (time - previous.at) or FRAME
+        if not (measured > 0.01 and measured < 2.0) then measured = FRAME end
+        measured = math.max(0.12, math.min(0.45, measured))
+        local span = (previous and previous.span or FRAME) * 0.6 + measured * 0.4
         nextTracks[id] = {
             target = target,
-            start = previous and pose(previous) or target,
+            start = start,
             at = time,
+            span = span,
             z = previous and previous.z,
             pitch = previous and previous.pitch,
             roll = previous and previous.roll,
@@ -186,6 +197,7 @@ local function update(dt, camera, shapes)
             return
         end
         local pt, rt = 0, 0
+        local track = tracks[id]
         if z == nil then
             local edge, s, lane = roads.closest(x, y, hx, hy, 12)
             if not edge then
@@ -213,13 +225,15 @@ local function update(dt, camera, shapes)
             if rt ~= rt then rt = 0 end
             pt = math.max(-PITCH_MAX, math.min(PITCH_MAX, pt))
             rt = math.max(-rmax, math.min(rmax, rt))
-            local track = tracks[id]
             if track then
                 z = track.z and mix(track.z, z, math.min(1, dt * 12)) or z
                 pt = track.pitch and mix(track.pitch, pt, math.min(1, dt * 10)) or pt
                 rt = track.roll and mix(track.roll, rt, math.min(1, dt * 10)) or rt
                 track.z, track.pitch, track.roll = z, pt, rt
             end
+        elseif not useProfile and track then
+            if track.pitch and math.abs(track.pitch) < math.huge then pt = track.pitch end
+            if track.roll and math.abs(track.roll) < math.huge then rt = track.roll end
         end
         local slot = objects[id]
         if slot and slot.shape ~= shape then

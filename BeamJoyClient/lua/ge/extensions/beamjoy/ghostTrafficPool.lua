@@ -714,6 +714,14 @@ end
 local function promoteOwner(state, entry, veh)
     local p, z, hx, hy = promotionPose(state.pose)
     if not p then return end
+    if p.speed > 0 and p.speed < math.huge then
+        local lead = math.min(3.0, p.speed * PROMOTE_DELAY * 0.5)
+        local lx, ly = p.x + hx * lead, p.y + hy * lead
+        local lz = surface(lx, ly, hx, hy, 25, true)
+        if lz and math.abs(lz) <= 1000000 and math.abs(lz - z) < 1.5 then
+            p.x, p.y, z = lx, ly, lz
+        end
+    end
     cancelPendingRev(entry.id, state.serverVID)
     veh:setActive(1)
     veh:setMeshAlpha(0, "")
