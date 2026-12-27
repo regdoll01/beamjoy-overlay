@@ -409,6 +409,29 @@ assert(budgetRays <= roads.RAYS_PER_FRAME and roads.getRayBudget() >= 0, "profil
 roads.beginFrame()
 assert(roads.getRayBudget() == roads.RAYS_PER_FRAME, "beginFrame resets ray budget")
 
+do
+    local limit = 4000
+    nodes = {
+        a = { pos = vec3(0, 0, 10), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(limit * roads.PSTEP, 0, 10), radius = 4 },
+    }
+    assert(roads.build())
+    local edge = roads.closest(0, 0, 1, 0, 10)
+    budgetRays = 0
+    for i = 0, limit - 1 do
+        roads.beginFrame()
+        roads.profile(edge, i * roads.PSTEP, 1)
+    end
+    assert(budgetRays == 3 * limit, "each distinct profile fills one cache entry")
+    roads.profile(edge, 0, 1)
+    assert(budgetRays == 3 * limit, "profile remains cached at the limit")
+    roads.profile(edge, limit * roads.PSTEP, 1)
+    roads.profile(edge, limit * roads.PSTEP, 1)
+    assert(budgetRays == 3 * (limit + 1), "overflow inserts and retains the latest profile")
+    roads.profile(edge, 0, 1)
+    assert(budgetRays == 3 * (limit + 2), "overflow evicts the earliest profile")
+end
+
 -- Render pitch/roll on sloped banked road in near (< 70 m) and mid (70-160 m) zones.
 nodes = {
     a = { pos = vec3(-20, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
@@ -444,6 +467,56 @@ render.update(0.1, vec3(0, 100, 5), "traffic.dae")
 assert(lastTransform[1].z > 0.08 and lastTransform[0].z > 0.05, "mid-zone transform keeps pitch and roll from profile")
 render.reset()
 castRayStatic = baseCast
+
+do
+    local previousBe = be
+    local probes = 0
+    be = { getSurfaceHeightBelow = function(_, point)
+        probes = probes + 1
+        return slopedSurface(point.x, point.y)
+    end }
+    local camera = vec3(0, 10, 5)
+    local function draw(dt)
+        roads.beginFrame()
+        render.update(dt or 0.1, camera, "traffic.dae")
+    end
+    local function snapshot(x, yaw)
+        render.receive({ { 2, x * 10, 0, yaw, 0, 0 } })
+    end
+    snapshot(0, 90)
+    draw()
+    local z, pitch, roll = position.z, lastTransform[1].z, lastTransform[0].z
+    assert(probes == 4, "first near pose measures all four corners")
+    snapshot(0, 90)
+    draw()
+    assert(probes == 4, "stationary ghost reuses the near pose across snapshots on either half-frame")
+    snapshot(2, 90)
+    draw()
+    assert(position.x > 0.5 and position.x < 3 and probes == 4, "moving ghost skips rays on its rayHalf frame")
+    assert(position.z == z and lastTransform[1].z == pitch and lastTransform[0].z == roll,
+        "rayHalf retains the sampled height, pitch, and roll")
+    draw()
+    assert(probes == 8 and position.z > z + 0.1, "next frame resamples at the new position")
+    snapshot(2, 120)
+    draw(0.2)
+    assert(probes == 12, "a sharp turn resamples even on rayHalf")
+    draw()
+    snapshot(6, 120)
+    draw(0.2)
+    assert(probes == 16, "moving at least three meters resamples even on rayHalf")
+    render.reset()
+    snapshot(6, 120)
+    roads.beginFrame()
+    while roads.getRayBudget() >= 8 do roads.surface(0, 0, 5) end
+    probes = 0
+    render.update(0.1, camera, "traffic.dae")
+    assert(probes <= 3, "low budget falls back to the road profile")
+    local fallbackProbes = probes
+    draw()
+    assert(probes == fallbackProbes + 4, "budget fallback leaves the near sample empty for the next frame")
+    render.reset()
+    be = previousBe
+end
 
 -- Smooth Bezier corner trajectory and bendV2 deceleration in ghostTrafficSim.
 nodes = {
@@ -1112,13 +1185,17 @@ local malformedPacket, snapshotIds, handlers, meta = nil, {}, {}, {}
 local catalogs = {}
 local function noop() end
 local callOrder = {}
+local simSteps, obstacleUpdates, signalUpdates = {}, 0, 0
 local poolPos, poolVehicle, renderPos, fillLimit, fillPerPlayer, fillAutoDistribute, renderSettings
 package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
     reset = noop, build = function() return true end,
     beginFrame = function() callOrder[#callOrder + 1] = "beginFrame" end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
-    reset = noop, setCatalog = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop, setSettings = noop,
+    reset = noop, setCatalog = noop, setFoci = noop, restore = noop, setSettings = noop,
+    setObstacles = function() obstacleUpdates = obstacleUpdates + 1 end,
+    setSignals = function() signalUpdates = signalUpdates + 1 end,
+    advance = function(dt) simSteps[#simSteps + 1] = dt end,
     snapshot = function()
         local rows = {}
         for _, id in ipairs(snapshotIds) do rows[#rows + 1] = { id, 0, 0, 0, 0, 1 } end
@@ -1234,6 +1311,16 @@ assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] 
     "onUpdate resets ray budget once before pool and render updates")
 assert(poolPos == ownPos and poolVehicle == ownVehicle and renderPos == cameraPos,
     "spectating uses the own vehicle for the pool and camera position for rendering")
+assert(#simSteps == 1 and simSteps[1] == 0.15 and obstacleUpdates == 1 and signalUpdates == 1,
+    "a long frame advances once with a capped step and one obstacle and signal update")
+ghostTraffic.onUpdate(0, 0.02)
+ghostTraffic.onUpdate(0, 0.02)
+assert(#simSteps == 1 and obstacleUpdates == 1 and signalUpdates == 1, "short frames accumulate without simulation work")
+ghostTraffic.onUpdate(0, 0.02)
+assert(#simSteps == 2 and math.abs(simSteps[2] - 0.06) < 1e-6 and obstacleUpdates == 2 and signalUpdates == 2,
+    "simulation advances by the accumulated dtSim once it reaches the threshold")
+ghostTraffic.onUpdate(0, 0.04)
+assert(#simSteps == 2, "a step clears the accumulator")
 assert(#catalogs == 1 and catalogs[1][1] == 5 and #catalogs[1][2] == 8)
 local firstCatalog, present, modelWeights = catalogs[1][2], {}, {}
 for _, entry in ipairs(firstCatalog) do

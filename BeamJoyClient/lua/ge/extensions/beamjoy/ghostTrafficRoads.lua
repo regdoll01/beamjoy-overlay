@@ -4,7 +4,9 @@ local CELL = 100
 local PSTEP, PSIDE = 4, 0.9
 local MIN_REV_OFFSET = 1.3
 local RAYS_PER_FRAME = 160
+local MAX_HEIGHT_CACHE = 4000
 local graph, grid, edges, heights
+local heightCount = 0
 local rayBudget = RAYS_PER_FRAME
 local probe, downDir
 
@@ -18,6 +20,7 @@ end
 
 local function reset()
     graph, grid, edges, heights = nil, {}, {}, {}
+    heightCount = 0
     rayBudget = RAYS_PER_FRAME
 end
 reset()
@@ -228,6 +231,10 @@ local function profile(edge, distance, lane)
             return z + (zc - zg), roll
         end
         entry = { off = zc - zg, roll = roll }
+        if heightCount >= MAX_HEIGHT_CACHE then
+            heights, heightCount = {}, 0
+        end
+        heightCount = heightCount + 1
         heights[key] = entry
     end
     local _, _, z = point(edge, distance, lane)
