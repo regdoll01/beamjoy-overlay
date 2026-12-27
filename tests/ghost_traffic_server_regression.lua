@@ -169,8 +169,24 @@ for _, packet in ipairs(packets) do
     if packet[1] == 1 and not packet[2]:match("%[%]%]$") then preserved = true end
 end
 assert(preserved, "transient GetPositionRaw failure keeps last known focus and AOI stream")
+-- Removing the player's last non-AI vehicle (empty or AI-only) clears lastFoci immediately.
 MP.GetPositionRaw = originalGetPos
+players[1].vehicles = {}
+packets = {}
 svc.onSlowUpdate()
+local clearedFoci = false
+for _, packet in ipairs(packets) do
+    if packet[1] == 1 and packet[2]:match('"foci"') and packet[2]:match("%[%]%]$") then clearedFoci = true end
+end
+assert(clearedFoci, "deleting last ordinary vehicle clears focus and lastFoci")
+players[1].vehicles = { [1] = { isAi = true } }
+packets = {}
+svc.onSlowUpdate()
+local aiOnlyCleared = false
+for _, packet in ipairs(packets) do
+    if packet[1] == 1 and packet[2]:match('"foci"') and packet[2]:match("%[%]%]$") then aiOnlyCleared = true end
+end
+assert(aiOnlyCleared, "AI-only vehicle list does not preserve stale player focus")
 players[1].vehicles = { [0] = {} }
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))

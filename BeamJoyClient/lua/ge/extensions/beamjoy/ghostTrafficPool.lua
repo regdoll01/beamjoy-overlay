@@ -264,7 +264,7 @@ local function promotionPose(row)
 end
 
 local function restHeight(entry, veh)
-    if entry and entry.hOff and entry.hOff >= 0 and entry.hOff <= 1.2 then
+    if entry and entry.hOff and entry.hOff > 0.01 and entry.hOff <= 1.2 then
         return entry.hOff
     end
     if veh and veh.initialNodePosBB and type(veh.getInitialNodePosition) == "function"
@@ -274,7 +274,7 @@ local function restHeight(entry, veh)
         if ok and ref and minExt and type(ref.z) == "number" and type(minExt.z) == "number" then
             local h = ref.z - minExt.z
             if h == h and h >= 0 and h <= 1.2 then
-                if entry then entry.hOff = h end
+                if entry and h > 0.01 then entry.hOff = h end
                 return h
             end
         end
@@ -334,9 +334,9 @@ local function finishPromotion(state, entry, veh)
     local launch = state.launch
     local speed = launch.speed or 0
     local p = veh:getPosition()
-    if p and launch.roadZ then
+    if p and launch.roadZ and not entry.hOff then
         local settledH = p.z - launch.roadZ
-        if settledH == settledH and settledH >= 0 and settledH <= 1.2 then
+        if settledH == settledH and settledH > 0.01 and settledH <= 1.2 then
             entry.hOff = settledH
         end
     end
@@ -389,6 +389,22 @@ local function validPosition(veh)
     return z ~= nil and math.abs(p.z - z) < 50
 end
 
+local function recoverVisual(state, entry)
+    if state.ghostId and render then
+        if render.setShell then render.setShell(state.ghostId, nil) end
+        if state.hidden then
+            render.showGhost(state.ghostId)
+            state.hidden = nil
+        end
+    end
+    if state.launch then
+        local localVeh = entry and be:getObjectByID(entry.id)
+        if localVeh then localVeh:setMeshAlpha(1, "") end
+        state.launch, state.shown = nil, nil
+    end
+    state.vehicle, state.cap, state.capT = nil, nil, nil
+end
+
 local function updateReal()
     for serverVID, state in pairs(active) do
         local veh, entry = vehicle(serverVID), owned[serverVID]
@@ -408,8 +424,7 @@ local function updateReal()
                 state.hidden = true
             end
         else
-            if state.hidden then render.showGhost(state.ghostId); state.hidden = nil end
-            state.vehicle = nil
+            recoverVisual(state, entry)
         end
     end
     for serverVID in pairs(parkedServerVIDs) do hideParked(serverVID) end
@@ -436,6 +451,13 @@ local function capReal(veh, state, p, direction, vehicles)
         if along <= 0.5 or along >= reach then return end
         local lateral = math.abs(dx * hy - dy * hx)
         local dot = ohx and ohy and (hx * ohx + hy * ohy) or nil
+        -- Ghosts yield to real cars in ghostTrafficSim; avoid capping a real AI car for a
+        -- stopped/yielding crossing or oncoming ghost so the two never deadlock at an intersection.
+        if not isReal and dot and dot < 0.45 then
+            if dot <= -0.35 or (ospeed or 0) < 1.5 or lateral >= 2.2 or along >= 10 then
+                return
+            end
+        end
         local latLimit = 2.6
         if ohx and ohy then
             local cross = math.abs(hx * ohy - hy * ohx)

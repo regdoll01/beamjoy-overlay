@@ -319,7 +319,22 @@ tick(0.11)
 assert(owner:getActive() == false and inserted == 0 and not last("ghostTrafficPromoteAck"), "early demote cancels phase two")
 
 oldHide = ghostHides
+local savedSetShell = render.setShell
+local shellCalls = {}
+render.setShell = function(id, x, y, z, hx, hy)
+    shellCalls[#shellCalls + 1] = { id = id, x = x }
+    return savedSetShell(id, x, y, z, hx, hy)
+end
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 4 })
+tick(0.01)
+assert(owner.alpha == 0 and shellCalls[#shellCalls] and shellCalls[#shellCalls].x ~= nil, "shell attaches during stabilization")
+-- Losing the BeamMP record mid-stabilization must clear the shell and restore mesh alpha.
+records["1-0"].isSpawned = false
+tick(0.01)
+assert(owner.alpha == 1 and shellCalls[#shellCalls].id == 101 and shellCalls[#shellCalls].x == nil,
+    "lost vehicle mid-stabilization clears shell and restores alpha")
+records["1-0"].isSpawned = true
+render.setShell = savedSetShell
 tick(0.01)
 tick(0.05)
 assert(owner.alpha == 0 and owner.speed.x == 0 and ghostHides == oldHide)
@@ -330,9 +345,19 @@ assert(owner.alpha == 1 and ghostHides == oldHide + 1 and owner.speed.x == 25 an
 assert(inserted == 1 and drivers[1].enableRespawn == false)
 local ack = last("ghostTrafficPromoteAck")
 assert(ack[2] == 5 and ack[3] == 101 and ack[4] == "1-0" and ack[5] == 4 and ack[6] == 10)
--- A rematerialized owner gets a fresh physics reset and reveal delay.
+-- Non-zero restHeight from initialNodePosBB offsets placement above roadZ.
+owner = makeVehicle(1, vec3(25, 20, -490))
+owner.initialNodePosBB = { minExtents = vec3(0, 0, -0.35) }
+owner.getInitialNodePosition = function() return vec3(0, 0, 0.05) end
+tick(0.01)
+assert(math.abs(owner.pos.z - 10.40) < 1e-6, "placeOnRoad uses non-zero restHeight from initialNodePosBB")
+assert(owner.alpha == 0 and owner.speed.x == 0)
+tick(0.13)
+assert(owner.alpha == 1 and owner.speed.x == 25)
+-- A rematerialized owner gets a fresh physics reset and reveal delay and keeps measured restHeight.
 owner = makeVehicle(1, vec3(25, 20, -490))
 tick(0.01)
+assert(math.abs(owner.pos.z - 10.40) < 1e-6, "rematerialized owner reuses cached restHeight")
 assert(owner.alpha == 0 and owner.speed.x == 0)
 tick(0.13)
 assert(owner.alpha == 1 and owner.speed.x == 25)
@@ -357,6 +382,39 @@ aheadCar:delete()
 tick(0.2)
 tick(0.7)
 assert(owner.ai == 'ai.setSpeedMode("legal")', "capReal restores legal speed mode once clear")
+
+-- Intersection non-deadlock: real AI at (-7, 0) along +X must NOT be stopped by a yielding
+-- crossing ghost at (0, -2) along +Y; ghost yields in sim, real passes, then ghost advances.
+do
+    local crossNodes = {
+        wx = { pos = vec3(-40, 0, 10), radius = 4, links = { ex = { inNode = "wx", oneWay = true } } },
+        ex = { pos = vec3(40, 0, 10), radius = 4 },
+        sy = { pos = vec3(0, -40, 10), radius = 4, links = { ny = { inNode = "sy", oneWay = true } } },
+        ny = { pos = vec3(0, 40, 10), radius = 4 },
+    }
+    local savedNodes = nodes
+    nodes = crossNodes
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 200, 0, -20, 0, 0, 0 } })
+    sim.setObstacles({ { x = -7, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    sim.advance(0.15)
+    assert(sim.snapshot()[1][5] == 0, "crossing ghost yields to the real AI car")
+    drawSnapshot({ { 200, 0, -20, 0, 0, 0 } }, 3)
+    owner.pos = vec3(-7, 0, 10)
+    owner.speed.x = 10
+    owner.ai = 'ai.setMode("traffic")'
+    tick(0.15)
+    assert(owner.ai == 'ai.setMode("traffic")', "capReal does not stop real AI for a yielding crossing ghost")
+    -- Once real AI clears the crossing, the ghost accelerates through y > 0.
+    sim.setObstacles({ { x = 15, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    for _ = 1, 20 do sim.advance(0.15) end
+    assert(sim.snapshot()[1][3] > 0, "ghost clears the intersection after the real AI passes")
+    nodes = savedNodes
+    assert(roads.build())
+    sim.reset()
+    drawSnapshot({ row1, row2 }, 4)
+end
 
 rx.ghostTrafficPoolQuota(5, 1)
 tick(0.35)
