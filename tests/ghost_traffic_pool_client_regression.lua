@@ -5,11 +5,15 @@ local roads, sim, render = require(base .. "Roads"), require(base .. "Sim"), req
 local rx, tx, objects, records, ids, trace = {}, {}, {}, {}, {}, {}
 local spawns, marks, ghostHides, ghostShows, inserted, removed = 0, 0, 0, 0, 0, 0
 local player, camera
+local placementDirection
 RESET_PHYSICS = 7
 
 vec3 = function(x, y, z) return { x = x, y = y, z = z } end
 quat = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end
-quatFromDir = function() return quat(0, 0, 0, 1) end
+quatFromDir = function(direction)
+    placementDirection = direction
+    return quat(0, 0, 0, 1)
+end
 getCameraPosition = function() return camera or player end
 castRayStatic = function() return 3 end
 local nodes = {
@@ -272,19 +276,32 @@ tick(1.9)
 assert(count("ghostTrafficPromote") == 3 and last("ghostTrafficPromote")[3] == 100)
 local oldHide = ghostHides
 local savedClosest, savedProfile = roads.closest, roads.profile
-roads.closest = function(x, y, hx, hy, radius)
-    if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
-end
+roads.closest = function() return nil end
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 1 })
 tick(0.01)
 assert(remote:getActive() == false and ghostHides == oldHide, "observer waits for a road before waking the parked car")
 roads.closest = savedClosest
-roads.profile = function() return 11 end
-trace = {}
-tick(0.01)
-assert(table.concat(trace, ",") == "activate,reset,teleport", "observer enables physics before resetting and placing the car")
-assert(remote:getActive() == true and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
-    and remote.pos.z == 11 and ghostHides == oldHide + 1, "observer places on road z without +0.35 bounce")
+do
+    local savedNodes = nodes
+    nodes = {
+        nearer = { pos = vec3(100, 31.5, 11), links = { nearEnd = { oneWay = true } } },
+        nearEnd = { pos = vec3(-100, 31.5, 11) },
+        farther = { pos = vec3(-100, 32.5, 13), links = { farEnd = { oneWay = true } } },
+        farEnd = { pos = vec3(100, 32.5, 13) },
+    }
+    assert(roads.build())
+    assert(roads.closest(25, 20, 1, 0, 12).from == "nearer"
+        and roads.closest(25, 20, 1, 0, 25).from == "farther",
+        "the wider search prefers the farther edge because of its heading")
+    roads.profile = function(edge) return edge.a.z end
+    trace = {}
+    tick(0.01)
+    assert(table.concat(trace, ",") == "activate,reset,teleport", "observer enables physics before resetting and placing the car")
+    assert(remote:getActive() == true and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
+        and remote.pos.z == 11 and ghostHides == oldHide + 1, "observer uses the same 12 m edge as the renderer")
+    nodes, roads.profile = savedNodes, savedProfile
+    assert(roads.build())
+end
 trace = {}
 tick(0.01)
 assert(#trace == 0, "observer wakes the same physical object only once")
@@ -356,9 +373,9 @@ do
         { roadZ = 12, x = 40, z = 10 },
     }) do
         roads.closest = function(x, y, hx, hy, radius)
-            if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
-            if x <= 40 then return { height = 10 } end
-            if scenario.roadZ then return { height = scenario.roadZ } end
+            if radius ~= 25 then return end
+            if x <= 40 then return { height = 10, dz = 0.1 } end
+            if scenario.roadZ then return { height = scenario.roadZ, dz = 0.15 } end
         end
         roads.profile = function(edge, s, lane)
             if edge.height then return edge.height end
@@ -368,6 +385,8 @@ do
         tick(0.01)
         assert(math.abs(owner.pos.x - scenario.x) < 1e-6 and owner.pos.y == 20 and owner.pos.z == scenario.z,
             "owner leads by 1.2 m only when the road continues at a safe height")
+        assert(placementDirection.z == (scenario.x > 40 and -0.15 or -0.1),
+            "owner pitches to match the accepted placement edge")
         rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = fastPose })
         tick(0.01)
     end
@@ -402,6 +421,7 @@ tick(0.05)
 assert(owner.alpha == 0 and owner.speed.x == 0 and ghostHides == oldHide, "owner waits beyond 0.10 seconds with shell visible")
 tick(0.021)
 assert(owner.alpha == 1 and ghostHides == oldHide + 1 and owner.speed.x == 25 and owner.ai == 'ai.setMode("traffic")')
+assert(placementDirection.z == 0 and owner.speed.z == 0, "flat roads keep level placement and horizontal launch")
 assert(inserted == 1 and drivers[1].enableRespawn == false)
 local ack = last("ghostTrafficPromoteAck")
 assert(ack[2] == 5 and ack[3] == 101 and ack[4] == "1-0" and ack[5] == 4 and ack[6] == 10)
@@ -416,11 +436,19 @@ tick(0.13)
 assert(owner.alpha == 1 and owner.speed.x == 25)
 -- A rematerialized owner gets a fresh physics reset and reveal delay and keeps measured restHeight.
 owner = makeVehicle(1, vec3(25, 20, -490))
+local launchEdge = savedClosest(40, 20, 1, 0, 12)
+launchEdge.dz = 0.15
 tick(0.01)
 assert(math.abs(owner.pos.z - 10.40) < 1e-6, "rematerialized owner reuses cached restHeight")
 assert(owner.alpha == 0 and owner.speed.x == 0)
+assert(placementDirection.z == -0.15, "sloped placement passes negative z to quatFromDir")
+launchEdge.dz = 0
 tick(0.13)
-assert(owner.alpha == 1 and owner.speed.x == 25)
+local velocity = owner.speed
+assert(owner.alpha == 1 and math.abs(velocity.z - 0.15 * 25 / math.sqrt(1 + 0.15 ^ 2)) < 1e-6,
+    "the delayed launch uses the slope saved at placement")
+assert(math.abs(math.sqrt(velocity.x ^ 2 + velocity.y ^ 2 + velocity.z ^ 2) - 25) < 1e-6,
+    "sloped launch preserves the total applied speed")
 for _, gap in ipairs({ 24, 13 }) do
     owner = makeVehicle(1, vec3(25, 20, -490))
     tick(0.01)
