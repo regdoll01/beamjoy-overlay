@@ -1,16 +1,33 @@
 -- SPDX-License-Identifier: GPL-3.0-only
 local M = {}
 local CELL = 100
+local PSTEP, PSIDE = 4, 0.9
+local MIN_REV_OFFSET = 1.3
+local RAYS_PER_FRAME = 160
 local graph, grid, edges, heights
+local rayBudget = RAYS_PER_FRAME
+local probe, downDir
 
 local function cell(x, y)
     return x .. ":" .. y
 end
 
+local function beginFrame()
+    rayBudget = RAYS_PER_FRAME
+end
+
 local function reset()
     graph, grid, edges, heights = nil, {}, {}, {}
+    rayBudget = RAYS_PER_FRAME
 end
 reset()
+
+local function clampRevOffset(edge, lat)
+    if edge.rev and lat < MIN_REV_OFFSET and lat > -MIN_REV_OFFSET then
+        return lat >= 0 and MIN_REV_OFFSET or -MIN_REV_OFFSET
+    end
+    return lat
+end
 
 local function build()
     local current = map.getMap()
@@ -23,32 +40,44 @@ local function build()
         local a, b = graph[from].pos, graph[to].pos
         local dx, dy = b.x - a.x, b.y - a.y
         local length = math.sqrt(dx * dx + dy * dy)
-        if length < 0.5 then return end
-        local lanes = {}
+        if length < 0.5 then return nil end
+        local laneFracs = {}
         local layout = link.lanes
         if type(layout) ~= "string" or layout == "" then layout = link.oneWay and "+" or "-+" end
-        local width = math.min(graph[from].radius or 3.5, graph[to].radius or 3.5)
+        local rA = graph[from].radius or 3.5
+        local rB = graph[to].radius or 3.5
+        local width = math.min(rA, rB)
         for i = 1, #layout do
             if layout:sub(i, i) == (forward and "+" or "-") then
-                local offset = width * ((2 * i - 1) / #layout - 1)
-                lanes[#lanes + 1] = forward and offset or -offset
+                local offset = (2 * i - 1) / #layout - 1
+                laneFracs[#laneFracs + 1] = forward and offset or -offset
             end
         end
-        if #lanes == 0 then return end
+        if #laneFracs == 0 then return nil end
+        table.sort(laneFracs, function(x, y) return x > y end)
+        local lanes = {}
+        for i, frac in ipairs(laneFracs) do
+            lanes[i] = width * frac
+        end
         outgoing[from] = outgoing[from] or {}
         outgoing[to] = outgoing[to] or {}
-        local edge = { id = #edges + 1, from = from, to = to, a = a, b = b, length = length,
-            dx = dx / length, dy = dy / length, lanes = lanes, next = outgoing[to],
-            speed = math.max(5, math.min(link.speedLimit or 14, 36)) }
+        local edge = {
+            id = #edges + 1, from = from, to = to, a = a, b = b, length = length,
+            rA = rA, rB = rB, dx = dx / length, dy = dy / length, dz = (b.z - a.z) / length,
+            lanes = lanes, laneFracs = laneFracs, next = outgoing[to],
+            speed = math.max(5, math.min(link.speedLimit or 14, 36)),
+        }
         edges[edge.id] = edge
         table.insert(outgoing[from], edge)
-        for x = math.floor((math.min(a.x, b.x) - width) / CELL), math.floor((math.max(a.x, b.x) + width) / CELL) do
-            for y = math.floor((math.min(a.y, b.y) - width) / CELL), math.floor((math.max(a.y, b.y) + width) / CELL) do
+        local pad = math.max(rA, rB, MIN_REV_OFFSET)
+        for x = math.floor((math.min(a.x, b.x) - pad) / CELL), math.floor((math.max(a.x, b.x) + pad) / CELL) do
+            for y = math.floor((math.min(a.y, b.y) - pad) / CELL), math.floor((math.max(a.y, b.y) + pad) / CELL) do
                 local key = cell(x, y)
                 grid[key] = grid[key] or {}
                 table.insert(grid[key], edge)
             end
         end
+        return edge
     end
     for id, node in pairs(graph) do
         seen[id] = seen[id] or {}
@@ -58,8 +87,15 @@ local function build()
                 seen[id][linked] = true
                 local from, to = id, linked
                 if link.inNode == linked then from, to = linked, id end
-                add(from, to, link, true)
-                if not link.oneWay then add(to, from, link, false) end
+                local f = add(from, to, link, true)
+                if not link.oneWay then
+                    local r = add(to, from, link, false)
+                    if f and r then
+                        f.rev, r.rev = r, f
+                        for i, lat in ipairs(f.lanes) do f.lanes[i] = clampRevOffset(f, lat) end
+                        for i, lat in ipairs(r.lanes) do r.lanes[i] = clampRevOffset(r, lat) end
+                    end
+                end
             end
         end
     end
@@ -81,11 +117,31 @@ local function nearby(x, y, radius)
     return result
 end
 
-local function point(edge, distance, lane)
-    local lateral = edge.lanes[lane]
+local function laneLat(edge, distance, lane)
+    local t = edge.length > 0 and (distance / edge.length) or 0
+    if t < 0 then t = 0 elseif t > 1 then t = 1 end
+    local fracs = edge.laneFracs
+    if fracs and #fracs > 0 then
+        local idx = math.max(1, math.min(lane, #fracs))
+        local rA = edge.rA or 3.5
+        local rB = edge.rB or rA
+        return clampRevOffset(edge, (rA + (rB - rA) * t) * fracs[idx])
+    end
+    local lanes = edge.lanes
+    local idx = math.max(1, math.min(lane, #lanes))
+    return clampRevOffset(edge, lanes[idx])
+end
+
+local function pointLat(edge, distance, lateral)
+    local t = edge.length > 0 and (distance / edge.length) or 0
+    if t < 0 then t = 0 elseif t > 1 then t = 1 end
     return edge.a.x + edge.dx * distance + edge.dy * lateral,
         edge.a.y + edge.dy * distance - edge.dx * lateral,
-        edge.a.z + (edge.b.z - edge.a.z) * distance / edge.length
+        edge.a.z + (edge.b.z - edge.a.z) * t
+end
+
+local function point(edge, distance, lane)
+    return pointLat(edge, distance, laneLat(edge, distance, lane))
 end
 
 local function closest(x, y, hx, hy, maxDist)
@@ -104,24 +160,78 @@ local function closest(x, y, hx, hy, maxDist)
     return best, bestS, bestLane
 end
 
--- Render-only, after the caller checks local viewing distance; use the graph elevation as
--- a guide so a bridge overhead doesn't pull traffic off its road.
-local function profile(edge, distance, lane)
-    local sample = math.floor(distance / 5 + 0.5)
-    local key = cell(edge.id, lane) .. ":" .. sample
-    if not heights[key] then
-        local x, y, z = point(edge, math.min(sample * 5, edge.length), lane)
-        local depth = castRayStatic(vec3(x, y, z + 3), vec3(0, 0, -1), 7)
-        heights[key] = depth and depth < 7 and 3 - depth or 0
-    end
-    local _, _, z = point(edge, distance, lane)
-    return z + heights[key]
+local function consumeRay()
+    if rayBudget <= 0 then return false end
+    rayBudget = rayBudget - 1
+    return true
 end
 
+local function castGround(x, y, zStart, maxDist)
+    if not consumeRay() then return nil end
+    if be and be.getSurfaceHeightBelow then
+        probe = probe or vec3(0, 0, 0)
+        probe.x, probe.y, probe.z = x, y, zStart
+        local h = be:getSurfaceHeightBelow(probe)
+        if h and h >= zStart - maxDist then return h end
+        return nil
+    end
+    if castRayStatic then
+        downDir = downDir or vec3(0, 0, -1)
+        local depth = castRayStatic(vec3(x, y, zStart), downDir, maxDist)
+        if depth and depth < maxDist then return zStart - depth end
+    end
+    return nil
+end
+
+-- Render-only ground probe using graph elevation as a guide so an overhead bridge
+-- doesn't pull traffic off its road. Shares the per-frame raycast budget.
+local function surface(x, y, zg)
+    local h = castGround(x, y, zg + 3, 7)
+    if not h or h < zg - 6 then return nil end
+    if h > zg + 0.8 then
+        local h2 = castGround(x, y, zg + 1.2, 5.2)
+        if h2 and h - h2 > 1.2 and h2 > zg - 1 then return h2 end
+    end
+    return h
+end
+
+-- Render-only, after the caller checks local viewing distance; returns (z, roll).
+local function profile(edge, distance, lane)
+    local clamped = math.max(0, math.min(edge.length, distance))
+    local sample = math.floor(clamped / PSTEP + 0.5)
+    local key = cell(edge.id, lane) .. ":" .. sample
+    local entry = heights[key]
+    if not entry then
+        if rayBudget < 3 then
+            local _, _, gz = point(edge, distance, lane)
+            return gz, 0
+        end
+        local s = math.min(sample * PSTEP, edge.length)
+        local x, y, zg = point(edge, s, lane)
+        local zm = surface(x, y, zg)
+        local zl = surface(x - edge.dy * PSIDE, y + edge.dx * PSIDE, zg)
+        local zr = surface(x + edge.dy * PSIDE, y - edge.dx * PSIDE, zg)
+        local zc = zm or zg
+        if not zl or math.abs(zl - zc) > 0.3 then zl = zc end
+        if not zr or math.abs(zr - zc) > 0.3 then zr = zc end
+        entry = { off = zc - zg, roll = (zr - zl) / (2 * PSIDE) }
+        heights[key] = entry
+    end
+    local _, _, z = point(edge, distance, lane)
+    return z + entry.off, entry.roll
+end
+
+M.PSTEP = PSTEP
+M.RAYS_PER_FRAME = RAYS_PER_FRAME
+M.beginFrame = beginFrame
+M.getRayBudget = function() return rayBudget end
 M.build = build
 M.reset = reset
 M.nearby = nearby
+M.laneLat = laneLat
+M.pointLat = pointLat
 M.point = point
 M.closest = closest
+M.surface = surface
 M.profile = profile
 return M

@@ -181,10 +181,10 @@ for _, row in ipairs(sim.snapshot()) do
     assert(row[1] ~= 1, "ghost beyond 420 m despawns")
 end
 
-local allocated, deleted = 0, 0
-local position
+local allocated, deleted, renderDataUpdates = 0, 0, 0
+local position, lastTransform
 MatrixF = function()
-    return { setColumn = function(self, index, value) self[index] = value end }
+    return { setColumn = function(self, index, value) self[index] = { x = value.x, y = value.y, z = value.z } end }
 end
 ColorF = function(r, g, b, a)
     return { asLinear4F = function() return { r, g, b, a } end }
@@ -199,7 +199,11 @@ createObject = function(kind)
         registerObject = function(self)
             assert(self.dynamic and self.useInstanceRenderData)
         end,
-        setTransform = function(_, transform) position = transform[3] end,
+        setTransform = function(_, transform)
+            lastTransform = transform
+            position = transform[3]
+        end,
+        updateInstanceRenderData = function() renderDataUpdates = renderDataUpdates + 1 end,
         setHidden = function(self, hidden)
             if not hidden then
                 assert(self.instanceColor[4] == 1 and self.instanceColor1[4] == 1 and self.instanceColor2[4] == 1)
@@ -216,7 +220,7 @@ nodes = {
 assert(roads.build())
 render.receive({ { 3, 0, 100, 359, 100, 0 } })
 render.update(0, vec3(0, 0, 3), "traffic.dae")
-assert(allocated == 1 and rays == 1 and position.z == 3)
+assert(allocated == 1 and rays == 4 and position.z == 3)
 render.receive({ { 3, 80, 100, 1, 100, 0 } })
 render.update(1 / 6, vec3(0, 0, 3), "traffic.dae")
 local pose = render.getPose(3)
@@ -225,7 +229,7 @@ render.hideGhost(3)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 render.showGhost(3)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
-assert(allocated == 1, "TSStatic reused across visibility changes")
+assert(allocated == 1 and renderDataUpdates >= 1, "TSStatic reused across visibility changes and refreshes instance color")
 local raysBeforeShell = rays
 render.setShell(3, 12, 14, 5, 1, 0)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
@@ -236,6 +240,149 @@ assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survive
 render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+
+-- Roads width interpolation, reverse-lane minimum offset, roll profile, bridge guard, and ray budget.
+nodes = {
+    a = { pos = vec3(0, 0, 10), radius = 2, links = { b = { inNode = "a" } } },
+    b = { pos = vec3(300, 0, 10), radius = 4 },
+}
+assert(roads.build())
+local twoWay = roads.closest(0, 1, 1, 0, 10)
+assert(twoWay and twoWay.rev and twoWay.rev.rev == twoWay, "two-way road links reverse edge")
+local _, pyStart = roads.point(twoWay, 0, 1)
+local _, pyMid = roads.point(twoWay, 150, 1)
+local _, pyEnd = roads.point(twoWay, 300, 1)
+assert(math.abs(pyStart - (-1.3)) < 1e-4, "narrow two-way start clamps lateral offset to +-1.3 m")
+assert(math.abs(pyMid - (-1.5)) < 1e-4, "interpolates width linearly at midpoint")
+assert(math.abs(pyEnd - (-2.0)) < 1e-4, "wide end uses full radius fraction")
+local baseCast = castRayStatic
+local budgetRays = 0
+roads.beginFrame()
+castRayStatic = function(origin)
+    budgetRays = budgetRays + 1
+    -- Banked road: lower y (right side for +X travel) is higher than upper y.
+    local _, centerY = roads.point(twoWay, 8, 1)
+    local surfaceZ = 10 + (centerY - origin.y) * 0.1
+    return origin.z - surfaceZ
+end
+local pz, prl = roads.profile(twoWay, 10, 1)
+assert(math.abs(pz - 10) < 0.05 and prl > 0.05, "profile returns ground z and positive bank roll")
+-- Bridge overhead guard: overpass at z+3.5 must yield to road at z.
+local bridgeHitCount = 0
+roads.beginFrame()
+castRayStatic = function(origin)
+    bridgeHitCount = bridgeHitCount + 1
+    if origin.z > 12 then return origin.z - 12.6 end
+    return origin.z - 10.0
+end
+local roadZ = roads.surface(50, -1.5, 10)
+assert(math.abs(roadZ - 10.0) < 0.01 and bridgeHitCount == 2, "bridge guard probes underneath overhead deck")
+-- Strict per-frame ray budget.
+budgetRays = 0
+roads.beginFrame()
+castRayStatic = function() budgetRays = budgetRays + 1; return 3 end
+for s = 0, 300, 4 do roads.profile(twoWay, s, 1) end
+assert(budgetRays <= roads.RAYS_PER_FRAME and roads.getRayBudget() >= 0, "profile strictly enforces RAYS_PER_FRAME budget")
+roads.beginFrame()
+assert(roads.getRayBudget() == roads.RAYS_PER_FRAME, "beginFrame resets ray budget")
+
+-- Render pitch/roll on sloped banked road in near (< 70 m) and mid (70-160 m) zones.
+nodes = {
+    a = { pos = vec3(-20, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(120, 0, 17), radius = 4 },
+}
+assert(roads.build())
+local function slopedSurface(x, y)
+    -- +10% uphill along +X and +8% bank (right side -Y higher).
+    return 5 + x * 0.1 - y * 0.08
+end
+castRayStatic = function(origin)
+    return origin.z - slopedSurface(origin.x, origin.y)
+end
+render.reset()
+render.receive({ { 1, 0, 0, 90, 100, 0 } })
+render.update(0.1, vec3(0, 10, 5), "traffic.dae")
+local colR, colF, colU = lastTransform[0], lastTransform[1], lastTransform[2]
+assert(colF.z > 0.08, "near-zone transform pitches nose uphill (forward.z > 0)")
+assert(colR.z > 0.05 and math.abs(colU.x) > 0.04, "near-zone transform rolls with road bank")
+local dotRF = colR.x * colF.x + colR.y * colF.y + colR.z * colF.z
+local dotFU = colF.x * colU.x + colF.y * colU.y + colF.z * colU.z
+local lenU = math.sqrt(colU.x ^ 2 + colU.y ^ 2 + colU.z ^ 2)
+assert(math.abs(dotRF) < 1e-4 and math.abs(dotFU) < 1e-4 and math.abs(lenU - 1) < 1e-4, "transform basis stays orthonormal")
+-- Mid zone (100 m away) uses 3-ray roads.profile (z, roll) + edge slope pitch.
+render.receive({ { 2, 0, 0, 90, 100, 0 } })
+render.update(0.1, vec3(0, 100, 5), "traffic.dae")
+assert(lastTransform[1].z > 0.08 and lastTransform[0].z > 0.05, "mid-zone transform keeps pitch and roll from profile")
+render.reset()
+castRayStatic = baseCast
+
+-- Smooth Bezier corner trajectory and bendV2 deceleration in ghostTrafficSim.
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(0, 50, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.restore({ { 1, -200, 0, 90, 140, 0 } })
+local sawMidYaw, sawInsideArc, minTurnSpeed = false, false, math.huge
+for _ = 1, 60 do
+    sim.advance(0.1)
+    local row = states()[1]
+    assert(row)
+    local x, y, yaw, spd = row[2] / 10, row[3] / 10, row[4], row[5] / 10
+    if yaw > 15 and yaw < 75 then sawMidYaw = true end
+    if x > -4 and x < -0.5 and y > 0.5 and y < 4 then sawInsideArc = true end
+    if x > -8 and y < 8 then minTurnSpeed = math.min(minTurnSpeed, spd) end
+end
+assert(sawMidYaw, "Bezier junction emits smooth intermediate yaw angles")
+assert(sawInsideArc, "Bezier junction curves inside the 90-degree corner")
+assert(minTurnSpeed < 10, "bendV2 decelerates before a sharp corner")
+
+-- Deterministic per-id driver variety.
+nodes = {
+    a = { pos = vec3(0, 0, 3), links = { b = { inNode = "a", oneWay = true, speedLimit = 20 } } },
+    b = { pos = vec3(200, 0, 3) },
+    c = { pos = vec3(0, 20, 3), links = { d = { inNode = "c", oneWay = true, speedLimit = 20 } } },
+    d = { pos = vec3(200, 20, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.restore({ { 1, 0, 0, 90, 100, 0 }, { 2, 0, 200, 90, 100, 0 } })
+for _ = 1, 40 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] ~= cars[2][5], "different ghost IDs drive with distinct deterministic speeds")
+
+-- STOP sign (action = 3) pauses briefly then releases; stuck ghosts auto-remove after 45 s outside red light.
+nodes = {
+    a = { pos = vec3(-40, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(40, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setSignals({ a = { b = { { action = 3, pos = vec3(-5, 0, 3) } } } })
+sim.restore({ { 1, -180, 0, 90, 100, 0 } })
+local waitTicks = 0
+for _ = 1, 45 do
+    sim.advance(0.15)
+    local row = states()[1]
+    if row and row[5] <= 3 and row[2] < -40 then waitTicks = waitTicks + 1 end
+end
+assert(waitTicks >= 8, "ghost holds at STOP sign (action = 3) for at least 1.2 s")
+for _ = 1, 30 do sim.advance(0.15) end
+cars = states()
+assert(cars[1] and cars[1][2] > -20 and cars[1][5] > 0, "ghost proceeds past STOP sign after wait")
+
+-- Red light does not trigger stuck auto-removal; dead-end/stuck outside red light removes after > 45 s.
+sim.reset()
+sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
+sim.restore({ { 1, -150, 0, 90, 0, 0 } })
+for _ = 1, 320 do sim.advance(0.15) end
+assert(states()[1] ~= nil, "ghost waiting at red signal is not removed as stuck")
+sim.setSignals(nil)
+sim.restore({ { 1, 399, 0, 90, 0, 0 } })
+for _ = 1, 320 do sim.advance(0.15) end
+assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")
 
 local configReads, spawnCalls, bakeLogs = {}, 0, {}
 jsonReadFile = function(path)

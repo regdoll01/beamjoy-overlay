@@ -2,13 +2,14 @@
 local M = {}
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local FRAME = 1 / 3
-local VISIBLE, RAY_DISTANCE = 475, 160
+local VISIBLE, RAY_DISTANCE, NEAR_RAY_DISTANCE = 475, 160, 70
 local LIGHT_DISTANCE, MAX_LIGHTS = 65, 8
 local tracks, objects, pool, hidden, shells = {}, {}, {}, {}, {}
 local lights = {}
 local time, snapshotTime = 0, 0
 local transform, right, forward, up, position
 local paints = { {0.72, 0.74, 0.76}, {0.28, 0.38, 0.55}, {0.64, 0.26, 0.20}, {0.30, 0.32, 0.33} }
+local AX, HW, PITCH_MAX, BANK_MAX = 1.35, 0.78, 0.6, 4
 
 local function mix(a, b, t)
     return a + (b - a) * t
@@ -45,8 +46,14 @@ local function receive(rows)
         local id = row[1]
         local target = { x = row[2] / 10, y = row[3] / 10, yaw = row[4], speed = row[5] / 10 }
         local previous = tracks[id]
-        nextTracks[id] = { target = target, start = previous and pose(previous) or target,
-            at = time, z = previous and previous.z }
+        nextTracks[id] = {
+            target = target,
+            start = previous and pose(previous) or target,
+            at = time,
+            z = previous and previous.z,
+            pitch = previous and previous.pitch,
+            roll = previous and previous.roll,
+        }
     end
     for id in pairs(tracks) do
         if not nextTracks[id] then release(id) end
@@ -75,23 +82,62 @@ local function acquire(id, shape)
         local rgb = paints[id % #paints + 1]
         local color = ColorF(rgb[1], rgb[2], rgb[3], 1):asLinear4F()
         object.instanceColor, object.instanceColor1, object.instanceColor2 = color, color, color
+        if not isNew and object.updateInstanceRenderData then
+            object:updateInstanceRenderData()
+        end
     end
     objects[id] = object
     return object
 end
 
-local function place(object, x, y, z, hx, hy)
+local function place(object, x, y, z, hx, hy, pitch, roll)
     if not transform then
         transform = MatrixF(true)
         right, forward, up, position = vec3(0, 0, 0), vec3(0, 0, 0), vec3(0, 0, 1), vec3(0, 0, 0)
     end
-    right.x, right.y, forward.x, forward.y = hy, -hx, hx, hy
+    pitch, roll = pitch or 0, roll or 0
+    local fl = math.sqrt(1 + pitch * pitch)
+    local fx, fy, fz = hx / fl, hy / fl, pitch / fl
+    local rl = math.sqrt(1 + roll * roll)
+    local rx, ry, rz = hy / rl, -hx / rl, roll / rl
+    local ux = ry * fz - rz * fy
+    local uy = rz * fx - rx * fz
+    local uz = rx * fy - ry * fx
+    local ul = math.sqrt(ux * ux + uy * uy + uz * uz)
+    if ul > 1e-6 then
+        ux, uy, uz = ux / ul, uy / ul, uz / ul
+    else
+        ux, uy, uz = 0, 0, 1
+    end
+    forward.x, forward.y, forward.z = fx, fy, fz
+    up.x, up.y, up.z = ux, uy, uz
+    right.x = fy * uz - fz * uy
+    right.y = fz * ux - fx * uz
+    right.z = fx * uy - fy * ux
     position.x, position.y, position.z = x, y, z
     transform:setColumn(0, right)
     transform:setColumn(1, forward)
     transform:setColumn(2, up)
     transform:setColumn(3, position)
     object:setTransform(transform)
+end
+
+local function sampleNearPose(x, y, edgeZ, hx, hy)
+    if not roads.surface then return nil end
+    if roads.getRayBudget and roads.getRayBudget() < 4 then return nil end
+    local fx, fy = hx * AX, hy * AX
+    local rx, ry = hy * HW, -hx * HW
+    local zfl = roads.surface(x + fx - rx, y + fy - ry, edgeZ)
+    local zfr = roads.surface(x + fx + rx, y + fy + ry, edgeZ)
+    local zrl = roads.surface(x - fx - rx, y - fy - ry, edgeZ)
+    local zrr = roads.surface(x - fx + rx, y - fy + ry, edgeZ)
+    if not (zfl and zfr and zrl and zrr) then return nil end
+    local z = (zfl + zfr + zrl + zrr) * 0.25
+    local fr, rr = zfr - zfl, zrr - zrl
+    local bankOK = math.abs(fr - rr) < 0.2 + 0.15 * math.abs(fr)
+    local pt = ((zfl + zfr) - (zrl + zrr)) / (4 * AX)
+    local rt = ((zfr + zrr) - (zfl + zrl)) / (4 * HW)
+    return z, pt, rt, bankOK and BANK_MAX or 0.5
 end
 
 local function updateLights(nearby)
@@ -124,6 +170,7 @@ end
 local function update(dt, camera, shape)
     time = time + dt
     if not camera or not shape then return end
+    if roads.beginFrame then roads.beginFrame() end
     local lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
     local nearby = {}
     local rendered = {}
@@ -134,6 +181,7 @@ local function update(dt, camera, shape)
             release(id)
             return
         end
+        local pt, rt = 0, 0
         if z == nil then
             local edge, s, lane = roads.closest(x, y, hx, hy, 12)
             if not edge then
@@ -141,15 +189,36 @@ local function update(dt, camera, shape)
                 return
             end
             local _, _, edgeZ = roads.point(edge, s, lane)
-            z = (useProfile and d2 <= RAY_DISTANCE ^ 2) and roads.profile(edge, s, lane) or edgeZ
+            local slope = edge.dz or (edge.length > 0 and (edge.b.z - edge.a.z) / edge.length or 0)
+            local rmax = 0.5
+            if useProfile and d2 < NEAR_RAY_DISTANCE ^ 2 then
+                local nz, npt, nrt, nrmax = sampleNearPose(x, y, edgeZ, hx, hy)
+                if nz then
+                    z, pt, rt, rmax = nz, npt, nrt, nrmax
+                else
+                    local pz, prl = roads.profile(edge, s, lane)
+                    z, pt, rt, rmax = pz, slope, prl or 0, BANK_MAX
+                end
+            elseif useProfile and d2 <= RAY_DISTANCE ^ 2 then
+                local pz, prl = roads.profile(edge, s, lane)
+                z, pt, rt, rmax = pz, slope, prl or 0, BANK_MAX
+            else
+                z, pt, rt = edgeZ, slope, 0
+            end
+            if pt ~= pt then pt = 0 end
+            if rt ~= rt then rt = 0 end
+            pt = math.max(-PITCH_MAX, math.min(PITCH_MAX, pt))
+            rt = math.max(-rmax, math.min(rmax, rt))
             local track = tracks[id]
             if track then
                 z = track.z and mix(track.z, z, math.min(1, dt * 12)) or z
-                track.z = z
+                pt = track.pitch and mix(track.pitch, pt, math.min(1, dt * 10)) or pt
+                rt = track.roll and mix(track.roll, rt, math.min(1, dt * 10)) or rt
+                track.z, track.pitch, track.roll = z, pt, rt
             end
         end
         local object = objects[id] or acquire(id, shape)
-        place(object, x, y, z, hx, hy)
+        place(object, x, y, z, hx, hy, pt, rt)
         object:setHidden(false)
         if lightState and lightState.isNight and d2 <= LIGHT_DISTANCE ^ 2 then
             nearby[#nearby + 1] = { x = x, y = y, z = z, hx = hx, hy = hy, d2 = d2 }
