@@ -159,12 +159,13 @@ spawn.spawnVehicle = function()
 end
 local dae, shape
 FS.directoryCreate = function() end
-FS.fileExists = function(_, path) return path == shape or path:find("vivace_base_v1.dae", 1, true) ~= nil end
+FS.fileExists = function(_, path) return path == shape or path == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae" end
 writeFile = function(path, data) shape, dae = path, data end
-assert(bake.update(1, vec3(0, 0, 0), true) == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae")
+assert(bake.update(1, vec3(0, 0, 0), true) == "/settings/beamjoy/ghostTraffic/vivace_base_v3.dae"
+    and shape == "/settings/beamjoy/ghostTraffic/vivace_base_v3.dae")
 local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
-for _, name in ipairs({ "ghost1_2", "base00", "start01", "nulldetail1" }) do
-    assert(dae:find('name="' .. name .. '" type="NODE">' .. matrix, 1, true))
+for _, name in ipairs({ "ghost1_L2", "base00", "start01", "nulldetail1" }) do
+    assert(dae:find('id="' .. name .. '" name="' .. name .. '" type="NODE">' .. matrix, 1, true))
 end
 assert(dae:find('<material id="traffic_paint" name="traffic_paint">', 1, true))
 assert(dae:find('<triangles material="traffic_paint"', 1, true))

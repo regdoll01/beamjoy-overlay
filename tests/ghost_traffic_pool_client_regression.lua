@@ -186,10 +186,40 @@ drawSnapshot({ row1, row2 }, 2)
 tick(1.9)
 assert(count("ghostTrafficPromote") == 3 and last("ghostTrafficPromote")[3] == 100)
 local oldHide = ghostHides
+local savedClosest, savedProfile = roads.closest, roads.profile
+roads.closest = function(x, y, hx, hy, radius)
+    if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
+end
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 1 })
 tick(0.01)
-assert(remote.active == 1 and ghostHides == oldHide, "underground pose does not hide the ghost")
-remote.pos = vec3(0, 0, 0)
+assert(remote.active == 0 and ghostHides == oldHide, "observer waits for a road before waking the parked car")
+roads.closest = savedClosest
+roads.profile = function() return 11 end
+trace = {}
+tick(0.01)
+assert(table.concat(trace, ",") == "reset,teleport,activate", "observer places the car before activating physics")
+assert(remote.active == 1 and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
+    and remote.pos.z == 11.35 and ghostHides == oldHide + 1)
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
+assert(remote.active == 0)
+local oldShow = ghostShows
+tick(0.01)
+assert(ghostShows > oldShow and #statics == 2, "demotion restores the pooled ghost")
+
+-- An already active, rematerialized remote can still be underground.
+remote = makeVehicle(20, vec3(25, 20, -490))
+rx.ghostTrafficPoolRemove(5, "2-0")
+roads.profile = function() roads.profile = savedProfile end
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 2 })
+tick(0.01)
+assert(remote.active == 1 and remote.pos.z == 10.35, "observer falls back to the road edge height")
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
+tick(0.01)
+
+oldHide = ghostHides
+remote = makeVehicle(20, vec3(0, 0, 0))
+rx.ghostTrafficPoolRemove(5, "2-0")
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 3 })
 tick(0.01)
 assert(ghostHides == oldHide, "an unresolved zero pose does not hide the ghost")
 remote.pos = vec3(25, 20, 10)
@@ -197,12 +227,11 @@ tick(0.01)
 assert(ghostHides == oldHide + 1, "valid remote pose hides the ghost in the same update")
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
 assert(remote.active == 0)
-local oldShow = ghostShows
+oldShow = ghostShows
 tick(0.01)
 assert(ghostShows > oldShow and #statics == 2, "demotion restores the pooled ghost")
 
 -- A failed road lookup must leave the owner parked, and a later demotion must park it again.
-local realVID, savedClosest = roads.closest, roads.closest
 roads.closest = function() return nil end
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 2 })
 tick(0.01)
@@ -230,6 +259,8 @@ tick(0.01)
 tick(0.05)
 assert(owner.alpha == 0 and owner.speed.x == 0)
 tick(0.05)
+assert(owner.alpha == 0 and owner.speed.x == 0, "owner waits beyond 0.10 seconds")
+tick(0.021)
 assert(owner.alpha == 1 and owner.speed.x == 25 and owner.ai == 'ai.setMode("traffic")')
 assert(inserted == 1 and drivers[1].enableRespawn == false)
 local ack = last("ghostTrafficPromoteAck")
@@ -238,14 +269,19 @@ assert(ack[2] == 5 and ack[3] == 101 and ack[4] == "1-0" and ack[5] == 4 and ack
 owner = makeVehicle(1, vec3(25, 20, -490))
 tick(0.01)
 assert(owner.alpha == 0 and owner.speed.x == 0)
-tick(0.11)
+tick(0.13)
 assert(owner.alpha == 1 and owner.speed.x == 25)
 rx.ghostTrafficPoolQuota(5, 1)
 tick(0.35)
 assert(not objects[2] and objects[1], "quota reductions delete only idle owned vehicles")
 player = vec3(300, 20, 10)
 tick(1)
-assert(last("ghostTrafficDemote")[3] == 101)
+assert(count("ghostTrafficDemote") == 1 and last("ghostTrafficDemote")[3] == 101)
+for _ = 1, 3 do tick(1) end
+tick(0.5)
+assert(count("ghostTrafficDemote") == 1, "observer proximity can keep the lease without repeated demote requests")
+tick(0.51)
+assert(count("ghostTrafficDemote") == 2, "the same slot can request demotion after four seconds")
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
 assert(owner.active == 1 and owner.pos.z == -490 and owner.speed.x == 0 and owner.ai == 'ai.setMode("disabled")')
 tick(0.01)

@@ -3,7 +3,7 @@ local M = {}
 local MODEL = "simple_traffic"
 local TEMP_NAME = "BJGhostTrafficBakeSource"
 local DIRECTORY = "/settings/beamjoy/ghostTraffic"
-local SHAPE = DIRECTORY .. "/vivace_base_v2.dae"
+local SHAPE = DIRECTORY .. "/vivace_base_v3.dae"
 local CONFIG = "/vehicles/simple_traffic/vivace_base.pc"
 local IDENTITY = "<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>"
 local vehicle, elapsed, attempted, asset
@@ -46,7 +46,7 @@ local function collada(groups)
                 string.format('<input semantic="TEXCOORD" source="#%st" offset="0" set="0"/>', id),
                 '<p>', table.concat(mesh.indices, " "), '</p></triangles></mesh></geometry>',
             })
-            nodes[#nodes + 1] = string.format('<node id="%s_2" name="%s_2" type="NODE">%s' ..
+            nodes[#nodes + 1] = string.format('<node id="%s_L2" name="%s_L2" type="NODE">%s' ..
                 '<instance_geometry url="#%s-g"><bind_material><technique_common>' ..
                 '<instance_material symbol="%s" target="#%s">' ..
                 '<bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/>' ..
