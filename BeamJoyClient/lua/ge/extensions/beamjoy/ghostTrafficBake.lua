@@ -15,6 +15,7 @@ local TINY_KEEP_MAT = { "paint", "glass", "wheel", "cargobox", ".skin.", "tire" 
 local vehicle, elapsed, catalog
 local shapes, queue, loadedModels = {}, nil, {}
 local retryAt, retryClock, attempts, cursor = 0, 0, 0, 1
+local catalogDefaultReady, fallbackQueued = false, false
 local MAX_ATTEMPTS, RETRY_COOLDOWN = 5, 2
 local ffi, restoreSpawnHook
 
@@ -238,14 +239,21 @@ local function spawnSource(entry, pos)
 end
 
 local function readyShape(index, path)
-    shapes[index] = path
-    shapes.default = shapes.default or path
+    if index then
+        shapes[index] = path
+        if not catalogDefaultReady then
+            shapes.default, catalogDefaultReady = path, true
+        end
+    else
+        shapes.default = path
+    end
 end
 
 local function setCatalog(entries)
     removeSource()
     catalog, shapes, queue = entries, {}, nil
     cursor, attempts, retryAt = 1, 0, 0
+    catalogDefaultReady, fallbackQueued = false, false
     return shapes
 end
 
@@ -269,11 +277,24 @@ local function prepareQueue()
             queue[#queue + 1] = { index = index, entry = entry, path = path }
         end
     end
+    if not catalogDefaultReady then
+        local fallback = DEFAULT_CATALOG[1]
+        local fallbackPath = DIRECTORY .. "/simple.traffic_vivace_base_v4.dae"
+        if FS:fileExists(fallbackPath) then
+            if not loadedModels[fallback.model] and loadJsonMaterialsFile then
+                for _, path in ipairs(FS:findFiles("/vehicles/" .. fallback.model .. "/", "*.materials.json", -1, false, false) or {}) do
+                    pcall(loadJsonMaterialsFile, path)
+                end
+                loadedModels[fallback.model] = true
+            end
+            shapes.default = fallbackPath
+        end
+    end
 end
 
 local function finishAttempt(item, path)
     removeSource()
-    if path then readyShape(item.index, path) end
+    if path then readyShape(item.fallback and nil or item.index, path) end
     if path or attempts >= MAX_ATTEMPTS then
         cursor, attempts, retryAt = cursor + 1, 0, retryClock
     else
@@ -286,14 +307,24 @@ local function update(dt, pos, canStart)
     if not catalog then setCatalog(DEFAULT_CATALOG) end
     if not queue then prepareQueue() end
     local item = queue[cursor]
-    if not item then return shapes end
+    if not item then
+        if shapes.default == nil and not fallbackQueued then
+            fallbackQueued = true
+            queue[#queue + 1] = { fallback = true, model = DEFAULT_CATALOG[1].model,
+                config = DEFAULT_CATALOG[1].config,
+                path = DIRECTORY .. "/simple.traffic_vivace_base_v4.dae" }
+            item = queue[cursor]
+        else
+            return shapes
+        end
+    end
     if not vehicle then
         if not canStart or not pos or retryClock < retryAt or not GPUMesh or not GPUMesh.bng_getGPUMesh then
             return shapes
         end
         ffi = require("ffi")
         attempts = attempts + 1
-        vehicle, elapsed = spawnSource(item.entry, pos), 0
+        vehicle, elapsed = spawnSource(item.fallback and { model = item.model, config = item.config } or item.entry, pos), 0
         if not vehicle then
             finishAttempt(item)
             return shapes
@@ -320,7 +351,8 @@ local function update(dt, pos, canStart)
             return shapes
         end
     end
-    if log then log("W", "BeamJoy Ghost Traffic", "Could not bake " .. item.entry.model .. "/" .. item.entry.config) end
+    local failedEntry = item.fallback and item or item.entry
+    if log then log("W", "BeamJoy Ghost Traffic", "Could not bake " .. failedEntry.model .. "/" .. failedEntry.config) end
     finishAttempt(item)
     return shapes
 end

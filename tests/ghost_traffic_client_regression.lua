@@ -880,6 +880,71 @@ assert(partial[3] and partial[3]:match("sub~van_v4%.dae$") and partial.default =
 assert(materialsLoaded["/vehicles/agenty_traffic_fixture/main.materials.json"] == 1)
 assert(materialsLoaded["/vehicles/simple_traffic/main.materials.json"] == 1)
 
+-- A cached stock shell keeps traffic visible when the host's third-party catalog is unavailable.
+local fallbackPath = "/settings/beamjoy/ghostTraffic/simple.traffic_vivace_base_v4.dae"
+local missingCatalog = { { model = "agenty_traffic_fixture", config = "missing" } }
+bake.reset()
+bake.setCatalog(missingCatalog)
+FS.fileExists = function(_, path) return path == fallbackPath end
+local fallbackShapes = bake.update(0, nil, false)
+assert(fallbackShapes.default == fallbackPath and fallbackShapes[1] == nil,
+    "cached fallback is default without occupying a host catalog index")
+local fallbackCam = vec3(0, 0, 3)
+local oldFallbackCreate, fallbackObjects = createObject, {}
+createObject = function(kind)
+    local object = oldFallbackCreate(kind)
+    local originalSetField, originalSetHidden = object.setField, object.setHidden
+    object.setField = function(self, key, index, value)
+        if key == "shapeName" then self.shape = value end
+        originalSetField(self, key, index, value)
+    end
+    object.setHidden = function(self, hidden) self.hidden = hidden; originalSetHidden(self, hidden) end
+    fallbackObjects[#fallbackObjects + 1] = object
+    return object
+end
+render.receive({ { 91, 10, 0, 90, 0, 1 } })
+render.update(0, fallbackCam, fallbackShapes)
+assert(#fallbackObjects == 1 and fallbackObjects[1].shape == fallbackPath and not fallbackObjects[1].hidden,
+    "render displays ghosts from fallback default")
+render.reset()
+createObject = oldFallbackCreate
+
+-- If neither the catalog nor fallback is cached, exhaust catalog retries before baking fallback.
+bake.reset()
+bake.setCatalog(missingCatalog)
+local fallbackBakes = 0
+FS.fileExists = function(_, path) return path == fallbackPath and fallbackBakes > 0 end
+spawn.spawnVehicle = function(model, config)
+    if model == "agenty_traffic_fixture" then return nil end
+    fallbackBakes = fallbackBakes + 1
+    return { getID = function() return 9 end, delete = function() end,
+        getMaterialNames = function() return { "traffic_paint" } end,
+        getDirectionVector = function() return vec3(0, 1, 0) end,
+        getDirectionVectorUp = function() return vec3(0, 0, 1) end }
+end
+local noFallback = bake.update(0, nil, false)
+assert(noFallback.default == nil and noFallback[1] == nil)
+for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
+bake.update(1, vec3(0, 0, 0), true)
+assert(fallbackBakes > 0 and noFallback.default == fallbackPath and noFallback[1] == nil,
+    "fallback is baked after catalog attempts without replacing catalog indices")
+
+-- A usable catalog model supersedes a cached fallback once its own bake completes.
+bake.reset()
+bake.setCatalog({ { model = "agenty_traffic_fixture", config = "available" } })
+FS.fileExists = function(_, path) return path == fallbackPath or path == shape end
+spawn.spawnVehicle = function()
+    return { getID = function() return 9 end, delete = function() end,
+        getMaterialNames = function() return { "traffic_paint" } end,
+        getDirectionVector = function() return vec3(0, 1, 0) end,
+        getDirectionVectorUp = function() return vec3(0, 0, 1) end }
+end
+local replacing = bake.update(0, nil, false)
+assert(replacing.default == fallbackPath and replacing[1] == nil)
+for _ = 1, 2 do bake.update(1, vec3(0, 0, 0), true) end
+assert(replacing[1] == shape and replacing.default == shape,
+    "baked catalog default replaces the cached fallback")
+
 local snapHandler, statePublishes = nil, 0
 local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
 local catalogs = {}
