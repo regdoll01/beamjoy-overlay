@@ -190,10 +190,12 @@ local function surface(x, y, zg)
     local h, out = castGround(x, y, zg + 3, 7)
     if out then return nil, true end
     if not h or h < zg - 6 then return nil, false end
-    if h > zg + 0.8 then
-        local h2, out2 = castGround(x, y, zg + 1.2, 5.2)
+    if h > zg + 0.35 then
+        -- Start below low obstacles as well as overhead decks.
+        local start = math.min(zg + 0.9, h - 0.01)
+        local h2, out2 = castGround(x, y, start, start - zg + 4)
         if out2 then return h, true end
-        if h2 and h - h2 > 1.2 and h2 > zg - 1 then return h2, false end
+        if h2 and h - h2 > 0.35 and h2 > zg - 1 then return h2, false end
     end
     return h, false
 end

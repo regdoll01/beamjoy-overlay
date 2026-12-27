@@ -633,8 +633,16 @@ local function advance(dt)
     end
 end
 
-local function fill(limit, perPlayer)
+local function fill(limit, perPlayer, autoDistribute)
     perPlayer = perPlayer or limit
+    local quotas, focusCount = {}, #foci
+    local automatic = autoDistribute == true and focusCount > 0
+    if automatic then
+        local share, remainder = math.floor(limit / focusCount), limit % focusCount
+        for i = 1, focusCount do quotas[i] = share + (i <= remainder and 1 or 0) end
+    else
+        for i = 1, focusCount do quotas[i] = perPlayer end
+    end
     local counts, candidates, spawned = {}, {}, {}
     local unpaused, total = {}, 0
     for id, ghost in pairs(ghosts) do
@@ -645,17 +653,30 @@ local function fill(limit, perPlayer)
         else
             if index then counts[index] = (counts[index] or 0) + 1 end
             total = total + 1
-            if not ghost.paused then unpaused[#unpaused + 1] = { id = id, d2 = d2 } end
+            if not ghost.paused then unpaused[#unpaused + 1] = { id = id, d2 = d2, focus = index } end
         end
     end
-    if total > limit then
+    local overQuota = false
+    if automatic then
+        for i, quota in ipairs(quotas) do
+            if (counts[i] or 0) > quota then overQuota = true; break end
+        end
+    end
+    if total > limit or overQuota then
         table.sort(unpaused, function(a, b)
             if a.d2 == b.d2 then return a.id > b.id end
             return a.d2 > b.d2
         end)
-        for i = 1, math.min(total - limit, #unpaused) do ghosts[unpaused[i].id] = nil end
+        for _, entry in ipairs(unpaused) do
+            local focus = entry.focus
+            if total > limit or (automatic and counts[focus] > quotas[focus]) then
+                ghosts[entry.id] = nil
+                total = total - 1
+                if focus then counts[focus] = counts[focus] - 1 end
+            end
+        end
     end
-    if total >= limit or #foci == 0 or perPlayer == 0 then return spawned end
+    if total >= limit or focusCount == 0 or (not automatic and perPlayer == 0) then return spawned end
     local keepDist = math.max(KEEP, MIN_DIST)
     local spawnMinDist = math.max(SPAWN_MIN, MIN_DIST)
     for i, focus in ipairs(foci) do candidates[i] = roads.nearby(focus[2], focus[3], SPAWN) end
@@ -665,16 +686,16 @@ local function fill(limit, perPlayer)
         local index, count
         for i, choices in ipairs(candidates) do
             local populated = counts[i] or 0
-            if #choices > 0 and populated < perPlayer
-                and (not count or populated < count or (populated == count and (i + attempt) % #foci == 0)) then
+            if #choices > 0 and populated < quotas[i]
+                and (not count or populated < count or (populated == count and (i + attempt) % focusCount == 0)) then
                 index, count = i, populated
             end
         end
         if not index then break end
         -- If the emptiest focus has little suitable road, still try its neighbours.
-        if attempt % 3 == 0 then index = (attempt / 3 - 1) % #foci + 1 end
+        if attempt % 3 == 0 then index = (attempt / 3 - 1) % focusCount + 1 end
         local list = candidates[index]
-        if #list > 0 and (counts[index] or 0) < perPlayer then
+        if #list > 0 and (counts[index] or 0) < quotas[index] then
             local edge = list[math.random(#list)]
             local s, lane = math.random() * edge.length, math.random(#edge.lanes)
             local candidate = {
@@ -684,7 +705,7 @@ local function fill(limit, perPlayer)
             ensureNextEdge(candidate)
             local x, y = ghostPose(candidate)
             local closestFocus, d2 = nearest(x, y)
-            local clear = (counts[closestFocus] or 0) < perPlayer
+            local clear = (counts[closestFocus] or 0) < quotas[closestFocus]
                 and d2 >= spawnMinDist ^ 2 and d2 > keepDist ^ 2 and d2 < SPAWN ^ 2
             if clear then
                 for _, obstacle in ipairs(obstacles) do

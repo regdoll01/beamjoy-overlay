@@ -99,6 +99,7 @@ local M = {
         Traffic = {
             backend = "native",
             ghostMaxGhosts = 120,
+            ghostAutoDistribute = false,
             ghostGhostsPerPlayer = 120,
             ghostMaxRealVehicles = 10,
             ghostRealPerPlayer = 10,

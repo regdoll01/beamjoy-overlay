@@ -9,7 +9,7 @@ map = { getMap = function() return { nodes = nodes } end }
 vec3 = function(x, y, z) return { x = x, y = y, z = z } end
 castRayStatic = function() rays = rays + 1; return 3 end
 
-for _, offset in ipairs({ 0, 2500 }) do
+for _, offset in ipairs({ 0, 2500, 5000 }) do
     for line = 1, 3 do
         for i = -12, 12 do
             local id = offset .. ":" .. line .. ":" .. i
@@ -30,6 +30,21 @@ for _, row in ipairs(rows) do
     if row[2] > 12500 then right = right + 1 else left = left + 1 end
 end
 assert(left > 5 and right > 5 and #rows <= 36, "both bubbles populated within budget")
+do
+    sim.reset()
+    sim.setFoci({ { 1, 0, 0 } })
+    for _ = 1, 60 do sim.fill(100, 10, true) end
+    assert(#sim.snapshot() == 100, "one focus uses the entire automatic quota")
+    sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 }, { 3, 5000, 0 } })
+    for _ = 1, 60 do sim.fill(100, 10, true) end
+    local counts = { 0, 0, 0 }
+    for _, row in ipairs(sim.snapshot()) do
+        local index = math.floor(row[2] / 25000 + 0.5) + 1
+        counts[index] = counts[index] + 1
+    end
+    assert(counts[1] == 34 and counts[2] == 33 and counts[3] == 33, "automatic quotas rebalance after players join")
+    sim.reset()
+end
 assert(rays == 0, "simulation has no raycasts")
 sim.restore(rows)
 assert(#sim.snapshot() == #rows, "handoff projects existing IDs onto lanes")
@@ -268,6 +283,22 @@ render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
 do
+    local surface = roads.surface
+    local corner = 0
+    roads.surface = function(_, _, z)
+        corner = corner + 1
+        return corner == 1 and z + 0.6 or z
+    end
+    roads.beginFrame()
+    render.receive({ { 3, 0, 100, 0, 0, 0 } })
+    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    assert(corner == 4 and math.abs(position.z - 3) < 0.001, "one high corner does not lift the shell")
+    assert(math.abs(lastTransform[1].z) < 0.001 and math.abs(lastTransform[2].x) < 0.001,
+        "one high corner does not tilt the shell")
+    render.reset()
+    roads.surface = surface
+end
+do
     local createStatic, makeVec3 = createObject, vec3
     local fields = {}
     createObject = function(kind)
@@ -355,6 +386,20 @@ castRayStatic = function(origin)
 end
 local roadZ = roads.surface(50, -1.5, 10)
 assert(math.abs(roadZ - 10.0) < 0.01 and bridgeHitCount == 2, "bridge guard probes underneath overhead deck")
+for _, height in ipairs({ 0.5, 0.7 }) do
+    roads.beginFrame()
+    castRayStatic = function(origin)
+        local top = 10 + height
+        return origin.z - (origin.z >= top and top or 10)
+    end
+    assert(math.abs(roads.surface(50, -1.5, 10) - 10) < 0.01, "low obstacle is not the road surface")
+    roads.beginFrame()
+    castRayStatic = function(origin, _, length)
+        local depth = origin.z - (10 + height)
+        return depth >= 0 and depth or length
+    end
+    assert(math.abs(roads.surface(50, -1.5, 10) - (10 + height)) < 0.01, "sole road surface above graph is retained")
+end
 -- Strict per-frame ray budget.
 budgetRays = 0
 roads.beginFrame()
@@ -1067,7 +1112,7 @@ local malformedPacket, snapshotIds, handlers, meta = nil, {}, {}, {}
 local catalogs = {}
 local function noop() end
 local callOrder = {}
-local poolPos, poolVehicle, renderPos, fillLimit, fillPerPlayer, renderSettings
+local poolPos, poolVehicle, renderPos, fillLimit, fillPerPlayer, fillAutoDistribute, renderSettings
 package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
     reset = noop, build = function() return true end,
     beginFrame = function() callOrder[#callOrder + 1] = "beginFrame" end,
@@ -1079,8 +1124,8 @@ package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
         for _, id in ipairs(snapshotIds) do rows[#rows + 1] = { id, 0, 0, 0, 0, 1 } end
         return rows
     end,
-    fill = function(limit, perPlayer)
-        fillLimit, fillPerPlayer = limit, perPlayer
+    fill = function(limit, perPlayer, autoDistribute)
+        fillLimit, fillPerPlayer, fillAutoDistribute = limit, perPlayer, autoDistribute
     end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
@@ -1257,10 +1302,55 @@ ghostTraffic.onUpdate(1)
 assert(#catalogs[6][2] == 2, "all seven service presets are excluded")
 assert(fillLimit == 32 and fillPerPlayer == 4)
 handlers.ghostTrafficState({ active = true, generation = 12,
-    settings = { ghostAllowServices = false, ghostMaxGhosts = 16, ghostGhostsPerPlayer = 2, ghostLampScale = 40 } })
+    settings = { ghostAllowServices = false, ghostMaxGhosts = 16, ghostGhostsPerPlayer = 2, ghostLampScale = 40,
+        ghostAutoDistribute = true } })
 ghostTraffic.onUpdate(1)
 assert(#catalogs == 6 and fillLimit == 16 and fillPerPlayer == 2 and renderSettings.ghostLampScale == 40,
     "live state updates reach the existing host without rebuilding the catalog")
+assert(fillAutoDistribute == true, "host passes the automatic distribution setting to the simulation")
+do
+    local configs = {}
+    for _, family in ipairs({ "bastion", "covet", "etkc", "etki", "roamer", "sunburst2", "van", "vivace" }) do
+        for trim = 1, (family == "etkc" or family == "etki") and 30 or 2 do
+            local path = "/vehicles/simple_traffic/" .. family .. "_" .. trim .. ".pc"
+            configs[#configs + 1], existing[path] = path, true
+        end
+    end
+    files["/vehicles/simple_traffic/"] = configs
+    handlers.ghostTrafficHostAssign({ generation = 13, lastSnapshot = {}, foci = {},
+        selection = { models = { "simple_traffic" }, smartSelection = false } })
+    ghostTraffic.onUpdate(1)
+    local choices = catalogs[7][2]
+    assert(#choices == 8)
+    local families = {}
+    for _, entry in ipairs(choices) do
+        local family = entry.config:match("^([^_/]+)")
+        assert(not families[family], "a second trim must not displace a family")
+        families[family] = true
+    end
+end
+do
+    local function compactJson(value)
+        if type(value) == "number" then return tostring(value) end
+        local items = {}
+        for i, item in ipairs(value) do items[i] = compactJson(item) end
+        return "[" .. table.concat(items, ",") .. "]"
+    end
+    local parts, encodedRows = 0, 0
+    jsonEncode = function(packet)
+        assert(packet[3] == parts + 1 and packet[4] == 20 and #packet[5] == 50)
+        encodedRows = encodedRows + #packet[5]
+        return compactJson(packet)
+    end
+    TriggerServerEvent = function(event, data)
+        assert(event == "BJGhostTrafficSnap" and #data < 3800)
+        parts = parts + 1
+    end
+    for i = 1, 1001 do snapshotIds[i] = 2147483647 - i end
+    ghostTraffic.onUpdate(5)
+    assert(parts == 20 and encodedRows == 1000, "client caps the snapshot at 1000 rows")
+    assert(#meta[#meta][2] == 300, "client keeps the metadata batches capped at 300 IDs")
+end
 ghostTraffic.onClientEndMission()
 assert(beamjoy_communications_ui.handlers[1])
 ghostTraffic.onExtensionUnloaded()

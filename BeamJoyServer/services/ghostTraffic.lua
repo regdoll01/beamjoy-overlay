@@ -3,6 +3,7 @@ local M = {}
 local EVENT = "BJGhostTrafficSnap"
 local MAX_BYTES = 3799
 local PART_SIZE = 50
+local MAX_GHOSTS = 1000
 local MAX_RELAYS_PER_SEC = 8
 local HOST_TIMEOUT = 10
 local FOCUS_GRACE = 10
@@ -34,10 +35,10 @@ local function integer(value, min, max)
 end
 
 local numericSettings = {
-    ghostMaxGhosts = { 120, 0, 300 },
-    ghostGhostsPerPlayer = { 120, 0, 300 },
-    ghostMaxRealVehicles = { 10, 1, 25 },
-    ghostRealPerPlayer = { 10, 1, 25 },
+    ghostMaxGhosts = { 120, 0, MAX_GHOSTS },
+    ghostGhostsPerPlayer = { 120, 0, MAX_GHOSTS },
+    ghostMaxRealVehicles = { 10, 1, 50 },
+    ghostRealPerPlayer = { 10, 1, 50 },
     ghostSpawnRadius = { 340, 200, 600 },
     ghostPromoteDist = { 95, 45, 180 },
     ghostMinDist = { 0, 0, 500 },
@@ -53,7 +54,8 @@ local function validNumber(value, rule)
 end
 
 local function ghostSettings(config)
-    local result = { ghostAllowServices = config.ghostAllowServices ~= false }
+    local result = { ghostAllowServices = config.ghostAllowServices ~= false,
+        ghostAutoDistribute = config.ghostAutoDistribute == true }
     for key, rule in pairs(numericSettings) do
         local value = config[key]
         result[key] = validNumber(value, rule) and value or rule[1]
@@ -93,7 +95,8 @@ end
 local function validateSettings(values)
     local config = getConfig()
     if values.backend ~= nil and values.backend ~= "native" and values.backend ~= "ghost"
-        or values.ghostAllowServices ~= nil and type(values.ghostAllowServices) ~= "boolean" then
+        or values.ghostAllowServices ~= nil and type(values.ghostAllowServices) ~= "boolean"
+        or values.ghostAutoDistribute ~= nil and type(values.ghostAutoDistribute) ~= "boolean" then
         return nil, "beamjoy.ghostTraffic.invalidSettings"
     end
     for key, rule in pairs(numericSettings) do
@@ -113,6 +116,7 @@ local function validateSettings(values)
     end
     config.backend = backend
     if values.ghostAllowServices ~= nil then config.ghostAllowServices = values.ghostAllowServices end
+    if values.ghostAutoDistribute ~= nil then config.ghostAutoDistribute = values.ghostAutoDistribute end
     return config
 end
 
@@ -391,7 +395,7 @@ local function onSnapshot(playerID, data)
     if not ok or type(packet) ~= "table" then return end
     local gen, seq, part, count, rows = packet[1], packet[2], packet[3], packet[4], packet[5]
     if gen ~= generation or not integer(seq, sequence + 1, 2147483647) or
-        not integer(count, 1, 6) or not integer(part, 1, count) or
+        not integer(count, 1, MAX_GHOSTS / PART_SIZE) or not integer(part, 1, count) or
         type(rows) ~= "table" or #rows > PART_SIZE then return end
     if incoming and seq < incoming.seq then return end
     local cleanRows = {}
@@ -411,7 +415,7 @@ local function onSnapshot(playerID, data)
         for _, row in ipairs(chunk) do
             local id = row[1]
             total = total + 1
-            if total > 300 or nextSnapshot[id] then incoming = nil; return end
+            if total > MAX_GHOSTS or nextSnapshot[id] then incoming = nil; return end
             local previous = snapshot[id]
             local locked = previous and previous.mode ~= "GHOST"
             if not locked then unlocked = unlocked + 1 end
@@ -432,7 +436,7 @@ local function onSnapshot(playerID, data)
 end
 
 local function onMeta(ctxt, gen, ids)
-    if not enabled or ctxt.senderID ~= hostPID or generation ~= gen or type(ids) ~= "table" or #ids > 300 then return end
+    if not enabled or ctxt.senderID ~= hostPID or generation ~= gen or type(ids) ~= "table" or #ids > MAX_GHOSTS then return end
     local now = GetCurrentTime()
     if metaSecond == now then return end
     metaSecond = now

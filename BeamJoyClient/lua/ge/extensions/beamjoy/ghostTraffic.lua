@@ -8,6 +8,7 @@ local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
 local INTERVAL = 1 / 5
 local META_INTERVAL, META_LIMIT = 5, 300
+local MAX_SNAPSHOT_ROWS, SNAPSHOT_PART_SIZE = 1000, 50
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
@@ -111,6 +112,29 @@ local function buildCatalog(native, selection)
                         byKey[candidates[#candidates].key] = nil
                         table.remove(candidates)
                     end
+                elseif not smart and key == "simple_traffic" then
+                    local families, familyKeys, ordered = {}, {}, {}
+                    local rounds = 0
+                    for _, entry in ipairs(candidates) do
+                        local family = entry.config:match("^([^_/]+)") or entry.config
+                        if entry.config:find("/", 1, true) then family = entry.model .. ":" .. family end
+                        if not families[family] then
+                            families[family] = {}
+                            familyKeys[#familyKeys + 1] = family
+                        end
+                        local trims = families[family]
+                        trims[#trims + 1] = entry
+                        rounds = math.max(rounds, #trims)
+                    end
+                    -- Candidates are already sorted by key, including within each family.
+                    table.sort(familyKeys)
+                    for round = 1, rounds do
+                        for _, family in ipairs(familyKeys) do
+                            local entry = families[family][round]
+                            if entry then ordered[#ordered + 1] = entry end
+                        end
+                    end
+                    candidates = ordered
                 else
                     -- Visit the middle of each remaining range to spread picks across trims.
                     local ranges, ordered = { { 1, #candidates } }, {}
@@ -307,8 +331,9 @@ end
 local function sendSnapshot()
     local rows = sim.snapshot()
     local liveMeta, batch = {}, {}
-    for _, row in ipairs(rows) do
-        local id = row[1]
+    local rowCount = math.min(#rows, MAX_SNAPSHOT_ROWS)
+    for i = 1, rowCount do
+        local id = rows[i][1]
         if seenMeta[id] then
             liveMeta[id] = true
         elseif metaElapsed >= META_INTERVAL and #batch < META_LIMIT then
@@ -316,12 +341,11 @@ local function sendSnapshot()
         end
     end
     seenMeta = liveMeta
-    local partSize = 50
-    local count = math.max(1, math.ceil(#rows / partSize))
+    local count = math.max(1, math.ceil(rowCount / SNAPSHOT_PART_SIZE))
     seq = seq + 1
     for part = 1, count do
         local chunk = {}
-        for i = (part - 1) * partSize + 1, math.min(part * partSize, #rows) do
+        for i = (part - 1) * SNAPSHOT_PART_SIZE + 1, math.min(part * SNAPSHOT_PART_SIZE, rowCount) do
             chunk[#chunk + 1] = rows[i]
         end
         local data = jsonEncode({ generation, seq, part, count, chunk })
@@ -399,7 +423,7 @@ local function onUpdate(dt, dtSim)
         if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
             if roadReady and catalog then
-                sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer)
+                sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute)
             end
             sendSnapshot()
         end
