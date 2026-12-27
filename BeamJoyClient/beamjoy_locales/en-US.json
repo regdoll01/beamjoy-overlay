@@ -14,7 +14,7 @@
     "beamjoy.ghostTraffic.lampDist": "Night headlight activation distance (m)",
     "beamjoy.ghostTraffic.allowServices": "Allow taxis, vans and trucks",
     "beamjoy.ghostTraffic.native": "Native",
-    "beamjoy.ghostTraffic.maxGhosts": "Ghost vehicles",
+    "beamjoy.ghostTraffic.maxGhosts": "Global limit on ghost vehicles",
     "beamjoy.ghostTraffic.maxRealVehicles": "Global limit on physical vehicles",
     "beamjoy.ghostTraffic.realVehiclesWarning": "The limit is 1–25. Higher values increase CPU load for players.",
     "beamjoy.ghostTraffic.modesDisabled": "Activities are unavailable while Ghost Traffic is active.",
