@@ -124,15 +124,16 @@ local function readPose(slot, fallback)
     return { fallback[1], math.floor(x * 10 + 0.5), math.floor(y * 10 + 0.5), yaw, speed, fallback[6] }
 end
 
-local function release(slot, pose)
+local function release(slot, pose, silent)
     local id = slot.ghostId
     local ghost = services_ghostTraffic.getSnapshot()[id]
     pose = pose or slot.lastPose or slot.pose
     if ghost then ghost.mode, ghost.pose = "GHOST", pose end
     occupied[id], cooldowns[id] = nil, now() + COOLDOWN
-    realState(slot, false, nil, pose)
+    if not silent then realState(slot, false, nil, pose) end
     if host then send(host, "ghostTrafficSimResume", id, pose[2], pose[3], pose[4], pose[5]) end
     slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
+    return pose
 end
 
 local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePoses)
@@ -287,6 +288,22 @@ local function remove(slot)
     vehicles[slot.serverVID] = nil
 end
 
+local function forget(ctxt, gen, vid)
+    if not authorized(ctxt, gen) or not finite(vid, 2147483647) or vid < 0 or vid % 1 ~= 0 then return end
+    local serverVID = ctxt.senderID .. "-" .. vid
+    local slot = vehicles[serverVID]
+    if not slot or slot.generation ~= gen or slot.pid ~= ctxt.senderID then return end
+    local ghostId, pose
+    if slot.ghostId then
+        ghostId = slot.ghostId
+        local measured = not slot.deadline and readPose(slot, slot.lastPose or slot.pose) or nil
+        pose = release(slot, measured, true)
+    end
+    vehicles[serverVID] = nil
+    send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", serverVID, ghostId, pose, true)
+    rebalance()
+end
+
 local function onVehicleDeleted(pid, vid)
     local slot = vehicles[pid .. "-" .. vid]
     if slot then remove(slot); rebalance() end
@@ -316,6 +333,7 @@ function M.onInit()
     communications_rx.addHandler("ghostTrafficPromote", promote)
     communications_rx.addHandler("ghostTrafficPromoteAck", acknowledge)
     communications_rx.addHandler("ghostTrafficDemote", demote)
+    communications_rx.addHandler("ghostTrafficPoolForget", forget)
 end
 
 function M.onUpdate()

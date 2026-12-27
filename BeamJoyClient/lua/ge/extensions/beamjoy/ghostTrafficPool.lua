@@ -10,14 +10,14 @@ local PAINT_FINISH = { metallic = 0.4, roughness = 0.6, clearcoat = 1, clearcoat
 local QUIET_T, REV_AT = 1.2, { 0.1, 0.5, 1.2 }
 local WORN_DAMAGE = 30
 local LEARN_K, LEARN_MIN_H, LEARN_MAX_H, LEARN_INTERVAL = 0.04, -0.35, 0.65, 0.25
+local LEARN_MIN_SPEED, LEARN_MAX_DV, LEARN_STEADY_TIME = 3, 2.0, 1.0
 local WORN_CMD = ' if beamstate and (beamstate.damage or 0) > %d then obj:queueGameEngineLua("if beamjoy_ghostTrafficPool and beamjoy_ghostTrafficPool.onRealWorn then beamjoy_ghostTrafficPool.onRealWorn(" .. obj:getId() .. ") end") end'
 local QUIET_CMD = ' if particlefilter and particlefilter.nodeCollision and os.clockhp then if not particlefilter.gtEmit then particlefilter.gtEmit = particlefilter.nodeCollision particlefilter.nodeCollision = function(p) if os.clockhp() >= (particlefilter.gtQuiet or 0) then particlefilter.gtEmit(p) end end end particlefilter.gtQuiet = os.clockhp() + %.2f end'
 local QUIET_RESTORE_CMD = ' if particlefilter and particlefilter.gtEmit then particlefilter.nodeCollision = particlefilter.gtEmit particlefilter.gtEmit = nil particlefilter.gtQuiet = nil end'
 local SPIN_CMD = ' do local V = %.2f local L = obj:getDirectionVectorUp():cross(obj:getDirectionVector()) if wheels and wheels.wheels and v and v.data and v.data.nodes and physicsDt and physicsDt > 0 then local cen = {} for i, wd in pairs(wheels.wheels) do if wd.node1 and wd.node2 and wd.radius and wd.radius > 0 then cen[i] = (obj:getNodePosition(wd.node1) + obj:getNodePosition(wd.node2)) * 0.5 end end for _, n in pairs(v.data.nodes) do local wd = n.wheelID and wheels.wheels[n.wheelID] if wd and cen[n.wheelID] and n.nodeWeight then obj:applyForceVector(n.cid, L:cross(obj:getNodePosition(n.cid) - cen[n.wheelID]) * (V / wd.radius * n.nodeWeight / physicsDt)) end end end end'
 local REV_CMD = 'do local e, g = powertrain and powertrain.getDevice and powertrain.getDevice("mainEngine"), powertrain and powertrain.getDevice and powertrain.getDevice("gearbox") if e and g and e.outputAV1 and e.maxAV and e.idleAV and type(g.outputAV1) == "number" and g.gearRatios and (g.gearIndex or 0) >= 1 then local out, best = math.abs(g.outputAV1), nil for i = g.maxGearIndex or #g.gearRatios, 1, -1 do local r = g.gearRatios[i] if r and r > 0 and out * r >= e.idleAV * 1.7 then best = i break end end if best and best > g.gearIndex and g.setGearIndex then g:setGearIndex(best) end local w = math.min(out * math.abs(g.gearRatios[g.gearIndex] or 0), e.maxAV * 0.8) if w > e.outputAV1 then e.outputAV1 = w end end end'
-local HOLD_OFF_CMD = ' gtHoldT = os.clockhp and os.clockhp() or 0 for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" and m.gearboxHandling.arcadeAutoBrakeAVThreshold then local h = m.gearboxHandling if gtHoldV == nil then gtHoldV = h.arcadeAutoBrakeAVThreshold end h.arcadeAutoBrakeAVThreshold = 0 end end'
-local HOLD_ON_CMD = ' if gtHoldV ~= nil and (not gtHoldT or not os.clockhp or os.clockhp() - gtHoldT > 1) then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = gtHoldV end end gtHoldV, gtHoldT = nil, nil end'
-local HOLD_FORCE_ON_CMD = ' if gtHoldV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = gtHoldV end end gtHoldV, gtHoldT = nil, nil end'
+local HOLD_OFF_CMD = ' for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" and m.gearboxHandling.arcadeAutoBrakeAVThreshold then local h = m.gearboxHandling if gtHoldV == nil then gtHoldV = h.arcadeAutoBrakeAVThreshold end h.arcadeAutoBrakeAVThreshold = 0 end end'
+local HOLD_ON_CMD = ' if gtHoldV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = gtHoldV end end gtHoldV = nil end'
 local generation, pending
 local quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
 local freeSlots, nextPromote, frame = 0, 0, 0
@@ -162,11 +162,11 @@ local function revLater(serverVID, id, speed)
     end
 end
 
-local function restoreVehicleState(entry, veh, forceHold)
+local function restoreVehicleState(entry, veh)
     if not (entry and veh) then return end
     local restore = ""
     if entry.holdOff then
-        restore = restore .. (forceHold and HOLD_FORCE_ON_CMD or HOLD_ON_CMD)
+        restore = restore .. HOLD_ON_CMD
     end
     if entry.quieted then
         restore = restore .. QUIET_RESTORE_CMD
@@ -198,7 +198,7 @@ local function updatePendingRev()
                     veh:queueLuaCommand(REV_CMD)
                 end
             elseif p.last and veh and entry and (entry.holdOff or entry.quieted) then
-                restoreVehicleState(entry, veh, false)
+                restoreVehicleState(entry, veh)
             end
             table.remove(pendingRev, i)
         end
@@ -311,7 +311,7 @@ local function park(entry, veh)
         entry.driving = nil
     end
     veh.playerUsable, veh.uiState = false, 0
-    restoreVehicleState(entry, veh, true)
+    restoreVehicleState(entry, veh)
     if isWorn(entry, veh) then
         repairVehicle(entry, veh)
     else
@@ -371,7 +371,11 @@ local function clear()
     for _, entry in pairs(owned) do
         local veh = be:getObjectByID(entry.id)
         if veh then
-            if entry.driving then park(entry, veh) end
+            if entry.driving then
+                park(entry, veh)
+            else
+                restoreVehicleState(entry, veh)
+            end
             veh:delete()
         end
     end
@@ -495,10 +499,18 @@ local function placeOnRoad(veh, p, z, hx, hy, entry, repair)
 end
 
 local function learnPose(state, entry, veh)
-    if not (state and entry and veh) or isWorn(entry, veh) then return end
+    if not (state and entry and veh) or isWorn(entry, veh) then
+        if state then state.steadySince, state.lastLearnSpeed = nil, nil end
+        return
+    end
     local vel = veh:getVelocity()
     local speed = vel and vel:length() or 0
-    if speed ~= speed or speed <= 3 or (state.lastLearnSpeed and math.abs(speed - state.lastLearnSpeed) > 1.0) then
+    if speed ~= speed or speed < LEARN_MIN_SPEED then
+        state.steadySince, state.lastLearnSpeed = nil, nil
+        return
+    end
+    if state.lastLearnSpeed and math.abs(speed - state.lastLearnSpeed) > LEARN_MAX_DV then
+        state.steadySince = nil
         state.lastLearnSpeed = speed
         return
     end
@@ -507,19 +519,38 @@ local function learnPose(state, entry, veh)
     if type(veh.getDirectionVectorUp) == "function" then
         local up = veh:getDirectionVectorUp()
         if up and type(up.z) == "number" then
-            if up.z < 0.9 then return end
+            if up.z < 0.9 then
+                state.steadySince = nil
+                return
+            end
             upZ = up.z
         end
     end
     local p = veh:getPosition()
     local dir = veh:getDirectionVector()
     local len = dir and math.sqrt(dir.x * dir.x + dir.y * dir.y) or 0
-    if not p or len < 0.9 then return end
+    if not p or len < 0.9 then
+        state.steadySince = nil
+        return
+    end
     local hx, hy = dir.x / len, dir.y / len
     local z = surface(p.x, p.y, hx, hy, 25, true)
-    if not z or not (math.abs(z) <= 1000000) then return end
+    if not z or not (math.abs(z) <= 1000000) then
+        state.steadySince = nil
+        return
+    end
     local measured = (p.z - z) / upZ
-    if measured ~= measured or math.abs(measured) > 2.0 then return end
+    if measured ~= measured or math.abs(measured) > 2.0 then
+        state.steadySince = nil
+        return
+    end
+    if not state.steadySince then
+        state.steadySince = time
+        return
+    end
+    if time - state.steadySince < LEARN_STEADY_TIME then
+        return
+    end
     local target = math.max(LEARN_MIN_H, math.min(LEARN_MAX_H, measured))
     local current = (entry.hOff ~= nil and entry.hOff == entry.hOff) and entry.hOff or 0
     local nextH = current + (target - current) * LEARN_K
@@ -564,7 +595,7 @@ local function promoteOwner(state, entry, veh)
     paintCar(entry, veh, state.ghostId)
     entry.parked = false
     state.shown, state.shownAt, state.wornAsked = false, nil, nil
-    state.learnAt, state.lastLearnSpeed = nil, nil
+    state.learnAt, state.lastLearnSpeed, state.steadySince = nil, nil, nil
     state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z }
     if render and render.setShell then
         render.setShell(state.ghostId, p.x, p.y, z, hx, hy)
@@ -640,6 +671,10 @@ local function validPosition(veh)
 end
 
 local function recoverVisual(state, entry)
+    local localVeh = entry and be:getObjectByID(entry.id)
+    if localVeh then
+        restoreVehicleState(entry, localVeh)
+    end
     cancelPendingRev(entry and entry.id, state and state.serverVID)
     if state.ghostId and render then
         if render.setShell then render.setShell(state.ghostId, nil) end
@@ -649,11 +684,11 @@ local function recoverVisual(state, entry)
         end
     end
     if state.launch then
-        local localVeh = entry and be:getObjectByID(entry.id)
         if localVeh then localVeh:setMeshAlpha(1, "") end
         state.launch, state.shown, state.shownAt = nil, nil, nil
     end
     state.vehicle, state.cap, state.capT = nil, nil, nil
+    state.learnAt, state.lastLearnSpeed, state.steadySince = nil, nil, nil
 end
 
 local function getPlayerVehId()
@@ -695,7 +730,7 @@ local function releasePlayerVehicle()
     end
     local veh = be:getObjectByID(pid)
     if veh then
-        restoreVehicleState(foundEntry, veh, true)
+        restoreVehicleState(foundEntry, veh)
         veh:setMeshAlpha(1, "")
         veh:queueLuaCommand('ai.setMode("disabled")')
     end
@@ -706,6 +741,10 @@ local function releasePlayerVehicle()
         owned[foundServerVID] = nil
         active[foundServerVID] = nil
         parkedServerVIDs[foundServerVID] = nil
+        local vid = tonumber(foundServerVID:match("^%d+%-(%d+)$"))
+        if vid and generation then
+            beamjoy_communications.send("ghostTrafficPoolForget", generation, vid)
+        end
     end
     if pending == foundEntry or (pending and pending.id == pid) then
         pending = nil
@@ -730,7 +769,7 @@ local function updateReal()
                     state.wornAsked = true
                     veh:queueLuaCommand(string.format(WORN_CMD, WORN_DAMAGE))
                 end
-                if state.shownAt and time - state.shownAt > 1 and time >= (state.learnAt or 0) then
+                if time >= (state.learnAt or 0) then
                     state.learnAt = time + LEARN_INTERVAL
                     learnPose(state, entry, veh)
                 end
@@ -942,8 +981,32 @@ function M.handlers()
         ghostTrafficPoolQuota = function(gen, count) if gen == generation then quota = count end end,
         ghostTrafficPoolAvailability = function(gen, count) if gen == generation then freeSlots = count end end,
         ghostTrafficRealState = onRealState,
-        ghostTrafficPoolRemove = function(gen, serverVID)
-            if gen == generation then parkedServerVIDs[serverVID] = nil end
+        ghostTrafficPoolRemove = function(gen, serverVID, ghostId, pose, forgotten)
+            if gen ~= generation then return end
+            local prev = active[serverVID]
+            local entry = owned[serverVID]
+            if prev then
+                active[serverVID] = nil
+                if prev.ghostId and render and render.setShell then
+                    render.setShell(prev.ghostId, nil)
+                end
+            end
+            if entry then
+                cancelPendingRev(entry.id, serverVID)
+                if forgotten then
+                    local localVeh = be:getObjectByID(entry.id)
+                    if localVeh then restoreVehicleState(entry, localVeh) end
+                end
+            end
+            parkedServerVIDs[serverVID] = nil
+            if forgotten then
+                releasedServerVIDs[serverVID] = true
+                local targetGhost = ghostId or (prev and prev.ghostId)
+                if targetGhost and render then
+                    render.showGhost(targetGhost, pose and poseFromRow(pose))
+                    requested[targetGhost] = time + 5
+                end
+            end
         end,
     }
 end

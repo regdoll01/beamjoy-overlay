@@ -210,4 +210,61 @@ for limit = 1, 25 do
     assert(sum == limit)
     for pid = 1, 3 do for vid in pairs(native[pid]) do delete(pid, vid) end end
 end
+
+-- Player takeover forget: releases active lease and slot without sending active=false to observers.
+do
+    traffic.ghostMaxRealVehicles = 1
+    services_ghostTraffic.settingsChanged()
+    ready(1)
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 1)
+    assert(spawn(1, 1, "BJGPOOL"))
+    register(1, 1)
+    available(1)
+    snapshot({ { 50, 100, 100, 0, 50, 0 }, { 51, 150, 100, 0, 50, 0 } }, clock)
+    raw[1][0] = at(10, 10)
+    rx.ghostTrafficPromote(context(1), gen(), 50)
+    local activeSlot = last("ghostTrafficRealState", -1)[4]
+    assert(ghosts()[50].mode == "PROMOTING" and activeSlot.serverVID == "1-1")
+    rx.ghostTrafficPromoteAck(context(1), gen(), 50, activeSlot.serverVID, activeSlot.lease, 10)
+    assert(ghosts()[50].mode == "REAL")
+    assert(not spawn(1, 2, "BJGPOOL"), "limit 1 denies replacement while slot is owned")
+
+    local realStateCount = count("ghostTrafficRealState")
+    local resumeCount = count("ghostTrafficSimResume")
+    -- Wrong generation or wrong sender must be ignored.
+    rx.ghostTrafficPoolForget(context(1), gen() - 1, 1)
+    rx.ghostTrafficPoolForget(context(2), gen(), 1)
+    assert(services_ghostTrafficPool.ownsVehicle(1, 1) and ghosts()[50].mode == "REAL")
+
+    -- Owner forgets active slot (player entered it).
+    raw[1][1] = at(12, 10)
+    rx.ghostTrafficPoolForget(context(1), gen(), 1)
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 1), "forget removes slot from pool")
+    assert(ghosts()[50].mode == "GHOST", "forget releases ghost back to GHOST")
+    assert(count("ghostTrafficRealState") == realStateCount, "forget must NOT send ghostTrafficRealState(active=false)")
+    assert(count("ghostTrafficSimResume") == resumeCount + 1, "forget resumes ghost simulation on host")
+    local rem = last("ghostTrafficPoolRemove", -1)
+    assert(rem and rem[4] == "1-1" and rem[5] == 50 and rem[7] == true,
+        "forget broadcasts ghostTrafficPoolRemove with forgotten=true")
+    available(0)
+    assert(spawn(1, 2, "BJGPOOL"), "replacement spawn allowed immediately after forget under limit=1")
+    register(1, 2)
+    available(1)
+
+    -- Moving far away and advancing time never reassigns or times out forgotten slot 1-1.
+    raw[1][0], raw[1][1] = at(400, 400), at(12, 10)
+    advance(2)
+    advance(2)
+    advance(1)
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 1))
+    rx.ghostTrafficPromoteAck(context(1), gen(), 50, "1-1", activeSlot.lease, 10)
+    assert(ghosts()[50].mode == "GHOST", "late ACK for forgotten slot is ignored")
+
+    -- Forget on an idle (parked) slot drops availability and broadcasts forgotten=true.
+    rx.ghostTrafficPoolForget(context(1), gen(), 2)
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 2))
+    available(0)
+    rem = last("ghostTrafficPoolRemove", -1)
+    assert(rem and rem[4] == "1-2" and rem[5] == nil and rem[7] == true)
+end
 print("ghost traffic pool server regression PASS")
