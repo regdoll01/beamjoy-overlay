@@ -257,7 +257,7 @@ local function onSnapshot(playerID, data)
     if relayed >= 5 then return end
     local ok, packet = pcall(utils_json.parse, data)
     if not ok or type(packet) ~= "table" then return end
-    local gen, seq, part, count, rows = unpack(packet)
+    local gen, seq, part, count, rows = packet[1], packet[2], packet[3], packet[4], packet[5]
     if gen ~= generation or not integer(seq, sequence + 1, 2147483647) or
         not integer(count, 1, 6) or not integer(part, 1, count) or
         type(rows) ~= "table" or #rows > PART_SIZE then return end
