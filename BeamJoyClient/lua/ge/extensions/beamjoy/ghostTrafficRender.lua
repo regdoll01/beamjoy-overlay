@@ -4,7 +4,7 @@ local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local FRAME = 1 / 3
 local VISIBLE, RAY_DISTANCE = 475, 160
 local LIGHT_DISTANCE, MAX_LIGHTS = 65, 8
-local tracks, objects, pool, hidden = {}, {}, {}, {}
+local tracks, objects, pool, hidden, shells = {}, {}, {}, {}, {}
 local lights = {}
 local time, snapshotTime = 0, 0
 local transform, right, forward, up, position
@@ -126,28 +126,50 @@ local function update(dt, camera, shape)
     if not camera or not shape then return end
     local lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
     local nearby = {}
+    local rendered = {}
+    local function drawCar(id, x, y, z, hx, hy, useProfile)
+        rendered[id] = true
+        local d2 = (x - camera.x) ^ 2 + (y - camera.y) ^ 2
+        if hidden[id] or d2 > VISIBLE ^ 2 then
+            release(id)
+            return
+        end
+        if z == nil then
+            local edge, s, lane = roads.closest(x, y, hx, hy, 12)
+            if not edge then
+                release(id)
+                return
+            end
+            local _, _, edgeZ = roads.point(edge, s, lane)
+            z = (useProfile and d2 <= RAY_DISTANCE ^ 2) and roads.profile(edge, s, lane) or edgeZ
+            local track = tracks[id]
+            if track then
+                z = track.z and mix(track.z, z, math.min(1, dt * 12)) or z
+                track.z = z
+            end
+        end
+        local object = objects[id] or acquire(id, shape)
+        place(object, x, y, z, hx, hy)
+        object:setHidden(false)
+        if lightState and lightState.isNight and d2 <= LIGHT_DISTANCE ^ 2 then
+            nearby[#nearby + 1] = { x = x, y = y, z = z, hx = hx, hy = hy, d2 = d2 }
+        end
+    end
     for id, track in pairs(tracks) do
-        local p = pose(track)
-        local d2 = (p.x - camera.x) ^ 2 + (p.y - camera.y) ^ 2
-        if hidden[id] or d2 > VISIBLE ^ 2 or time - snapshotTime > 5 then
+        local shell = shells[id]
+        if shell and not hidden[id] then
+            drawCar(id, shell.x, shell.y, shell.z, shell.hx, shell.hy, false)
+        elseif hidden[id] or time - snapshotTime > 5 then
             release(id)
         else
+            local p = pose(track)
             local angle = math.rad(p.yaw)
-            local hx, hy = math.sin(angle), math.cos(angle)
-            local edge, s, lane = roads.closest(p.x, p.y, hx, hy, 12)
-            if edge then
-                local _, _, z = roads.point(edge, s, lane)
-                if d2 <= RAY_DISTANCE ^ 2 then z = roads.profile(edge, s, lane) end
-                track.z = track.z and mix(track.z, z, math.min(1, dt * 12)) or z
-                local object = objects[id] or acquire(id, shape)
-                place(object, p.x, p.y, track.z, hx, hy)
-                object:setHidden(false)
-                if lightState and lightState.isNight and d2 <= LIGHT_DISTANCE ^ 2 then
-                    nearby[#nearby + 1] = { x = p.x, y = p.y, z = track.z, hx = hx, hy = hy, d2 = d2 }
-                end
-            else
-                release(id)
-            end
+            drawCar(id, p.x, p.y, nil, math.sin(angle), math.cos(angle), true)
+        end
+    end
+    for id, shell in pairs(shells) do
+        if not rendered[id] and not hidden[id] then
+            drawCar(id, shell.x, shell.y, shell.z, shell.hx, shell.hy, false)
         end
     end
     if #nearby > 0 or #lights > 0 then updateLights(nearby) end
@@ -157,7 +179,7 @@ local function reset()
     for _, object in pairs(objects) do object:delete() end
     for _, object in ipairs(pool) do object:delete() end
     for _, light in ipairs(lights) do light:delete() end
-    tracks, objects, pool, hidden = {}, {}, {}, {}
+    tracks, objects, pool, hidden, shells = {}, {}, {}, {}, {}
     lights = {}
     time, snapshotTime = 0, 0
 end
@@ -165,10 +187,18 @@ end
 M.update = update
 M.receive = receive
 M.reset = reset
-M.hideGhost = function(id) hidden[id] = true; release(id) end
+M.hideGhost = function(id) hidden[id] = true; shells[id] = nil; release(id) end
 M.showGhost = function(id, p)
     hidden[id] = nil
+    shells[id] = nil
     if p then tracks[id] = { start = p, target = p, at = time } end
+end
+M.setShell = function(id, x, y, z, hx, hy)
+    if x == nil then
+        shells[id] = nil
+        return
+    end
+    shells[id] = { x = x, y = y, z = z, hx = hx, hy = hy }
 end
 M.getPose = function(id) return tracks[id] and pose(tracks[id]) or nil end
 M.nearby = function(pos, radius)

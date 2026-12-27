@@ -7,7 +7,7 @@ local PART_SIZE = 50
 local HOST_TIMEOUT = 4
 local generation, sequence = 0, 0
 local hostPID, lastReceived, incoming
-local snapshot, foci, ready = {}, {}, {}
+local snapshot, foci, lastFoci, ready = {}, {}, {}, {}
 local enabled, maxGhosts
 local retryAt = {}
 local relaySecond, relayed, metaSecond = 0, 0, nil
@@ -105,23 +105,41 @@ end
 
 local function position(player)
     local x, y, first
+    local hasVehicle = false
     for vid, vehicle in pairs(player.vehicles or {}) do
-        if not vehicle.isAi and type(vid) == "number" and (not first or vid < first) then
-            local ok, raw, err = pcall(MP.GetPositionRaw, player.playerID, vid)
-            local pos = ok and type(raw) == "table" and raw.pos
-            if (err == "" or err == nil) and type(pos) == "table" then
-                local px, py = pos[1] or pos.x, pos[2] or pos.y
-                if validPosition(px) and validPosition(py) then x, y, first = px, py, vid end
+        local numVid = tonumber(vid)
+        if not vehicle.isAi and numVid then
+            hasVehicle = true
+            if not first or numVid < first then
+                local ok, raw, err = pcall(MP.GetPositionRaw, player.playerID, numVid)
+                local pos = ok and type(raw) == "table" and raw.pos
+                if (err == "" or err == nil) and type(pos) == "table" then
+                    local px, py = pos[1] or pos.x, pos[2] or pos.y
+                    if validPosition(px) and validPosition(py) then x, y, first = px, py, numVid end
+                end
             end
         end
     end
-    if first then return { x, y } end
+    if first then return { x, y }, true end
+    return nil, hasVehicle
 end
 
 local function refreshFoci()
-    for pid in pairs(foci) do foci[pid] = nil end
+    for pid in pairs(foci) do
+        if not ready[pid] then foci[pid], lastFoci[pid] = nil, nil end
+    end
     for _, player in pairs(services_players.players) do
-        if ready[player.playerID] then foci[player.playerID] = position(player) end
+        local pid = player.playerID
+        if ready[pid] then
+            local pos, hasVehicle = position(player)
+            if pos then
+                foci[pid], lastFoci[pid] = pos, pos
+            elseif hasVehicle and lastFoci[pid] then
+                foci[pid] = lastFoci[pid]
+            else
+                foci[pid], lastFoci[pid] = nil, nil
+            end
+        end
     end
 end
 
@@ -138,10 +156,10 @@ local function state(fullReset)
 end
 
 local function rowsFor(playerID)
-    local rows, focus = {}, foci[playerID]
+    local rows, focus = {}, playerID and (foci[playerID] or lastFoci[playerID]) or nil
     for _, ghost in pairs(snapshot) do
         local row = ghost.pose
-        if not playerID or (focus and (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= AOI ^ 2) then
+        if not playerID or not focus or (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= AOI ^ 2 then
             rows[#rows + 1] = row
         end
     end
@@ -220,7 +238,7 @@ local function settingsChanged()
 end
 
 local function onMapChanged()
-    ready, foci = {}, {}
+    ready, foci, lastFoci = {}, {}, {}
     if enabled then reset() end
 end
 
@@ -241,7 +259,7 @@ local function clientReady(ctxt)
 end
 
 local function onPlayerDisconnect(playerID)
-    ready[playerID], foci[playerID], retryAt[playerID] = nil, nil, nil
+    ready[playerID], foci[playerID], lastFoci[playerID], retryAt[playerID] = nil, nil, nil, nil
     services_ghostTrafficPool.disconnect(playerID)
     if not enabled then return end
     if not next(ready) then
