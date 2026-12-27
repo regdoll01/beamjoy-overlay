@@ -5,7 +5,7 @@ local PROMOTE_DIST, DEMOTE_DIST = 95, 135
 local ACK_TIMEOUT, COOLDOWN = 3, 5
 local generation, host, limit, ready, foci, clock
 local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
-local lease = 0
+local lease, freeSlots = 0, nil
 
 local function now()
     return clock:GetCurrent()
@@ -30,9 +30,35 @@ local function realState(slot, active, pid, pose)
     })
 end
 
+local function slotCounts()
+    local counts = {}
+    for _, slot in pairs(vehicles) do
+        if slot.generation == generation then counts[slot.pid] = (counts[slot.pid] or 0) + 1 end
+    end
+    return counts
+end
+
+local function isIdle(slot, counts)
+    return slot.generation == generation and slot.registered and not slot.ghostId
+        and counts[slot.pid] <= (quotas[slot.pid] or 0)
+end
+
+local function publishAvailability(pid)
+    local count, counts = 0, slotCounts()
+    for _, slot in pairs(vehicles) do
+        if isIdle(slot, counts) then count = count + 1 end
+    end
+    if count ~= freeSlots then
+        freeSlots = count
+        send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolAvailability", count)
+    elseif pid then
+        send(pid, "ghostTrafficPoolAvailability", count)
+    end
+end
+
 -- A quota is the total inventory allowed for an owner, including their active slots.
 -- Native spawns in flight and retiring cars still occupy capacity until BeamMP deletes them.
-local function rebalance()
+local function rebalance(readyPID)
     if not host then return end
     local ordered, targets, counts = {}, {}, {}
     local physical, busy = 0, 0
@@ -68,6 +94,7 @@ local function rebalance()
             send(pid, "ghostTrafficPoolQuota", quota)
         end
     end
+    publishAvailability(readyPID)
 end
 
 local function readPose(slot, fallback)
@@ -120,6 +147,7 @@ local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePos
     end
     generation, host, limit, ready, foci = gen, hostPID, maxReal, readyPlayers, positions
     quotas, occupied, cooldowns = {}, {}, {}
+    freeSlots = nil
     -- Keep native admissions across generation changes until deletion is confirmed.
     -- They cannot register or be picked for a new promotion.
     for _, slot in pairs(vehicles) do
@@ -163,10 +191,11 @@ local function register(ctxt, gen, vid)
     if type(own) ~= "table" or not (own[vid] or own[tostring(vid)]) then return end
     slot.registered = true
     realState(slot, false)
+    publishAvailability()
 end
 
 local function promote(ctxt, gen, id)
-    if not authorized(ctxt, gen) or not finite(id, 2147483647) then return end
+    if not authorized(ctxt, gen) or freeSlots == 0 or not finite(id, 2147483647) then return end
     local ghost = services_ghostTraffic.getSnapshot()[id]
     local pid = ctxt.senderID
     services_ghostTraffic.refreshFoci()
@@ -174,12 +203,9 @@ local function promote(ctxt, gen, id)
     if not ghost or ghost.mode ~= "GHOST" or (cooldowns[id] or 0) > now() or not focus
         or distanceSquared(focus, ghost.pose) >= PROMOTE_DIST ^ 2 then return end
 
-    local counts, best, bestDistance = {}, nil, nil
+    local counts, best, bestDistance = slotCounts(), nil, nil
     for _, slot in pairs(vehicles) do
-        if slot.generation == gen then counts[slot.pid] = (counts[slot.pid] or 0) + 1 end
-    end
-    for _, slot in pairs(vehicles) do
-        if slot.generation == gen and slot.registered and not slot.ghostId and counts[slot.pid] <= (quotas[slot.pid] or 0) then
+        if isIdle(slot, counts) then
             local ownerFocus = foci[slot.pid]
             local distance = slot.pid == pid and -1 or ownerFocus and distanceSquared(ownerFocus, ghost.pose)
             if distance and (not best or distance < bestDistance or
@@ -194,6 +220,7 @@ local function promote(ctxt, gen, id)
     occupied[id], ghost.mode = best, "PROMOTING"
     send(host, "ghostTrafficSimPause", id)
     realState(best, true, nil, best.pose)
+    publishAvailability()
 end
 
 local function acknowledge(ctxt, gen, id, serverVID, token, roadZ)
@@ -227,6 +254,7 @@ local function demote(ctxt, gen, id, x, y, yaw, speed)
         fallback = { id, x, y, yaw, speed, slot.pose[6] }
     end
     checkDistance(slot, fallback)
+    publishAvailability()
 end
 
 local function slowUpdate(positions)
@@ -279,7 +307,7 @@ local function clientReady(pid)
             realState(slot, pose ~= nil, pid, pose)
         end
     end
-    rebalance()
+    rebalance(pid)
 end
 
 function M.onInit()
@@ -293,9 +321,14 @@ end
 function M.onUpdate()
     if not next(occupied) then return end
     local time = now()
+    local released = false
     for _, slot in pairs(occupied) do
-        if slot.deadline and time >= slot.deadline then release(slot) end
+        if slot.deadline and time >= slot.deadline then
+            release(slot)
+            released = true
+        end
     end
+    if released then publishAvailability() end
 end
 
 M.reset = reset

@@ -3,8 +3,9 @@ local M = {}
 local MODEL = "simple_traffic"
 local TEMP_NAME = "BJGhostTrafficBakeSource"
 local DIRECTORY = "/settings/beamjoy/ghostTraffic"
-local SHAPE = DIRECTORY .. "/vivace_base_v1.dae"
+local SHAPE = DIRECTORY .. "/vivace_base_v2.dae"
 local CONFIG = "/vehicles/simple_traffic/vivace_base.pc"
+local IDENTITY = "<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>"
 local vehicle, elapsed, attempted, asset
 local retryAt, retryClock, attempts = 0, 0, 0
 local MAX_ATTEMPTS, RETRY_COOLDOWN = 5, 2
@@ -30,24 +31,27 @@ local function collada(groups)
             number = number + 1
             local id = "ghost" .. number
             materials[#materials + 1] = string.format(
-                '<material id="%s-m" name="%s"><instance_effect url="#%s-f"/></material>', id, material, id)
+                '<material id="%s" name="%s"><instance_effect url="#%s-f"/></material>', material, material, id)
             effects[#effects + 1] = string.format('<effect id="%s-f"><profile_COMMON><technique sid="common">' ..
-                '<lambert><diffuse><color>0.5 0.5 0.5 1</color></diffuse></lambert></technique></profile_COMMON></effect>', id)
+                '<lambert/></technique></profile_COMMON></effect>', id)
             geometries[#geometries + 1] = table.concat({
                 string.format('<geometry id="%s-g"><mesh>', id),
                 source(id, "p", mesh.positions, 3, { "X", "Y", "Z" }),
                 source(id, "n", mesh.normals, 3, { "X", "Y", "Z" }),
                 source(id, "t", mesh.uvs, 2, { "S", "T" }),
                 string.format('<vertices id="%s-v"><input semantic="POSITION" source="#%sp"/></vertices>', id, id),
-                string.format('<triangles material="%s-m" count="%d">', id, #mesh.indices / 3),
+                string.format('<triangles material="%s" count="%d">', material, #mesh.indices / 3),
                 string.format('<input semantic="VERTEX" source="#%s-v" offset="0"/>', id),
                 string.format('<input semantic="NORMAL" source="#%sn" offset="0"/>', id),
                 string.format('<input semantic="TEXCOORD" source="#%st" offset="0" set="0"/>', id),
                 '<p>', table.concat(mesh.indices, " "), '</p></triangles></mesh></geometry>',
             })
-            nodes[#nodes + 1] = string.format('<node id="%s" name="%s_100"><instance_geometry url="#%s-g">' ..
-                '<bind_material><technique_common><instance_material symbol="%s-m" target="#%s-m"/>' ..
-                '</technique_common></bind_material></instance_geometry></node>', id, id, id, id, id)
+            nodes[#nodes + 1] = string.format('<node id="%s_2" name="%s_2" type="NODE">%s' ..
+                '<instance_geometry url="#%s-g"><bind_material><technique_common>' ..
+                '<instance_material symbol="%s" target="#%s">' ..
+                '<bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/>' ..
+                '</instance_material></technique_common></bind_material></instance_geometry></node>',
+                id, id, IDENTITY, id, material, material)
         end
     end
     if number == 0 then return nil end
@@ -57,9 +61,10 @@ local function collada(groups)
         '<library_effects>', table.concat(effects), '</library_effects>',
         '<library_materials>', table.concat(materials), '</library_materials>',
         '<library_geometries>', table.concat(geometries), '</library_geometries>',
-        '<library_visual_scenes><visual_scene id="Scene"><node id="base00" name="base00">',
-        '<node id="start01" name="start01">', table.concat(nodes), '</node>',
-        '<node id="nulldetail1" name="nulldetail1"/></node></visual_scene></library_visual_scenes>',
+        '<library_visual_scenes><visual_scene id="Scene" name="Scene"><node id="base00" name="base00" type="NODE">', IDENTITY,
+        '<node id="start01" name="start01" type="NODE">', IDENTITY, table.concat(nodes), '</node>',
+        '<node id="nulldetail1" name="nulldetail1" type="NODE">', IDENTITY,
+        '</node></node></visual_scene></library_visual_scenes>',
         '<scene><instance_visual_scene url="#Scene"/></scene></COLLADA>',
     })
 end
@@ -108,14 +113,14 @@ local function capture(mesh, veh)
                             if transform then
                                 p, n = transform * p + offset, transform * n
                             else
-                                p, n = vec3(p.x, -p.z, p.y), vec3(n.x, -n.z, n.y)
+                                p = vec3(p.x, -p.z, p.y)
                             end
                             remap[vid] = #output.positions / 3
                             local z = p:dot(up)
                             bottom = math.min(bottom, z)
                             append(output.positions, p:dot(right), p:dot(forward), z)
                             append(output.normals, n:dot(right), n:dot(forward), n:dot(up))
-                            append(output.uvs, uvs[2 * vid], uvs[2 * vid + 1])
+                            append(output.uvs, uvs[2 * vid], 1 - uvs[2 * vid + 1])
                         end
                         output.indices[#output.indices + 1] = remap[vid]
                     end
@@ -191,7 +196,16 @@ end
 local function update(dt, pos, canStart)
     retryClock = retryClock + dt
     if asset then return asset end
-    if not attempted and FS:fileExists(SHAPE) then asset = SHAPE; return asset end
+    if not attempted and FS:fileExists(SHAPE) then
+        -- The cached shape can be used before the first stock traffic vehicle spawns.
+        if loadJsonMaterialsFile then
+            for _, path in ipairs(FS:findFiles("/vehicles/simple_traffic/", "*.materials.json", -1, false, false) or {}) do
+                loadJsonMaterialsFile(path)
+            end
+        end
+        asset = SHAPE
+        return asset
+    end
     if not attempted and canStart and pos and attempts < MAX_ATTEMPTS and retryClock >= retryAt then
         if not GPUMesh or not GPUMesh.bng_getGPUMesh then
             if log then log("W", "BeamJoy Ghost Traffic", "Bake deferred: GPUMesh is not ready") end

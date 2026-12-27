@@ -7,11 +7,12 @@ local render = require(base .. "Render")
 local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
 local INTERVAL = 1 / 3
+local META_INTERVAL, META_LIMIT = 5, 300
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
 local maxGhosts, restorePending = 120, false
 local frames, received, metadata = {}, {}, {}
 local handlers, listening = {}, false
-local pendingMeta, metaElapsed = {}, 0
+local pendingMeta, seenMeta, metaElapsed = {}, {}, 0
 
 local function publishState()
     beamjoy_communications_ui.send("BJGhostTrafficState", active)
@@ -23,7 +24,7 @@ local function acceptState(state)
         generation = state.generation
         assignment, seq, elapsed = nil, 0, 0
         frames, received, metadata = {}, {}, {}
-        pendingMeta, metaElapsed = {}, 0
+        pendingMeta, seenMeta, metaElapsed = {}, {}, 0
         sim.reset()
         restorePending = false
         beamjoy_ghostTrafficPool.clear()
@@ -117,17 +118,23 @@ local function onUpdate(dt, dtSim)
             elapsed = elapsed % INTERVAL
             local ids = roadReady and sim.fill(maxGhosts) or {}
             for _, id in ipairs(ids) do
-                if #pendingMeta < 300 then pendingMeta[#pendingMeta + 1] = id end
+                if not seenMeta[id] then
+                    seenMeta[id] = true
+                    pendingMeta[#pendingMeta + 1] = id
+                end
             end
             sendSnapshot()
         end
         metaElapsed = metaElapsed + dt
-        if metaElapsed >= 1.1 and #pendingMeta > 0 then
-            beamjoy_communications.send("ghostTrafficMeta", generation, pendingMeta)
-            pendingMeta, metaElapsed = {}, 0
+        if metaElapsed >= META_INTERVAL and #pendingMeta > 0 then
+            local batch, remaining = {}, {}
+            for i, id in ipairs(pendingMeta) do
+                local target = i <= META_LIMIT and batch or remaining
+                target[#target + 1] = id
+            end
+            beamjoy_communications.send("ghostTrafficMeta", generation, batch)
+            pendingMeta, metaElapsed = remaining, 0
         end
-    else
-        pendingMeta, metaElapsed = {}, 0
     end
     if roadReady then render.update(dt, cameraPosition, shape) end
 end
@@ -135,7 +142,7 @@ end
 local function clear()
     active, generation, assignment = false, -1, nil
     frames, received, metadata = {}, {}, {}
-    pendingMeta, metaElapsed = {}, 0
+    pendingMeta, seenMeta, metaElapsed = {}, {}, 0
     sim.reset()
     beamjoy_ghostTrafficPool.clear()
     render.reset()
