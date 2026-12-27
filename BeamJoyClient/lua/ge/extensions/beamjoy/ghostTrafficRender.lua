@@ -3,7 +3,7 @@ local M = {}
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local FRAME = 1 / 5
 local VISIBLE, RAY_DISTANCE, NEAR_RAY_DISTANCE = 475, 160, 70
-local LIGHT_DISTANCE, MAX_LIGHTS = 65, 8
+local LIGHT_DISTANCE, MAX_LIGHTS = 100, 8
 local DEFAULT_BRIGHTNESS = 0.7
 local lampBrightness = DEFAULT_BRIGHTNESS
 local tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
@@ -272,7 +272,7 @@ end
 function M.setSettings(settings)
     local s = settings or {}
     VISIBLE = math.max(300, (s.ghostSpawnRadius or 340) + 135)
-    LIGHT_DISTANCE = s.ghostLampDist or 65
+    LIGHT_DISTANCE = s.ghostLampDist or 100
     local brightness = DEFAULT_BRIGHTNESS * ((s.ghostLampScale or 25) / 25)
     if brightness == lampBrightness then return end
     lampBrightness = brightness
