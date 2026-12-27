@@ -13,12 +13,30 @@ local function hash01(id, salt)
     return (id * 0.6180339887 + salt * 0.3819660113) % 1
 end
 
+local function edgePointLat(edge, distance, lateral)
+    if roads.pointLat then
+        return roads.pointLat(edge, distance, lateral)
+    end
+    local t = edge.length > 0 and (distance / edge.length) or 0
+    if t < 0 then t = 0 elseif t > 1 then t = 1 end
+    return edge.a.x + edge.dx * distance + edge.dy * lateral,
+        edge.a.y + edge.dy * distance - edge.dx * lateral,
+        edge.a.z + (edge.b.z - edge.a.z) * t
+end
+
 local function edgeLaneLat(edge, distance, lane)
     if roads.laneLat then
         return roads.laneLat(edge, distance, lane)
     end
     local idx = math.max(1, math.min(lane, #edge.lanes))
     return edge.lanes[idx]
+end
+
+local function actualLat(edge, s, lane, x, y)
+    local cx, cy = edgePointLat(edge, s, 0)
+    local lat = (x - cx) * edge.dy - (y - cy) * edge.dx
+    local maxHalf = math.max(edge.rA or 0, edge.rB or 0, 4, math.abs(edgeLaneLat(edge, s, lane)) + 2)
+    return math.max(-maxHalf, math.min(maxHalf, lat))
 end
 
 local function applyDriverProfile(id, ghost)
@@ -48,9 +66,13 @@ end
 
 local function project(id, x, y, yaw, speed, flags, radius)
     local angle = math.rad(yaw)
-    local edge, s, lane = roads.closest(x / 10, y / 10, math.sin(angle), math.cos(angle), radius)
+    local px, py = x / 10, y / 10
+    local edge, s, lane = roads.closest(px, py, math.sin(angle), math.cos(angle), radius)
     if edge then
-        return applyDriverProfile(id, { edge = edge, s = s, lane = lane, speed = speed / 10, flags = flags, plan = {} })
+        local ghost = applyDriverProfile(id, { edge = edge, s = s, lane = lane, speed = speed / 10, flags = flags, plan = {} })
+        ghost.lat = actualLat(edge, s, lane, px, py)
+        ghost.latV = 0
+        return ghost
     end
 end
 
@@ -133,17 +155,6 @@ local function bendV2(e, n)
     return v2
 end
 
-local function edgePointLat(edge, distance, lateral)
-    if roads.pointLat then
-        return roads.pointLat(edge, distance, lateral)
-    end
-    local t = edge.length > 0 and (distance / edge.length) or 0
-    if t < 0 then t = 0 elseif t > 1 then t = 1 end
-    return edge.a.x + edge.dx * distance + edge.dy * lateral,
-        edge.a.y + edge.dy * distance - edge.dx * lateral,
-        edge.a.z + (edge.b.z - edge.a.z) * t
-end
-
 local function ghostPose(ghost)
     local e, s, lane = ghost.edge, ghost.s, ghost.lane
     local lat = ghost.lat ~= nil and ghost.lat or edgeLaneLat(e, s, lane)
@@ -160,22 +171,22 @@ local function ghostPose(ghost)
     if pe then
         local d = blendDist(pe, pf)
         if d > 0 then
-            local x0, y0 = edgePointLat(pe, pe.length - d, lat)
-            local x3, y3 = edgePointLat(pf, d, lat)
-            -- Single continuous lat + handle length 2d/3 guarantees |dB/ds| == 1 identically at t = 0 and t = 1 (exact C1).
+            local cx0, cy0 = edgePointLat(pe, pe.length - d, 0)
+            local cx3, cy3 = edgePointLat(pf, d, 0)
+            -- Centerline cubic Bezier (h = 2d/3) keeps heading monotonic and |dB_center/ds| == 1 at both ends.
             local h = (2 * d) / 3
-            local x1, y1 = x0 + pe.dx * h, y0 + pe.dy * h
-            local x2, y2 = x3 - pf.dx * h, y3 - pf.dy * h
+            local cx1, cy1 = cx0 + pe.dx * h, cy0 + pe.dy * h
+            local cx2, cy2 = cx3 - pf.dx * h, cy3 - pf.dy * h
             local t = ps / (2 * d)
             if t < 0 then t = 0 elseif t > 1 then t = 1 end
             local u = 1 - t
-            local x = u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3
-            local y = u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3
-            local sx = 3 * u * u * (x1 - x0) + 6 * u * t * (x2 - x1) + 3 * t * t * (x3 - x2)
-            local sy = 3 * u * u * (y1 - y0) + 6 * u * t * (y2 - y1) + 3 * t * t * (y3 - y2)
+            local bx = u * u * u * cx0 + 3 * u * u * t * cx1 + 3 * u * t * t * cx2 + t * t * t * cx3
+            local by = u * u * u * cy0 + 3 * u * u * t * cy1 + 3 * u * t * t * cy2 + t * t * t * cy3
+            local sx = 3 * u * u * (cx1 - cx0) + 6 * u * t * (cx2 - cx1) + 3 * t * t * (cx3 - cx2)
+            local sy = 3 * u * u * (cy1 - cy0) + 6 * u * t * (cy2 - cy1) + 3 * t * t * (cy3 - cy2)
             local l = math.sqrt(sx * sx + sy * sy)
             if l < 1e-4 then sx, sy = e.dx, e.dy else sx, sy = sx / l, sy / l end
-            return x, y, sx, sy
+            return bx + sy * lat, by - sx * lat, sx, sy
         end
     end
     local x, y = edgePointLat(e, s, lat)

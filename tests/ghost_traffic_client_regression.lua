@@ -384,7 +384,7 @@ sim.restore({ { 1, 399, 0, 90, 0, 0 } })
 for _ = 1, 320 do sim.advance(0.15) end
 assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")
 
--- Bezier continuity and exact C1 derivative |dB/ds| == 1 across ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
+-- Exact centerline C1 derivative |dB_center/ds| == 1 on ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
 local function yawDelta(a, b)
     local d = (b - a + 180) % 360 - 180
     return math.abs(d)
@@ -407,16 +407,10 @@ nodes = {
 }
 assert(roads.build())
 sim.reset()
--- Exact entry (s = 50 - 6 = 44 -> x = -6) and exit (s = 6 -> y = 6) for ++ -> + (90 deg, d = 6).
-for _, pt in ipairs({ { -6.001, 2.0, 90, 100, "++->+ before entry" }, { -5.999, 2.0, 90, 100, "++->+ after entry" } }) do
-    sim.restore({ { 1, math.floor(pt[1] * 10 + 0.5), math.floor(pt[2] * 10 + 0.5), pt[3], pt[4], 0 } })
-    assertC1At(pt[1], pt[2], pt[3], pt[4], pt[5])
-end
-sim.reset()
--- Check exact s-stepping right at blendDist = 6 entry boundary (x = -6.0).
-sim.restore({ { 1, -60, 20, 90, 100, 0 } })
-assertC1At(-6.0, 2.0, 90, 100, "++->+ at entry")
--- Full run across ++ -> + transition.
+-- Centerline (lat = 0) at entry (x = -6.0) of d = 6.0 turn keeps |dB_center/ds| == 1.000 identically.
+sim.restore({ { 1, -60, 0, 90, 100, 0 } })
+assertC1At(-6.0, 0.0, 90, 100, "++->+ centerline at entry")
+-- Full run across ++ -> + transition from inner lane (y = +2.0, lat = -2.0).
 sim.restore({ { 1, -100, 20, 90, 100, 0 } })
 local prevRow = states()[1]
 local maxPosStep, maxYawStep = 0, 0
@@ -439,7 +433,7 @@ nodes = {
 }
 assert(roads.build())
 sim.reset()
--- For 0.6 m next edge, blendDist = 0.27 m, so entry starts at s = 29.73 (x = -0.27) and exit ends at y = 0.27.
+-- For 0.6 m next edge, blendDist = 0.27 m, so entry starts at s = 29.73 (x = -0.27).
 sim.restore({ { 1, -3, 0, 90, 100, 0 } })
 local eps = 1e-5
 local checkedShortBefore, checkedShortAfter = false, false
@@ -470,6 +464,7 @@ prevRow = states()[1]
 maxPosStep, maxYawStep = 0, 0
 local sawExitEdge, maxLatStep = false, 0
 local prevX = sim.pose(1)
+local midShiftRow = nil
 for _ = 1, 500 do
     sim.advance(0.01)
     local row = states()[1]
@@ -482,6 +477,9 @@ for _ = 1, 500 do
         sawExitEdge = true
         maxLatStep = math.max(maxLatStep, math.abs(cx - prevX))
     end
+    if not midShiftRow and cy >= 4.5 and cx > 0.25 and cx < 0.8 then
+        midShiftRow = { row[1], row[2], row[3], row[4], row[5], row[6] }
+    end
     prevX = cx
     prevRow = row
 end
@@ -491,6 +489,53 @@ assert(maxPosStep < 0.5 and maxYawStep <= 30,
 local exitX = sim.pose(1)
 assert(exitX > 1.0 and maxLatStep < 0.05,
     "lateral offset smoothly converges to 2-lane target lane without snapping (exitX=" .. tostring(exitX) .. ", maxLatStep=" .. tostring(maxLatStep) .. ")")
+
+-- restore() and pause -> resume() preserve actual lateral offset during mid-lane-shift (no 1.6 m snap to x = 2.0).
+assert(midShiftRow, "captured mid-lane-shift snapshot row")
+local expectedX = midShiftRow[2] / 10
+sim.restore({ midShiftRow })
+local restoredX = sim.pose(1)
+assert(math.abs(restoredX - expectedX) < 0.15,
+    "restore() preserves mid-shift lateral offset without snapping to lane center (got " .. tostring(restoredX) .. ", want ~" .. tostring(expectedX) .. ")")
+for _ = 1, 300 do sim.advance(0.01) end
+local afterRestoreX = sim.pose(1)
+assert(afterRestoreX > restoredX + 0.5, "ghost smoothly converges toward target lane after restore()")
+
+sim.restore({ midShiftRow })
+sim.pause(1)
+sim.resume(1, midShiftRow[2], midShiftRow[3], midShiftRow[4], midShiftRow[5])
+local resumedX = sim.pose(1)
+assert(math.abs(resumedX - expectedX) < 0.15,
+    "resume() preserves mid-shift lateral offset without snapping to lane center (got " .. tostring(resumedX) .. ", want ~" .. tostring(expectedX) .. ")")
+for _ = 1, 300 do sim.advance(0.01) end
+local afterResumeX = sim.pose(1)
+assert(afterResumeX > resumedX + 0.5, "ghost smoothly converges toward target lane after resume()")
+
+-- Inner-lane 0.6 m short-edge traversal (++ approach starting at (-5, +2), lat = -2 m) into BOTH + and ++ exits.
+for _, exitLanes in ipairs({ "+", "++" }) do
+    nodes = {
+        a = { pos = vec3(-30, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "++" } } },
+        b = { pos = vec3(0, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = exitLanes } } },
+        c = { pos = vec3(0, 0.6, 3), radius = 4, links = { d = { inNode = "c", oneWay = true, lanes = exitLanes } } },
+        d = { pos = vec3(0, 30, 3), radius = 4 },
+    }
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 1, -50, 20, 90, 80, 0 } })
+    local pRow = states()[1]
+    local innerMaxYaw = 0
+    for _ = 1, 400 do
+        sim.advance(0.01)
+        local row = states()[1]
+        assert(row)
+        innerMaxYaw = math.max(innerMaxYaw, yawDelta(pRow[4], row[4]))
+        assert(row[4] >= 0 and row[4] <= 90 and row[4] <= pRow[4],
+            "inner-lane 0.6 m turn (++ -> " .. exitLanes .. ") rotates yaw monotonically from 90 to 0 (prev=" .. tostring(pRow[4]) .. ", cur=" .. tostring(row[4]) .. ")")
+        pRow = row
+    end
+    assert(innerMaxYaw <= 30,
+        "inner-lane 0.6 m turn (++ -> " .. exitLanes .. ") avoids 211 deg yaw flip (maxYaw=" .. tostring(innerMaxYaw) .. ")")
+end
 
 -- fill() validates spawn ring against published Bezier pose (focus at (0, 140.1)).
 nodes = {
