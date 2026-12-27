@@ -170,7 +170,6 @@ end
 local function update(dt, camera, shape)
     time = time + dt
     if not camera or not shape then return end
-    if roads.beginFrame then roads.beginFrame() end
     local lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
     local nearby = {}
     local rendered = {}

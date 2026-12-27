@@ -167,35 +167,39 @@ local function consumeRay()
 end
 
 local function castGround(x, y, zStart, maxDist)
-    if not consumeRay() then return nil end
+    if not consumeRay() then return nil, true end
     if be and be.getSurfaceHeightBelow then
         probe = probe or vec3(0, 0, 0)
         probe.x, probe.y, probe.z = x, y, zStart
         local h = be:getSurfaceHeightBelow(probe)
-        if h and h >= zStart - maxDist then return h end
-        return nil
+        if h and h >= zStart - maxDist then return h, false end
+        return nil, false
     end
     if castRayStatic then
         downDir = downDir or vec3(0, 0, -1)
         local depth = castRayStatic(vec3(x, y, zStart), downDir, maxDist)
-        if depth and depth < maxDist then return zStart - depth end
+        if depth and depth < maxDist then return zStart - depth, false end
     end
-    return nil
+    return nil, false
 end
 
 -- Render-only ground probe using graph elevation as a guide so an overhead bridge
 -- doesn't pull traffic off its road. Shares the per-frame raycast budget.
+-- Returns (height, budgetExhausted).
 local function surface(x, y, zg)
-    local h = castGround(x, y, zg + 3, 7)
-    if not h or h < zg - 6 then return nil end
+    local h, out = castGround(x, y, zg + 3, 7)
+    if out then return nil, true end
+    if not h or h < zg - 6 then return nil, false end
     if h > zg + 0.8 then
-        local h2 = castGround(x, y, zg + 1.2, 5.2)
-        if h2 and h - h2 > 1.2 and h2 > zg - 1 then return h2 end
+        local h2, out2 = castGround(x, y, zg + 1.2, 5.2)
+        if out2 then return h, true end
+        if h2 and h - h2 > 1.2 and h2 > zg - 1 then return h2, false end
     end
-    return h
+    return h, false
 end
 
 -- Render-only, after the caller checks local viewing distance; returns (z, roll).
+-- Never caches an incomplete sample when the per-frame raycast budget runs out.
 local function profile(edge, distance, lane)
     local clamped = math.max(0, math.min(edge.length, distance))
     local sample = math.floor(clamped / PSTEP + 0.5)
@@ -208,13 +212,20 @@ local function profile(edge, distance, lane)
         end
         local s = math.min(sample * PSTEP, edge.length)
         local x, y, zg = point(edge, s, lane)
-        local zm = surface(x, y, zg)
-        local zl = surface(x - edge.dy * PSIDE, y + edge.dx * PSIDE, zg)
-        local zr = surface(x + edge.dy * PSIDE, y - edge.dx * PSIDE, zg)
+        local zm, outM = surface(x, y, zg)
+        local zl, outL
+        if not outM then zl, outL = surface(x - edge.dy * PSIDE, y + edge.dx * PSIDE, zg) end
+        local zr, outR
+        if not outM and not outL then zr, outR = surface(x + edge.dy * PSIDE, y - edge.dx * PSIDE, zg) end
         local zc = zm or zg
-        if not zl or math.abs(zl - zc) > 0.3 then zl = zc end
-        if not zr or math.abs(zr - zc) > 0.3 then zr = zc end
-        entry = { off = zc - zg, roll = (zr - zl) / (2 * PSIDE) }
+        local lVal = (zl and math.abs(zl - zc) <= 0.3) and zl or zc
+        local rVal = (zr and math.abs(zr - zc) <= 0.3) and zr or zc
+        local roll = (rVal - lVal) / (2 * PSIDE)
+        if outM or outL or outR then
+            local _, _, z = point(edge, distance, lane)
+            return z + (zc - zg), roll
+        end
+        entry = { off = zc - zg, roll = roll }
         heights[key] = entry
     end
     local _, _, z = point(edge, distance, lane)

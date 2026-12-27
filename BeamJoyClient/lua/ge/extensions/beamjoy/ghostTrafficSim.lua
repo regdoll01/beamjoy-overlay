@@ -143,35 +143,38 @@ end
 
 local function ghostPose(ghost)
     local e, s, lane = ghost.edge, ghost.s, ghost.lane
-    local pe, pf, ps
+    local pe, l0, pf, l2, ps
     local nextEdge = ghost.nextEdge
-    if nextEdge and s > e.length - blendDist(e, nextEdge) then
-        pe, pf, ps = e, nextEdge, s - (e.length - blendDist(e, nextEdge))
-    elseif ghost.prevEdge and s < blendDist(ghost.prevEdge, e) then
-        pe, pf, ps = ghost.prevEdge, e, s + blendDist(ghost.prevEdge, e)
+    local prevEdge = ghost.prevEdge
+    local dNext = nextEdge and blendDist(e, nextEdge) or 0
+    local dPrev = prevEdge and blendDist(prevEdge, e) or 0
+    if nextEdge and dNext > 0 and s > e.length - dNext then
+        pe, l0 = e, math.max(1, math.min(lane, #e.lanes))
+        pf, l2 = nextEdge, math.max(1, math.min(lane, #nextEdge.lanes))
+        ps = s - (e.length - dNext)
+    elseif prevEdge and dPrev > 0 and s < dPrev then
+        pe, l0 = prevEdge, math.max(1, math.min(ghost.prevLane or lane, #prevEdge.lanes))
+        pf, l2 = e, math.max(1, math.min(lane, #e.lanes))
+        ps = s + dPrev
     end
     if pe then
         local d = blendDist(pe, pf)
         if d > 0 then
-            local l0 = math.min(lane, #pe.lanes)
-            local l2 = math.min(lane, #pf.lanes)
             local x0, y0 = edgePointLat(pe, pe.length - d, edgeLaneLat(pe, pe.length - d, l0))
-            local x2, y2 = edgePointLat(pf, d, edgeLaneLat(pf, d, l2))
-            local xa, ya = edgePointLat(pe, pe.length, edgeLaneLat(pe, pe.length, l0))
-            local xb, yb = edgePointLat(pf, 0, edgeLaneLat(pf, 0, l2))
-            local cx, cy = (xa + xb) * 0.5, (ya + yb) * 0.5
-            local den = pe.dx * pf.dy - pe.dy * pf.dx
-            if math.abs(den) > 0.08 then
-                local u = ((xb - x0) * pf.dy - (yb - y0) * pf.dx) / den
-                if u > 0 and u < 3 * d then cx, cy = x0 + pe.dx * u, y0 + pe.dy * u end
-            end
+            local x3, y3 = edgePointLat(pf, d, edgeLaneLat(pf, d, l2))
+            local chord = math.sqrt((x3 - x0) ^ 2 + (y3 - y0) ^ 2)
+            local straight = math.abs(pe.dx * pf.dy - pe.dy * pf.dx) < 0.02
+                and math.abs((x3 - x0) * pe.dy - (y3 - y0) * pe.dx) < 0.01
+            local h = straight and (d * (2 / 3)) or math.max(0.05, chord * 0.42)
+            local x1, y1 = x0 + pe.dx * h, y0 + pe.dy * h
+            local x2, y2 = x3 - pf.dx * h, y3 - pf.dy * h
             local t = ps / (2 * d)
             if t < 0 then t = 0 elseif t > 1 then t = 1 end
             local u = 1 - t
-            local x = u * u * x0 + 2 * u * t * cx + t * t * x2
-            local y = u * u * y0 + 2 * u * t * cy + t * t * y2
-            local sx = 2 * u * (cx - x0) + 2 * t * (x2 - cx)
-            local sy = 2 * u * (cy - y0) + 2 * t * (y2 - cy)
+            local x = u * u * u * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t * t * t * x3
+            local y = u * u * u * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t * t * t * y3
+            local sx = 3 * u * u * (x1 - x0) + 6 * u * t * (x2 - x1) + 3 * t * t * (x3 - x2)
+            local sy = 3 * u * u * (y1 - y0) + 6 * u * t * (y2 - y1) + 3 * t * t * (y3 - y2)
             local l = math.sqrt(sx * sx + sy * sy)
             if l < 1e-4 then sx, sy = e.dx, e.dy else sx, sy = sx / l, sy / l end
             return x, y, sx, sy
@@ -281,10 +284,14 @@ local function considerConstraint(state, gap, leaderSpeed, isReal, stopGap, minG
 end
 
 local function signalStop(ghost, nextEdge, dt)
-    if type(signals) ~= "table" then return nil, nil end
+    if type(signals) ~= "table" then
+        ghost.signDone, ghost.signWait = nil, 0
+        return nil, nil
+    end
     local plan = ghost.plan
     local dist = -ghost.s
     local count = (plan and #plan > 0) and #plan or (nextEdge and 1 or 0)
+    local sawSignDone = false
     for k = 0, count do
         local pe = k == 0 and ghost.edge or ((plan and plan[k]) or nextEdge)
         if not pe or dist > 60 then break end
@@ -302,12 +309,15 @@ local function signalStop(ghost, nextEdge, dt)
                         local d = dist + sl - 3.5
                         if d > -1.5 then
                             if action == 3 then
-                                if ghost.signDone ~= sd then
+                                if ghost.signDone == sd then
+                                    sawSignDone = true
+                                else
                                     local stopWaitDist = (ghost.s0 or STOP_GAP_GHOST) + 2
                                     if ghost.speed < 0.3 and d < stopWaitDist then
                                         ghost.signWait = (ghost.signWait or 0) + (dt or 0)
                                         if ghost.signWait > STOP_SIGN_WAIT then
                                             ghost.signDone, ghost.signWait = sd, 0
+                                            sawSignDone = true
                                         else
                                             return math.max(0, d), "stop"
                                         end
@@ -324,6 +334,9 @@ local function signalStop(ghost, nextEdge, dt)
             end
         end
         dist = dist + pe.length
+    end
+    if ghost.signDone and not sawSignDone then
+        ghost.signDone, ghost.signWait = nil, 0
     end
     return nil, nil
 end
@@ -535,7 +548,7 @@ local function move(ghost, dt, grid, position, occupancy)
             break
         end
         ghost.s = ghost.s - ghost.edge.length
-        ghost.prevEdge = ghost.edge
+        ghost.prevEdge, ghost.prevLane = ghost.edge, ghost.lane
         ghost.edge, ghost.lane = edge, math.min(ghost.lane, #edge.lanes)
         if ghost.plan then table.remove(ghost.plan, 1) end
         ghost.nextEdge = nil
@@ -602,7 +615,9 @@ local function fill(limit)
         if #list > 0 then
             local edge = list[math.random(#list)]
             local s, lane = math.random() * edge.length, math.random(#edge.lanes)
-            local x, y = roads.point(edge, s, lane)
+            local candidate = { edge = edge, s = s, lane = lane, speed = edge.speed, flags = 0, plan = {} }
+            ensureNextEdge(candidate)
+            local x, y = ghostPose(candidate)
             local closestFocus, d2 = nearest(x, y)
             local clear = d2 >= SPAWN_MIN ^ 2 and d2 > KEEP ^ 2 and d2 < SPAWN ^ 2
             if clear then
@@ -613,16 +628,14 @@ local function fill(limit)
             if clear then
                 for _, other in pairs(ghosts) do
                     if not other.paused then
-                        local ox, oy = roads.point(other.edge, other.s, other.lane)
+                        local ox, oy = ghostPose(other)
                         if (x - ox) ^ 2 + (y - oy) ^ 2 < 36 then clear = false; break end
                     end
                 end
             end
             if clear then
                 nextId = nextId + 1
-                local ghost = applyDriverProfile(nextId, { edge = edge, s = s, lane = lane, speed = edge.speed, flags = 0, plan = {} })
-                ensureNextEdge(ghost)
-                ghosts[nextId] = ghost
+                ghosts[nextId] = applyDriverProfile(nextId, candidate)
                 spawned[#spawned + 1] = nextId
                 total = total + 1
                 counts[closestFocus] = (counts[closestFocus] or 0) + 1

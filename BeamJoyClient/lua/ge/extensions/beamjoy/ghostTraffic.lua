@@ -144,6 +144,7 @@ local function onUpdate(dt, dtSim)
     local playerVehicle = be:getPlayerVehicle(0)
     local pos = playerVehicle and playerVehicle:getPosition()
     local roadReady = roads.build()
+    if roadReady and roads.beginFrame then roads.beginFrame() end
     local native = beamjoy_traffic
     local canBake = roadReady and native and native.data.backend == "ghost" and native.isNativeIdle()
     local shape = bake.update(dt, pos or cameraPosition, canBake)

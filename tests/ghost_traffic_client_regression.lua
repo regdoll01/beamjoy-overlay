@@ -384,6 +384,147 @@ sim.restore({ { 1, 399, 0, 90, 0, 0 } })
 for _ = 1, 320 do sim.advance(0.15) end
 assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")
 
+-- Bezier continuity across ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
+local function yawDelta(a, b)
+    local d = (b - a + 180) % 360 - 180
+    return math.abs(d)
+end
+nodes = {
+    a = { pos = vec3(-50, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "++" } } },
+    b = { pos = vec3(0, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = "+" } } },
+    c = { pos = vec3(0, 50, 3), radius = 4 },
+}
+assert(roads.build())
+sim.reset()
+-- Lane 2 of ++ at y = +2.0 m (left lane), transitioning to single + lane.
+sim.restore({ { 1, -100, 20, 90, 100, 0 } })
+local prevRow = states()[1]
+local maxPosStep, maxYawStep = 0, 0
+for _ = 1, 250 do
+    sim.advance(0.01)
+    local row = states()[1]
+    assert(row)
+    local dx, dy = (row[2] - prevRow[2]) / 10, (row[3] - prevRow[3]) / 10
+    maxPosStep = math.max(maxPosStep, math.sqrt(dx * dx + dy * dy))
+    maxYawStep = math.max(maxYawStep, yawDelta(prevRow[4], row[4]))
+    prevRow = row
+end
+assert(maxPosStep < 0.5 and maxYawStep < 6, "Bezier ++ -> + transition stays continuous without position/yaw jumps")
+
+nodes = {
+    a = { pos = vec3(-30, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "+" } } },
+    b = { pos = vec3(0, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = "++" } } },
+    c = { pos = vec3(0, 0.6, 3), radius = 4, links = { d = { inNode = "c", oneWay = true, lanes = "++" } } },
+    d = { pos = vec3(0, 30, 3), radius = 4 },
+}
+assert(roads.build())
+sim.reset()
+sim.restore({ { 1, -50, 0, 90, 80, 0 } })
+prevRow = states()[1]
+maxPosStep, maxYawStep = 0, 0
+for _ = 1, 200 do
+    sim.advance(0.01)
+    local row = states()[1]
+    assert(row)
+    local dx, dy = (row[2] - prevRow[2]) / 10, (row[3] - prevRow[3]) / 10
+    maxPosStep = math.max(maxPosStep, math.sqrt(dx * dx + dy * dy))
+    maxYawStep = math.max(maxYawStep, yawDelta(prevRow[4], row[4]))
+    prevRow = row
+end
+assert(maxPosStep < 0.5 and maxYawStep <= 30, "short 0.6 m edge (+ -> ++) exits Bezier smoothly without 75 deg yaw snap")
+
+-- fill() validates spawn ring against published Bezier pose (focus at (0, 140.1)).
+nodes = {
+    a = { pos = vec3(-50, 0, 3), radius = 3, links = { b = { inNode = "a", oneWay = true, lanes = "+" } } },
+    b = { pos = vec3(0, 0, 3), radius = 3, links = { c = { inNode = "b", oneWay = true, lanes = "+" } } },
+    c = { pos = vec3(0, 50, 3), radius = 3 },
+}
+assert(roads.build())
+sim.reset()
+sim.setFoci({ { 1, 0, 140.1 } })
+math.randomseed(42)
+for _ = 1, 40 do sim.fill(20) end
+for _, row in ipairs(sim.snapshot()) do
+    local d = math.sqrt((row[2] / 10) ^ 2 + (row[3] / 10 - 140.1) ^ 2)
+    assert(d >= 140 and d <= 340, "spawned Bezier pose sits strictly inside [140, 340] m")
+end
+
+-- Repeated passes over the same STOP sign (action = 3) re-arm and wait both times.
+nodes = {
+    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "+" } } },
+    b = { pos = vec3(100, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = "+" } } },
+    c = { pos = vec3(100, 100, 3), radius = 4, links = { d = { inNode = "c", oneWay = true, lanes = "+" } } },
+    d = { pos = vec3(0, 100, 3), radius = 4, links = { a = { inNode = "d", oneWay = true, lanes = "+" } } },
+}
+assert(roads.build())
+sim.reset()
+sim.setSignals({ a = { b = { { action = 3, pos = vec3(50, 0, 3) } } } })
+sim.restore({ { 1, 200, 0, 90, 100, 0 } })
+local passStops = { 0, 0 }
+local passIndex, onApproach = 1, true
+for _ = 1, 600 do
+    sim.advance(0.1)
+    local row = states()[1]
+    assert(row)
+    local x, y, spd = row[2] / 10, row[3] / 10, row[5] / 10
+    local inApproach = y < 15 and x >= 15 and x <= 50
+    if inApproach then
+        if not onApproach then
+            passIndex = passIndex + 1
+            onApproach = true
+        end
+        if passIndex <= 2 and spd <= 0.3 then
+            passStops[passIndex] = passStops[passIndex] + 1
+        end
+    elseif y > 25 then
+        onApproach = false
+    end
+    if passIndex >= 2 and y > 25 then break end
+end
+assert(passStops[1] >= 10 and passStops[2] >= 10, "STOP sign re-arms and stops the ghost on repeated passes")
+
+-- Shared 160 rays/frame budget across pre-render profile calls and render.update(), plus no partial roll caching.
+nodes = {
+    a = { pos = vec3(-20, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(200, 0, 3), radius = 4 },
+}
+assert(roads.build())
+render.reset()
+local sharedRays = 0
+local origCast = castRayStatic
+castRayStatic = function(origin)
+    sharedRays = sharedRays + 1
+    return 3
+end
+roads.beginFrame()
+local preEdge = roads.closest(0, 0, 1, 0, 10)
+roads.profile(preEdge, 0, 1)
+assert(sharedRays == 3, "pre-render profile consumes 3 rays from shared budget")
+local crowd = {}
+for i = 1, 40 do crowd[i] = { i, i * 40, 0, 90, 0, 0 } end
+render.receive(crowd)
+render.update(0.1, vec3(0, 10, 3), "traffic.dae")
+assert(sharedRays <= roads.RAYS_PER_FRAME, "combined profile + render rays never exceed RAYS_PER_FRAME")
+render.reset()
+
+-- Incomplete bank roll sample (3 rays left, bridge check consumes 2 for zm) must NOT be cached.
+local bankEdge = roads.closest(80, 0, 1, 0, 10)
+roads.beginFrame()
+castRayStatic = function() return 3 end
+while roads.getRayBudget() > 3 do roads.surface(50, 0, 3) end
+assert(roads.getRayBudget() == 3)
+castRayStatic = function(origin)
+    -- Plane with +0.10 roll (right side -Y higher) and elevation > zg + 0.8 to trigger bridge probe.
+    local z = 4.2 - origin.y * 0.10
+    return origin.z - z
+end
+local _, approxRoll = roads.profile(bankEdge, 180, 1)
+roads.beginFrame()
+local _, exactRoll = roads.profile(bankEdge, 180, 1)
+assert(math.abs(approxRoll - 0.10) > 0.01 and math.abs(exactRoll - 0.10) < 0.01,
+    "incomplete bank roll probe is not cached and recovers exact roll next frame")
+castRayStatic = origCast
+
 local configReads, spawnCalls, bakeLogs = {}, 0, {}
 jsonReadFile = function(path)
     configReads[#configReads + 1] = path
@@ -475,12 +616,19 @@ assert(bake.update(0, nil, false) == shape and loadedMaterial == materialPath, "
 local snapHandler, statePublishes = nil, 0
 local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
 local function noop() end
-package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = { reset = noop, build = function() return true end }
+local callOrder = {}
+package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
+    reset = noop, build = function() return true end,
+    beginFrame = function() callOrder[#callOrder + 1] = "beginFrame" end,
+}
 package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
     reset = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop, snapshot = function() return {} end,
     fill = function() return newIds end,
 }
-package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = { reset = noop, update = noop }
+package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
+    reset = noop,
+    update = function() callOrder[#callOrder + 1] = "render" end,
+}
 package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, update = noop }
 AddEventHandler = function(_, callback) snapHandler = callback end
 jsonDecode = function() return malformedPacket end
@@ -501,6 +649,11 @@ beamjoy_communications_ui = {
     addHandler = function() end,
 }
 beamjoy_ghostTrafficPool = require("ge/extensions/beamjoy/ghostTrafficPool")
+local origPoolUpdate = beamjoy_ghostTrafficPool.update
+beamjoy_ghostTrafficPool.update = function(...)
+    callOrder[#callOrder + 1] = "pool"
+    return origPoolUpdate(...)
+end
 local ghostTraffic = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTraffic.lua")
 ghostTraffic.onInit()
 handlers.ghostTrafficState({ active = true, generation = 5, maxGhosts = 20 })
@@ -511,7 +664,11 @@ for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "
 end
 handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {} })
 newIds = { 42, 42 }
+callOrder = {}
 ghostTraffic.onUpdate(4)
+assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
+    "onUpdate resets ray budget once before pool and render updates")
+beamjoy_ghostTrafficPool.update = origPoolUpdate
 assert(#meta == 0)
 ghostTraffic.onUpdate(1)
 assert(#meta == 1 and meta[1][1] == 5 and #meta[1][2] == 1 and meta[1][2][1] == 42)
