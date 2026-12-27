@@ -1207,6 +1207,9 @@ end
 ---@param ctxt BJSContext
 ---@param opts table?
 local function escortStart(ctxt, opts)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if not ctxt.sender then return end
     -- starting a session ends any spectating this player was doing, otherwise the client would
     -- keep receiving escortSpectateUpdate for the old session next to its new session payload
@@ -1282,6 +1285,9 @@ end
 ---@param ctxt BJSContext
 ---@param sessionId string
 local function escortJoin(ctxt, sessionId)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if not ctxt.sender then return end
     -- joining ends any spectating this player was doing (same reasoning as escortStart)
     local spectateId = M.spectators[ctxt.senderID]
@@ -1445,6 +1451,9 @@ end
 ---@param ctxt BJSContext
 ---@return string? error
 local function escortDebugStart(ctxt)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if findSessionByParticipant(ctxt.senderID) then
         return services_lang.get("error.escort.alreadyInSession", ctxt.sender.lang)
     end

@@ -131,6 +131,7 @@ end
 --- to it, the cursor on I'm ready (direct request : it took scrolling down to the button)
 ---@return string? section
 local function lobbySection()
+    if not beamjoy_context.canStartMode() then return nil end
     local function inState(runner, state)
         return runner ~= nil and runner.session ~= nil and runner.session.state == state
     end

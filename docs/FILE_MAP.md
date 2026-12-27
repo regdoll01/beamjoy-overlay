@@ -37,6 +37,7 @@ HUD: `U/footballHud/`, `U/escortHud/`, `U/avalancheHud/`. Локализации
 | Тема | Начальный файл |
 | :--- | :--- |
 | Навигация и окна | `C/mainNav.lua`, UI shell `BeamJoyClient/ui/modModules/beamjoy/beamjoy.js` |
+| Ghost Traffic | `S/services/traffic.lua` → `S/services/ghostTraffic.lua` (хост, AOI, запрет режимов) → `C/ghostTraffic.lua` (управление), `C/ghostTrafficRoads.lua`, `C/ghostTrafficSim.lua`, `C/ghostTrafficRender.lua` и `C/ghostTrafficBake.lua`. Снимки идут отдельным событием `BJGhostTrafficSnap`, настройки — `U/config/general/traffic/`. |
 | Контекст ограничений | `C/context.lua` |
 | Учёт и спавн транспорта | `C/vehicles.lua`, `S/services/vehicles.lua` |
 | Props и каталог | `C/props.lua`, пул Avalanche — `C/avalanchePropPool.lua` и `S/services/avalanchePropPool.lua`, профиль и конфигурации — `S/services/avalancheCatalog.lua` |

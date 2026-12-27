@@ -1,0 +1,226 @@
+<table>
+    <tr>
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.enabled"|translate}}
+        </td>
+        <td>
+            <bj-toggle ng-model="$ctrl.data.enabled"></bj-toggle>
+        </td>
+    </tr>
+    <tr>
+        <td class="text-right">{{"beamjoy.ghostTraffic.backend"|translate}}</td>
+        <td><bj-select ng-model="$ctrl.data.backend" options="$ctrl.backendOptions"></bj-select></td>
+    </tr>
+    <tr ng-show="$ctrl.data.backend === 'ghost'">
+        <td class="text-right">{{"beamjoy.ghostTraffic.maxGhosts"|translate}}</td>
+        <td><bj-slider ng-model="$ctrl.data.ghostMaxGhosts" min="0" max="300"></bj-slider></td>
+    </tr>
+    <tr ng-show="$ctrl.data.backend === 'ghost'">
+        <td class="text-right" title="{{'beamjoy.ghostTraffic.realVehiclesWarning'|translate}}">
+            {{"beamjoy.ghostTraffic.maxRealVehicles"|translate}}
+        </td>
+        <td title="{{'beamjoy.ghostTraffic.realVehiclesWarning'|translate}}">
+            <bj-slider ng-model="$ctrl.data.ghostMaxRealVehicles" min="1" max="25"></bj-slider>
+        </td>
+    </tr>
+    <tbody ng-show="$ctrl.data.backend === 'native'">
+    <tr>
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.amount"|translate}}
+        </td>
+        <td>
+            <div class="d-flex gap-1 align-center">
+                <bj-slider
+                    ng-model="$ctrl.data.amount"
+                    min="5"
+                    max="30"
+                ></bj-slider>
+            </div>
+        </td>
+    </tr>
+    <tr>
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.maxPerPlayer"|translate}}
+        </td>
+        <td>
+            <div class="d-flex gap-1 align-center">
+                <bj-slider
+                    ng-model="$ctrl.data.maxPerPlayer"
+                    min="1"
+                    max="20"
+                ></bj-slider>
+            </div>
+        </td>
+    </tr>
+    <tr ng-hide="$ctrl.hideModels">
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.model"|translate}}
+        </td>
+        <td>
+            <ul>
+                <li
+                    class="pb-1"
+                    ng-repeat="model in $ctrl.data.models"
+                >
+                    <div class="d-flex align-center gap-1">
+                        <button
+                            class="btn"
+                            ng-hide="$ctrl.hideRemoveModel"
+                            ng-click="$ctrl.removeModel($event, model)"
+                            title="{{'beamjoy.common.remove'|translate}}"
+                        >
+                            <icon name="remove" class="danger"></icon>
+                        </button>
+                        <span>{{model}} - {{$ctrl.modelLabels[model]}}</span>
+                    </div>
+                    <div
+                        class="d-flex align-center gap-1 pl-2"
+                        ng-show="$ctrl.showRarity"
+                    >
+                        <span class="text-nowrap">
+                            {{"beamjoy.window.config.tabs.general.traffic.rarity"|translate}}
+                        </span>
+                        <button
+                            class="btn"
+                            ng-click="$ctrl.setRarity(model, 10)"
+                            title="{{'beamjoy.window.config.tabs.general.traffic.rarity.rare'|translate}}"
+                        >
+                            {{"beamjoy.window.config.tabs.general.traffic.rarity.rare"|translate}}
+                        </button>
+                        <button
+                            class="btn"
+                            ng-click="$ctrl.setRarity(model, 50)"
+                            title="{{'beamjoy.window.config.tabs.general.traffic.rarity.medium'|translate}}"
+                        >
+                            {{"beamjoy.window.config.tabs.general.traffic.rarity.medium"|translate}}
+                        </button>
+                        <button
+                            class="btn"
+                            ng-click="$ctrl.setRarity(model, 100)"
+                            title="{{'beamjoy.window.config.tabs.general.traffic.rarity.common'|translate}}"
+                        >
+                            {{"beamjoy.window.config.tabs.general.traffic.rarity.common"|translate}}
+                        </button>
+                        <bj-slider
+                            ng-model="$ctrl.data.weights[model]"
+                            min="0"
+                            max="100"
+                        ></bj-slider>
+                    </div>
+                </li>
+                <li
+                    class="d-flex align-center gap-1"
+                    ng-if="$ctrl.modelOptions.length > 0"
+                >
+                    <button
+                        class="btn success"
+                        ng-disabled="!$ctrl.selectedModel"
+                        ng-click="$ctrl.addModel($event)"
+                    >
+                        <icon name="add"></icon>
+                    </button>
+                    <bj-select
+                        ng-model="$ctrl.selectedModel"
+                        options="$ctrl.modelOptions"
+                    >
+                    </bj-select>
+                </li>
+            </ul>
+        </td>
+    </tr>
+    <tr ng-show="$ctrl.showSmartSelection">
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.smartSelection"|translate}}
+        </td>
+        <td>
+            <bj-toggle ng-model="$ctrl.data.smartSelection"></bj-toggle>
+        </td>
+    </tr>
+    <tr>
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.plateFrontUsage"|translate}}
+        </td>
+        <td>
+            <bj-select
+                ng-model="$ctrl.data.plateFrontUsage"
+                options="$ctrl.plateFrontUsageOptions"
+            >
+            </bj-select>
+        </td>
+    </tr>
+    <tr>
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.plateShape"|translate}}
+        </td>
+        <td>
+            <bj-select
+                ng-model="$ctrl.data.plateShape"
+                options="$ctrl.plateShapeOptions"
+            >
+            </bj-select>
+        </td>
+    </tr>
+    <tr>
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.plateDesign"|translate}}
+        </td>
+        <td>
+            <bj-select
+                ng-model="$ctrl.data.plateDesign"
+                options="$ctrl.plateDesignOptions"
+            >
+            </bj-select>
+        </td>
+    </tr>
+    <tr>
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.parkedAmount"|translate}}
+        </td>
+        <td>
+            <div class="d-flex gap-1 align-center">
+                <bj-slider
+                    ng-model="$ctrl.data.parkedAmount"
+                    min="0"
+                    max="30"
+                ></bj-slider>
+            </div>
+        </td>
+    </tr>
+    <tr ng-hide="$ctrl.data.parkedAmount == 0">
+        <td class="text-right">
+            {{"beamjoy.window.config.tabs.general.traffic.parkedMaxPerPlayer"|translate}}
+        </td>
+        <td>
+            <div class="d-flex gap-1 align-center">
+                <bj-slider
+                    ng-model="$ctrl.data.parkedMaxPerPlayer"
+                    min="1"
+                    max="20"
+                ></bj-slider>
+            </div>
+        </td>
+    </tr>
+    </tbody>
+    <tr>
+        <td colspan="2">
+            <div class="d-flex gap-1">
+                <button
+                    class="btn success w-fitcontent"
+                    ng-class="{'disabled': !$ctrl.dirty}"
+                    ng-disabled="!$ctrl.dirty"
+                    ng-click="$ctrl.save()"
+                >
+                    {{"beamjoy.common.apply"|translate}}
+                </button>
+                <button
+                    class="btn warning w-fitcontent"
+                    ng-class="{'disabled': !$ctrl.dirty}"
+                    ng-disabled="!$ctrl.dirty"
+                    ng-click="$ctrl.cancel()"
+                >
+                    {{"beamjoy.common.cancel"|translate}}
+                </button>
+            </div>
+        </td>
+    </tr>
+</table>
