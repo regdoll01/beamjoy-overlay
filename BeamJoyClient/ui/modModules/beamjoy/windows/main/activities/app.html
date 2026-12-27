@@ -26,25 +26,29 @@
     }
 </style>
 
-<nav class="section-bar" ng-if="$ctrl.sections().length > 1" aria-label="{{'beamjoy.window.main.tabs.races.title' | translate}}">
-    <button
-        type="button"
-        class="section-tab"
-        ng-repeat="section in $ctrl.sections()"
-        ng-class="{active: $ctrl.activeSection === section}"
-        aria-current="{{$ctrl.activeSection === section ? 'page' : 'false'}}"
-        ng-click="$ctrl.changeSection($event, section)"
-    >
-        {{('beamjoy.window.main.tabs.races.sections.' + section) | translate}}
-    </button>
-</nav>
+<p ng-if="$ctrl.ghostTrafficActive">{{"beamjoy.ghostTraffic.modesDisabled"|translate}}</p>
 
-<bj-main-races ng-if="$ctrl.activeSection === 'races'"></bj-main-races>
-<bj-main-bus-lines ng-if="$ctrl.activeSection === 'busLines'"></bj-main-bus-lines>
-<bj-main-hunter ng-if="$ctrl.activeSection === 'hunter'"></bj-main-hunter>
-<bj-main-infected ng-if="$ctrl.activeSection === 'infected'"></bj-main-infected>
-<bj-main-derby ng-if="$ctrl.activeSection === 'derby'"></bj-main-derby>
-<bj-main-escort ng-if="$ctrl.activeSection === 'escort'"></bj-main-escort>
-<bj-main-football ng-if="$ctrl.activeSection === 'football'"></bj-main-football>
-<bj-main-avalanche ng-if="$ctrl.activeSection === 'avalanche'"></bj-main-avalanche>
-<bj-main-jobs ng-if="$ctrl.activeSection === 'jobs'"></bj-main-jobs>
+<div ng-if="!$ctrl.ghostTrafficActive">
+    <nav class="section-bar" ng-if="$ctrl.sections().length > 1" aria-label="{{'beamjoy.window.main.tabs.races.title' | translate}}">
+        <button
+            type="button"
+            class="section-tab"
+            ng-repeat="section in $ctrl.sections()"
+            ng-class="{active: $ctrl.activeSection === section}"
+            aria-current="{{$ctrl.activeSection === section ? 'page' : 'false'}}"
+            ng-click="$ctrl.changeSection($event, section)"
+        >
+            {{('beamjoy.window.main.tabs.races.sections.' + section) | translate}}
+        </button>
+    </nav>
+
+    <bj-main-races ng-if="$ctrl.activeSection === 'races'"></bj-main-races>
+    <bj-main-bus-lines ng-if="$ctrl.activeSection === 'busLines'"></bj-main-bus-lines>
+    <bj-main-hunter ng-if="$ctrl.activeSection === 'hunter'"></bj-main-hunter>
+    <bj-main-infected ng-if="$ctrl.activeSection === 'infected'"></bj-main-infected>
+    <bj-main-derby ng-if="$ctrl.activeSection === 'derby'"></bj-main-derby>
+    <bj-main-escort ng-if="$ctrl.activeSection === 'escort'"></bj-main-escort>
+    <bj-main-football ng-if="$ctrl.activeSection === 'football'"></bj-main-football>
+    <bj-main-avalanche ng-if="$ctrl.activeSection === 'avalanche'"></bj-main-avalanche>
+    <bj-main-jobs ng-if="$ctrl.activeSection === 'jobs'"></bj-main-jobs>
+</div>

@@ -1,0 +1,415 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+local clock, messages, rx, input, native, raw = 10, {}, {}, {}, {}, {}
+GetCurrentTime = function() return clock end
+utils_json = { parse = function(str) return input[str] end, stringifyRaw = function() return "[]" end }
+communications_rx = { addHandler = function(event, callback) rx[event] = callback end }
+communications_tx = {
+    ALL_PLAYERS = -1,
+    sendToPlayer = function(pid, event, ...) messages[#messages + 1] = { pid, event, ... } end,
+}
+MP = {
+    RegisterEvent = function() end, TriggerClientEvent = function() end,
+    CreateTimer = function() return { GetCurrent = function() return clock end } end,
+    GetPlayerName = function(pid) return tostring(pid) end,
+    GetPlayerVehicles = function(pid) return native[pid] end,
+    GetPositionRaw = function(pid, vid)
+        return raw[pid][vid], raw[pid][vid] and "" or "unavailable"
+    end,
+}
+
+local vehicleList = { __index = { filter = function(list, predicate)
+    local count = 0
+    for _, veh in pairs(list) do if predicate(veh) then count = count + 1 end end
+    return { length = function() return count end }
+end } }
+services_groups = { data = { { vehicleCap = 1 } }, getGroupIndex = function() return 1 end }
+services_players = { players = {}, publicView = function(player) return player end }
+local traffic = { enabled = true, backend = "ghost", ghostMaxRealVehicles = 3 }
+services_config = { data = { Traffic = traffic } }
+services_vehicles = dofile("BeamJoyServer/services/vehicles.lua")
+services_ghostTrafficPool = dofile("BeamJoyServer/services/ghostTrafficPool.lua")
+services_ghostTraffic = dofile("BeamJoyServer/services/ghostTraffic.lua")
+services_vehicles.onInit()
+services_ghostTrafficPool.onInit()
+services_ghostTraffic.onInit()
+local ghosts = services_ghostTraffic.getSnapshot
+
+local function last(event, pid)
+    for i = #messages, 1, -1 do
+        if messages[i][2] == event and (not pid or messages[i][1] == pid) then return messages[i] end
+    end
+end
+local function count(event)
+    local n = 0
+    for _, m in ipairs(messages) do if m[2] == event then n = n + 1 end end
+    return n
+end
+local function available(expected, pid)
+    local message = last("ghostTrafficPoolAvailability", pid)
+    assert(message and message[4] == expected, "unexpected number of idle pool slots")
+end
+local function gen()
+    local message = last("ghostTrafficState", -1)
+    return message[3].generation
+end
+local function context(pid)
+    return { senderID = pid, sender = services_players.players[tostring(pid)] }
+end
+local function ready(pid)
+    if not context(pid).sender then
+        services_players.players[tostring(pid)] = { playerID = pid, playerName = tostring(pid),
+            vehicles = setmetatable({ [0] = { isAi = false } }, vehicleList) }
+        native[pid], raw[pid] = {}, { [0] = { pos = { 10 + pid, 10, 10 } } }
+    end
+    rx.clientConnection(context(pid))
+end
+local function spawn(pid, vid, marker, model)
+    input["{}"] = { vid = 100 + vid, pid = pid, jbm = model or "simple_traffic",
+        vcf = { parts = {}, licenseName = marker } }
+    local accepted = services_vehicles.onVehicleSpawn(pid, vid, "{}") ~= 1
+    if accepted then native[pid][vid] = "{}" end
+    return accepted
+end
+local function delete(pid, vid)
+    native[pid][vid] = nil
+    services_vehicles.onVehicleDeleted(pid, vid)
+end
+local function register(pid, vid, generation, cfgIdx)
+    rx.ghostTrafficPoolRegister(context(pid), generation or gen(), vid, cfgIdx)
+end
+local function snapshot(rows, seq)
+    input.snap = { gen(), seq, 1, 1, rows }
+    _BJGhostTrafficSnapshot(last("ghostTrafficHostAssign")[1], "snap")
+end
+local function at(x, y) return { pos = { x, y, 10 }, vel = { 12, 0, 0 }, rot = { 0, 0, 1, 0 } } end
+local function advance(seconds)
+    clock = clock + seconds
+    local rows = {}
+    for _, ghost in pairs(ghosts()) do rows[#rows + 1] = ghost.pose end
+    snapshot(rows, clock)
+    services_ghostTraffic.onSlowUpdate()
+    services_ghostTrafficPool.onUpdate()
+end
+
+services_ghostTraffic.onSlowUpdate()
+ready(1)
+assert(last("ghostTrafficPoolQuota", 1)[4] == 3)
+available(0)
+assert(not spawn(1, 1, "ordinary"), "ordinary spawn is still subject to vehicleCap")
+assert(spawn(1, 1, "BJGPOOL") and spawn(1, 2, "BJGPOOL") and spawn(1, 3, "BJGPOOL"))
+assert(context(1).sender.vehicles[1].isAi and not spawn(1, 4, "BJGPOOL"))
+local parked = count("ghostTrafficRealState")
+native[1][1] = nil
+register(1, 1)
+register(1, 2, gen() - 1)
+assert(count("ghostTrafficRealState") == parked, "registration requires the current generation and native ownership")
+native[1][1] = "{}"
+for vid = 1, 3 do register(1, vid) end
+assert(last("ghostTrafficRealState", -1)[4].active == false)
+available(3)
+local availabilityUpdates = count("ghostTrafficPoolAvailability")
+register(1, 1)
+assert(count("ghostTrafficPoolAvailability") == availabilityUpdates, "re-registering a slot leaves availability unchanged")
+ready(2)
+assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 0)
+available(0)
+assert(not spawn(2, 1, "BJGPOOL"), "revoked quota is not reusable before native deletion")
+delete(1, 3)
+assert(last("ghostTrafficPoolQuota", 2)[4] == 1 and spawn(2, 1, "BJGPOOL"))
+register(2, 1)
+assert(not spawn(2, 2, "BJGPOOL"))
+available(3)
+ready(2)
+available(3, 2)
+
+snapshot({ { 1, 100, 100, 0, 50, 0 }, { 2, 200, 200, 0, 50, 0 },
+    { 3, 300, 300, 0, 50, 0 }, { 4, 400, 400, 0, 50, 0 } }, 1)
+local promoted = count("ghostTrafficSimPause")
+rx.ghostTrafficPromote(context(1), gen(), 1)
+local first = last("ghostTrafficRealState", -1)[4]
+available(2)
+rx.ghostTrafficPromote(context(2), gen(), 1)
+assert(ghosts()[1].mode == "PROMOTING" and count("ghostTrafficSimPause") == promoted + 1 and first.ownerPID == 1)
+rx.ghostTrafficPromoteAck(context(2), gen(), 1, first.serverVID, first.lease, 10)
+assert(ghosts()[1].mode == "PROMOTING", "only the owner can acknowledge")
+rx.ghostTrafficPromoteAck(context(1), gen(), 1, first.serverVID, first.lease, 10)
+assert(ghosts()[1].mode == "REAL")
+rx.ghostTrafficPromote(context(2), gen(), 2)
+local second = last("ghostTrafficRealState", -1)[4]
+assert(second.ownerPID == 2)
+available(1)
+rx.ghostTrafficPromote(context(2), gen(), 3)
+assert(last("ghostTrafficRealState", -1)[4].ownerPID == 1, "falls back to a nearby owner's idle slot")
+available(0)
+rx.ghostTrafficPromote(context(1), gen(), 4)
+assert(ghosts()[4].mode == "GHOST", "an exhausted pool refuses promotion")
+raw[1][1], raw[1][0] = at(10, 10), at(300, 300)
+rx.ghostTrafficDemote(context(1), gen(), 1, 999, 999, 0, 0)
+assert(ghosts()[1].mode == "REAL", "the second player is still nearby")
+advance(2)
+assert(ghosts()[1].mode == "REAL" and ghosts()[2].mode == "PROMOTING")
+advance(1)
+assert(ghosts()[2].mode == "GHOST" and ghosts()[3].mode == "GHOST")
+available(2)
+local timedOut = last("ghostTrafficRealState", -1)[4]
+assert(timedOut.active == false and timedOut.pose and last("ghostTrafficSimResume", 1))
+rx.ghostTrafficPromoteAck(context(2), gen(), 2, second.serverVID, second.lease, 10)
+assert(ghosts()[2].mode == "GHOST", "late ACK cannot commit a released lock")
+
+raw[2][0] = at(400, 400)
+raw[1][1] = at(21, 10)
+rx.ghostTrafficDemote(context(1), gen(), 1, 999, 999, 0, 0)
+local inactive = last("ghostTrafficRealState", -1)[4]
+assert(ghosts()[1].mode == "GHOST" and not inactive.active and inactive.ghostId == 1)
+available(3)
+assert(inactive.pose[2] == 210 and inactive.pose[4] == 0 and inactive.pose[5] == 120)
+assert(last("ghostTrafficSimResume", 1)[4] == 1)
+raw[2][0] = at(20, 10)
+advance(4)
+rx.ghostTrafficPromote(context(2), gen(), 1)
+assert(ghosts()[1].mode == "GHOST")
+advance(1)
+rx.ghostTrafficPromote(context(2), gen(), 1)
+local reused = last("ghostTrafficRealState", -1)[4]
+assert(ghosts()[1].mode == "PROMOTING" and reused.serverVID == second.serverVID)
+rx.ghostTrafficPromoteAck(context(2), gen(), 1, reused.serverVID, reused.lease, 10)
+assert(ghosts()[1].mode == "REAL")
+raw[2][1] = at(27, 20)
+services_ghostTraffic.onPlayerDisconnect(2)
+assert(ghosts()[1].mode == "GHOST" and ghosts()[1].pose[2] == 270)
+assert(last("ghostTrafficSimResume", 1)[5] == 270 and last("ghostTrafficPoolQuota", 1)[4] == 3)
+available(2)
+
+local beforeMap = gen()
+services_ghostTraffic.onMapChanged()
+assert(gen() > beforeMap and not next(ghosts()))
+ready(1)
+register(1, 1, beforeMap)
+local broadcasts = count("ghostTrafficRealState")
+register(1, 1)
+assert(count("ghostTrafficRealState") == broadcasts, "a retiring slot cannot register in the new generation")
+assert(last("ghostTrafficPoolQuota", 1)[4] == 1, "native cars retiring across the map reset still occupy the cap")
+available(0)
+delete(1, 1)
+delete(1, 2)
+assert(last("ghostTrafficPoolQuota", 1)[4] == 3)
+
+for limit = 1, 25 do
+    traffic.ghostMaxRealVehicles = limit
+    services_ghostTraffic.settingsChanged()
+    ready(2)
+    ready(3)
+    local sum = 0
+    for pid = 1, 3 do
+        local q = last("ghostTrafficPoolQuota", pid)
+        assert(q[3] == gen())
+        sum = sum + q[4]
+        for vid = 1, q[4] do assert(spawn(pid, vid, "BJGPOOL")) end
+        assert(not spawn(pid, q[4] + 1, "BJGPOOL"))
+    end
+    assert(sum == limit)
+    for pid = 1, 3 do for vid in pairs(native[pid]) do delete(pid, vid) end end
+end
+
+-- Player takeover forget: releases active lease and slot without sending active=false to observers.
+do
+    traffic.ghostMaxRealVehicles = 1
+    services_ghostTraffic.settingsChanged()
+    ready(1)
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 1)
+    assert(spawn(1, 1, "BJGPOOL"))
+    register(1, 1)
+    available(1)
+    snapshot({ { 50, 100, 100, 0, 50, 0 }, { 51, 150, 100, 0, 50, 0 } }, clock)
+    raw[1][0] = at(10, 10)
+    rx.ghostTrafficPromote(context(1), gen(), 50)
+    local activeSlot = last("ghostTrafficRealState", -1)[4]
+    assert(ghosts()[50].mode == "PROMOTING" and activeSlot.serverVID == "1-1")
+    rx.ghostTrafficPromoteAck(context(1), gen(), 50, activeSlot.serverVID, activeSlot.lease, 10)
+    assert(ghosts()[50].mode == "REAL")
+    assert(not spawn(1, 2, "BJGPOOL"), "limit 1 denies replacement while slot is owned")
+
+    local realStateCount = count("ghostTrafficRealState")
+    local resumeCount = count("ghostTrafficSimResume")
+    -- Wrong generation or wrong sender must be ignored.
+    rx.ghostTrafficPoolForget(context(1), gen() - 1, 1)
+    rx.ghostTrafficPoolForget(context(2), gen(), 1)
+    assert(services_ghostTrafficPool.ownsVehicle(1, 1) and ghosts()[50].mode == "REAL")
+
+    -- Owner forgets active slot (player entered it).
+    raw[1][1] = at(12, 10)
+    rx.ghostTrafficPoolForget(context(1), gen(), 1)
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 1), "forget removes slot from pool")
+    assert(ghosts()[50].mode == "GHOST", "forget releases ghost back to GHOST")
+    assert(count("ghostTrafficRealState") == realStateCount, "forget must NOT send ghostTrafficRealState(active=false)")
+    assert(count("ghostTrafficSimResume") == resumeCount + 1, "forget resumes ghost simulation on host")
+    local rem = last("ghostTrafficPoolRemove", -1)
+    assert(rem and rem[4] == "1-1" and rem[5] == 50 and rem[7] == true and rem[8] == activeSlot.slotSeq,
+        "forget broadcasts ghostTrafficPoolRemove with forgotten=true and slotSeq")
+    assert(type(activeSlot.slotSeq) == "number" and activeSlot.slotSeq > 0, "realState carries positive slotSeq")
+    available(0)
+    assert(spawn(1, 2, "BJGPOOL"), "replacement spawn allowed immediately after forget under limit=1")
+    register(1, 2)
+    local secondReg = last("ghostTrafficRealState", -1)[4]
+    assert(type(secondReg.slotSeq) == "number" and secondReg.slotSeq > activeSlot.slotSeq,
+        "slotSeq strictly increases for subsequent admitted slots")
+    available(1)
+
+    -- Moving far away and advancing time never reassigns or times out forgotten slot 1-1.
+    raw[1][0], raw[1][1] = at(400, 400), at(12, 10)
+    advance(2)
+    advance(2)
+    advance(1)
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 1))
+    rx.ghostTrafficPromoteAck(context(1), gen(), 50, "1-1", activeSlot.lease, 10)
+    assert(ghosts()[50].mode == "GHOST", "late ACK for forgotten slot is ignored")
+
+    -- Forget on an idle (parked) slot drops availability and broadcasts forgotten=true with slotSeq.
+    rx.ghostTrafficPoolForget(context(1), gen(), 2)
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 2))
+    available(0)
+    rem = last("ghostTrafficPoolRemove", -1)
+    assert(rem and rem[4] == "1-2" and rem[5] == nil and rem[7] == true and rem[8] == secondReg.slotSeq)
+
+    -- Forget on an unregistered (pending) slot immediately frees capacity and re-admit gets higher slotSeq.
+    assert(spawn(1, 1, "BJGPOOL"))
+    assert(services_ghostTrafficPool.ownsVehicle(1, 1))
+    assert(not spawn(1, 2, "BJGPOOL"), "limit 1 blocks second spawn while pending slot exists")
+    rx.ghostTrafficPoolForget(context(1), gen(), 1)
+    local pendingForget = last("ghostTrafficPoolRemove", -1)
+    assert(pendingForget and pendingForget[4] == "1-1" and pendingForget[7] == true
+        and type(pendingForget[8]) == "number" and pendingForget[8] > secondReg.slotSeq,
+        "forgetting pending slot includes strictly increasing slotSeq")
+    assert(not services_ghostTrafficPool.ownsVehicle(1, 1))
+    assert(spawn(1, 1, "BJGPOOL"), "reused vid=1 spawns immediately after forgetting pending slot")
+    register(1, 1)
+    local readmitState = last("ghostTrafficRealState", -1)[4]
+    assert(readmitState and readmitState.slotSeq > pendingForget[8],
+        "re-admitting reused vid=1 receives a strictly higher slotSeq")
+    delete(1, 1)
+end
+
+-- Urgent promotion preempts a far REAL slot when the pool is exhausted.
+do
+    services_ghostTraffic.onPlayerDisconnect(3)
+    traffic.ghostMaxRealVehicles = 3
+    services_ghostTraffic.settingsChanged()
+    raw[1][0], raw[2][0] = at(0, 0), at(0, 500)
+    ready(1)
+    ready(2)
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 1)
+    assert(spawn(1, 1, "BJGPOOL") and spawn(1, 2, "BJGPOOL") and spawn(2, 1, "BJGPOOL"))
+    register(1, 1); register(1, 2); register(2, 1)
+    available(3)
+    clock = clock + 100
+    snapshot({ { 70, 200, 0, 0, 50, 0 }, { 71, 250, 0, 0, 50, 0 }, { 72, 300, 0, 0, 50, 0 },
+        { 80, 60, 0, 0, 50, 0 }, { 81, 80, 0, 0, 50, 0 } }, clock)
+    local leases = {}
+    for _, id in ipairs({ 70, 71, 72 }) do
+        rx.ghostTrafficPromote(context(1), gen(), id)
+        leases[id] = last("ghostTrafficRealState", -1)[4]
+    end
+    assert(leases[70].serverVID == "1-1" and leases[71].serverVID == "1-2" and leases[72].serverVID == "2-1")
+    available(0)
+    -- 1-1 at 80 m (own), 1-2 at 90 m (own), 2-1 at 130 m from its player (farthest, foreign).
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST", "slots still in PROMOTING are never preempted")
+    for _, id in ipairs({ 70, 71, 72 }) do
+        rx.ghostTrafficPromoteAck(context(leases[id].ownerPID), gen(), id, leases[id].serverVID,
+            leases[id].lease, 10)
+        assert(ghosts()[id].mode == "REAL")
+    end
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST", "a slot younger than 2 s is not preempted")
+    advance(2)
+
+    rx.ghostTrafficPromote(context(1), gen(), 80)
+    rx.ghostTrafficPromote(context(1), gen(), 80, false)
+    rx.ghostTrafficPromote(context(1), gen(), 80, 1)
+    assert(ghosts()[80].mode == "GHOST", "without urgent == true an exhausted pool refuses promotion")
+
+    raw[1][1], raw[1][2], raw[2][1] = at(30, 0), at(50, 0), at(0, 450)
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST", "slots within 55 m of any player are not preempted")
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+
+    -- A stale known position at 85 m is not enough to preempt when the fresh MP read fails.
+    raw[1][1], raw[1][2], raw[2][1] = nil, nil, nil
+    local resumesBeforeStaleRead = count("ghostTrafficSimResume")
+    local stateBeforeStaleRead = count("ghostTrafficRealState")
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    assert(ghosts()[80].mode == "GHOST" and count("ghostTrafficSimResume") == resumesBeforeStaleRead
+        and count("ghostTrafficRealState") == stateBeforeStaleRead,
+        "urgent promotion cannot preempt using a stale pose after MP position read fails")
+    raw[1][1], raw[1][2], raw[2][1] = at(80, 0), at(-90, 0), at(0, 370)
+
+    local resumes = count("ghostTrafficSimResume")
+    rx.ghostTrafficPromote(context(1), gen(), 80, true)
+    local urgentState = last("ghostTrafficRealState", -1)[4]
+    assert(ghosts()[80].mode == "PROMOTING" and urgentState.ghostId == 80 and urgentState.active
+        and urgentState.serverVID == "1-2" and urgentState.ownerPID == 1,
+        "urgent ghost takes the requester's own far slot, not the farthest foreign one")
+    assert(ghosts()[71].mode == "GHOST" and ghosts()[70].mode == "REAL" and ghosts()[72].mode == "REAL")
+    assert(count("ghostTrafficSimResume") == resumes + 1 and last("ghostTrafficSimResume")[4] == 71,
+        "the preempted ghost returns to the host simulation")
+    available(0)
+    rx.ghostTrafficPromote(context(1), gen(), 71, true)
+    assert(ghosts()[71].mode == "GHOST", "the preempted ghost keeps its cooldown")
+
+    rx.ghostTrafficPromoteAck(context(1), gen(), 80, urgentState.serverVID, urgentState.lease, 10)
+    assert(ghosts()[80].mode == "REAL")
+    advance(2)
+    raw[1][1], raw[1][2] = at(30, 0), at(6, 0)
+    rx.ghostTrafficPromote(context(1), gen(), 81, true)
+    local foreignState = last("ghostTrafficRealState", -1)[4]
+    assert(ghosts()[81].mode == "PROMOTING" and ghosts()[72].mode == "GHOST"
+        and foreignState.ghostId == 81 and foreignState.serverVID == "2-1" and foreignState.ownerPID == 2,
+        "with no eligible own slot the farthest foreign slot is preempted")
+end
+
+do
+    delete(1, 1); delete(1, 2); delete(2, 1)
+    traffic.models = { "simple_traffic", "custom_fleet" }
+    services_ghostTraffic.settingsChanged()
+    ready(1); ready(2)
+    local generation = gen()
+    local catalog = {
+        { model = "simple_traffic", config = "vivace_base" },
+        { model = "custom_fleet", config = "compact" },
+    }
+    local host = last("ghostTrafficHostAssign")[1]
+    rx.ghostTrafficCatalog(context(host), generation, catalog)
+    local invalid = { vcf = { licenseName = "BJGPOOL" } }
+    assert(services_ghostTrafficPool.denySpawn(context(1).sender, "outside_catalog", invalid))
+    assert(not services_ghostTrafficPool.admitSpawn(context(1).sender, "outside_catalog", invalid, 10))
+    assert(not spawn(1, 10, "BJGPOOL", "outside_catalog") and not spawn(1, 10, "ordinary", "custom_fleet"))
+    assert(spawn(1, 10, "BJGPOOL") and spawn(1, 11, "BJGPOOL") and spawn(2, 10, "BJGPOOL", "custom_fleet"))
+    assert(context(2).sender.vehicles[10].isAi, "arbitrary catalog models are AI even without traffic in the key")
+    register(1, 10); register(1, 11)
+    local parkedBefore = count("ghostTrafficRealState")
+    register(2, 10, generation, 1)
+    assert(count("ghostTrafficRealState") == parkedBefore, "registration cannot swap the admitted model")
+    register(2, 10, generation, 2)
+    available(3)
+    clock = clock + 100
+    snapshot({ { 111, 200, 0, 90, 50, 2 }, { 112, 250, 0, 90, 50, 2 },
+        { 113, 300, 0, 90, 50, 1 }, { 114, 50, 0, 90, 50, 2 } }, clock)
+    local leases = {}
+    for _, id in ipairs({ 111, 112, 113 }) do
+        rx.ghostTrafficPromote(context(1), generation, id)
+        leases[id] = last("ghostTrafficRealState", -1)[4]
+        rx.ghostTrafficPromoteAck(context(leases[id].ownerPID), generation, id, leases[id].serverVID, leases[id].lease, 10)
+    end
+    assert(leases[111].serverVID == "2-10", "a matching remote config wins over a different local model")
+    assert(leases[112].serverVID == "1-10", "an idle config is available when no exact match remains")
+    advance(2)
+    raw[1][10], raw[1][11], raw[2][10] = at(90, 0), at(-100, 0), at(0, 400)
+    rx.ghostTrafficPromote(context(1), generation, 114, true)
+    local choice = last("ghostTrafficRealState", -1)[4]
+    assert(choice.active and choice.ghostId == 114 and choice.serverVID == "2-10")
+    local resume = last("ghostTrafficSimResume")
+    assert(resume[4] == 111 and resume[9] == 2, "urgent promotion uses a safe match and preserves the victim config")
+end
+print("ghost traffic pool server regression PASS")

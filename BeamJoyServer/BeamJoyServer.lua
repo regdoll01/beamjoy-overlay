@@ -45,7 +45,7 @@ local M = {
         "dao_maps", "dao_vehiclePresets", "dao_vehicleBuilds", "dao_vehicleBuildPhotos", "dao_footballGoals", "dao_escortLeaderboard", "dao_avalancheLeaderboard",
         "services_core", "services_lang", "services_config", "services_groups",
         "services_players", "services_vehicles", "services_chat", "services_cache",
-        "services_permissions", "services_traffic", "services_consoleCommands",
+        "services_permissions", "services_ghostTraffic", "services_ghostTrafficPool", "services_traffic", "services_consoleCommands",
         "services_activityConfig", "services_chatCommands", "services_environment",
         "services_broadcast", "services_maps", "services_mapVote", "services_kickVote",
         "services_clockSync", "services_vehiclePresets", "services_props", "services_races", "services_raceGrid", "services_raceFreeroam",

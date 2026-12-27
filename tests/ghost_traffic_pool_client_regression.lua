@@ -1,0 +1,1253 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+package.path = "BeamJoyClient/lua/?.lua;" .. package.path
+local base = "ge/extensions/beamjoy/ghostTraffic"
+local roads, sim, render = require(base .. "Roads"), require(base .. "Sim"), require(base .. "Render")
+local rx, tx, objects, records, ids, trace = {}, {}, {}, {}, {}, {}
+local spawns, marks, ghostHides, ghostShows, inserted, removed = 0, 0, 0, 0, 0, 0
+local player
+RESET_PHYSICS = 7
+
+vec3 = function(x, y, z) return { x = x, y = y, z = z } end
+quat = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end
+quatFromDir = function() return quat(0, 0, 0, 1) end
+getCameraPosition = function() return player end
+castRayStatic = function() return 3 end
+local nodes = {
+    a = { pos = vec3(-100, 20, 10), radius = 4, links = { b = { inNode = "a" } } },
+    b = { pos = vec3(600, 20, 10), radius = 4, links = {} },
+}
+map = { getMap = function() return { nodes = nodes } end, request = function() end }
+local sceneVehicles = {}
+be = {
+    getObjectByID = function(_, id) return objects[id] end,
+    getPlayerVehicle = function() return player and { getPosition = function() return player end } end,
+    getObjectCount = function()
+        sceneVehicles = {}
+        for _, veh in pairs(objects) do sceneVehicles[#sceneVehicles + 1] = veh end
+        if player then
+            sceneVehicles[#sceneVehicles + 1] = {
+                getActive = function() return true end,
+                getID = function() return -1 end,
+                getPosition = function() return player end,
+                getDirectionVector = function() return vec3(1, 0, 0) end,
+                getVelocity = function() return { x = 0, y = 0, z = 0, length = function() return 0 end } end,
+            }
+        end
+        return #sceneVehicles
+    end,
+    getObject = function(_, index) return sceneVehicles[index + 1] end,
+}
+
+local function makeVehicle(id, pos)
+    local v = {
+        pos = pos, id = id, _active = true, alpha = 1, speed = vec3(13.3, 0, 0),
+        getID = function(self) return self.id end,
+        getActive = function(self) return self._active end,
+        getPosition = function(self) return self.pos end,
+        getDirectionVector = function() return vec3(1, 0, 0) end,
+        getVelocity = function(self) return { x = self.speed.x, y = self.speed.y, z = self.speed.z, length = function() return math.abs(self.speed.x) end } end,
+        setPositionRotation = function(self, x, y, z)
+            self.pos = vec3(x, y, z)
+            trace[#trace + 1] = "teleport"
+        end,
+        requestReset = function(self, mode)
+            assert(mode == RESET_PHYSICS)
+            self.speed = vec3(0, 0, 0)
+            trace[#trace + 1] = "reset"
+        end,
+        setActive = function(self, value)
+            self._active = value == 1 or value == true
+            trace[#trace + 1] = self._active and "activate" or "deactivate"
+        end,
+        setMeshAlpha = function(self, value)
+            self.alpha = value
+            trace[#trace + 1] = value == 0 and "hide" or "show"
+        end,
+        getRefNodeId = function() return 0 end,
+        applyClusterVelocityScaleAdd = function(self, _, _, x, y, z)
+            self.speed = vec3(x, y, z)
+            trace[#trace + 1] = "impulse"
+        end,
+        queueLuaCommand = function(self, cmd)
+            if cmd:find("ai.", 1, true) then self.ai = cmd end
+        end,
+        delete = function(self) objects[self.id] = nil; self.deleted = true end,
+    }
+    objects[id] = v
+    return v
+end
+
+local drivers = {}
+extensions = {
+    MPVehicleGE = {
+        getVehicleByGameID = function(id) return records[ids[id]] end,
+        getVehicleByServerID = function(serverVID) return records[serverVID] end,
+    },
+    gameplay_traffic = {
+        getTrafficData = function() return drivers end,
+        insertTraffic = function(id, ignoreAi, ignoreVehiclePool)
+            assert(not ignoreAi and ignoreVehiclePool)
+            drivers[id] = {}
+            inserted = inserted + 1
+        end,
+        removeTraffic = function(id) drivers[id] = nil; removed = removed + 1 end,
+    },
+}
+local function publishVehicle(id, serverVID)
+    ids[id] = serverVID
+    records[serverVID] = { gameVehicleID = id, isSpawned = true, serverVehicleString = serverVID,
+        serverVehicleID = tonumber(serverVID:match("%-(%d+)$")) }
+end
+jsonReadFile = function(path)
+    assert(path == "/vehicles/simple_traffic/vivace_base.pc")
+    return { parts = {} }
+end
+spawn = { spawnVehicle = function(model, config, pos, _, options)
+    assert(model == "simple_traffic" and type(config.parts) == "table" and config.licenseName == "BJGPOOL")
+    assert(options.licenseText == config.licenseName and options.autoEnterVehicle == false and pos.z == -490)
+    spawns = spawns + 1
+    return makeVehicle(spawns, pos)
+end }
+beamjoy_vehicles = { vehicles = {}, forcedAiVids = {}, markVehicleAsAi = function(id)
+    marks = marks + 1
+    assert(objects[id])
+    beamjoy_vehicles.forcedAiVids[id] = true
+end }
+beamjoy_traffic = { data = { backend = "ghost" }, isNativeIdle = function() return true end }
+beamjoy_communications = {
+    addHandler = function(event, callback) rx[event] = callback; return event end,
+    removeHandler = function(event) rx[event] = nil end,
+    send = function(event, ...) tx[#tx + 1] = { event, ... } end,
+}
+beamjoy_communications_ui = { addHandler = function() end, send = function() end }
+FS = { fileExists = function() return true end }
+local receive
+AddEventHandler = function(_, callback) receive = callback end
+RemoveEventHandler = function() receive = nil end
+local packet
+jsonDecode = function() return packet end
+local function drawSnapshot(rows, seq)
+    packet = { "snapshot", 5, seq, 1, 1, rows }
+    receive("snapshot")
+end
+local function last(event)
+    for i = #tx, 1, -1 do if tx[i][1] == event then return tx[i] end end
+end
+local function count(event)
+    local n = 0
+    for _, packet in ipairs(tx) do if packet[1] == event then n = n + 1 end end
+    return n
+end
+
+local statics = {}
+MatrixF = function() return { setColumn = function() end } end
+createObject = function(kind)
+    assert(kind == "TSStatic")
+    local obj = {
+        setField = function() end, registerObject = function() end, setTransform = function() end,
+        setHidden = function(self, hidden)
+            if hidden then ghostHides = ghostHides + 1 else ghostShows = ghostShows + 1 end
+            self.hidden = hidden
+        end,
+        delete = function(self) self.deleted = true end,
+    }
+    statics[#statics + 1] = obj
+    return obj
+end
+scenetree = { findObject = function() end }
+beamjoy_ghostTrafficPool = require(base .. "Pool")
+local service = require(base)
+service.onInit()
+local stock = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
+rx.ghostTrafficState({ active = true, generation = 5, catalogConfirmed = true, catalog = stock })
+rx.ghostTrafficPoolQuota(4, 25)
+rx.ghostTrafficPoolQuota(5, 2)
+player = vec3(5, 20, 10)
+local function tick(dt) service.onUpdate(dt, dt) end
+tick(1)
+tick(1)
+assert(spawns == 1 and marks == 1 and not last("ghostTrafficPoolRegister"), "only one unresolved spawn at a time")
+publishVehicle(1, "1-0")
+tick(0.1)
+local owner = objects[1]
+assert(owner.pos.z == -490 and owner.speed.x == 0 and owner:getActive() == true and owner.ai == 'ai.setMode("disabled")')
+assert(not last("ghostTrafficPoolRegister"), "the slot is advertised after deactivation")
+tick(0.01)
+assert(owner:getActive() == false and owner.speed.x == 0)
+assert(last("ghostTrafficPoolRegister")[3] == 0)
+rx.ghostTrafficRealState(5, { serverVID = "1-0", active = false })
+tick(1)
+tick(1)
+assert(spawns == 2 and marks == 2)
+publishVehicle(2, "1-1")
+tick(0.1)
+rx.ghostTrafficRealState(5, { serverVID = "1-1", active = false })
+for _ = 1, 4 do tick(1) end
+assert(spawns == 2, "steady quota does not spawn repeatedly")
+
+-- Verify collectVehicles relies on veh:getActive() and beamjoy_vehicles.vehicles[vid].isAi.
+do
+    local realPlayer = makeVehicle(50, vec3(70, 20, 10))
+    local aiCar = makeVehicle(51, vec3(80, 20, 10))
+    local inactiveCar = makeVehicle(52, vec3(90, 20, 10))
+    inactiveCar:setActive(0)
+    local deepCar = makeVehicle(53, vec3(100, 20, -250))
+    ids[50], records["9-0"] = "9-0", { gameVehicleID = 50, ownerID = 9, serverVehicleString = "9-0" }
+    ids[51], records["9-1"] = "9-1", { gameVehicleID = 51, ownerID = 9, serverVehicleString = "9-1" }
+    beamjoy_vehicles.vehicles[50] = { isAi = false }
+    beamjoy_vehicles.vehicles[51] = { isAi = true }
+    assert(realPlayer.active == nil and aiCar.active == nil, "mocks must not expose fake .active field")
+    local collected = beamjoy_ghostTrafficPool.collectVehicles(true)
+    local foundPlayer, foundAi, foundBad = false, false, false
+    for _, obs in ipairs(collected) do
+        if obs.x == 70 then foundPlayer = obs.playerId == 9 end
+        if obs.x == 80 then foundAi = obs.playerId == nil end
+        if obs.x == 90 or obs.x == 100 then foundBad = true end
+    end
+    assert(foundPlayer and foundAi and not foundBad, "collectVehicles reads getActive() and beamjoy_vehicles.vehicles[id].isAi")
+    realPlayer:delete(); aiCar:delete(); inactiveCar:delete(); deepCar:delete()
+    ids[50], ids[51], records["9-0"], records["9-1"] = nil, nil, nil, nil
+    beamjoy_vehicles.vehicles[50], beamjoy_vehicles.vehicles[51] = nil, nil
+end
+
+rx.ghostTrafficRealState(5, { serverVID = "2-0", active = false })
+local remote = makeVehicle(20, vec3(25, 20, -490))
+publishVehicle(20, "2-0")
+tick(0.1)
+assert(remote:getActive() == false, "a parked notification survives remote spawn delay")
+local row1, row2 = { 100, 250, 200, 90, 90, 0 }, { 101, 400, 200, 90, 570, 0 }
+drawSnapshot({ row1, row2 }, 1)
+rx.ghostTrafficPoolAvailability(5, 0)
+rx.ghostTrafficPoolAvailability(4, 2)
+tick(0.5)
+assert(#statics == 2 and not last("ghostTrafficPromote"), "an exhausted pool suppresses promotion requests")
+rx.ghostTrafficPoolAvailability(5, 2)
+local blocker = makeVehicle(21, vec3(26, 20, 10))
+local secondBlocker = makeVehicle(22, vec3(50, 20, 10))
+tick(0.35)
+assert(not last("ghostTrafficPromote"), "both candidates are within 16 m of a real car")
+blocker:delete()
+secondBlocker:delete()
+local aheadBlocker = makeVehicle(23, vec3(62, 20, 10))
+aheadBlocker.speed.x = 0
+local nearSide = makeVehicle(24, vec3(25, 34, 10))
+tick(0.35)
+assert(not last("ghostTrafficPromote"), "16 m radius and 28 m forward stationary check block both candidates")
+aheadBlocker:delete()
+nearSide:delete()
+tick(0.35)
+assert(count("ghostTrafficPromote") == 1 and last("ghostTrafficPromote")[3] == 100)
+tick(0.36)
+tick(0.36)
+assert(count("ghostTrafficPromote") == 1, "global cooldown also applies to different IDs")
+tick(0.36)
+assert(count("ghostTrafficPromote") == 2 and last("ghostTrafficPromote")[3] == 101)
+tick(1.1)
+assert(count("ghostTrafficPromote") == 2, "both IDs still have a per-ghost cooldown")
+drawSnapshot({ row1, row2 }, 2)
+tick(1.9)
+assert(count("ghostTrafficPromote") == 3 and last("ghostTrafficPromote")[3] == 100)
+local oldHide = ghostHides
+local savedClosest, savedProfile = roads.closest, roads.profile
+roads.closest = function(x, y, hx, hy, radius)
+    if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
+end
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 1 })
+tick(0.01)
+assert(remote:getActive() == false and ghostHides == oldHide, "observer waits for a road before waking the parked car")
+roads.closest = savedClosest
+roads.profile = function() return 11 end
+trace = {}
+tick(0.01)
+assert(table.concat(trace, ",") == "activate,reset,teleport", "observer enables physics before resetting and placing the car")
+assert(remote:getActive() == true and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
+    and remote.pos.z == 11 and ghostHides == oldHide + 1, "observer places on road z without +0.35 bounce")
+trace = {}
+tick(0.01)
+assert(#trace == 0, "observer wakes the same physical object only once")
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
+assert(remote:getActive() == false)
+local oldShow = ghostShows
+tick(0.01)
+assert(ghostShows > oldShow and #statics == 2, "demotion restores the pooled ghost")
+
+-- An already active, rematerialized remote can still be underground.
+remote = makeVehicle(20, vec3(25, 20, -490))
+rx.ghostTrafficPoolRemove(5, "2-0")
+roads.profile = function() roads.profile = savedProfile end
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 2 })
+tick(0.01)
+assert(remote:getActive() == true and remote.pos.z == 10, "observer falls back to the exact road edge height")
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
+tick(0.01)
+
+oldHide = ghostHides
+remote = makeVehicle(20, vec3(25, 20, 0 / 0))
+rx.ghostTrafficPoolRemove(5, "2-0")
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 3 })
+trace = {}
+tick(0.01)
+assert(table.concat(trace, ",") == "activate" and ghostHides == oldHide, "NaN is neither a parking depth nor a valid pose")
+remote.pos = vec3(0, 0, 0)
+tick(0.01)
+assert(ghostHides == oldHide, "an unresolved zero pose does not hide the ghost")
+remote.pos = vec3(25, 20, 10)
+tick(0.01)
+assert(ghostHides == oldHide + 1, "valid remote pose hides the ghost in the same update")
+rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
+assert(remote:getActive() == false)
+oldShow = ghostShows
+tick(0.01)
+assert(ghostShows > oldShow and #statics == 2, "demotion restores the pooled ghost")
+
+-- A failed road lookup must leave the owner parked, and a later demotion must park it again.
+roads.closest = function() return nil end
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 2 })
+tick(0.01)
+assert(owner:getActive() == false and owner.pos.z == -490, "failed surface lookup never activates owner underground")
+owner:setActive(1)
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
+assert(owner:getActive() == true and owner.pos.z == -490, "demotion re-parks an owner that woke while marked parked")
+tick(0.01)
+assert(owner:getActive() == false)
+roads.closest = savedClosest
+oldHide = ghostHides
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 3 })
+trace = {}
+tick(0.01)
+assert(table.concat(trace, ",") == "activate,hide,reset,teleport")
+assert(owner:getActive() == true and owner.pos.z == 10 and owner.speed.x == 0 and owner.alpha == 0)
+assert(ghostHides == oldHide, "ghost shell stays visible while hidden real car settles")
+tick(0.04)
+assert(inserted == 0 and not last("ghostTrafficPromoteAck") and owner.speed.x == 0 and owner.alpha == 0 and ghostHides == oldHide)
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
+assert(owner.alpha == 1 and owner.speed.x == 0 and owner.pos.z == -490 and owner:getActive() == true)
+tick(0.11)
+assert(owner:getActive() == false and inserted == 0 and not last("ghostTrafficPromoteAck"), "early demote cancels phase two")
+
+oldHide = ghostHides
+local savedSetShell = render.setShell
+local shellCalls = {}
+render.setShell = function(id, x, y, z, hx, hy)
+    shellCalls[#shellCalls + 1] = { id = id, x = x }
+    return savedSetShell(id, x, y, z, hx, hy)
+end
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = row2, lease = 4 })
+tick(0.01)
+assert(owner.alpha == 0 and shellCalls[#shellCalls] and shellCalls[#shellCalls].x ~= nil, "shell attaches during stabilization")
+-- Losing the BeamMP record mid-stabilization must clear the shell and restore mesh alpha.
+records["1-0"].isSpawned = false
+tick(0.01)
+assert(owner.alpha == 1 and shellCalls[#shellCalls].id == 101 and shellCalls[#shellCalls].x == nil,
+    "lost vehicle mid-stabilization clears shell and restores alpha")
+records["1-0"].isSpawned = true
+render.setShell = savedSetShell
+tick(0.01)
+tick(0.05)
+assert(owner.alpha == 0 and owner.speed.x == 0 and ghostHides == oldHide)
+tick(0.05)
+assert(owner.alpha == 0 and owner.speed.x == 0 and ghostHides == oldHide, "owner waits beyond 0.10 seconds with shell visible")
+tick(0.021)
+assert(owner.alpha == 1 and ghostHides == oldHide + 1 and owner.speed.x == 25 and owner.ai == 'ai.setMode("traffic")')
+assert(inserted == 1 and drivers[1].enableRespawn == false)
+local ack = last("ghostTrafficPromoteAck")
+assert(ack[2] == 5 and ack[3] == 101 and ack[4] == "1-0" and ack[5] == 4 and ack[6] == 10)
+-- Non-zero restHeight from initialNodePosBB offsets placement above roadZ.
+owner = makeVehicle(1, vec3(25, 20, -490))
+owner.initialNodePosBB = { minExtents = vec3(0, 0, -0.35) }
+owner.getInitialNodePosition = function() return vec3(0, 0, 0.05) end
+tick(0.01)
+assert(math.abs(owner.pos.z - 10.40) < 1e-6, "placeOnRoad uses non-zero restHeight from initialNodePosBB")
+assert(owner.alpha == 0 and owner.speed.x == 0)
+tick(0.13)
+assert(owner.alpha == 1 and owner.speed.x == 25)
+-- A rematerialized owner gets a fresh physics reset and reveal delay and keeps measured restHeight.
+owner = makeVehicle(1, vec3(25, 20, -490))
+tick(0.01)
+assert(math.abs(owner.pos.z - 10.40) < 1e-6, "rematerialized owner reuses cached restHeight")
+assert(owner.alpha == 0 and owner.speed.x == 0)
+tick(0.13)
+assert(owner.alpha == 1 and owner.speed.x == 25)
+for _, gap in ipairs({ 24, 13 }) do
+    owner = makeVehicle(1, vec3(25, 20, -490))
+    tick(0.01)
+    blocker = makeVehicle(21, vec3(40 + gap, 20, 10))
+    blocker.speed.x = 0
+    tick(0.13)
+    local expected = gap == 24 and 12.5 or 0
+    assert(owner.alpha == 1 and owner.speed.x == expected, "phase two limits the launch for a car ahead (16-32 m)")
+    blocker:delete()
+end
+-- capReal responds to active real vehicles ahead and restores legal speed mode once clear.
+local aheadCar = makeVehicle(25, vec3(52, 20, 10))
+aheadCar.speed.x = 0
+owner.pos = vec3(40, 20, 10)
+owner.speed.x = 12
+tick(0.15)
+assert(owner.ai and owner.ai:find('ai.setSpeedMode("limit")', 1, true), "capReal limits active AI behind a stopped vehicle")
+aheadCar:delete()
+tick(0.2)
+tick(0.7)
+assert(owner.ai == 'ai.setSpeedMode("legal")', "capReal restores legal speed mode once clear")
+
+-- Intersection non-deadlock: real AI at (-7, 0) along +X must NOT be stopped by a yielding
+-- crossing ghost at (0, -2) along +Y; ghost yields in sim, real passes, then ghost advances.
+do
+    local crossNodes = {
+        wx = { pos = vec3(-40, 0, 10), radius = 4, links = { ex = { inNode = "wx", oneWay = true } } },
+        ex = { pos = vec3(40, 0, 10), radius = 4 },
+        sy = { pos = vec3(0, -40, 10), radius = 4, links = { ny = { inNode = "sy", oneWay = true } } },
+        ny = { pos = vec3(0, 40, 10), radius = 4 },
+    }
+    local savedNodes = nodes
+    nodes = crossNodes
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 200, 0, -20, 0, 0, 0 } })
+    sim.setObstacles({ { x = -7, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    sim.advance(0.15)
+    assert(sim.snapshot()[1][5] == 0, "crossing ghost yields to the real AI car")
+    drawSnapshot({ { 200, 0, -20, 0, 0, 0 } }, 3)
+    owner.pos = vec3(-7, 0, 10)
+    owner.speed.x = 10
+    owner.ai = 'ai.setMode("traffic")'
+    tick(0.15)
+    assert(owner.ai == 'ai.setMode("traffic")', "capReal does not stop real AI for a yielding crossing ghost")
+    -- Once real AI clears the crossing, the ghost accelerates through y > 0.
+    sim.setObstacles({ { x = 15, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    for _ = 1, 20 do sim.advance(0.15) end
+    assert(sim.snapshot()[1][3] > 0, "ghost clears the intersection after the real AI passes")
+
+    -- Oblique crossing (yaw = 28 deg -> dot ~= 0.47, inside former [0.45, 0.50) dead zone):
+    -- ghost yields to real AI at (-6.5, 0), and capReal must NOT stop the real AI.
+    local obliqueNodes = {
+        wx = { pos = vec3(-40, 0, 10), radius = 4, links = { ex = { inNode = "wx", oneWay = true } } },
+        ex = { pos = vec3(40, 0, 10), radius = 4 },
+        sa = { pos = vec3(-1.6 - 20 * math.sin(math.rad(28)), -3.1 - 20 * math.cos(math.rad(28)), 10), radius = 4,
+            links = { na = { inNode = "sa", oneWay = true } } },
+        na = { pos = vec3(-1.6 + 20 * math.sin(math.rad(28)), -3.1 + 20 * math.cos(math.rad(28)), 10), radius = 4 },
+    }
+    nodes = obliqueNodes
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 201, -16, -31, 28, 0, 0 } })
+    sim.setObstacles({ { x = -6.5, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    sim.advance(0.15)
+    assert(sim.snapshot()[1][5] == 0, "oblique crossing ghost yields to the real AI car")
+    drawSnapshot({ { 201, -16, -31, 28, 0, 0 } }, 4)
+    owner.pos = vec3(-6.5, 0, 10)
+    owner.speed.x = 10
+    owner.ai = 'ai.setMode("traffic")'
+    tick(0.15)
+    assert(owner.ai == 'ai.setMode("traffic")', "capReal does not stop real AI for an oblique yielding ghost (dot ~= 0.47)")
+    sim.setObstacles({ { x = 15, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    for _ = 1, 20 do sim.advance(0.15) end
+    assert(sim.snapshot()[1][3] > 0, "oblique ghost clears after real AI passes")
+
+    -- Fork/junction at (0, 0): ghost at (-7, 0) ahead of real AI at (-11, 0) along +X must NOT yield backwards.
+    local forkNodes = {
+        a = { pos = vec3(-40, 0, 10), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(0, 0, 10), radius = 4, links = { c = { inNode = "b", oneWay = true }, d = { inNode = "b", oneWay = true } } },
+        c = { pos = vec3(40, 0, 10), radius = 4 },
+        d = { pos = vec3(0, 40, 10), radius = 4 },
+    }
+    nodes = forkNodes
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 202, -70, 0, 90, 0, 0 } })
+    sim.setObstacles({ { x = -11, y = 0, hx = 1, hy = 0, speed = 5, vx = 5, vy = 0 } })
+    for _ = 1, 15 do sim.advance(0.15) end
+    assert(sim.snapshot()[1][2] > -40 and sim.snapshot()[1][5] > 0, "ghost ahead of a real car at a fork keeps driving instead of yielding backwards")
+
+    nodes = savedNodes
+    assert(roads.build())
+    sim.reset()
+    drawSnapshot({ row1, row2 }, 5)
+end
+
+rx.ghostTrafficPoolQuota(5, 1)
+tick(0.35)
+assert(not objects[2] and objects[1], "quota reductions delete only idle owned vehicles")
+player = vec3(300, 20, 10)
+tick(1)
+assert(count("ghostTrafficDemote") == 1 and last("ghostTrafficDemote")[3] == 101)
+for _ = 1, 3 do tick(1) end
+tick(0.5)
+assert(count("ghostTrafficDemote") == 1, "observer proximity can keep the lease without repeated demote requests")
+tick(0.51)
+assert(count("ghostTrafficDemote") == 1, "demote cooldown enforces at least 4.5 seconds margin")
+tick(0.5)
+assert(count("ghostTrafficDemote") == 2, "the same slot can request demotion after 4.5 seconds")
+rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
+assert(owner:getActive() == true and owner.pos.z == -490 and owner.speed.x == 0 and owner.ai == 'ai.setMode("disabled")')
+tick(0.01)
+assert(owner:getActive() == false and removed == 1)
+assert(spawns == 2, "promotions and demotions reuse existing vehicles")
+
+assert(roads.build())
+sim.restore({ row1 })
+rx.ghostTrafficHostAssign({ generation = 5, lastSnapshot = { row1 }, foci = { {1, 10, 20} } })
+-- Restore the host snapshot through its regular update before sending pause and resume.
+jsonEncode = function() return "[]" end
+TriggerServerEvent = function() end
+tick(0.01)
+rx.ghostTrafficSimPause(5, 100)
+local position = sim.snapshot()[1][2]
+sim.advance(1)
+assert(sim.snapshot()[1][2] == position, "paused car stays in the snapshot without advancing")
+rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
+assert(sim.snapshot()[1][2] > position and sim.snapshot()[1][5] == 70)
+position = sim.snapshot()[1][2]
+sim.advance(0.1)
+assert(sim.snapshot()[1][2] > position, "resumed car advances on its new lane")
+
+local hostObstacle = makeVehicle(21, vec3(60, 20, 10))
+hostObstacle.speed.x = 0
+rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
+tick(0.15)
+assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host reads active vehicles from the scene")
+hostObstacle:delete()
+packet = { "foci", 5, 1, 1, 1, { { 2, 60, 20 } } }
+receive("foci")
+rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
+tick(0.15)
+assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host also uses foci with no scene vehicle")
+
+service.onClientEndMission()
+assert(owner.deleted and not next(drivers) and not next(sim.snapshot()))
+for _, object in ipairs(statics) do assert(object.deleted) end
+local late = makeVehicle(21, vec3(30, 20, 10))
+publishVehicle(21, "2-0")
+service.onUpdate(1, 1)
+assert(late:getActive() == true, "clear drops old parked server IDs")
+service.onExtensionUnloaded()
+assert(not receive and not next(rx), "unload removes pool and simulation handlers")
+
+-- PR A seamless polish regressions: spin/quiet/hold/rev, paint sync, hidden repair, learnPose, player takeover.
+do
+    local function makePolishVehicle(id, pos)
+        local v = makeVehicle(id, pos)
+        v.cmds = {}
+        v.resets = {}
+        v.flexResets = 0
+        v.paintCalls = {}
+        v.up = vec3(0, 0, 1)
+        v.getDirectionVectorUp = function(self) return self.up end
+        v.requestReset = function(self, mode)
+            self.resets[#self.resets + 1] = mode
+            self.speed = vec3(0, 0, 0)
+            trace[#trace + 1] = mode == RESET_ALL and "reset_all" or "reset"
+        end
+        v.resetBrokenFlexMesh = function(self)
+            self.flexResets = self.flexResets + 1
+            trace[#trace + 1] = "flex_reset"
+        end
+        v.setMetallicPaintData = function(self, data)
+            self.paintCalls[#self.paintCalls + 1] = data
+            self.paintData = data
+        end
+        v.queueLuaCommand = function(self, cmd)
+            self.ai = cmd
+            self.cmds[#self.cmds + 1] = cmd
+        end
+        return v
+    end
+
+    local function hasCmd(v, needle, startIdx)
+        for i = startIdx or 1, #v.cmds do
+            if v.cmds[i]:find(needle, 1, true) then return i end
+        end
+        return nil
+    end
+
+    RESET_ALL = 15
+    ColorF = function(r, g, b, a)
+        return { asLinear4F = function() return { r, g, b, a } end }
+    end
+    createVehiclePaint = function(base, finish)
+        return {
+            baseColor = { base.x, base.y, base.z, base.w },
+            metallic = finish[1],
+            roughness = finish[2],
+            clearcoat = finish[3],
+            clearcoatRoughness = finish[4],
+        }
+    end
+    map.objects = {}
+
+    local savedSpawn = spawn.spawnVehicle
+    local nextId = 300
+    spawn.spawnVehicle = function(model, config, pos, _, options)
+        nextId = nextId + 1
+        return makePolishVehicle(nextId, pos)
+    end
+
+    objects, records, ids, drivers, tx, rx = {}, {}, {}, {}, {}, {}
+    beamjoy_vehicles.vehicles = {}
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 7, catalogConfirmed = true, catalog = stock })
+    rx.ghostTrafficPoolQuota(7, 1)
+    player = vec3(5, 20, 10)
+    tick(1)
+    local car = objects[301]
+    assert(car, "polish test spawned a pool vehicle")
+    publishVehicle(301, "7-0")
+    tick(0.1)
+    tick(0.01)
+    assert(car:getActive() == false and car.pos.z == -490)
+    rx.ghostTrafficRealState(7, { serverVID = "7-0", active = false })
+
+    -- 1. SPIN_CMD / QUIET_CMD / HOLD_OFF_CMD / WORN_CMD + revLater at 0.1 / 0.5 / 1.2s + paint sync.
+    local fastRow = { 100, 250, 200, 90, 120, 0 } -- 12 m/s, ghostId 100 -> palette index 1
+    rx.ghostTrafficRealState(7, { ghostId = 100, serverVID = "7-0", active = true, pose = fastRow, lease = 1 })
+    tick(0.01)
+    assert(car.alpha == 0 and #car.paintCalls == 1, "promote paints the vehicle before reveal")
+    local p1 = car.paintCalls[1][1].baseColor
+    assert(p1[1] == 0.72 and p1[2] == 0.74 and p1[3] == 0.76, "ghostId 100 uses palette index 1")
+    local mark = #car.cmds + 1
+    tick(0.13)
+    assert(car.alpha == 1 and car.ai == 'ai.setMode("traffic")')
+    assert(hasCmd(car, "applyForceVector", mark), "phase two emits SPIN_CMD for moving car")
+    assert(hasCmd(car, "particlefilter.gtEmit", mark), "phase two emits QUIET_CMD")
+    assert(hasCmd(car, "arcadeAutoBrakeAVThreshold", mark), "phase two emits HOLD_OFF_CMD")
+    assert(hasCmd(car, "onRealWorn", mark), "phase two emits WORN_CMD")
+
+    -- revLater schedule: 0.1, 0.5, 1.2s.
+    mark = #car.cmds + 1
+    tick(0.08)
+    assert(not hasCmd(car, "powertrain", mark), "REV_CMD does not fire before 0.1s")
+    tick(0.03)
+    assert(hasCmd(car, "powertrain", mark), "REV_CMD fires at 0.1s")
+    mark = #car.cmds + 1
+    tick(0.37)
+    assert(not hasCmd(car, "powertrain", mark), "second REV_CMD waits for 0.5s")
+    tick(0.04)
+    assert(hasCmd(car, "powertrain", mark), "second REV_CMD fires at 0.5s")
+    mark = #car.cmds + 1
+    tick(0.66)
+    assert(not hasCmd(car, "powertrain", mark), "final REV_CMD waits for 1.2s")
+    tick(0.06)
+    assert(hasCmd(car, "powertrain", mark), "final REV_CMD fires at 1.2s")
+    assert(hasCmd(car, "gtHoldV = nil", mark), "final REV step emits HOLD_ON_CMD")
+    assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "final REV step restores particlefilter")
+
+    -- Demote and re-promote with ghostId 104 (104 % 4 + 1 == 1): skips redundant repaint.
+    rx.ghostTrafficRealState(7, { ghostId = 100, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    assert(car:getActive() == false)
+    rx.ghostTrafficRealState(7, { ghostId = 104, serverVID = "7-0", active = true, pose = fastRow, lease = 2 })
+    tick(0.01)
+    assert(#car.paintCalls == 1, "same palette index skips redundant repaint")
+    tick(0.13)
+    -- Early demote before 0.1s cancels pending REV_CMD and forces HOLD_ON + QUIET_RESTORE on park.
+    mark = #car.cmds + 1
+    rx.ghostTrafficRealState(7, { ghostId = 104, serverVID = "7-0", active = false, pose = fastRow })
+    assert(hasCmd(car, "gtHoldV = nil", mark), "park restores arcadeAutoBrakeAVThreshold immediately")
+    assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "park restores particlefilter immediately")
+    assert(car.ai == 'ai.setMode("disabled")')
+    tick(0.01)
+    mark = #car.cmds + 1
+    tick(1.5)
+    assert(not hasCmd(car, "powertrain", mark), "early demote cancels all pending REV_CMD calls")
+
+    -- Different palette index repaints (ghostId 101 -> index 2). Also verify quietOnly restore for slow car (<= 3 m/s).
+    render.reset()
+    local slowRow = { 101, 250, 200, 90, 20, 0 } -- 2 m/s
+    rx.ghostTrafficRealState(7, { ghostId = 101, serverVID = "7-0", active = true, pose = slowRow, lease = 3 })
+    tick(0.01)
+    assert(#car.paintCalls == 2, "different palette index repaints")
+    local p2 = car.paintCalls[2][1].baseColor
+    assert(p2[1] == 0.28 and p2[2] == 0.38 and p2[3] == 0.55, "ghostId 101 uses palette index 2")
+    mark = #car.cmds + 1
+    tick(0.13)
+    assert(hasCmd(car, "applyForceVector", mark), "speed 2 m/s (> 1) still emits SPIN_CMD")
+    assert(not hasCmd(car, "arcadeAutoBrakeAVThreshold", mark), "speed 2 m/s (<= 3) skips HOLD_OFF_CMD")
+    mark = #car.cmds + 1
+    tick(1.25)
+    assert(not hasCmd(car, "powertrain", mark), "speed 2 m/s skips REV_CMD")
+    assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "quietOnly restore runs after 1.2s")
+
+    -- 2. learnPose steady window: stop -> 0.3s driving must NOT change hOff; >= 1.0s continuous MUST change hOff.
+    local baseZ = 10
+    -- Stop for >1s after promote so steadySince stays nil.
+    car.pos = vec3(25, 20, baseZ + 0.5)
+    car.speed = vec3(0, 0, 0)
+    for _ = 1, 5 do tick(0.3) end
+    -- Drive at 8 m/s for only 0.6s (< 1.0s continuous steady window): must NOT learn yet.
+    car.speed = vec3(8, 0, 0)
+    tick(0.3) -- starts steadySince
+    tick(0.3) -- elapsed 0.3s < 1.0s
+    tick(0.3) -- elapsed 0.6s < 1.0s
+    rx.ghostTrafficRealState(7, { ghostId = 101, serverVID = "7-0", active = false, pose = slowRow })
+    tick(0.01)
+    render.reset()
+    rx.ghostTrafficRealState(7, { ghostId = 101, serverVID = "7-0", active = true, pose = fastRow, lease = 4 })
+    tick(0.01)
+    assert(math.abs(car.pos.z - baseZ) < 1e-6, "learnPose must NOT change hOff after only 0.6s of driving following a stop")
+    tick(0.13)
+    -- Now drive steadily at 8 m/s for >= 1.0s continuous.
+    car.pos = vec3(25, 20, baseZ + 0.5)
+    car.speed = vec3(8, 0, 0)
+    for _ = 1, 20 do tick(0.3) end
+    rx.ghostTrafficRealState(7, { ghostId = 101, serverVID = "7-0", active = false, pose = slowRow })
+    tick(0.01)
+    render.reset()
+    -- Re-promote to inspect learned placement height.
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = true, pose = fastRow, lease = 5 })
+    tick(0.01)
+    local learnedUp = car.pos.z - baseZ
+    assert(learnedUp > 0.2 and learnedUp <= 0.65, "learnPose raises hOff gently within upper clamp 0.65 after steady >= 1.0s")
+    local p3 = car.paintCalls[#car.paintCalls][1].baseColor
+    assert(p3[1] == 0.64 and p3[2] == 0.26 and p3[3] == 0.20, "ghostId 102 uses palette index 3")
+    tick(0.13)
+    -- Speed spike (|dv| > 2.0 m/s) resets steadySince and must not learn on next 0.3s step.
+    car.pos = vec3(25, 20, baseZ + learnedUp)
+    car.speed = vec3(8, 0, 0)
+    for _ = 1, 4 do tick(0.3) end
+    car.pos = vec3(25, 20, baseZ - 1.0)
+    car.speed = vec3(12, 0, 0) -- |dv| = 4 > 2.0 resets steadySince
+    tick(0.3)
+    tick(0.3) -- only 0.3s since spike
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = true, pose = fastRow, lease = 6 })
+    tick(0.01)
+    assert(math.abs((car.pos.z - baseZ) - learnedUp) < 1e-6, "learnPose resets steady window on speed spike (|dv| > 2.0)")
+    tick(0.13)
+    -- Invalid height measurement (> 2.0 m from road) also resets steadySince.
+    car.pos = vec3(25, 20, baseZ + 5.0)
+    car.speed = vec3(8, 0, 0)
+    for _ = 1, 5 do tick(0.3) end
+    car.pos = vec3(25, 20, baseZ - 1.0)
+    tick(0.3) -- starts steadySince anew after invalid height
+    tick(0.3) -- only 0.3s valid
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = true, pose = fastRow, lease = 7 })
+    tick(0.01)
+    assert(math.abs((car.pos.z - baseZ) - learnedUp) < 1e-6, "learnPose resets steady window on invalid height measurement")
+    tick(0.13)
+    -- Inactivity gap (1.5s with getActive()==false) resets steadySince.
+    car.pos = vec3(25, 20, baseZ - 1.0)
+    car.speed = vec3(8, 0, 0)
+    tick(0.3) -- starts steadySince
+    car:setActive(0)
+    tick(1.5)
+    car:setActive(1)
+    tick(0.3) -- only 0.3s active since reactivation
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = true, pose = fastRow, lease = 8 })
+    tick(0.01)
+    assert(math.abs((car.pos.z - baseZ) - learnedUp) < 1e-6, "learnPose resets steady window while vehicle is inactive")
+    tick(0.13)
+    -- Drive steadily below road to verify lower clamp -0.35.
+    car.pos = vec3(25, 20, baseZ - 1.0)
+    car.speed = vec3(8, 0, 0)
+    for _ = 1, 150 do tick(0.3) end
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 9 })
+    tick(0.01)
+    local learnedDown = car.pos.z - baseZ
+    assert(learnedDown < -0.25 and learnedDown >= -0.35, "learnPose clamps negative hOff at -0.35 and restHeight keeps it")
+    local p4 = car.paintCalls[#car.paintCalls][1].baseColor
+    assert(p4[1] == 0.30 and p4[2] == 0.32 and p4[3] == 0.33, "ghostId 103 uses palette index 4")
+
+    -- 3. Hidden repair via onRealWorn on park() and via map.objects damage before promote.
+    local paintCountBeforeRepair = #car.paintCalls
+    local flexBefore = car.flexResets
+    beamjoy_ghostTrafficPool.onRealWorn(301)
+    car.resets = {}
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = false, pose = fastRow })
+    assert(car.flexResets == flexBefore + 1 and car.resets[#car.resets] == RESET_ALL,
+        "worn vehicle gets resetBrokenFlexMesh and RESET_ALL on park")
+    assert(car.pos.z == -490 and car.speed.x == 0 and car:getActive() == true)
+    tick(0.01)
+    assert(car:getActive() == false and car.speed.x == 0, "repaired parked vehicle deactivates cleanly with zero speed")
+    -- Paint cache cleared after RESET_ALL so next promote repaints even with same ghostId 103.
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 10 })
+    tick(0.01)
+    assert(#car.paintCalls == paintCountBeforeRepair + 1, "repair clears paint cache so next promote repaints")
+    -- Damage via map.objects triggers hidden repair on park too.
+    tick(0.13)
+    car.resets = {}
+    map.objects[301] = { damage = 55 }
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = false, pose = fastRow })
+    assert(car.resets[#car.resets] == RESET_ALL, "map.objects damage > 30 triggers RESET_ALL on park")
+    map.objects[301] = nil
+    tick(0.01)
+    -- Unworn vehicle still uses RESET_PHYSICS on park.
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 11 })
+    tick(0.01)
+    tick(0.13)
+    car.resets = {}
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = false, pose = fastRow })
+    assert(car.resets[#car.resets] == RESET_PHYSICS, "unworn vehicle keeps lightweight RESET_PHYSICS on park")
+    tick(0.01)
+    -- Damage via beamjoy_vehicles.vehicles[id].damages triggers repair on promoteOwner.
+    beamjoy_vehicles.vehicles[301] = { isAi = true, damages = 80 }
+    car.resets = {}
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 12 })
+    tick(0.01)
+    assert(car.resets[#car.resets] == RESET_ALL, "beamjoy_vehicles damage > 30 triggers RESET_ALL before promote")
+    beamjoy_vehicles.vehicles[301] = nil
+
+    -- 4. clear() cancels pending REV_CMD calls without leaking across sessions.
+    tick(0.13)
+    mark = #car.cmds + 1
+    service.onClientEndMission()
+    assert(car.deleted)
+    local car2 = makePolishVehicle(301, vec3(25, 20, 10))
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 8, catalogConfirmed = true, catalog = stock })
+    tick(1.5)
+    assert(#car2.cmds == 0, "clear cancels pending revLater entries from previous generation")
+
+    -- 5. Real VE Lua sandbox execution: lagging VE clock on 1.2s restore, recoverVisual with isSpawned=false, and clear().
+    local function makeVeSandbox()
+        local veClock = 100
+        local origEmit = function() end
+        local shiftLogic = { gearboxHandling = { arcadeAutoBrakeAVThreshold = 3 } }
+        local env
+        env = {
+            math = math, type = type, pairs = pairs, ipairs = ipairs, string = string, tostring = tostring,
+            os = { clockhp = function() return veClock end },
+            particlefilter = { nodeCollision = origEmit },
+            package = { loaded = { ["controller/shiftLogic-automaticGearbox"] = shiftLogic } },
+            beamstate = { damage = 0 },
+            physicsDt = 0.0005,
+            wheels = { wheels = {} },
+            v = { data = { nodes = {} } },
+            powertrain = { getDevice = function() return nil end },
+            ai = { setMode = function() end, setSpeedMode = function() end, setSpeed = function() end },
+            obj = {
+                getId = function() return 302 end,
+                getDirectionVectorUp = function() return { cross = function() return { cross = function() return 0 end } end } end,
+                getDirectionVector = function() return { x = 1, y = 0, z = 0 } end,
+                queueGameEngineLua = function() end,
+            },
+        }
+        return {
+            env = env,
+            origEmit = origEmit,
+            shiftLogic = shiftLogic,
+            advance = function(dt) veClock = veClock + dt end,
+            execAll = function(cmds, fromIdx, allowErrors)
+                local errors = 0
+                for i = fromIdx, #cmds do
+                    local fn, err = loadstring(cmds[i])
+                    assert(fn, "VE command failed to compile: " .. tostring(err))
+                    setfenv(fn, env)
+                    if allowErrors then
+                        local ok = pcall(fn)
+                        if not ok then errors = errors + 1 end
+                    else
+                        fn()
+                    end
+                end
+                return errors
+            end,
+        }
+    end
+
+    -- 5a. Lagging VE clock (0.8s elapsed) + erroring setGearIndex inside REV_CMD MUST still restore VE state.
+    rx.ghostTrafficPoolQuota(8, 1)
+    tick(1)
+    local car3 = objects[302]
+    assert(car3)
+    publishVehicle(302, "8-0")
+    tick(0.1)
+    tick(0.01)
+    rx.ghostTrafficRealState(8, { serverVID = "8-0", active = false })
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = true, pose = fastRow, lease = 1 })
+    tick(0.01)
+    local sb = makeVeSandbox()
+    sb.env.powertrain = {
+        getDevice = function(name)
+            if name == "mainEngine" then return { outputAV1 = 100, maxAV = 600, idleAV = 80 } end
+            if name == "gearbox" then
+                return {
+                    outputAV1 = 100, gearIndex = 1, maxGearIndex = 3,
+                    gearRatios = { 3.5, 2.0, 1.5 },
+                    setGearIndex = function() error("simulated setGearIndex failure") end,
+                }
+            end
+        end,
+    }
+    mark = #car3.cmds + 1
+    tick(0.13)
+    sb.execAll(car3.cmds, mark)
+    assert(sb.env.particlefilter.nodeCollision ~= sb.origEmit, "QUIET_CMD wraps particlefilter.nodeCollision")
+    assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 0, "HOLD_OFF_CMD zeroes auto-brake threshold")
+    mark = #car3.cmds + 1
+    sb.advance(0.8) -- VE clock lags behind GE's 1.3s!
+    tick(1.3)
+    local revErrs = sb.execAll(car3.cmds, mark, true)
+    assert(revErrs >= 1, "simulated setGearIndex error actually fired in VE sandbox")
+    assert(sb.env.particlefilter.nodeCollision == sb.origEmit, "final step restores particlefilter.nodeCollision even if REV_CMD throws")
+    assert(sb.env.particlefilter.gtEmit == nil and sb.env.particlefilter.gtQuiet == nil)
+    assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 3,
+        "HOLD_ON_CMD restores auto-brake threshold even when VE clock lagged and REV_CMD threw")
+
+    -- 5b. recoverVisual restores VE state immediately when records[serverVID].isSpawned == false.
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = true, pose = fastRow, lease = 2 })
+    tick(0.01)
+    mark = #car3.cmds + 1
+    tick(0.13)
+    sb.execAll(car3.cmds, mark)
+    assert(sb.env.particlefilter.nodeCollision ~= sb.origEmit and sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 0)
+    mark = #car3.cmds + 1
+    records["8-0"].isSpawned = false
+    tick(0.05) -- recoverVisual runs on live car3 even though isSpawned == false
+    sb.execAll(car3.cmds, mark)
+    assert(sb.env.particlefilter.nodeCollision == sb.origEmit, "recoverVisual restores particlefilter.nodeCollision")
+    assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 3, "recoverVisual restores auto-brake threshold")
+    records["8-0"].isSpawned = true
+
+    -- 6. Player takeover sends ghostTrafficPoolForget, restores VE state, and observers never deactivate player's car.
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = true, pose = fastRow, lease = 3 })
+    tick(0.01)
+    mark = #car3.cmds + 1
+    tick(0.13)
+    sb.execAll(car3.cmds, mark)
+    assert(beamjoy_ghostTrafficPool.ownsLocal(302) == true and drivers[302] ~= nil)
+    tx = {}
+    be.getPlayerVehicleID = function(_, idx) return idx == 0 and 302 or -1 end
+    mark = #car3.cmds + 1
+    tick(0.05)
+    sb.execAll(car3.cmds, mark)
+    assert(sb.env.particlefilter.nodeCollision == sb.origEmit and sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 3,
+        "player takeover restores VE state immediately")
+    assert(beamjoy_ghostTrafficPool.ownsLocal(302) == false, "pool releases vehicle when player enters it")
+    assert(drivers[302] == nil, "traffic driver removed when player takes over")
+    assert(car3.alpha == 1 and car3.ai == 'ai.setMode("disabled")', "AI disabled and body visible on takeover")
+    local forgetMsg = last("ghostTrafficPoolForget")
+    assert(forgetMsg and forgetMsg[2] == 8 and forgetMsg[3] == 0,
+        "owner sends ghostTrafficPoolForget(gen, vid) to server")
+    -- Stale server demotion must NOT freeze or teleport the player's vehicle underground.
+    car3.pos = vec3(50, 20, 10)
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
+    tick(0.05)
+    assert(car3:getActive() == true and car3.pos.z == 10, "server demote does not park player-driven vehicle")
+
+    -- Observer side: receiving ghostTrafficPoolRemove(..., true) drops active/parked state without setActive(0).
+    local remotePlayerCar = makePolishVehicle(405, vec3(55, 20, 10))
+    publishVehicle(405, "9-2")
+    rx.ghostTrafficRealState(8, { ghostId = 106, serverVID = "9-2", active = true, pose = fastRow, lease = 1 })
+    tick(0.05)
+    assert(remotePlayerCar:getActive() == true)
+    rx.ghostTrafficPoolRemove(8, "9-2", 106, fastRow, true)
+    tick(0.05)
+    assert(remotePlayerCar:getActive() == true, "observer keeps player-driven car active on forgotten remove")
+    rx.ghostTrafficRealState(8, { ghostId = 106, serverVID = "9-2", active = false, pose = fastRow })
+    tick(0.05)
+    assert(remotePlayerCar:getActive() == true, "observer ignores stale active=false after forgotten remove")
+
+    -- Observer reused serverVID: a new remote vehicle object with same serverVID "9-2" works normally.
+    remotePlayerCar:delete()
+    local remoteReused = makePolishVehicle(406, vec3(55, 20, 10))
+    publishVehicle(406, "9-2")
+    rx.ghostTrafficRealState(8, { ghostId = 106, serverVID = "9-2", active = false, pose = fastRow })
+    tick(0.05)
+    assert(remoteReused:getActive() == false, "observer parks newly spawned vehicle reusing serverVID")
+    rx.ghostTrafficRealState(8, { ghostId = 106, serverVID = "9-2", active = true, pose = fastRow, lease = 2 })
+    tick(0.05)
+    assert(remoteReused:getActive() == true, "observer wakes newly spawned vehicle reusing serverVID")
+
+    -- Observer reverse order: stale active=false arrives BEFORE PoolRemove(..., true) -> wakes frozen car!
+    local remoteFrozen = makePolishVehicle(407, vec3(55, 20, 10))
+    publishVehicle(407, "9-3")
+    rx.ghostTrafficRealState(8, { ghostId = 108, serverVID = "9-3", active = false, pose = fastRow })
+    tick(0.05)
+    assert(remoteFrozen:getActive() == false, "pre-condition: stale active=false deactivated remote car")
+    rx.ghostTrafficPoolRemove(8, "9-3", 108, fastRow, true)
+    tick(0.05)
+    assert(remoteFrozen:getActive() == true, "forgotten remove wakes car frozen by earlier active=false")
+
+    -- Observer reused serverVID with late be:getObjectByID materialization:
+    -- old object deleted, new record.gameVehicleID assigned, active=false & active=true arrive before object spawns.
+    local remoteOld = makePolishVehicle(410, vec3(55, 20, 10))
+    publishVehicle(410, "9-4")
+    rx.ghostTrafficRealState(8, { ghostId = 110, serverVID = "9-4", active = true, pose = fastRow, lease = 1 })
+    tick(0.05)
+    rx.ghostTrafficPoolRemove(8, "9-4", 110, fastRow, true)
+    remoteOld:delete()
+    records["9-4"] = { gameVehicleID = 411, isSpawned = true, serverVehicleString = "9-4", serverVehicleID = 4 }
+    ids[411] = "9-4"
+    -- objects[411] is still nil when server states arrive!
+    rx.ghostTrafficRealState(8, { ghostId = 111, serverVID = "9-4", active = false, pose = fastRow })
+    rx.ghostTrafficRealState(8, { ghostId = 111, serverVID = "9-4", active = true, pose = fastRow, lease = 2 })
+    tick(0.05)
+    -- Now the new vehicle materializes underground and inactive.
+    local remoteLate = makePolishVehicle(411, vec3(25, 20, -490))
+    remoteLate:setActive(0)
+    tick(0.05)
+    assert(remoteLate:getActive() == true and math.abs(remoteLate.pos.z - 10) < 1e-6,
+        "reused serverVID with late be:getObjectByID materialization wakes and places new car on road")
+
+    -- Observer deferred wake (> 10s, no blind timeout): active=false deactivates vehicle,
+    -- PoolRemove(..., true, slotSeq) arrives while isSpawned=false, 15s pass, then isSpawned returns to true ->
+    -- deferred wake restores setActive(1) on the same vehicle!
+    local remoteDelayed = makePolishVehicle(412, vec3(55, 20, 10))
+    publishVehicle(412, "9-5")
+    rx.ghostTrafficRealState(8, { ghostId = 112, serverVID = "9-5", active = false, pose = fastRow, slotSeq = 20 })
+    tick(0.05)
+    assert(remoteDelayed:getActive() == false, "pre-condition: observer deactivated remote car")
+    records["9-5"].isSpawned = false
+    rx.ghostTrafficPoolRemove(8, "9-5", 112, fastRow, true, 20)
+    tick(15)
+    assert(remoteDelayed:getActive() == false, "still unstreamed while isSpawned==false after 15s")
+    records["9-5"].isSpawned = true
+    tick(0.05)
+    assert(remoteDelayed:getActive() == true, "deferred wake activates same vehicle even after >10s delay")
+
+    -- Temporary absence of both MPVehicleGE record and game object after Forget MUST NOT drop protection.
+    local remoteTemp = makePolishVehicle(413, vec3(55, 20, 10))
+    publishVehicle(413, "9-6")
+    rx.ghostTrafficRealState(8, { ghostId = 113, serverVID = "9-6", active = true, pose = fastRow, lease = 1, slotSeq = 30 })
+    tick(0.05)
+    rx.ghostTrafficPoolRemove(8, "9-6", 113, fastRow, true, 30)
+    local savedRec96, savedObj96 = records["9-6"], objects[413]
+    records["9-6"], objects[413] = nil, nil
+    -- Late stale active=false arrives while both record and object are temporarily nil.
+    rx.ghostTrafficRealState(8, { ghostId = 113, serverVID = "9-6", active = false, pose = fastRow, slotSeq = 30 })
+    rx.ghostTrafficRealState(8, { ghostId = 113, serverVID = "9-6", active = false, pose = fastRow })
+    tick(0.05)
+    -- Restore the exact same record and object -> must stay active!
+    records["9-6"], objects[413] = savedRec96, savedObj96
+    tick(0.05)
+    assert(remoteTemp:getActive() == true, "temporary nil record/object after Forget does not drop stale-state protection")
+
+    -- Reused serverVID with newer slotSeq while both record and object are still nil:
+    -- newer active=false & active=true are accepted and activate the new vehicle once materialized.
+    records["9-6"], objects[413] = nil, nil
+    rx.ghostTrafficRealState(8, { ghostId = 114, serverVID = "9-6", active = false, pose = fastRow, slotSeq = 31 })
+    rx.ghostTrafficRealState(8, { ghostId = 114, serverVID = "9-6", active = true, pose = fastRow, lease = 2, slotSeq = 31 })
+    tick(0.05)
+    local remoteNewSeq = makePolishVehicle(414, vec3(25, 20, -490))
+    remoteNewSeq:setActive(0)
+    publishVehicle(414, "9-6")
+    tick(0.05)
+    assert(remoteNewSeq:getActive() == true and math.abs(remoteNewSeq.pos.z - 10) < 1e-6,
+        "newer slotSeq clears forget guard even when record/object were nil at packet arrival")
+
+    -- Owner reused serverVID: replacement car spawned under same "8-0" registers, parks, and promotes cleanly.
+    be.getPlayerVehicleID = nil
+    rx.ghostTrafficPoolQuota(8, 1)
+    tick(1)
+    local reusedOwnerId = nextId
+    local reusedOwner = objects[reusedOwnerId]
+    assert(reusedOwner and reusedOwnerId ~= 302)
+    tx = {}
+    publishVehicle(reusedOwnerId, "8-0")
+    tick(0.1)
+    tick(0.01)
+    local regMsg = last("ghostTrafficPoolRegister")
+    assert(regMsg and regMsg[2] == 8 and regMsg[3] == 0, "replacement reusing serverVID registers cleanly")
+    rx.ghostTrafficRealState(8, { serverVID = "8-0", active = false })
+    assert(reusedOwner:getActive() == false and reusedOwner.pos.z == -490)
+    rx.ghostTrafficRealState(8, { ghostId = 109, serverVID = "8-0", active = true, pose = fastRow, lease = 4 })
+    tick(0.01)
+    assert(reusedOwner.alpha == 0 and reusedOwner.pos.z == 10, "replacement reusing serverVID promotes cleanly")
+    tick(0.13)
+    assert(reusedOwner.alpha == 1 and reusedOwner:getActive() == true)
+
+    -- Player enters pending vehicle when BeamMP record already exists but pending.serverVID is still nil.
+    rx.ghostTrafficPoolQuota(8, 2)
+    tick(1)
+    local pendingId = nextId
+    local pendingCar = objects[pendingId]
+    assert(pendingCar and pendingId ~= reusedOwnerId)
+    publishVehicle(pendingId, "8-5") -- BeamMP record exists before updateInventory assigns pending.serverVID
+    tx = {}
+    be.getPlayerVehicleID = function(_, idx) return idx == 0 and pendingId or -1 end
+    tick(0.05)
+    local pendingForget = last("ghostTrafficPoolForget")
+    assert(pendingForget and pendingForget[2] == 8 and pendingForget[3] == 5,
+        "player takeover in pending reads serverVID from MPVehicleGE and sends ghostTrafficPoolForget")
+    assert(beamjoy_ghostTrafficPool.ownsLocal(pendingId) == false)
+    be.getPlayerVehicleID = nil
+
+    service.onClientEndMission()
+    assert(not car3.deleted, "clear does not delete vehicle taken over by player")
+    assert(not pendingCar.deleted, "clear does not delete player-entered pending vehicle")
+
+    -- 5c. clear() restores VE state even if the vehicle was not actively driving (e.g. still parked/holding state).
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 9, catalogConfirmed = true, catalog = stock })
+    rx.ghostTrafficPoolQuota(9, 1)
+    be.getPlayerVehicleID = nil
+    tick(1)
+    local car4Id = nextId
+    local car4 = objects[car4Id]
+    assert(car4)
+    publishVehicle(car4Id, "9-0")
+    tick(0.1)
+    tick(0.01)
+    rx.ghostTrafficRealState(9, { serverVID = "9-0", active = false })
+    rx.ghostTrafficRealState(9, { ghostId = 107, serverVID = "9-0", active = true, pose = fastRow, lease = 1 })
+    tick(0.01)
+    local sbClear = makeVeSandbox()
+    mark = #car4.cmds + 1
+    tick(0.13)
+    sbClear.execAll(car4.cmds, mark)
+    assert(sbClear.env.particlefilter.nodeCollision ~= sbClear.origEmit and sbClear.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 0)
+    -- Clear via onClientEndMission immediately restores VE state.
+    mark = #car4.cmds + 1
+    service.onClientEndMission()
+    sbClear.execAll(car4.cmds, mark)
+    assert(sbClear.env.particlefilter.nodeCollision == sbClear.origEmit and sbClear.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 3,
+        "clear() restores VE state immediately")
+    service.onExtensionUnloaded()
+
+    be.getPlayerVehicleID = nil
+    spawn.spawnVehicle = savedSpawn
+    map.objects = nil
+    ColorF, createVehiclePaint, RESET_ALL = nil, nil, nil
+end
+
+-- Relevance by collision course and urgent promotion when the pool is exhausted.
+do
+    local savedBe, savedTx, savedRx = be, tx, rx
+    local scene = {}
+    local function sceneCar(id, x, y, speed)
+        return {
+            getActive = function() return true end,
+            getID = function() return id end,
+            getPosition = function() return vec3(x, y, 10) end,
+            getDirectionVector = function() return vec3(1, 0, 0) end,
+            getVelocity = function()
+                return { x = speed, y = 0, z = 0, length = function() return math.abs(speed) end }
+            end,
+        }
+    end
+    local playerCar = sceneCar(1000, 0, 0, 20)
+    be = {
+        getPlayerVehicle = function() return playerCar end,
+        getObjectCount = function() return #scene end,
+        getObject = function(_, index) return scene[index + 1] end,
+        getObjectByID = function() end,
+    }
+    local function newPool(free, ghosts)
+        tx = {}
+        local pool = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficPool.lua")
+        local nearby = {}
+        for _, g in ipairs(ghosts) do
+            nearby[#nearby + 1] = { id = g.id, distance = g.x * g.x + g.y * g.y,
+                pose = { x = g.x, y = g.y, yaw = g.yaw or 90, speed = g.speed or 0 } }
+        end
+        pool.start(7, { nearby = function() return nearby end })
+        pool.handlers().ghostTrafficPoolAvailability(7, free)
+        scene = { playerCar }
+        return pool
+    end
+    local function step(pool) pool.update(0.4, vec3(0, 0, 10), nil, true, false) end
+    local function promotes()
+        local list = {}
+        for _, packet in ipairs(tx) do if packet[1] == "ghostTrafficPromote" then list[#list + 1] = packet end end
+        return list
+    end
+
+    -- relevance(): the car ahead on the focus's line ranks before nearer cars beside it.
+    local pool = newPool(1, {})
+    local focus = { x = 0, y = 0, fx = 1, fy = 0, vx = 20, vy = 0 }
+    local ahead = pool.relevance(focus, 12, 0, 12, 0, 0)
+    local beside = pool.relevance(focus, 0, 5, 5, 0, 0)
+    local behind = pool.relevance(focus, -40, 0, 40, 0, 0)
+    assert(ahead == 12 - 20 * 3 and beside == 8 and behind == 70, "relevance branches follow the original formula")
+    assert(ahead < beside and beside < behind)
+    assert(pool.relevance(focus, 12, 0, 12, 20, 0) == 12, "no closing speed: plain along-track distance")
+
+    -- scan(): picks the collision-course ghost, not the nearest one.
+    pool = newPool(1, { { id = 1, x = 0, y = 5 }, { id = 2, x = 12, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 2 and promotes()[1][4] == true,
+        "the ghost ahead on a collision course is promoted first and flagged urgent")
+
+    -- Exhausted pool: urgent ghost ignores the 16 m rule, still never overlaps a car body.
+    pool = newPool(0, { { id = 3, x = 10, y = 0 } })
+    scene = { playerCar, sceneCar(1001, 0, 0, 0) }
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 3 and promotes()[1][4] == true,
+        "urgent promote is sent with no free slots and ignores the 16 m radius")
+    step(pool); step(pool)
+    assert(#promotes() == 1, "interval and per-ghost cooldown prevent repeated urgent requests")
+
+    pool = newPool(0, { { id = 4, x = 4, y = 0 } })
+    step(pool)
+    assert(#promotes() == 0, "urgent promotion still refuses a ghost overlapping a real car body (4 m)")
+
+    -- Non-urgent ghost with no free slot sends nothing; with a free slot it is flagged false.
+    pool = newPool(0, { { id = 5, x = -40, y = 0 } })
+    step(pool)
+    assert(#promotes() == 0, "non-urgent ghost never requests a promotion when the pool is exhausted")
+    pool = newPool(1, { { id = 5, x = -40, y = 0 } })
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][4] == false)
+    -- Non-urgent ghosts still keep the 16 m spacing.
+    pool = newPool(1, { { id = 6, x = -40, y = 0 } })
+    scene = { playerCar, sceneCar(1002, -30, 0, 10) }
+    step(pool)
+    assert(#promotes() == 0, "non-urgent ghost keeps the 16 m spacing")
+
+    be, tx, rx = savedBe, savedTx, savedRx
+end
+
+do
+    local pool = beamjoy_ghostTrafficPool
+    local typed = { stock[1], { model = "custom_fleet", config = "family/van", weight = 30 },
+        { model = "custom_fleet", config = "missing", weight = 30 } }
+    local started, configPaths = {}, {}
+    jsonReadFile = function(path)
+        configPaths[#configPaths + 1] = path
+        if path:match("/missing%.pc$") then return nil end
+        return { parts = {} }
+    end
+    spawn.spawnVehicle = function(model, config, pos)
+        assert(type(config.parts) == "table" and config.licenseName == "BJGPOOL")
+        local index = #started + 1
+        local v = makeVehicle(2000 + index, pos)
+        local height = model == "custom_fleet" and 0.70 or 0.22
+        v.initialNodePosBB = { minExtents = { z = 0 } }
+        v.getInitialNodePosition = function() return { z = height } end
+        started[index] = { model = model, v = v }
+        return v
+    end
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 10, catalog = stock, catalogConfirmed = false })
+    rx.ghostTrafficPoolQuota(10, 2)
+    tick(1)
+    assert(#started == 0, "pool waits for server confirmation")
+    rx.ghostTrafficCatalog(10, typed)
+    for index = 1, 2 do
+        tick(1)
+        local car = started[index].v
+        local serverVID = "10-" .. index
+        publishVehicle(car.id, serverVID)
+        assert(beamjoy_vehicles.forcedAiVids[car.id], "models are marked AI as soon as they spawn")
+        tick(0.1); tick(0.01)
+        local reg = last("ghostTrafficPoolRegister")
+        assert(reg[2] == 10 and reg[3] == index and reg[4] == index)
+        rx.ghostTrafficRealState(10, { serverVID = serverVID, active = false })
+        rx.ghostTrafficRealState(10, { serverVID = serverVID, active = true, ghostId = 80 + index,
+            pose = { 80 + index, (index * 20 + 20) * 10, 200, 90, 0, index }, lease = index })
+        tick(0.01)
+    end
+    assert(started[1].model == "simple_traffic" and started[2].model == "custom_fleet")
+    assert(configPaths[1] == "/vehicles/simple_traffic/vivace_base.pc" and configPaths[2] == "/vehicles/custom_fleet/family/van.pc")
+    assert(math.abs(started[1].v.pos.z - 10.22) < 1e-6 and math.abs(started[2].v.pos.z - 10.70) < 1e-6)
+    rx.ghostTrafficPoolQuota(10, 3)
+    tick(1)
+    assert(#started == 2 and configPaths[3]:match("/missing%.pc$"))
+    tick(1)
+    assert(#started == 3 and started[3].model == "simple_traffic", "a missing config does not block filling the pool")
+    rx.ghostTrafficState({ active = true, generation = 11, reset = true, catalog = stock, catalogConfirmed = false })
+    assert(started[1].v.deleted and started[2].v.deleted and started[3].v.deleted and not pool.ownsLocal(started[2].v.id))
+    service.onExtensionUnloaded()
+end
+print("ghost traffic pool client regression PASS")

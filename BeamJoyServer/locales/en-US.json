@@ -1,4 +1,7 @@
 {
+    "beamjoy.ghostTraffic.modesDisabled": "Activities are unavailable while Ghost Traffic is active.",
+    "beamjoy.ghostTraffic.modeActive": "End all active activities before enabling Ghost Traffic.",
+    "beamjoy.ghostTraffic.invalidSettings": "Invalid Ghost Traffic settings. Use 0–300 ghosts and 1–25 physical vehicles.",
     "common.and": "and",
     "common.enabled": "Enabled",
     "common.disabled": "Disabled",

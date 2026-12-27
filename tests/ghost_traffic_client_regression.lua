@@ -1,0 +1,1099 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+package.path = "BeamJoyClient/lua/?.lua;" .. package.path
+local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
+local sim = require("ge/extensions/beamjoy/ghostTrafficSim")
+local render = require("ge/extensions/beamjoy/ghostTrafficRender")
+local nodes = {}
+local rays = 0
+map = { getMap = function() return { nodes = nodes } end }
+vec3 = function(x, y, z) return { x = x, y = y, z = z } end
+castRayStatic = function() rays = rays + 1; return 3 end
+
+for _, offset in ipairs({ 0, 2500 }) do
+    for line = 1, 3 do
+        for i = -12, 12 do
+            local id = offset .. ":" .. line .. ":" .. i
+            nodes[id] = { pos = vec3(offset + i * 50, line * 12, 3), radius = 4,
+                links = i < 12 and { [offset .. ":" .. line .. ":" .. (i + 1)] = { inNode = id } } or {} }
+        end
+    end
+end
+assert(roads.build())
+math.randomseed(19)
+sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
+for _ = 1, 100 do sim.fill(36) end
+local rows = sim.snapshot()
+local left, right, seen = 0, 0, {}
+for _, row in ipairs(rows) do
+    assert(not seen[row[1]])
+    seen[row[1]] = true
+    if row[2] > 12500 then right = right + 1 else left = left + 1 end
+end
+assert(left > 5 and right > 5 and #rows <= 36, "both bubbles populated within budget")
+assert(rays == 0, "simulation has no raycasts")
+sim.restore(rows)
+assert(#sim.snapshot() == #rows, "handoff projects existing IDs onto lanes")
+sim.restore({ { 1, -4000, 100, 90, 120, 0 }, { 2, 25000, 100, 90, 120, 0 } })
+sim.setFoci({ { 1, -75, 0 }, { 2, 75, 0 } })
+sim.fill(36)
+seen = {}
+for _, row in ipairs(sim.snapshot()) do
+    assert(not seen[row[1]])
+    seen[row[1]] = true
+end
+assert(seen[1] and not seen[2], "keep if near either converging focus; cull distant bubble")
+local edge = roads.closest(10, 10, 1, 0, 10)
+assert(edge and edge.dx > 0)
+sim.advance(0.1)
+assert(rays == 0)
+
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(50, 0, 3) },
+    d = { pos = vec3(0, -20, 3), links = { e = { inNode = "d", oneWay = true } } },
+    e = { pos = vec3(0, 40, 3) },
+}
+assert(roads.build())
+local function states()
+    local result = {}
+    for _, row in ipairs(sim.snapshot()) do result[row[1]] = row end
+    return result
+end
+
+sim.restore({ { 1, -30, 0, 90, 140, 0 }, { 2, 20, 0, 90, 0, 0 } })
+sim.advance(0.15)
+local cars = states()
+assert(cars[1][5] == 0 and cars[1][2] == -30, "stop behind a ghost on the next edge")
+
+sim.restore({ { 1, -260, 0, 90, 140, 0 } })
+sim.setObstacles({ { x = -5, y = 0, hx = 0, hy = 1, speed = 0 } })
+sim.advance(0.15)
+assert(states()[1][5] < 140, "brake for a stationary player even with a different heading")
+for _ = 1, 60 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -110, "stop with space before the player's car")
+sim.setObstacles({ { x = -5, y = 0 } })
+sim.restore({ { 1, -100, 0, 90, 100, 0 } })
+sim.advance(0.15)
+assert(states()[1][5] == 0, "a focus without heading is still an obstacle")
+sim.setObstacles({})
+
+sim.restore({ { 1, -40, 0, 90, 0, 0 }, { 2, 0, -40, 0, 0, 0 } })
+sim.advance(0.15)
+cars = states()
+assert(cars[1][5] > 0 and cars[2][5] == 0, "only the lower ID proceeds at equal crossing distances")
+for _ = 1, 40 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][2] > 0 and cars[2][3] > 0, "both ghosts eventually clear the intersection")
+
+sim.restore({ { 1, -200, 0, 90, 360, 0 }, { 2, -120, 0, 90, 0, 0 } })
+sim.advance(0.15)
+cars = states()
+assert(cars[2][2] - cars[1][2] >= 60, "a fast follower cannot close the same-edge gap below six metres")
+
+nodes = {
+    a = { pos = vec3(240, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(250, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setFoci({ { 1, 0, 0 } })
+sim.setObstacles({ { x = 245, y = 0 } })
+assert(#sim.fill(1) == 0, "do not spawn beside a real car")
+sim.setObstacles({})
+assert(#sim.fill(1) == 1, "the same road can spawn traffic once clear")
+
+-- Real car parked sideways across the lane (lateral = 3.0 m) still stops approaching ghost.
+nodes = {
+    a = { pos = vec3(-60, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true }, d = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(0, 50, 3) },
+    d = { pos = vec3(60, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setObstacles({ { x = -10, y = 3.0, hx = 0, hy = 1, speed = 0 } })
+sim.restore({ { 1, -350, 0, 90, 140, 0 } })
+for _ = 1, 60 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -170, "stop before a sideways real car protruding into the lane")
+
+-- Ghost approaching a 90-degree turn stops for a real car parked just past the corner.
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(0, 50, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setObstacles({ { x = 0, y = 8, hx = 0, hy = 1, speed = 0 } })
+sim.restore({ { 1, -180, 0, 90, 120, 0 } })
+for _ = 1, 50 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= 0, "stop before turning into a real car on the next edge")
+
+-- Graph junction (#edge.next >= 2) yields to a real car occupying the intersection.
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true }, d = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(50, 0, 3) },
+    d = { pos = vec3(0, 50, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setObstacles({ { x = 3, y = 6, hx = 1, hy = 0, speed = 0 } })
+sim.restore({ { 1, -200, 0, 90, 100, 0 } })
+for _ = 1, 50 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -60, "yield before entering an occupied junction")
+sim.setObstacles({})
+
+-- Traffic signal red light stops the ghost before the stop line.
+sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
+sim.restore({ { 1, -250, 0, 90, 120, 0 } })
+for _ = 1, 50 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -80, "stop at a red traffic signal")
+sim.setSignals(nil)
+
+-- Spawn ring keeps new ghosts in [140, 340] m and despawns past 420 m.
+nodes = {
+    nearA = { pos = vec3(80, 0, 3), links = { nearB = { inNode = "nearA", oneWay = true } } },
+    nearB = { pos = vec3(100, 0, 3) },
+    midA = { pos = vec3(180, 0, 3), links = { midB = { inNode = "midA", oneWay = true } } },
+    midB = { pos = vec3(280, 0, 3) },
+    farA = { pos = vec3(380, 0, 3), links = { farB = { inNode = "farA", oneWay = true } } },
+    farB = { pos = vec3(400, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setFoci({ { 1, 0, 0 } })
+for _ = 1, 30 do sim.fill(10) end
+for _, row in ipairs(sim.snapshot()) do
+    local d = math.sqrt((row[2] / 10) ^ 2 + (row[3] / 10) ^ 2)
+    assert(d >= 140 and d <= 340, "spawned ghost sits inside the 140-340 m ring")
+end
+assert(#sim.snapshot() > 0)
+sim.restore({ { 1, 4500, 0, 90, 100, 0 } })
+sim.fill(1)
+for _, row in ipairs(sim.snapshot()) do
+    assert(row[1] ~= 1, "ghost beyond 420 m despawns")
+end
+
+local allocated, deleted, renderDataUpdates = 0, 0, 0
+local position, lastTransform
+MatrixF = function()
+    return { setColumn = function(self, index, value) self[index] = { x = value.x, y = value.y, z = value.z } end }
+end
+ColorF = function(r, g, b, a)
+    return { asLinear4F = function() return { r, g, b, a } end }
+end
+createObject = function(kind)
+    assert(kind == "TSStatic")
+    allocated = allocated + 1
+    return {
+        setField = function(_, name, _, value)
+            if name == "collisionType" then assert(value == "None") end
+        end,
+        registerObject = function(self)
+            assert(self.dynamic and self.useInstanceRenderData)
+        end,
+        setTransform = function(_, transform)
+            lastTransform = transform
+            position = transform[3]
+        end,
+        updateInstanceRenderData = function() renderDataUpdates = renderDataUpdates + 1 end,
+        setHidden = function(self, hidden)
+            if not hidden then
+                assert(self.instanceColor[4] == 1 and self.instanceColor1[4] == 1 and self.instanceColor2[4] == 1)
+            end
+        end,
+        delete = function() deleted = deleted + 1 end,
+    }
+end
+scenetree = { findObject = function() end }
+nodes = {
+    a = { pos = vec3(-20, 12, 3), radius = 4, links = { b = { inNode = "a" } } },
+    b = { pos = vec3(20, 12, 3), radius = 4 },
+}
+assert(roads.build())
+render.receive({ { 3, 0, 100, 359, 100, 0 } })
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(allocated == 1 and rays == 4 and position.z == 3)
+render.receive({ { 3, 80, 100, 1, 100, 0 } })
+render.update(1 / 6, vec3(0, 0, 3), "traffic.dae")
+local pose = render.getPose(3)
+assert(math.abs(pose.x - 4) < 0.001 and math.abs(pose.yaw - 360) < 0.001)
+render.hideGhost(3)
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+render.showGhost(3)
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(allocated == 1 and renderDataUpdates >= 1, "TSStatic reused across visibility changes and refreshes instance color")
+local raysBeforeShell = rays
+render.setShell(3, 12, 14, 5, 1, 0)
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(rays == raysBeforeShell and position.x == 12 and position.y == 14 and position.z == 5, "shell draws directly without raycast")
+render.receive({})
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survives missing snapshot row until hidden")
+render.hideGhost(3)
+render.reset()
+assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+
+-- Roads width interpolation, reverse-lane minimum offset, roll profile, bridge guard, and ray budget.
+nodes = {
+    a = { pos = vec3(0, 0, 10), radius = 2, links = { b = { inNode = "a" } } },
+    b = { pos = vec3(300, 0, 10), radius = 4 },
+}
+assert(roads.build())
+local twoWay = roads.closest(0, 1, 1, 0, 10)
+assert(twoWay and twoWay.rev and twoWay.rev.rev == twoWay, "two-way road links reverse edge")
+local _, pyStart = roads.point(twoWay, 0, 1)
+local _, pyMid = roads.point(twoWay, 150, 1)
+local _, pyEnd = roads.point(twoWay, 300, 1)
+assert(math.abs(pyStart - (-1.3)) < 1e-4, "narrow two-way start clamps lateral offset to +-1.3 m")
+assert(math.abs(pyMid - (-1.5)) < 1e-4, "interpolates width linearly at midpoint")
+assert(math.abs(pyEnd - (-2.0)) < 1e-4, "wide end uses full radius fraction")
+local baseCast = castRayStatic
+local budgetRays = 0
+roads.beginFrame()
+castRayStatic = function(origin)
+    budgetRays = budgetRays + 1
+    -- Banked road: lower y (right side for +X travel) is higher than upper y.
+    local _, centerY = roads.point(twoWay, 8, 1)
+    local surfaceZ = 10 + (centerY - origin.y) * 0.1
+    return origin.z - surfaceZ
+end
+local pz, prl = roads.profile(twoWay, 10, 1)
+assert(math.abs(pz - 10) < 0.05 and prl > 0.05, "profile returns ground z and positive bank roll")
+-- Bridge overhead guard: overpass at z+3.5 must yield to road at z.
+local bridgeHitCount = 0
+roads.beginFrame()
+castRayStatic = function(origin)
+    bridgeHitCount = bridgeHitCount + 1
+    if origin.z > 12 then return origin.z - 12.6 end
+    return origin.z - 10.0
+end
+local roadZ = roads.surface(50, -1.5, 10)
+assert(math.abs(roadZ - 10.0) < 0.01 and bridgeHitCount == 2, "bridge guard probes underneath overhead deck")
+-- Strict per-frame ray budget.
+budgetRays = 0
+roads.beginFrame()
+castRayStatic = function() budgetRays = budgetRays + 1; return 3 end
+for s = 0, 300, 4 do roads.profile(twoWay, s, 1) end
+assert(budgetRays <= roads.RAYS_PER_FRAME and roads.getRayBudget() >= 0, "profile strictly enforces RAYS_PER_FRAME budget")
+roads.beginFrame()
+assert(roads.getRayBudget() == roads.RAYS_PER_FRAME, "beginFrame resets ray budget")
+
+-- Render pitch/roll on sloped banked road in near (< 70 m) and mid (70-160 m) zones.
+nodes = {
+    a = { pos = vec3(-20, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(120, 0, 17), radius = 4 },
+}
+assert(roads.build())
+local function slopedSurface(x, y)
+    -- +10% uphill along +X and +8% bank (right side -Y higher).
+    return 5 + x * 0.1 - y * 0.08
+end
+castRayStatic = function(origin)
+    return origin.z - slopedSurface(origin.x, origin.y)
+end
+render.reset()
+render.receive({ { 1, 0, 0, 90, 100, 0 } })
+render.update(0.1, vec3(0, 10, 5), "traffic.dae")
+local colR, colF, colU = lastTransform[0], lastTransform[1], lastTransform[2]
+assert(colF.z > 0.08, "near-zone transform pitches nose uphill (forward.z > 0)")
+assert(colR.z > 0.05 and math.abs(colU.x) > 0.04, "near-zone transform rolls with road bank")
+local dotRF = colR.x * colF.x + colR.y * colF.y + colR.z * colF.z
+local dotFU = colF.x * colU.x + colF.y * colU.y + colF.z * colU.z
+local lenU = math.sqrt(colU.x ^ 2 + colU.y ^ 2 + colU.z ^ 2)
+assert(math.abs(dotRF) < 1e-4 and math.abs(dotFU) < 1e-4 and math.abs(lenU - 1) < 1e-4, "transform basis stays orthonormal")
+-- Mid zone (100 m away) uses 3-ray roads.profile (z, roll) + edge slope pitch.
+render.receive({ { 2, 0, 0, 90, 100, 0 } })
+render.update(0.1, vec3(0, 100, 5), "traffic.dae")
+assert(lastTransform[1].z > 0.08 and lastTransform[0].z > 0.05, "mid-zone transform keeps pitch and roll from profile")
+render.reset()
+castRayStatic = baseCast
+
+-- Smooth Bezier corner trajectory and bendV2 deceleration in ghostTrafficSim.
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(0, 50, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.restore({ { 1, -200, 0, 90, 140, 0 } })
+local sawMidYaw, sawInsideArc, minTurnSpeed = false, false, math.huge
+for _ = 1, 60 do
+    sim.advance(0.1)
+    local row = states()[1]
+    assert(row)
+    local x, y, yaw, spd = row[2] / 10, row[3] / 10, row[4], row[5] / 10
+    if yaw > 15 and yaw < 75 then sawMidYaw = true end
+    if x > -4 and x < -0.5 and y > 0.5 and y < 4 then sawInsideArc = true end
+    if x > -8 and y < 8 then minTurnSpeed = math.min(minTurnSpeed, spd) end
+end
+assert(sawMidYaw, "Bezier junction emits smooth intermediate yaw angles")
+assert(sawInsideArc, "Bezier junction curves inside the 90-degree corner")
+assert(minTurnSpeed < 10, "bendV2 decelerates before a sharp corner")
+
+-- Deterministic per-id driver variety.
+nodes = {
+    a = { pos = vec3(0, 0, 3), links = { b = { inNode = "a", oneWay = true, speedLimit = 20 } } },
+    b = { pos = vec3(200, 0, 3) },
+    c = { pos = vec3(0, 20, 3), links = { d = { inNode = "c", oneWay = true, speedLimit = 20 } } },
+    d = { pos = vec3(200, 20, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.restore({ { 1, 0, 0, 90, 100, 0 }, { 2, 0, 200, 90, 100, 0 } })
+for _ = 1, 40 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] ~= cars[2][5], "different ghost IDs drive with distinct deterministic speeds")
+
+-- STOP sign (action = 3) pauses briefly then releases; stuck ghosts auto-remove after 45 s outside red light.
+nodes = {
+    a = { pos = vec3(-40, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(40, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setSignals({ a = { b = { { action = 3, pos = vec3(-5, 0, 3) } } } })
+sim.restore({ { 1, -180, 0, 90, 100, 0 } })
+local waitTicks = 0
+for _ = 1, 45 do
+    sim.advance(0.15)
+    local row = states()[1]
+    if row and row[5] <= 3 and row[2] < -40 then waitTicks = waitTicks + 1 end
+end
+assert(waitTicks >= 8, "ghost holds at STOP sign (action = 3) for at least 1.2 s")
+for _ = 1, 30 do sim.advance(0.15) end
+cars = states()
+assert(cars[1] and cars[1][2] > -20 and cars[1][5] > 0, "ghost proceeds past STOP sign after wait")
+
+-- Red light does not trigger stuck auto-removal; dead-end/stuck outside red light removes after > 45 s.
+sim.reset()
+sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
+sim.restore({ { 1, -150, 0, 90, 0, 0 } })
+for _ = 1, 320 do sim.advance(0.15) end
+assert(states()[1] ~= nil, "ghost waiting at red signal is not removed as stuck")
+sim.setSignals(nil)
+
+-- BeamNG's core_trafficSignals returns sd.pos as a vec3 (LuaJIT cdata), not a table.
+do
+    local ffi = require("ffi")
+    ffi.cdef("typedef struct { double x, y, z; } bj_signal_vec3;")
+    local function cdataPos(x, y, z) return ffi.new("bj_signal_vec3", x, y, z) end
+    assert(type(cdataPos(0, 0, 0)) == "cdata", "fixture position is real cdata")
+    local malformedPos = ffi.new("int[2]")
+    sim.setSignals({ a = { b = { { action = 3, pos = malformedPos } } } })
+    sim.advance(0.15)
+    sim.setSignals(nil)
+    nodes = {
+        a = { pos = vec3(-40, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(40, 0, 3) },
+    }
+    assert(roads.build())
+
+    sim.reset()
+    sim.setSignals({ a = { b = { { action = 3, pos = cdataPos(-5, 0, 3) } } } })
+    sim.restore({ { 1, -180, 0, 90, 100, 0 } })
+    local held = 0
+    for _ = 1, 45 do
+        sim.advance(0.15)
+        local row = states()[1]
+        if row and row[5] <= 3 and row[2] < -40 then held = held + 1 end
+    end
+    assert(held >= 8, "cdata sd.pos: ghost holds at STOP sign (action = 3)")
+
+    sim.reset()
+    sim.setSignals({ a = { b = { { action = 2, pos = cdataPos(-5, 0, 3) } } } })
+    sim.restore({ { 1, -250, 0, 90, 120, 0 } })
+    for _ = 1, 50 do sim.advance(0.15) end
+    cars = states()
+    assert(cars[1] and cars[1][5] == 0 and cars[1][2] <= -80,
+        "cdata sd.pos: ghost stops at a red traffic signal")
+    sim.setSignals(nil)
+end
+sim.restore({ { 1, 399, 0, 90, 0, 0 } })
+for _ = 1, 320 do sim.advance(0.15) end
+assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")
+
+-- Exact centerline C1 derivative |dB_center/ds| == 1 on ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
+local function yawDelta(a, b)
+    local d = (b - a + 180) % 360 - 180
+    return math.abs(d)
+end
+local function assertC1At(startX, startY, startYaw, startSpeed, label)
+    local eps = 1e-5
+    local dt = eps / (startSpeed / 10)
+    local x0, y0 = sim.pose(1)
+    assert(x0 and y0)
+    sim.advance(dt)
+    local x1, y1 = sim.pose(1)
+    local actualDs = math.sqrt((x1 - x0) ^ 2 + (y1 - y0) ^ 2)
+    local ratio = actualDs / eps
+    assert(math.abs(ratio - 1) < 0.01, label .. " |dB/ds| ~= 1 (got " .. tostring(ratio) .. ")")
+end
+nodes = {
+    a = { pos = vec3(-50, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "++" } } },
+    b = { pos = vec3(0, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = "+" } } },
+    c = { pos = vec3(0, 50, 3), radius = 4 },
+}
+assert(roads.build())
+sim.reset()
+-- Centerline (lat = 0) at entry (x = -6.0) of d = 6.0 turn keeps |dB_center/ds| == 1.000 identically.
+sim.restore({ { 1, -60, 0, 90, 100, 0 } })
+assertC1At(-6.0, 0.0, 90, 100, "++->+ centerline at entry")
+-- Full run across ++ -> + transition from inner lane (y = +2.0, lat = -2.0).
+sim.restore({ { 1, -100, 20, 90, 100, 0 } })
+local prevRow = states()[1]
+local maxPosStep, maxYawStep = 0, 0
+for _ = 1, 250 do
+    sim.advance(0.01)
+    local row = states()[1]
+    assert(row)
+    local dx, dy = (row[2] - prevRow[2]) / 10, (row[3] - prevRow[3]) / 10
+    maxPosStep = math.max(maxPosStep, math.sqrt(dx * dx + dy * dy))
+    maxYawStep = math.max(maxYawStep, yawDelta(prevRow[4], row[4]))
+    prevRow = row
+end
+assert(maxPosStep < 0.5 and maxYawStep < 6, "Bezier ++ -> + transition stays continuous without position/yaw jumps")
+
+nodes = {
+    a = { pos = vec3(-30, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "+" } } },
+    b = { pos = vec3(0, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = "++" } } },
+    c = { pos = vec3(0, 0.6, 3), radius = 4, links = { d = { inNode = "c", oneWay = true, lanes = "++" } } },
+    d = { pos = vec3(0, 30, 3), radius = 4 },
+}
+assert(roads.build())
+sim.reset()
+-- For 0.6 m next edge, blendDist = 0.27 m, so entry starts at s = 29.73 (x = -0.27).
+sim.restore({ { 1, -3, 0, 90, 100, 0 } })
+local eps = 1e-5
+local checkedShortBefore, checkedShortAfter = false, false
+for _ = 1, 600 do
+    local px, py = sim.pose(1)
+    local sp = states()[1][5] / 10
+    if not checkedShortBefore and px >= -0.2702 and px < -0.27001 then
+        sim.advance(eps / sp)
+        local qx, qy = sim.pose(1)
+        local ratio = math.sqrt((qx - px) ^ 2 + (qy - py) ^ 2) / eps
+        assert(math.abs(ratio - 1) < 0.01, "short 0.6 m edge before entry |dB/ds| ~= 1 (got " .. tostring(ratio) .. ")")
+        checkedShortBefore = true
+    elseif checkedShortBefore and not checkedShortAfter and px >= -0.27 and px <= -0.26995 then
+        sim.advance(eps / sp)
+        local qx, qy = sim.pose(1)
+        local ratio = math.sqrt((qx - px) ^ 2 + (qy - py) ^ 2) / eps
+        assert(math.abs(ratio - 1) < 0.01, "short 0.6 m edge after entry |dB/ds| ~= 1 (got " .. tostring(ratio) .. ")")
+        checkedShortAfter = true
+        break
+    end
+    sim.advance((px < -0.2705) and 0.0005 or 0.000005)
+end
+assert(checkedShortBefore and checkedShortAfter, "short 0.6 m edge C1 entry check completed on both sides")
+-- Full traversal on the 0.6 m short edge (+ -> ++ 90 deg, start (-5, 0), speed 8 m/s, dt = 0.01).
+sim.reset()
+sim.restore({ { 1, -50, 0, 90, 80, 0 } })
+prevRow = states()[1]
+maxPosStep, maxYawStep = 0, 0
+local sawExitEdge, maxLatStep = false, 0
+local prevX = sim.pose(1)
+local midShiftRow = nil
+for _ = 1, 500 do
+    sim.advance(0.01)
+    local row = states()[1]
+    assert(row)
+    local cx, cy = sim.pose(1)
+    local dx, dy = (row[2] - prevRow[2]) / 10, (row[3] - prevRow[3]) / 10
+    maxPosStep = math.max(maxPosStep, math.sqrt(dx * dx + dy * dy))
+    maxYawStep = math.max(maxYawStep, yawDelta(prevRow[4], row[4]))
+    if cy > 1.0 then
+        sawExitEdge = true
+        maxLatStep = math.max(maxLatStep, math.abs(cx - prevX))
+    end
+    if not midShiftRow and cy >= 4.5 and cx > 0.25 and cx < 0.8 then
+        midShiftRow = { row[1], row[2], row[3], row[4], row[5], row[6] }
+    end
+    prevX = cx
+    prevRow = row
+end
+assert(sawExitEdge, "full traversal reaches straight 2-lane exit edge past 0.6 m corner")
+assert(maxPosStep < 0.5 and maxYawStep <= 30,
+    "short 0.6 m edge (+ -> ++) completes smoothly (maxYawStep=" .. tostring(maxYawStep) .. ")")
+local exitX = sim.pose(1)
+assert(exitX > 1.0 and maxLatStep < 0.05,
+    "lateral offset smoothly converges to 2-lane target lane without snapping (exitX=" .. tostring(exitX) .. ", maxLatStep=" .. tostring(maxLatStep) .. ")")
+
+-- restore() and pause -> resume() preserve actual lateral offset during mid-lane-shift (no 1.6 m snap to x = 2.0).
+assert(midShiftRow, "captured mid-lane-shift snapshot row")
+local expectedX = midShiftRow[2] / 10
+sim.restore({ midShiftRow })
+local restoredX = sim.pose(1)
+assert(math.abs(restoredX - expectedX) < 0.15,
+    "restore() preserves mid-shift lateral offset without snapping to lane center (got " .. tostring(restoredX) .. ", want ~" .. tostring(expectedX) .. ")")
+for _ = 1, 300 do sim.advance(0.01) end
+local afterRestoreX = sim.pose(1)
+assert(afterRestoreX > restoredX + 0.5, "ghost smoothly converges toward target lane after restore()")
+
+sim.restore({ midShiftRow })
+sim.pause(1)
+sim.resume(1, midShiftRow[2], midShiftRow[3], midShiftRow[4], midShiftRow[5])
+local resumedX = sim.pose(1)
+assert(math.abs(resumedX - expectedX) < 0.15,
+    "resume() preserves mid-shift lateral offset without snapping to lane center (got " .. tostring(resumedX) .. ", want ~" .. tostring(expectedX) .. ")")
+for _ = 1, 300 do sim.advance(0.01) end
+local afterResumeX = sim.pose(1)
+assert(afterResumeX > resumedX + 0.5, "ghost smoothly converges toward target lane after resume()")
+
+-- Inner-lane 0.6 m short-edge traversal (++ approach starting at (-5, +2), lat = -2 m) into BOTH + and ++ exits.
+for _, exitLanes in ipairs({ "+", "++" }) do
+    nodes = {
+        a = { pos = vec3(-30, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "++" } } },
+        b = { pos = vec3(0, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = exitLanes } } },
+        c = { pos = vec3(0, 0.6, 3), radius = 4, links = { d = { inNode = "c", oneWay = true, lanes = exitLanes } } },
+        d = { pos = vec3(0, 30, 3), radius = 4 },
+    }
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 1, -50, 20, 90, 80, 0 } })
+    local pRow = states()[1]
+    local innerMaxYaw = 0
+    for _ = 1, 400 do
+        sim.advance(0.01)
+        local row = states()[1]
+        assert(row)
+        innerMaxYaw = math.max(innerMaxYaw, yawDelta(pRow[4], row[4]))
+        assert(row[4] >= 0 and row[4] <= 90 and row[4] <= pRow[4],
+            "inner-lane 0.6 m turn (++ -> " .. exitLanes .. ") rotates yaw monotonically from 90 to 0 (prev=" .. tostring(pRow[4]) .. ", cur=" .. tostring(row[4]) .. ")")
+        pRow = row
+    end
+    assert(innerMaxYaw <= 30,
+        "inner-lane 0.6 m turn (++ -> " .. exitLanes .. ") avoids 211 deg yaw flip (maxYaw=" .. tostring(innerMaxYaw) .. ")")
+end
+
+-- fill() validates spawn ring against published Bezier pose (focus at (0, 140.1)).
+nodes = {
+    a = { pos = vec3(-50, 0, 3), radius = 3, links = { b = { inNode = "a", oneWay = true, lanes = "+" } } },
+    b = { pos = vec3(0, 0, 3), radius = 3, links = { c = { inNode = "b", oneWay = true, lanes = "+" } } },
+    c = { pos = vec3(0, 50, 3), radius = 3 },
+}
+assert(roads.build())
+sim.reset()
+sim.setFoci({ { 1, 0, 140.1 } })
+math.randomseed(42)
+for _ = 1, 40 do sim.fill(20) end
+for _, row in ipairs(sim.snapshot()) do
+    local d = math.sqrt((row[2] / 10) ^ 2 + (row[3] / 10 - 140.1) ^ 2)
+    assert(d >= 140 and d <= 340, "spawned Bezier pose sits strictly inside [140, 340] m")
+end
+
+-- Repeated passes over the same STOP sign (action = 3) re-arm and wait both times.
+nodes = {
+    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true, lanes = "+" } } },
+    b = { pos = vec3(100, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true, lanes = "+" } } },
+    c = { pos = vec3(100, 100, 3), radius = 4, links = { d = { inNode = "c", oneWay = true, lanes = "+" } } },
+    d = { pos = vec3(0, 100, 3), radius = 4, links = { a = { inNode = "d", oneWay = true, lanes = "+" } } },
+}
+assert(roads.build())
+sim.reset()
+sim.setSignals({ a = { b = { { action = 3, pos = vec3(50, 0, 3) } } } })
+sim.restore({ { 1, 200, 0, 90, 100, 0 } })
+local passStops = { 0, 0 }
+local passIndex, onApproach = 1, true
+for _ = 1, 600 do
+    sim.advance(0.1)
+    local row = states()[1]
+    assert(row)
+    local x, y, spd = row[2] / 10, row[3] / 10, row[5] / 10
+    local inApproach = y < 15 and x >= 15 and x <= 50
+    if inApproach then
+        if not onApproach then
+            passIndex = passIndex + 1
+            onApproach = true
+        end
+        if passIndex <= 2 and spd <= 0.3 then
+            passStops[passIndex] = passStops[passIndex] + 1
+        end
+    elseif y > 25 then
+        onApproach = false
+    end
+    if passIndex >= 2 and y > 25 then break end
+end
+assert(passStops[1] >= 10 and passStops[2] >= 10, "STOP sign re-arms and stops the ghost on repeated passes")
+
+-- Short 20 m two-way loop where the same STOP sign stays inside the lookahead horizon.
+nodes = {
+    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", lanes = "-+" } } },
+    b = { pos = vec3(20, 0, 3), radius = 4 },
+}
+assert(roads.build())
+sim.reset()
+sim.setSignals({ a = { b = { { action = 3, pos = vec3(11, 0, 3) } } } })
+sim.restore({ { 1, 10, -20, 90, 80, 0 } })
+local shortStops = { 0, 0, 0 }
+local shortPass, inForward = 1, true
+for _ = 1, 600 do
+    sim.advance(0.1)
+    local row = states()[1]
+    assert(row)
+    local x, yaw, spd = row[2] / 10, row[4], row[5] / 10
+    local forwardLeg = yaw > 45 and yaw < 135
+    if forwardLeg then
+        if not inForward then
+            shortPass = shortPass + 1
+            inForward = true
+        end
+        if shortPass <= 3 and x >= 3 and x <= 10 and spd <= 0.3 then
+            shortStops[shortPass] = shortStops[shortPass] + 1
+        end
+    else
+        inForward = false
+    end
+    if shortPass >= 3 and not forwardLeg then break end
+end
+assert(shortStops[1] >= 10 and shortStops[2] >= 10 and shortStops[3] >= 10,
+    "STOP sign on 20 m two-way loop stops on passes 1, 2, and 3")
+
+-- Shared 160 rays/frame budget across pre-render profile calls and render.update() (saturates budget!).
+nodes = {
+    a = { pos = vec3(-20, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(200, 0, 3), radius = 4 },
+}
+assert(roads.build())
+render.reset()
+local sharedRays = 0
+local origCast = castRayStatic
+castRayStatic = function()
+    sharedRays = sharedRays + 1
+    return 3
+end
+roads.beginFrame()
+local preEdge = roads.closest(0, 0, 1, 0, 10)
+roads.profile(preEdge, 0, 1)
+assert(sharedRays == 3, "pre-render profile consumes 3 rays from shared budget")
+-- Place 45 distinct cars strictly inside 70 m so render wants 180 rays and would hit 163 if it reset budget.
+local crowd = {}
+for i = 1, 45 do crowd[i] = { i, math.floor((i - 1) * 1.1 * 10 + 0.5), 0, 90, 0, 0 } end
+render.receive(crowd)
+render.update(0.1, vec3(25, 0, 3), "traffic.dae")
+assert(sharedRays == 159,
+    "saturated budget stays at 159 (3 pre-render + 39*4 render; reset would hit 163, got " .. tostring(sharedRays) .. ")")
+render.reset()
+
+-- Incomplete bank roll sample (3 rays left, bridge check consumes 2 for zm) must NOT be cached.
+local bankEdge = roads.closest(80, 0, 1, 0, 10)
+roads.beginFrame()
+castRayStatic = function() return 3 end
+while roads.getRayBudget() > 3 do roads.surface(50, 0, 3) end
+assert(roads.getRayBudget() == 3)
+castRayStatic = function(origin)
+    -- Plane with +0.10 roll (right side -Y higher) and elevation > zg + 0.8 to trigger bridge probe.
+    local z = 4.2 - origin.y * 0.10
+    return origin.z - z
+end
+local _, approxRoll = roads.profile(bankEdge, 180, 1)
+roads.beginFrame()
+local _, exactRoll = roads.profile(bankEdge, 180, 1)
+assert(math.abs(approxRoll - 0.10) > 0.01 and math.abs(exactRoll - 0.10) < 0.01,
+    "incomplete bank roll probe is not cached and recovers exact roll next frame")
+castRayStatic = origCast
+
+do
+    sim.reset()
+    sim.setCatalog({ { weight = 2 }, { weight = 1 } })
+    sim.setFoci({ { 1, -130, 0 } })
+    sim.fill(12)
+    local configs, rows = {}, sim.snapshot()
+    for _, row in ipairs(rows) do configs[row[6]] = true end
+    assert(configs[1] and configs[2], "sim picks multiple configs")
+    sim.restore(rows)
+    for _, row in ipairs(rows) do sim.resume(row[1], row[2], row[3], row[4], row[5]) end
+    local restored = {}
+    for _, row in ipairs(sim.snapshot()) do restored[row[1]] = row[6] end
+    for _, row in ipairs(rows) do assert(restored[row[1]] == row[6]) end
+    sim.restore({ { 1, 100, 0, 90, 0, 0 } })
+    assert(sim.snapshot()[1][6] == 1, "legacy zero becomes the first config")
+
+    local oldCreate, instances = createObject, {}
+    createObject = function(kind)
+        local object = oldCreate(kind)
+        local originalSetHidden, originalSetField = object.setHidden, object.setField
+        object.setHidden = function(self, hidden)
+            self.hidden = hidden
+            originalSetHidden(self, hidden)
+        end
+        object.setField = function(self, key, index, value)
+            if key == "shapeName" then self.shape = value end
+            originalSetField(self, key, index, value)
+        end
+        instances[#instances + 1] = object
+        return object
+    end
+    local shapes = { [1] = "stock.dae", default = "stock.dae" }
+    local camera = vec3(0, 0, 3)
+    render.receive({ { 1, 100, 0, 90, 0, 2 } })
+    render.update(0, camera, shapes)
+    assert(#instances == 1 and instances[1].shape == "stock.dae" and not instances[1].hidden)
+    shapes[2] = "custom.dae"
+    render.update(0, camera, shapes)
+    assert(#instances == 2 and instances[1].hidden and instances[2].shape == "custom.dae" and not instances[2].hidden)
+    local updates = renderDataUpdates
+    render.receive({ { 2, 200, 0, 90, 0, 0 } })
+    render.update(0, camera, shapes)
+    assert(#instances == 2 and instances[2].hidden and not instances[1].hidden and renderDataUpdates == updates + 1)
+    render.reset()
+    createObject = oldCreate
+end
+
+local configReads, spawnCalls, bakeLogs = {}, 0, {}
+jsonReadFile = function(path)
+    configReads[#configReads + 1] = path
+    return { parts = {} }
+end
+log = function(level, _, message) bakeLogs[#bakeLogs + 1] = { level, message } end
+extensions = { MPVehicleGE = { onVehicleSpawned = function() end }, hookUpdate = function() end }
+be = { getObjectByID = function() end }
+FS = { fileExists = function() return false end }
+GPUMesh = { bng_getGPUMesh = function() return nil end }
+quat = function(...) return {...} end
+spawn = { spawnVehicle = function(_, vehicleConfig)
+    spawnCalls = spawnCalls + 1
+    assert(type(vehicleConfig) == "table" and vehicleConfig.parts, "spawn receives config table")
+    if spawnCalls == 1 then return nil end
+    return { getID = function() return 9 end, delete = function() end }
+end }
+serialize = function() error("serialize must not be used for spawn config") end
+local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
+bake.update(1, vec3(0, 0, 0), true)
+assert(configReads[1] == "/vehicles/simple_traffic/vivace_base.pc", "jsonReadFile uses VFS-rooted path")
+assert(spawnCalls == 1 and #bakeLogs > 0, "failed spawn is logged")
+bake.update(2, vec3(0, 0, 0), true)
+assert(spawnCalls == 2, "spawn retries after cooldown")
+bake.reset()
+
+local ffi = require("ffi")
+ffi.cdef("typedef struct { unsigned int materialId, startIndex, indexCount; } gpuPrimitive_t;")
+local vectors = {}
+function vectors:dot(v) return self.x * v.x + self.y * v.y + self.z * v.z end
+function vectors:cross(v)
+    return vec3(self.y * v.z - self.z * v.y, self.z * v.x - self.x * v.z, self.x * v.y - self.y * v.x)
+end
+function vectors:normalized()
+    local length = math.sqrt(self:dot(self))
+    return vec3(self.x / length, self.y / length, self.z / length)
+end
+local vectorMeta = { __index = vectors }
+vec3 = function(x, y, z) return setmetatable({ x = x, y = y, z = z }, vectorMeta) end
+local function buffer(values)
+    return function(_, target)
+        for i, value in ipairs(values) do target[i - 1] = value end
+    end
+end
+GPUMesh.bng_getGPUMesh = function()
+    local meshes = {
+        { "body", 0 }, { "CABIN_INTERIOR", 1 }, { "ENGINE", 2 }, { "badmaterial", 3 },
+        { "glass", 4 }, { "mirror", 5 }, { "plate", 6 },
+    }
+    return {
+        verticesCount = 3, normalsCount = 3, uv1Count = 3, indicesCount = 3,
+        flexmeshesCount = #meshes, propmeshesCount = 0,
+        verticesGet = buffer({ 0, -1, 0, 1, -1, 0, 0, 0, -1 }),
+        normalsGet = buffer({ 0, 0, 1, 0, 0, 1, 0, 0, 1 }),
+        uv1Get = buffer({ 0, 0.25, 1, 0, 0, 1 }), indicesGet = buffer({ 0, 1, 2 }),
+        flexmeshes = function(_, index)
+            local name, material = unpack(meshes[index + 1])
+            return { meshName = name, primitivesCount = 1,
+                primitivesGet = function(_, primitives)
+                    primitives[0].indexCount = 3
+                    primitives[0].materialId = material
+                end }
+        end,
+        free = function() end,
+    }
+end
+spawn.spawnVehicle = function()
+    return {
+        getID = function() return 9 end, delete = function() end,
+        getMaterialNames = function()
+            return { "traffic_paint", "cab_paint", "engine_paint", "INVISIBLE", "windscreen_main",
+                "mirror_glass", "mod_licenseplate" }
+        end,
+        getDirectionVector = function() return vec3(0, 1, 0) end,
+        getDirectionVectorUp = function() return vec3(0, 0, 1) end,
+    }
+end
+local dae, shape
+FS.directoryCreate = function() end
+FS.fileExists = function(_, path) return path == shape or path == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae" end
+writeFile = function(path, data) shape, dae = path, data end
+local baked = bake.update(1, vec3(0, 0, 0), true)
+assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v4%.dae$"))
+local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
+for _, name in ipairs({ "base00", "start01", "nulldetail4" }) do
+    assert(dae:find('id="' .. name .. '" name="' .. name .. '" type="NODE">' .. matrix, 1, true))
+end
+local levels = {}
+for lod, material in dae:gmatch('<node id="ghost%d+_L(%d+)"[^>]+>.-symbol="([^"]+)"') do
+    levels[material] = (levels[material] or "") .. " " .. lod
+end
+assert(levels.traffic_paint == " 110 45 18")
+assert(levels.windscreen_main == " 110 45")
+assert(levels.cab_paint == " 110" and levels.mirror_glass == " 110")
+assert(not dae:find("engine_paint", 1, true) and not dae:find("INVISIBLE", 1, true)
+    and not dae:find("mod_licenseplate", 1, true))
+assert(dae:find('<material id="traffic_paint" name="traffic_paint">', 1, true))
+assert(dae:find('<triangles material="traffic_paint"', 1, true))
+assert(dae:find('symbol="traffic_paint" target="#traffic_paint"', 1, true))
+assert(dae:find("0.00000 0.00000 0.00000 1.00000 0.00000 0.00000 0.00000 1.00000 1.00000", 1, true))
+assert(dae:find("0.00000 0.75000 1.00000 1.00000 0.00000 0.00000", 1, true))
+bake.reset()
+local materialPath = "/vehicles/simple_traffic/main.materials.json"
+local loadedMaterial
+FS.findFiles = function() return { materialPath } end
+loadJsonMaterialsFile = function(path) loadedMaterial = path end
+assert(bake.update(0, nil, false)[1] == shape and loadedMaterial == materialPath, "cache hit loads stock materials")
+
+local materialsLoaded, invalidReads = {}, 0
+local cached = shape
+loadJsonMaterialsFile = function(path) materialsLoaded[path] = (materialsLoaded[path] or 0) + 1 end
+FS.findFiles = function(_, directory) return { directory .. "main.materials.json" } end
+FS.fileExists = function(_, path) return path == cached or path == shape end
+jsonReadFile = function(path)
+    if path:find("/missing.pc", 1, true) then invalidReads = invalidReads + 1; return nil end
+    return { parts = {} }
+end
+bake.reset()
+bake.setCatalog({
+    { model = "agenty_traffic_fixture", config = "missing" },
+    { model = "simple_traffic", config = "vivace_base" },
+    { model = "agenty_traffic_fixture", config = "sub/van" },
+})
+local partial = bake.update(0, nil, false)
+assert(partial[2] == cached and partial.default == cached and partial[1] == nil and partial[3] == nil)
+for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
+assert(invalidReads == 5 and partial[1] == nil and partial[3] == nil)
+bake.update(1, vec3(0, 0, 0), true)
+assert(partial[3] and partial[3]:match("sub~van_v4%.dae$") and partial.default == cached)
+assert(materialsLoaded["/vehicles/agenty_traffic_fixture/main.materials.json"] == 1)
+assert(materialsLoaded["/vehicles/simple_traffic/main.materials.json"] == 1)
+
+-- A cached stock shell keeps traffic visible when the host's third-party catalog is unavailable.
+local fallbackPath = "/settings/beamjoy/ghostTraffic/simple.traffic_vivace_base_v4.dae"
+local missingCatalog = { { model = "agenty_traffic_fixture", config = "missing" } }
+bake.reset()
+bake.setCatalog(missingCatalog)
+FS.fileExists = function(_, path) return path == fallbackPath end
+local fallbackShapes = bake.update(0, nil, false)
+assert(fallbackShapes.default == fallbackPath and fallbackShapes[1] == nil,
+    "cached fallback is default without occupying a host catalog index")
+local fallbackCam = vec3(0, 0, 3)
+local oldFallbackCreate, fallbackObjects = createObject, {}
+createObject = function(kind)
+    local object = oldFallbackCreate(kind)
+    local originalSetField, originalSetHidden = object.setField, object.setHidden
+    object.setField = function(self, key, index, value)
+        if key == "shapeName" then self.shape = value end
+        originalSetField(self, key, index, value)
+    end
+    object.setHidden = function(self, hidden) self.hidden = hidden; originalSetHidden(self, hidden) end
+    fallbackObjects[#fallbackObjects + 1] = object
+    return object
+end
+render.receive({ { 91, 10, 0, 90, 0, 1 } })
+render.update(0, fallbackCam, fallbackShapes)
+assert(#fallbackObjects == 1 and fallbackObjects[1].shape == fallbackPath and not fallbackObjects[1].hidden,
+    "render displays ghosts from fallback default")
+render.reset()
+createObject = oldFallbackCreate
+
+-- If neither the catalog nor fallback is cached, exhaust catalog retries before baking fallback.
+bake.reset()
+bake.setCatalog(missingCatalog)
+local fallbackBakes = 0
+FS.fileExists = function(_, path) return path == fallbackPath and fallbackBakes > 0 end
+spawn.spawnVehicle = function(model, config)
+    if model == "agenty_traffic_fixture" then return nil end
+    fallbackBakes = fallbackBakes + 1
+    return { getID = function() return 9 end, delete = function() end,
+        getMaterialNames = function() return { "traffic_paint" } end,
+        getDirectionVector = function() return vec3(0, 1, 0) end,
+        getDirectionVectorUp = function() return vec3(0, 0, 1) end }
+end
+local noFallback = bake.update(0, nil, false)
+assert(noFallback.default == nil and noFallback[1] == nil)
+for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
+bake.update(1, vec3(0, 0, 0), true)
+assert(fallbackBakes > 0 and noFallback.default == fallbackPath and noFallback[1] == nil,
+    "fallback is baked after catalog attempts without replacing catalog indices")
+
+-- A usable catalog model supersedes a cached fallback once its own bake completes.
+bake.reset()
+bake.setCatalog({ { model = "agenty_traffic_fixture", config = "available" } })
+FS.fileExists = function(_, path) return path == fallbackPath or path == shape end
+spawn.spawnVehicle = function()
+    return { getID = function() return 9 end, delete = function() end,
+        getMaterialNames = function() return { "traffic_paint" } end,
+        getDirectionVector = function() return vec3(0, 1, 0) end,
+        getDirectionVectorUp = function() return vec3(0, 0, 1) end }
+end
+local replacing = bake.update(0, nil, false)
+assert(replacing.default == fallbackPath and replacing[1] == nil)
+for _ = 1, 2 do bake.update(1, vec3(0, 0, 0), true) end
+assert(replacing[1] == shape and replacing.default == shape,
+    "baked catalog default replaces the cached fallback")
+
+local snapHandler, statePublishes = nil, 0
+local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
+local catalogs = {}
+local function noop() end
+local callOrder = {}
+package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
+    reset = noop, build = function() return true end,
+    beginFrame = function() callOrder[#callOrder + 1] = "beginFrame" end,
+}
+package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
+    reset = noop, setCatalog = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop,
+    snapshot = function() return {} end,
+    fill = function() return newIds end,
+}
+package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
+    reset = noop,
+    update = function() callOrder[#callOrder + 1] = "render" end,
+}
+package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, setCatalog = noop, update = function() return {} end }
+AddEventHandler = function(_, callback) snapHandler = callback end
+jsonDecode = function() return malformedPacket end
+jsonEncode = function() return "[]" end
+TriggerServerEvent = noop
+getCameraPosition = noop
+be.getPlayerVehicle = noop
+be.getObjectCount = function() return 0 end
+beamjoy_communications = {
+    addHandler = function(name, callback) handlers[name] = callback; return name end,
+    removeHandler = noop,
+    send = function(name, gen, ids)
+        if name == "ghostTrafficMeta" then meta[#meta + 1] = { gen, ids } end
+        if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, ids } end
+    end,
+}
+local files = {
+    ["/vehicles/simple_traffic/"] = { "/vehicles/simple_traffic/vivace_base.pc", "/vehicles/simple_traffic/sedan_parked.pc",
+        "/vehicles/simple_traffic/sedan.pc" },
+    ["/vehicles/agenty_traffic_fixture/"] = {},
+}
+for i = 1, 12 do
+    files["/vehicles/agenty_traffic_fixture/"][i] = "/vehicles/agenty_traffic_fixture/car" .. i .. ".pc"
+end
+local existing = { ["/vehicles/van/regional/van.pc"] = true, ["/vehicles/trailer/base.pc"] = true }
+for _, paths in pairs(files) do
+    for _, path in ipairs(paths) do existing[path] = true end
+end
+FS = {
+    findFiles = function(_, directory, pattern) return pattern == "*.pc" and files[directory] or {} end,
+    fileExists = function(_, path) return existing[path] end,
+}
+beamjoy_vehicles = { modelTypeCache = { trailer = "Trailer" } }
+beamjoy_traffic = {
+    data = { backend = "ghost", models = { "simple_traffic" } },
+    isNativeIdle = function() return true end,
+    vehGroups = {
+        regional = { entries = {
+            { model = "van", config = "/vehicles/van/regional/van.pc" },
+            { model = "agenty_traffic_fixture", config = "car1" },
+            { model = "trailer", config = "base" },
+            { model = "van", config = "missing" },
+        } },
+    },
+    getMapRegion = function() return "northAmerica" end,
+    getSmartSelectionWeight = function(info, region)
+        assert(region == "northAmerica")
+        return info.Population or 0
+    end,
+}
+jsonReadFile = function(path)
+    if path:find("info_sedan", 1, true) then return { Population = 100 } end
+    if path:find("info_vivace_base", 1, true) then return { Population = 300 } end
+end
+local selection = {
+    models = { "simple_traffic", "agenty_traffic_fixture", "vehGroup:regional" },
+    weights = { simple_traffic = 20, agenty_traffic_fixture = 100, ["vehGroup:regional"] = 10 },
+}
+beamjoy_communications_ui = {
+    send = function(name) assert(name == "BJGhostTrafficState"); statePublishes = statePublishes + 1 end,
+    addHandler = function() end,
+}
+beamjoy_ghostTrafficPool = require("ge/extensions/beamjoy/ghostTrafficPool")
+local origPoolUpdate = beamjoy_ghostTrafficPool.update
+beamjoy_ghostTrafficPool.update = function(...)
+    callOrder[#callOrder + 1] = "pool"
+    return origPoolUpdate(...)
+end
+local ghostTraffic = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTraffic.lua")
+ghostTraffic.onInit()
+handlers.ghostTrafficState({ active = true, generation = 5, maxGhosts = 20 })
+for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "bad", 1, {} },
+    { "snapshot", 5, 1, 1, "bad", {} } }) do
+    malformedPacket = bad
+    assert(pcall(snapHandler, "malformed"), "malformed snapshot fields are ignored")
+end
+handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {}, selection = selection })
+newIds = { 42, 42 }
+callOrder = {}
+ghostTraffic.onUpdate(4)
+assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
+    "onUpdate resets ray budget once before pool and render updates")
+assert(#catalogs == 1 and catalogs[1][1] == 5 and #catalogs[1][2] == 8)
+local firstCatalog, present, modelWeights = catalogs[1][2], {}, {}
+for _, entry in ipairs(firstCatalog) do
+    local key = entry.model .. ":" .. entry.config
+    assert(not present[key] and entry.weight >= 1 and entry.weight <= 10000)
+    present[key] = true
+    modelWeights[entry.model] = (modelWeights[entry.model] or 0) + entry.weight
+end
+assert(present["van:regional/van"] and modelWeights.agenty_traffic_fixture > modelWeights.simple_traffic)
+assert(not present["simple_traffic:sedan_parked"] and not present["trailer:base"] and not present["van:missing"])
+handlers.ghostTrafficCatalog(5, firstCatalog)
+beamjoy_ghostTrafficPool.update = origPoolUpdate
+assert(#meta == 0)
+ghostTraffic.onUpdate(1)
+assert(#meta == 1 and meta[1][1] == 5 and #meta[1][2] == 1 and meta[1][2][1] == 42)
+ghostTraffic.onUpdate(6)
+assert(#meta == 1, "already sent IDs are never repeated in this generation")
+newIds = { 42, 43 }
+ghostTraffic.onUpdate(1)
+assert(#meta == 2 and #meta[2][2] == 1 and meta[2][2][1] == 43)
+newIds = { 44 }
+ghostTraffic.onUpdate(4)
+assert(#meta == 2, "new IDs wait until five seconds elapse since the previous batch")
+ghostTraffic.onUpdate(1)
+assert(#meta == 3 and meta[3][2][1] == 44)
+handlers.ghostTrafficHostAssign({ generation = 6, lastSnapshot = {}, foci = {} })
+ghostTraffic.onUpdate(5)
+assert(#meta == 4 and meta[4][1] == 6 and meta[4][2][1] == 44)
+assert(#catalogs == 2 and #catalogs[2][2] == 2, "the host proposes at most once per generation")
+selection.models = { "vehGroup:regional", "agenty_traffic_fixture", "simple_traffic" }
+handlers.ghostTrafficHostAssign({ generation = 7, lastSnapshot = {}, foci = {}, selection = selection })
+ghostTraffic.onUpdate(1)
+for i, entry in ipairs(catalogs[3][2]) do
+    assert(entry.model == firstCatalog[i].model and entry.config == firstCatalog[i].config
+        and entry.weight == firstCatalog[i].weight, "deterministic catalog and source weights")
+end
+handlers.ghostTrafficHostAssign({ generation = 8, lastSnapshot = {}, foci = {},
+    selection = { models = { "simple_traffic" }, smartSelection = true } })
+ghostTraffic.onUpdate(1)
+assert(catalogs[4][2][1].config == "vivace_base" and catalogs[4][2][1].weight > catalogs[4][2][2].weight)
+handlers.ghostTrafficHostAssign({ generation = 9, lastSnapshot = {}, foci = {},
+    catalog = firstCatalog, catalogConfirmed = true })
+ghostTraffic.onUpdate(1)
+assert(#catalogs == 4, "a replacement host keeps the confirmed catalog")
+handlers.ghostTrafficCatalog(10, firstCatalog)
+handlers.ghostTrafficState({ active = true, generation = 10, catalogConfirmed = false })
+handlers.ghostTrafficHostAssign({ generation = 10, lastSnapshot = {}, foci = {}, selection = selection })
+ghostTraffic.onUpdate(1)
+assert(#catalogs == 4, "a catalog received ahead of state is preserved for its generation")
+ghostTraffic.onClientEndMission()
+assert(statePublishes > 0, "clear publishes inactive state")
+print("ghost traffic client regression PASS")
