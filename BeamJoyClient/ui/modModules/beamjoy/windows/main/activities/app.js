@@ -18,7 +18,7 @@ await import(`/ui/modModules/beamjoy/windows/main/activities/jobs/app.js`);
 // Same section-bar pattern as Config > Freeroam's Stations & Garages / Bus Lines split.
 angular.module("beamjoy").component("bjMainActivities", {
     templateUrl: "/ui/modModules/beamjoy/windows/main/activities/app.html",
-    controller: function ($rootScope, $scope, beamjoyNow) {
+    controller: function ($rootScope, $scope, beamjoyNow, beamjoyStore) {
         this.SECTIONS = ["races", "busLines", "hunter", "infected", "derby", "escort", "football", "avalanche", "jobs"];
         // while you're in something (a race lobby, a convoy, a bus run...) only its section shows
         this.sections = () => {
@@ -32,7 +32,14 @@ angular.module("beamjoy").component("bjMainActivities", {
             if (this.SECTIONS.includes(section)) this.activeSection = section;
             $rootScope.bjMainActivitiesSection = null;
         };
-        this.$onInit = () => pick($rootScope.bjMainActivitiesSection);
+        this.$onInit = () => {
+            pick($rootScope.bjMainActivitiesSection);
+            beamjoyStore.send("BJGhostTrafficStateRequest");
+        };
+        this.ghostTrafficActive = false;
+        $scope.$on("$destroy", $rootScope.$on("BJGhostTrafficState", (_, active) => {
+            this.ghostTrafficActive = active === true;
+        }));
         $scope.$on("$destroy", $rootScope.$on("BJMainActivitiesSection", (_, section) => pick(section)));
         $scope.$watch(() => this.activeSection, (v) => ($rootScope.bjMainLastSection = v));
         $scope.$watch(() => beamjoyNow.activeSection(), (mine) => {

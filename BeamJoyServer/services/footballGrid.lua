@@ -1480,6 +1480,9 @@ end
 ---@param ctxt BJSContext
 ---@param arenaId integer?
 local function footballStart(ctxt, arenaId, overrides)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if not ctxt.sender then return nil, "noSender" end
     if findSessionByParticipant(ctxt.senderID) then
         communications_tx.sendToPlayer(ctxt.senderID, "toast", "error",
@@ -1557,6 +1560,9 @@ end
 ---@param ctxt BJSContext
 ---@param sessionId string
 local function footballJoin(ctxt, sessionId)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if not ctxt.sender then return end
     local session = M.sessions[sessionId]
     if not session or not isJoinable(session) then return end

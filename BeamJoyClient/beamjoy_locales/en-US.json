@@ -1,4 +1,12 @@
 {
+    "beamjoy.ghostTraffic.backend": "Traffic backend",
+    "beamjoy.ghostTraffic.native": "Native",
+    "beamjoy.ghostTraffic.maxGhosts": "Ghost vehicles",
+    "beamjoy.ghostTraffic.maxRealVehicles": "Global limit on physical vehicles",
+    "beamjoy.ghostTraffic.realVehiclesWarning": "The limit is 1–25. Higher values increase CPU load for players.",
+    "beamjoy.ghostTraffic.modesDisabled": "Activities are unavailable while Ghost Traffic is active.",
+    "beamjoy.ghostTraffic.modeActive": "End all active activities before enabling Ghost Traffic.",
+    "beamjoy.ghostTraffic.invalidSettings": "Invalid Ghost Traffic settings. Use 0–300 ghosts and 1–25 physical vehicles.",
     // CONSTANTS
     "beamjoy.common.loading": "Loading...",
     "beamjoy.common.and": "and",

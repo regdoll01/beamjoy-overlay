@@ -11,6 +11,10 @@ local propCatalog = services_avalancheCatalog
 local MAX_PROP_POOL_SIZE = propCatalog.poolSizeMax
 local settings, availableTracks, enabledTracks
 local sessions, playerSessions = {}, {}
+
+function M.hasSessions()
+    return next(sessions) ~= nil
+end
 -- A slot outlives its lobby while a connected client still owns its geometry.
 local slotCleanup, playerCleanup, cleanupReceipts = {}, {}, {}
 local cleanupSequence = 0
@@ -658,6 +662,9 @@ local function validateCreateOptions(ctxt, trackId, opts)
 end
 
 function M.avalancheCreate(ctxt, trackId, opts)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if not ctxt or not ctxt.sender then return end
     if playerSessions[ctxt.senderID] then return sendTo(ctxt.senderID, "lobby_exists") end
     if playerCleanup[ctxt.senderID] then return sendTo(ctxt.senderID, "prop_cleanup_pending") end
@@ -703,6 +710,9 @@ function M.avalancheCreate(ctxt, trackId, opts)
 end
 
 function M.avalancheJoin(ctxt, sessionId)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if not ctxt or not ctxt.sender then return end
     local session = sessions[sessionId]
     if not session or session.phase ~= "LOBBY" then
@@ -808,6 +818,9 @@ local function beginCountdown(session)
 end
 
 function M.avalancheStart(ctxt, sessionId)
+    if services_ghostTraffic and services_ghostTraffic.isActive() then
+        return services_ghostTraffic.refuse(ctxt)
+    end
     if not ctxt or not ctxt.sender then return end
     local session = playerSessions[ctxt.senderID]
     if not session or session.id ~= sessionId then return sendTo(ctxt.senderID, "not_in_lobby") end

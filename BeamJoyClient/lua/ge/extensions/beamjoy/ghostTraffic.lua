@@ -1,0 +1,176 @@
+-- SPDX-License-Identifier: GPL-3.0-only
+local M = { dependencies = { "beamjoy_communications", "beamjoy_communications_ui" } }
+local base = "ge/extensions/beamjoy/ghostTraffic"
+local roads = require(base .. "Roads")
+local sim = require(base .. "Sim")
+local render = require(base .. "Render")
+local bake = require(base .. "Bake")
+local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
+local INTERVAL = 1 / 3
+local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
+local maxGhosts, restorePending = 120, false
+local frames, received, metadata = {}, {}, {}
+local handlers, listening = {}, false
+local pendingMeta, metaElapsed = {}, 0
+
+local function publishState()
+    beamjoy_communications_ui.send("BJGhostTrafficState", active)
+end
+
+local function acceptState(state)
+    if state.generation < generation then return end
+    if state.generation > generation then
+        generation = state.generation
+        assignment, seq, elapsed = nil, 0, 0
+        frames, received, metadata = {}, {}, {}
+        pendingMeta, metaElapsed = {}, 0
+        sim.reset()
+        if state.reset then render.reset() end
+    end
+    active = state.active
+    maxGhosts = state.maxGhosts or maxGhosts
+    if not active then
+        bake.reset()
+        render.reset()
+        roads.reset()
+    end
+    publishState()
+end
+
+local function hostAssign(data)
+    if data.generation < generation then return end
+    if data.generation > generation then
+        acceptState({ active = true, generation = data.generation, maxGhosts = data.maxGhosts, reset = data.reset })
+    end
+    assignment, restorePending, seq, elapsed = data, true, 0, 0
+    sim.setFoci(data.foci)
+end
+
+local function onPacket(data)
+    if not active or type(data) ~= "string" or #data >= 3800 then return end
+    local ok, packet = pcall(jsonDecode, data)
+    if not ok or type(packet) ~= "table" then return end
+    local kind, gen, sequence, part, count, chunk = unpack(packet)
+    if gen ~= generation or (kind ~= "snapshot" and kind ~= "foci") or
+        sequence <= (received[kind] or -1) or type(chunk) ~= "table" then return end
+    local frame = frames[kind]
+    if frame and sequence < frame.sequence then return end
+    if not frame or frame.sequence ~= sequence then
+        frame = { sequence = sequence, count = count, parts = {}, remaining = count }
+        frames[kind] = frame
+    end
+    if frame.parts[part] or frame.count ~= count then return end
+    frame.parts[part], frame.remaining = chunk, frame.remaining - 1
+    if frame.remaining ~= 0 then return end
+    local rows = {}
+    for _, p in ipairs(frame.parts) do
+        for _, row in ipairs(p) do rows[#rows + 1] = row end
+    end
+    received[kind], frames[kind] = sequence, nil
+    if kind == "snapshot" then
+        render.receive(rows)
+        local relevant = {}
+        for _, row in ipairs(rows) do relevant[row[1]] = metadata[row[1]] end
+        metadata = relevant
+    elseif assignment then
+        sim.setFoci(rows)
+    end
+end
+
+local function sendSnapshot()
+    local rows = sim.snapshot()
+    local partSize = 50
+    local count = math.max(1, math.ceil(#rows / partSize))
+    seq = seq + 1
+    for part = 1, count do
+        local chunk = {}
+        for i = (part - 1) * partSize + 1, math.min(part * partSize, #rows) do
+            chunk[#chunk + 1] = rows[i]
+        end
+        local data = jsonEncode({ generation, seq, part, count, chunk })
+        if #data < 3800 then TriggerServerEvent(EVENT, data) end
+    end
+end
+
+local function onUpdate(dt, dtSim)
+    if not active then return end
+    local cameraPosition = getCameraPosition()
+    local playerVehicle = be:getPlayerVehicle(0)
+    local pos = playerVehicle and playerVehicle:getPosition()
+    local roadReady = roads.build()
+    local native = beamjoy_traffic
+    local canBake = roadReady and native and native.data.backend == "ghost" and native.isNativeIdle()
+    local shape = bake.update(dt, pos or cameraPosition, canBake)
+    if assignment then
+        if roadReady and restorePending then
+            restorePending = false
+            sim.restore(assignment.lastSnapshot)
+        end
+        if roadReady then sim.advance(math.min(dtSim or dt, 0.15)) end
+        elapsed = elapsed + dt
+        if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
+            elapsed = elapsed % INTERVAL
+            local ids = roadReady and sim.fill(maxGhosts) or {}
+            for _, id in ipairs(ids) do
+                if #pendingMeta < 300 then pendingMeta[#pendingMeta + 1] = id end
+            end
+            sendSnapshot()
+        end
+        metaElapsed = metaElapsed + dt
+        if metaElapsed >= 1.1 and #pendingMeta > 0 then
+            beamjoy_communications.send("ghostTrafficMeta", generation, pendingMeta)
+            pendingMeta, metaElapsed = {}, 0
+        end
+    else
+        pendingMeta, metaElapsed = {}, 0
+    end
+    if roadReady then render.update(dt, cameraPosition, shape) end
+end
+
+local function clear()
+    active, generation, assignment = false, -1, nil
+    frames, received, metadata = {}, {}, {}
+    pendingMeta, metaElapsed = {}, 0
+    sim.reset()
+    render.reset()
+    roads.reset()
+    bake.reset()
+end
+
+local function onInit()
+    if not listening and AddEventHandler then
+        AddEventHandler(EVENT, onPacket, HANDLER)
+        listening = true
+    end
+    handlers[1] = beamjoy_communications.addHandler("ghostTrafficState", acceptState)
+    handlers[2] = beamjoy_communications.addHandler("ghostTrafficHostAssign", hostAssign)
+    handlers[3] = beamjoy_communications.addHandler("ghostTrafficMeta", function(gen, ids, model, paint)
+        if gen == generation and model == "simple_traffic" then
+            for _, id in ipairs(ids) do metadata[id] = { model = model, paint = paint } end
+        end
+    end)
+    handlers[4] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
+        uiHelpers.toastError(beamjoy_lang.translate(key))
+    end)
+    beamjoy_communications_ui.addHandler("BJGhostTrafficStateRequest", publishState)
+end
+
+local function unload()
+    clear()
+    for _, id in ipairs(handlers) do beamjoy_communications.removeHandler(id) end
+    handlers = {}
+    if listening and RemoveEventHandler then RemoveEventHandler(EVENT, HANDLER) end
+    listening = false
+end
+
+M.onInit = onInit
+M.onUpdate = onUpdate
+M.onClientEndMission = clear
+M.onServerLeave = clear
+M.onExtensionUnloaded = unload
+M.hideGhost = render.hideGhost
+M.showGhost = render.showGhost
+M.getPose = render.getPose
+M.getMeta = function(id) return metadata[id] end
+M.isActive = function() return active end
+return M

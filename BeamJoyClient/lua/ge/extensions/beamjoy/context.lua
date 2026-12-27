@@ -68,6 +68,9 @@ M.onVehicleDestroyed = onVehicleDestroyed
 
 M.get = get
 M.isScenarioLocked = isScenarioLocked
+M.canStartMode = function()
+    return not beamjoy_ghostTraffic or not beamjoy_ghostTraffic.isActive()
+end
 M.stationsAllowed = stationsAllowed
 
 return M
