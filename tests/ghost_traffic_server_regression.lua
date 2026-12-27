@@ -154,6 +154,24 @@ send(1, assignment.generation, 3, 1, 2, { { 3, 10, 20, 90, 50, 0 } })
 send(1, assignment.generation, 4, 1, 1, { { 4, "bad", 20, 90, 50, 0 } })
 send(1, assignment.generation, 3, 2, 2, { { 4, 30, 40, 90, 50, 0 } })
 assert(svc.getSnapshot()[3] and svc.getSnapshot()[4], "valid incoming frame survives malformed newer seq")
+-- Transient GetPositionRaw failure preserves last known focus instead of cutting player stream to zero.
+local originalGetPos = MP.GetPositionRaw
+players[1].vehicles = { ["0"] = {} }
+MP.GetPositionRaw = function(pid)
+    if pid == 1 then return nil, "unavailable" end
+    return originalGetPos(pid)
+end
+svc.onSlowUpdate()
+packets = {}
+send(1, assignment.generation, 5, 1, 1, { { 5, -9000000, -9000000, 0, 0, 0 } })
+local preserved = false
+for _, packet in ipairs(packets) do
+    if packet[1] == 1 and not packet[2]:match("%[%]%]$") then preserved = true end
+end
+assert(preserved, "transient GetPositionRaw failure keeps last known focus and AOI stream")
+MP.GetPositionRaw = originalGetPos
+svc.onSlowUpdate()
+players[1].vehicles = { [0] = {} }
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
 conf.backend = "native"

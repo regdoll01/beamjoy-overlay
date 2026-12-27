@@ -104,6 +104,15 @@ local function sendSnapshot()
     end
 end
 
+local function getSignals()
+    local ts = extensions and extensions.core_trafficSignals
+    if ts and ts.getMapNodeSignals then
+        local ok, signals = pcall(ts.getMapNodeSignals)
+        if ok and type(signals) == "table" then return signals end
+    end
+    return nil
+end
+
 local function updateObstacles()
     local obstacles = beamjoy_ghostTrafficPool.collectVehicles(true)
     local covered = {}
@@ -126,6 +135,7 @@ local function updateObstacles()
         end
     end
     sim.setObstacles(obstacles)
+    if sim.setSignals then sim.setSignals(getSignals()) end
 end
 
 local function onUpdate(dt, dtSim)

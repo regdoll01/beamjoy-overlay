@@ -93,16 +93,93 @@ cars = states()
 assert(cars[2][2] - cars[1][2] >= 60, "a fast follower cannot close the same-edge gap below six metres")
 
 nodes = {
-    a = { pos = vec3(360, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
-    b = { pos = vec3(370, 0, 3) },
+    a = { pos = vec3(240, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(250, 0, 3) },
 }
 assert(roads.build())
 sim.reset()
 sim.setFoci({ { 1, 0, 0 } })
-sim.setObstacles({ { x = 365, y = 0 } })
+sim.setObstacles({ { x = 245, y = 0 } })
 assert(#sim.fill(1) == 0, "do not spawn beside a real car")
 sim.setObstacles({})
 assert(#sim.fill(1) == 1, "the same road can spawn traffic once clear")
+
+-- Real car parked sideways across the lane (lateral = 3.0 m) still stops approaching ghost.
+nodes = {
+    a = { pos = vec3(-60, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true }, d = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(0, 50, 3) },
+    d = { pos = vec3(60, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setObstacles({ { x = -10, y = 3.0, hx = 0, hy = 1, speed = 0 } })
+sim.restore({ { 1, -350, 0, 90, 140, 0 } })
+for _ = 1, 60 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -170, "stop before a sideways real car protruding into the lane")
+
+-- Ghost approaching a 90-degree turn stops for a real car parked just past the corner.
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(0, 50, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setObstacles({ { x = 0, y = 8, hx = 0, hy = 1, speed = 0 } })
+sim.restore({ { 1, -180, 0, 90, 120, 0 } })
+for _ = 1, 50 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= 0, "stop before turning into a real car on the next edge")
+
+-- Graph junction (#edge.next >= 2) yields to a real car occupying the intersection.
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true }, d = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(50, 0, 3) },
+    d = { pos = vec3(0, 50, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setObstacles({ { x = 3, y = 6, hx = 1, hy = 0, speed = 0 } })
+sim.restore({ { 1, -200, 0, 90, 100, 0 } })
+for _ = 1, 50 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -60, "yield before entering an occupied junction")
+sim.setObstacles({})
+
+-- Traffic signal red light stops the ghost before the stop line.
+sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
+sim.restore({ { 1, -250, 0, 90, 120, 0 } })
+for _ = 1, 50 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -80, "stop at a red traffic signal")
+sim.setSignals(nil)
+
+-- Spawn ring keeps new ghosts in [140, 340] m and despawns past 420 m.
+nodes = {
+    nearA = { pos = vec3(80, 0, 3), links = { nearB = { inNode = "nearA", oneWay = true } } },
+    nearB = { pos = vec3(100, 0, 3) },
+    midA = { pos = vec3(180, 0, 3), links = { midB = { inNode = "midA", oneWay = true } } },
+    midB = { pos = vec3(280, 0, 3) },
+    farA = { pos = vec3(380, 0, 3), links = { farB = { inNode = "farA", oneWay = true } } },
+    farB = { pos = vec3(400, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setFoci({ { 1, 0, 0 } })
+for _ = 1, 30 do sim.fill(10) end
+for _, row in ipairs(sim.snapshot()) do
+    local d = math.sqrt((row[2] / 10) ^ 2 + (row[3] / 10) ^ 2)
+    assert(d >= 140 and d <= 340, "spawned ghost sits inside the 140-340 m ring")
+end
+assert(#sim.snapshot() > 0)
+sim.restore({ { 1, 4500, 0, 90, 100, 0 } })
+sim.fill(1)
+for _, row in ipairs(sim.snapshot()) do
+    assert(row[1] ~= 1, "ghost beyond 420 m despawns")
+end
 
 local allocated, deleted = 0, 0
 local position
@@ -149,7 +226,14 @@ render.update(0, vec3(0, 0, 3), "traffic.dae")
 render.showGhost(3)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 assert(allocated == 1, "TSStatic reused across visibility changes")
+local raysBeforeShell = rays
+render.setShell(3, 12, 14, 5, 1, 0)
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(rays == raysBeforeShell and position.x == 12 and position.y == 14 and position.z == 5, "shell draws directly without raycast")
 render.receive({})
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survives missing snapshot row until hidden")
+render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
 
