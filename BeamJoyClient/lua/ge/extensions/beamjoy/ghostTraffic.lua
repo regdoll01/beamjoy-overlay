@@ -7,11 +7,13 @@ local render = require(base .. "Render")
 local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
 local INTERVAL = 1 / 5
+local SIM_STEP = 1 / 20
 local META_INTERVAL, META_LIMIT = 5, 300
 local MAX_SNAPSHOT_ROWS, SNAPSHOT_PART_SIZE = 1000, 50
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
+local simElapsed = 0
 local settings, restorePending = {}, false
 local frames, received, metadata = {}, {}, {}
 local foci = {}
@@ -250,6 +252,7 @@ local function acceptState(state)
     if state.generation > generation then
         generation = state.generation
         assignment, seq, elapsed = nil, 0, 0
+        simElapsed = 0
         foci = {}
         frames, received, metadata = {}, {}, {}
         seenMeta, metaElapsed = {}, 0
@@ -294,6 +297,7 @@ local function hostAssign(data)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
     assignment, restorePending, seq, elapsed = data, true, 0, 0
+    simElapsed = 0
     setFoci(data.foci)
 end
 
@@ -415,8 +419,12 @@ local function onUpdate(dt, dtSim)
             sim.restore(assignment.lastSnapshot)
         end
         if roadReady then
-            updateObstacles()
-            sim.advance(math.min(dtSim or dt, 0.15))
+            simElapsed = simElapsed + (dtSim or dt)
+            if simElapsed >= SIM_STEP then
+                updateObstacles()
+                sim.advance(math.min(simElapsed, 0.15))
+                simElapsed = 0
+            end
         end
         elapsed = elapsed + dt
         metaElapsed = metaElapsed + dt
@@ -433,6 +441,7 @@ end
 
 local function clear()
     active, generation, assignment = false, -1, nil
+    simElapsed = 0
     catalog, catalogSent, catalogConfirmed = nil, false, false
     pendingCatalog, pendingCatalogGeneration = nil, nil
     frames, received, metadata = {}, {}, {}

@@ -9,6 +9,7 @@ local lampBrightness = DEFAULT_BRIGHTNESS
 local tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
 local lights = {}
 local time, snapshotTime = 0, 0
+local frameNo = 0
 local transform, right, forward, up, position
 local paints = { {0.72, 0.74, 0.76}, {0.28, 0.38, 0.55}, {0.64, 0.26, 0.20}, {0.30, 0.32, 0.33} }
 local AX, HW, PITCH_MAX, BANK_MAX = 1.35, 0.78, 0.6, 4
@@ -67,6 +68,14 @@ local function receive(rows)
             z = previous and previous.z,
             pitch = previous and previous.pitch,
             roll = previous and previous.roll,
+            nearX = previous and previous.nearX,
+            nearY = previous and previous.nearY,
+            nearHx = previous and previous.nearHx,
+            nearHy = previous and previous.nearHy,
+            nearZ = previous and previous.nearZ,
+            nearPt = previous and previous.nearPt,
+            nearRt = previous and previous.nearRt,
+            nearRmax = previous and previous.nearRmax,
         }
     end
     for id in pairs(tracks) do
@@ -195,6 +204,7 @@ local function updateLights(nearby)
 end
 
 local function update(dt, camera, shapes)
+    frameNo = frameNo + 1
     time = time + dt
     if not camera or not shapes then return end
     local lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
@@ -221,7 +231,23 @@ local function update(dt, camera, shapes)
             local slope = edge.dz or (edge.length > 0 and (edge.b.z - edge.a.z) / edge.length or 0)
             local rmax = 0.5
             if useProfile and d2 < NEAR_RAY_DISTANCE ^ 2 then
-                local nz, npt, nrt, nrmax = sampleNearPose(x, y, edgeZ, hx, hy)
+                local nz, npt, nrt, nrmax
+                if track and track.nearZ ~= nil then
+                    local dx, dy = x - track.nearX, y - track.nearY
+                    local dist2 = dx * dx + dy * dy
+                    local dot = hx * track.nearHx + hy * track.nearHy
+                    local rayHalf = (frameNo + id) % 2 == 1
+                    if (dist2 < 0.25 and dot > 0.995) or (rayHalf and dist2 < 9 and dot > 0.97) then
+                        nz, npt, nrt, nrmax = track.nearZ, track.nearPt, track.nearRt, track.nearRmax
+                    end
+                end
+                if nz == nil then
+                    nz, npt, nrt, nrmax = sampleNearPose(x, y, edgeZ, hx, hy)
+                    if track and nz ~= nil then
+                        track.nearX, track.nearY, track.nearHx, track.nearHy = x, y, hx, hy
+                        track.nearZ, track.nearPt, track.nearRt, track.nearRmax = nz, npt, nrt, nrmax
+                    end
+                end
                 if nz then
                     z, pt, rt, rmax = nz, npt, nrt, nrmax
                 else
@@ -299,6 +325,7 @@ local function reset()
     tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
     lights = {}
     time, snapshotTime = 0, 0
+    frameNo = 0
 end
 
 M.update = update

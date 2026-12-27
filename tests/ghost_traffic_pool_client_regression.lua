@@ -685,7 +685,7 @@ do
     assert(not hasCmd(car, "powertrain", mark), "final REV_CMD waits for 1.2s")
     tick(0.06)
     assert(hasCmd(car, "powertrain", mark), "final REV_CMD fires at 1.2s")
-    assert(hasCmd(car, "gtHoldV = nil", mark), "final REV step emits HOLD_ON_CMD")
+    assert(hasCmd(car, 'rawset(_G, "__bjGtHoldV", nil)', mark), "final REV step emits HOLD_ON_CMD")
     assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "final REV step restores particlefilter")
 
     -- Demote and re-promote with ghostId 104 (104 % 4 + 1 == 1): skips redundant repaint.
@@ -699,7 +699,7 @@ do
     -- Early demote before 0.1s cancels pending REV_CMD and forces HOLD_ON + QUIET_RESTORE on park.
     mark = #car.cmds + 1
     rx.ghostTrafficRealState(7, { ghostId = 104, serverVID = "7-0", active = false, pose = fastRow })
-    assert(hasCmd(car, "gtHoldV = nil", mark), "park restores arcadeAutoBrakeAVThreshold immediately")
+    assert(hasCmd(car, 'rawset(_G, "__bjGtHoldV", nil)', mark), "park restores arcadeAutoBrakeAVThreshold immediately")
     assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "park restores particlefilter immediately")
     assert(car.ai == 'ai.setMode("disabled")')
     tick(0.01)
@@ -869,6 +869,7 @@ do
         local env
         env = {
             math = math, type = type, pairs = pairs, ipairs = ipairs, string = string, tostring = tostring,
+            rawget = rawget, rawset = rawset,
             os = { clockhp = function() return veClock end },
             particlefilter = { nodeCollision = origEmit },
             package = { loaded = { ["controller/shiftLogic-automaticGearbox"] = shiftLogic } },
@@ -885,6 +886,11 @@ do
                 queueGameEngineLua = function() end,
             },
         }
+        env._G = env
+        setmetatable(env, {
+            __index = function(_, key) error("read of undeclared VE global " .. key) end,
+            __newindex = function(_, key) error("write of undeclared VE global " .. key) end,
+        })
         return {
             env = env,
             origEmit = origEmit,
@@ -937,6 +943,7 @@ do
     sb.execAll(car3.cmds, mark)
     assert(sb.env.particlefilter.nodeCollision ~= sb.origEmit, "QUIET_CMD wraps particlefilter.nodeCollision")
     assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 0, "HOLD_OFF_CMD zeroes auto-brake threshold")
+    assert(rawget(sb.env, "__bjGtHoldV") == 3, "HOLD_OFF_CMD saves the original threshold in the strict environment")
     mark = #car3.cmds + 1
     sb.advance(0.8) -- VE clock lags behind GE's 1.3s!
     tick(1.3)
@@ -946,6 +953,7 @@ do
     assert(sb.env.particlefilter.gtEmit == nil and sb.env.particlefilter.gtQuiet == nil)
     assert(sb.shiftLogic.gearboxHandling.arcadeAutoBrakeAVThreshold == 3,
         "HOLD_ON_CMD restores auto-brake threshold even when VE clock lagged and REV_CMD threw")
+    assert(rawget(sb.env, "__bjGtHoldV") == nil, "HOLD_ON_CMD clears the saved threshold")
 
     -- 5b. recoverVisual restores VE state immediately when records[serverVID].isSpawned == false.
     rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
