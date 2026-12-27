@@ -108,7 +108,11 @@ spawn = { spawnVehicle = function(model, config, pos, _, options)
     spawns = spawns + 1
     return makeVehicle(spawns, pos)
 end }
-beamjoy_vehicles = { vehicles = {}, markVehicleAsAi = function(id) marks = marks + 1; assert(objects[id]) end }
+beamjoy_vehicles = { vehicles = {}, forcedAiVids = {}, markVehicleAsAi = function(id)
+    marks = marks + 1
+    assert(objects[id])
+    beamjoy_vehicles.forcedAiVids[id] = true
+end }
 beamjoy_traffic = { data = { backend = "ghost" }, isNativeIdle = function() return true end }
 beamjoy_communications = {
     addHandler = function(event, callback) rx[event] = callback; return event end,
@@ -154,7 +158,8 @@ scenetree = { findObject = function() end }
 beamjoy_ghostTrafficPool = require(base .. "Pool")
 local service = require(base)
 service.onInit()
-rx.ghostTrafficState({ active = true, generation = 5 })
+local stock = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
+rx.ghostTrafficState({ active = true, generation = 5, catalogConfirmed = true, catalog = stock })
 rx.ghostTrafficPoolQuota(4, 25)
 rx.ghostTrafficPoolQuota(5, 2)
 player = vec3(5, 20, 10)
@@ -580,7 +585,7 @@ do
     objects, records, ids, drivers, tx, rx = {}, {}, {}, {}, {}, {}
     beamjoy_vehicles.vehicles = {}
     service.onInit()
-    rx.ghostTrafficState({ active = true, generation = 7 })
+    rx.ghostTrafficState({ active = true, generation = 7, catalogConfirmed = true, catalog = stock })
     rx.ghostTrafficPoolQuota(7, 1)
     player = vec3(5, 20, 10)
     tick(1)
@@ -795,7 +800,7 @@ do
     assert(car.deleted)
     local car2 = makePolishVehicle(301, vec3(25, 20, 10))
     service.onInit()
-    rx.ghostTrafficState({ active = true, generation = 8 })
+    rx.ghostTrafficState({ active = true, generation = 8, catalogConfirmed = true, catalog = stock })
     tick(1.5)
     assert(#car2.cmds == 0, "clear cancels pending revLater entries from previous generation")
 
@@ -1074,7 +1079,7 @@ do
 
     -- 5c. clear() restores VE state even if the vehicle was not actively driving (e.g. still parked/holding state).
     service.onInit()
-    rx.ghostTrafficState({ active = true, generation = 9 })
+    rx.ghostTrafficState({ active = true, generation = 9, catalogConfirmed = true, catalog = stock })
     rx.ghostTrafficPoolQuota(9, 1)
     be.getPlayerVehicleID = nil
     tick(1)
@@ -1191,5 +1196,58 @@ do
     assert(#promotes() == 0, "non-urgent ghost keeps the 16 m spacing")
 
     be, tx, rx = savedBe, savedTx, savedRx
+end
+
+do
+    local pool = beamjoy_ghostTrafficPool
+    local typed = { stock[1], { model = "custom_fleet", config = "family/van", weight = 30 },
+        { model = "custom_fleet", config = "missing", weight = 30 } }
+    local started, configPaths = {}, {}
+    jsonReadFile = function(path)
+        configPaths[#configPaths + 1] = path
+        if path:match("/missing%.pc$") then return nil end
+        return { parts = {} }
+    end
+    spawn.spawnVehicle = function(model, config, pos)
+        assert(type(config.parts) == "table" and config.licenseName == "BJGPOOL")
+        local index = #started + 1
+        local v = makeVehicle(2000 + index, pos)
+        local height = model == "custom_fleet" and 0.70 or 0.22
+        v.initialNodePosBB = { minExtents = { z = 0 } }
+        v.getInitialNodePosition = function() return { z = height } end
+        started[index] = { model = model, v = v }
+        return v
+    end
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 10, catalog = stock, catalogConfirmed = false })
+    rx.ghostTrafficPoolQuota(10, 2)
+    tick(1)
+    assert(#started == 0, "pool waits for server confirmation")
+    rx.ghostTrafficCatalog(10, typed)
+    for index = 1, 2 do
+        tick(1)
+        local car = started[index].v
+        local serverVID = "10-" .. index
+        publishVehicle(car.id, serverVID)
+        assert(beamjoy_vehicles.forcedAiVids[car.id], "models are marked AI as soon as they spawn")
+        tick(0.1); tick(0.01)
+        local reg = last("ghostTrafficPoolRegister")
+        assert(reg[2] == 10 and reg[3] == index and reg[4] == index)
+        rx.ghostTrafficRealState(10, { serverVID = serverVID, active = false })
+        rx.ghostTrafficRealState(10, { serverVID = serverVID, active = true, ghostId = 80 + index,
+            pose = { 80 + index, (index * 20 + 20) * 10, 200, 90, 0, index }, lease = index })
+        tick(0.01)
+    end
+    assert(started[1].model == "simple_traffic" and started[2].model == "custom_fleet")
+    assert(configPaths[1] == "/vehicles/simple_traffic/vivace_base.pc" and configPaths[2] == "/vehicles/custom_fleet/family/van.pc")
+    assert(math.abs(started[1].v.pos.z - 10.22) < 1e-6 and math.abs(started[2].v.pos.z - 10.70) < 1e-6)
+    rx.ghostTrafficPoolQuota(10, 3)
+    tick(1)
+    assert(#started == 2 and configPaths[3]:match("/missing%.pc$"))
+    tick(1)
+    assert(#started == 3 and started[3].model == "simple_traffic", "a missing config does not block filling the pool")
+    rx.ghostTrafficState({ active = true, generation = 11, reset = true, catalog = stock, catalogConfirmed = false })
+    assert(started[1].v.deleted and started[2].v.deleted and started[3].v.deleted and not pool.ownsLocal(started[2].v.id))
+    service.onExtensionUnloaded()
 end
 print("ghost traffic pool client regression PASS")

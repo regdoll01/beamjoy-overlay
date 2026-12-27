@@ -1260,6 +1260,8 @@ local function onBJBusLinesChanged()
 end
 
 M.onInit = onInit
+M.getMapRegion = getMapRegion
+M.getSmartSelectionWeight = getSmartSelectionWeight
 M.isNativeIdle = function()
     return not spawnLock and GetCurrentTimeMillis() >= parkedSpawnDeadline and
         M.vehs:length() == 0 and M.parkedVehs:length() == 0

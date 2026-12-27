@@ -63,8 +63,8 @@ local function ready(pid)
     end
     rx.clientConnection(context(pid))
 end
-local function spawn(pid, vid, marker)
-    input["{}"] = { vid = 100 + vid, pid = pid, jbm = "simple_traffic",
+local function spawn(pid, vid, marker, model)
+    input["{}"] = { vid = 100 + vid, pid = pid, jbm = model or "simple_traffic",
         vcf = { parts = {}, licenseName = marker } }
     local accepted = services_vehicles.onVehicleSpawn(pid, vid, "{}") ~= 1
     if accepted then native[pid][vid] = "{}" end
@@ -74,8 +74,8 @@ local function delete(pid, vid)
     native[pid][vid] = nil
     services_vehicles.onVehicleDeleted(pid, vid)
 end
-local function register(pid, vid, generation)
-    rx.ghostTrafficPoolRegister(context(pid), generation or gen(), vid)
+local function register(pid, vid, generation, cfgIdx)
+    rx.ghostTrafficPoolRegister(context(pid), generation or gen(), vid, cfgIdx)
 end
 local function snapshot(rows, seq)
     input.snap = { gen(), seq, 1, 1, rows }
@@ -367,5 +367,49 @@ do
     assert(ghosts()[81].mode == "PROMOTING" and ghosts()[72].mode == "GHOST"
         and foreignState.ghostId == 81 and foreignState.serverVID == "2-1" and foreignState.ownerPID == 2,
         "with no eligible own slot the farthest foreign slot is preempted")
+end
+
+do
+    delete(1, 1); delete(1, 2); delete(2, 1)
+    traffic.models = { "simple_traffic", "custom_fleet" }
+    services_ghostTraffic.settingsChanged()
+    ready(1); ready(2)
+    local generation = gen()
+    local catalog = {
+        { model = "simple_traffic", config = "vivace_base" },
+        { model = "custom_fleet", config = "compact" },
+    }
+    local host = last("ghostTrafficHostAssign")[1]
+    rx.ghostTrafficCatalog(context(host), generation, catalog)
+    local invalid = { vcf = { licenseName = "BJGPOOL" } }
+    assert(services_ghostTrafficPool.denySpawn(context(1).sender, "outside_catalog", invalid))
+    assert(not services_ghostTrafficPool.admitSpawn(context(1).sender, "outside_catalog", invalid, 10))
+    assert(not spawn(1, 10, "BJGPOOL", "outside_catalog") and not spawn(1, 10, "ordinary", "custom_fleet"))
+    assert(spawn(1, 10, "BJGPOOL") and spawn(1, 11, "BJGPOOL") and spawn(2, 10, "BJGPOOL", "custom_fleet"))
+    assert(context(2).sender.vehicles[10].isAi, "arbitrary catalog models are AI even without traffic in the key")
+    register(1, 10); register(1, 11)
+    local parkedBefore = count("ghostTrafficRealState")
+    register(2, 10, generation, 1)
+    assert(count("ghostTrafficRealState") == parkedBefore, "registration cannot swap the admitted model")
+    register(2, 10, generation, 2)
+    available(3)
+    clock = clock + 100
+    snapshot({ { 111, 200, 0, 90, 50, 2 }, { 112, 250, 0, 90, 50, 2 },
+        { 113, 300, 0, 90, 50, 1 }, { 114, 50, 0, 90, 50, 2 } }, clock)
+    local leases = {}
+    for _, id in ipairs({ 111, 112, 113 }) do
+        rx.ghostTrafficPromote(context(1), generation, id)
+        leases[id] = last("ghostTrafficRealState", -1)[4]
+        rx.ghostTrafficPromoteAck(context(leases[id].ownerPID), generation, id, leases[id].serverVID, leases[id].lease, 10)
+    end
+    assert(leases[111].serverVID == "2-10", "a matching remote config wins over a different local model")
+    assert(leases[112].serverVID == "1-10", "an idle config is available when no exact match remains")
+    advance(2)
+    raw[1][10], raw[1][11], raw[2][10] = at(90, 0), at(-100, 0), at(0, 400)
+    rx.ghostTrafficPromote(context(1), generation, 114, true)
+    local choice = last("ghostTrafficRealState", -1)[4]
+    assert(choice.active and choice.ghostId == 114 and choice.serverVID == "2-10")
+    local resume = last("ghostTrafficSimResume")
+    assert(resume[4] == 111 and resume[9] == 2, "urgent promotion uses a safe match and preserves the victim config")
 end
 print("ghost traffic pool server regression PASS")

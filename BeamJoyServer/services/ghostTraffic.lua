@@ -11,6 +11,9 @@ local snapshot, foci, lastFoci, ready = {}, {}, {}, {}
 local enabled, maxGhosts
 local retryAt = {}
 local relaySecond, relayed, metaSecond = 0, 0, nil
+local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
+local catalog, catalogConfirmed = DEFAULT_CATALOG, false
+local modelSettings
 
 local grids = { "football", "escort", "avalanche", "race", "hunter", "infected", "derby" }
 local blockedEvents = {
@@ -152,7 +155,7 @@ end
 
 local function state(fullReset)
     return { active = enabled == true, generation = generation, hostPID = hostPID,
-        maxGhosts = maxGhosts, reset = fullReset }
+        maxGhosts = maxGhosts, reset = fullReset, catalog = catalog, catalogConfirmed = catalogConfirmed }
 end
 
 local function rowsFor(playerID)
@@ -186,11 +189,13 @@ local function assignHost(playerID, fullReset)
     relayed, metaSecond = 0, nil
     local pool = services_ghostTrafficPool
     pool.reset(generation, hostPID, getConfig().ghostMaxRealVehicles, ready, foci, not fullReset)
+    pool.setCatalog(generation, catalog)
     for _, ghost in pairs(snapshot) do ghost.mode = "GHOST" end
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficState", state(fullReset))
     if hostPID then
         communications_tx.sendToPlayer(hostPID, "ghostTrafficHostAssign",
-            { generation = generation, lastSnapshot = rowsFor(), foci = listFoci(), maxGhosts = maxGhosts })
+            { generation = generation, lastSnapshot = rowsFor(), foci = listFoci(), maxGhosts = maxGhosts,
+                selection = modelSettings, catalog = catalog, catalogConfirmed = catalogConfirmed })
         pool.rebalance()
     end
 end
@@ -208,6 +213,7 @@ end
 
 local function reset()
     snapshot, retryAt = {}, {}
+    catalog, catalogConfirmed = DEFAULT_CATALOG, false
     assignHost(nil, true)
 end
 
@@ -224,10 +230,39 @@ local function onSlowUpdate()
 end
 
 local maxRealVehicles
+local function copySelection(values, valueType)
+    local result = {}
+    if type(values) == "table" then
+        for key, value in pairs(values) do
+            if type(value) == valueType and (valueType ~= "number" or math.abs(value) < math.huge) then
+                result[key] = value
+            end
+        end
+    end
+    return result
+end
+
+local function sameValues(a, b)
+    for key, value in pairs(a) do if b[key] ~= value then return false end end
+    for key in pairs(b) do if a[key] == nil then return false end end
+    return true
+end
+
 local function settingsChanged()
     local config = getConfig()
     local active = isActive()
-    local changed = enabled ~= active or maxGhosts ~= config.ghostMaxGhosts or maxRealVehicles ~= config.ghostMaxRealVehicles
+    local conf = services_config.data.Traffic
+    local selection = {
+        models = copySelection(conf.models or { "simple_traffic" }, "string"),
+        weights = copySelection(conf.weights, "number"),
+        smartSelection = conf.smartSelection == true,
+    }
+    local selectionChanged = not modelSettings or not sameValues(modelSettings.models, selection.models)
+        or not sameValues(modelSettings.weights, selection.weights)
+        or modelSettings.smartSelection ~= selection.smartSelection
+    modelSettings = selection
+    local changed = enabled ~= active or maxGhosts ~= config.ghostMaxGhosts
+        or maxRealVehicles ~= config.ghostMaxRealVehicles or (active and selectionChanged)
     local publish = changed and (active or enabled)
     enabled, maxGhosts = active, config.ghostMaxGhosts
     maxRealVehicles = config.ghostMaxRealVehicles
@@ -279,6 +314,30 @@ local function validRow(row)
     return { row[1], row[2], row[3], row[4], row[5], row[6] }
 end
 
+local function onCatalog(ctxt, gen, entries)
+    if not enabled or not ctxt.sender or ctxt.senderID ~= hostPID or gen ~= generation or catalogConfirmed
+        or type(entries) ~= "table" or #entries < 1 or #entries > 12 then return end
+    local clean, seen = {}, {}
+    for index, entry in pairs(entries) do
+        if not integer(index, 1, #entries) or type(entry) ~= "table" then return end
+        local model, config, weight = entry.model, entry.config, entry.weight
+        if weight == nil then weight = 100 end
+        -- Wire keys are relative to /vehicles/<model>/ and omit the .pc extension.
+        if type(model) ~= "string" or #model > 64 or not model:match("^[%w_%-]+$")
+            or type(config) ~= "string" or #config > 128 or not config:match("^[%w_%-][%w_%-%./]*$")
+            or config:find("..", 1, true) or config:find("//", 1, true) or config:find("/%.")
+            or config:sub(-1) == "/" or config:lower():sub(-3) == ".pc"
+            or type(weight) ~= "number" or not (weight >= 1 and weight <= 10000) then return end
+        local key = model .. ":" .. config
+        if seen[key] then return end
+        seen[key], clean[index] = true, { model = model, config = config, weight = weight }
+    end
+    for index = 1, #entries do if not clean[index] then return end end
+    catalog, catalogConfirmed = clean, true
+    services_ghostTrafficPool.setCatalog(generation, catalog)
+    communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficCatalog", generation, catalog)
+end
+
 local function onSnapshot(playerID, data)
     if not enabled or playerID ~= hostPID or type(data) ~= "string" or #data > MAX_BYTES then return end
     local now = GetCurrentTime()
@@ -311,8 +370,7 @@ local function onSnapshot(playerID, data)
             if total > maxGhosts or nextSnapshot[id] then incoming = nil; return end
             local previous = snapshot[id]
             local locked = previous and previous.mode ~= "GHOST"
-            nextSnapshot[id] = { mode = previous and previous.mode or "GHOST", pose = locked and previous.pose or row,
-                model = "simple_traffic", paint = 1 }
+            nextSnapshot[id] = { mode = previous and previous.mode or "GHOST", pose = locked and previous.pose or row }
         end
     end
     for id, ghost in pairs(snapshot) do
@@ -332,12 +390,19 @@ local function onMeta(ctxt, gen, ids)
     local now = GetCurrentTime()
     if metaSecond == now then return end
     metaSecond = now
-    local valid = {}
+    local byModel = {}
     for _, id in ipairs(ids) do
-        if integer(id, 1, 2147483647) then valid[#valid + 1] = id end
+        local ghost = integer(id, 1, 2147483647) and snapshot[id]
+        if ghost then
+            local model = (catalog[ghost.pose[6]] or catalog[1]).model
+            local valid = byModel[model] or {}
+            valid[#valid + 1] = id
+            byModel[model] = valid
+        end
     end
-    -- MVP uses one stock model with its stock paint. No client paths or material names cross the wire.
-    communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficMeta", gen, valid, "simple_traffic", 1)
+    for model, valid in pairs(byModel) do
+        communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficMeta", gen, valid, model, 1)
+    end
 end
 
 local function setGhostMode(id, mode)
@@ -352,6 +417,7 @@ local function onInit()
     _G._BJGhostTrafficSnapshot = onSnapshot
     communications_rx.addHandler("clientConnection", clientReady)
     communications_rx.addHandler("ghostTrafficMeta", onMeta)
+    communications_rx.addHandler("ghostTrafficCatalog", onCatalog)
 end
 
 M.onInit = onInit

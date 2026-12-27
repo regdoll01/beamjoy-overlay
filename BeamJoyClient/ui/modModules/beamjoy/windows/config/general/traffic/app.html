@@ -52,6 +52,8 @@
             </div>
         </td>
     </tr>
+    </tbody>
+    <tbody>
     <tr ng-hide="$ctrl.hideModels">
         <td class="text-right">
             {{"beamjoy.window.config.tabs.general.traffic.model"|translate}}
@@ -136,6 +138,8 @@
             <bj-toggle ng-model="$ctrl.data.smartSelection"></bj-toggle>
         </td>
     </tr>
+    </tbody>
+    <tbody ng-show="$ctrl.data.backend === 'native'">
     <tr>
         <td class="text-right">
             {{"beamjoy.window.config.tabs.general.traffic.plateFrontUsage"|translate}}

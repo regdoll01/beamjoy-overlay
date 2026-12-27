@@ -8,9 +8,28 @@ local A_MAX, B_COMF, T_HEAD = 2.5, 3.0, 1.1
 local LAT_ACC = 3.0
 local STOP_SIGN_WAIT, STUCK_TIME = 1.2, 45
 local ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
+local configWeights, totalWeight = { 1 }, 1
 
 local function hash01(id, salt)
     return (id * 0.6180339887 + salt * 0.3819660113) % 1
+end
+
+local function setCatalog(catalog)
+    configWeights, totalWeight = {}, 0
+    for i, entry in ipairs(catalog or {}) do
+        local weight = entry.weight
+        totalWeight = totalWeight + ((type(weight) == "number" and weight > 0 and weight < math.huge) and weight or 1)
+        configWeights[i] = totalWeight
+    end
+    if totalWeight == 0 then configWeights, totalWeight = { 1 }, 1 end
+end
+
+local function chooseConfig(id)
+    local roll = hash01(id, 19) * totalWeight
+    for index, upper in ipairs(configWeights) do
+        if roll < upper then return index end
+    end
+    return 1
 end
 
 local function edgePointLat(edge, distance, lateral)
@@ -64,12 +83,13 @@ local function setFoci(positions)
     foci = positions or {}
 end
 
-local function project(id, x, y, yaw, speed, flags, radius)
+local function project(id, x, y, yaw, speed, cfgIdx, radius)
     local angle = math.rad(yaw)
     local px, py = x / 10, y / 10
     local edge, s, lane = roads.closest(px, py, math.sin(angle), math.cos(angle), radius)
     if edge then
-        local ghost = applyDriverProfile(id, { edge = edge, s = s, lane = lane, speed = speed / 10, flags = flags, plan = {} })
+        local ghost = applyDriverProfile(id, { edge = edge, s = s, lane = lane, speed = speed / 10,
+            cfgIdx = cfgIdx and cfgIdx >= 1 and cfgIdx or 1, plan = {} })
         ghost.lat = actualLat(edge, s, lane, px, py)
         ghost.latV = 0
         return ghost
@@ -647,7 +667,7 @@ local function fill(limit)
             local edge = list[math.random(#list)]
             local s, lane = math.random() * edge.length, math.random(#edge.lanes)
             local candidate = {
-                edge = edge, s = s, lane = lane, speed = edge.speed, flags = 0, plan = {},
+                edge = edge, s = s, lane = lane, speed = edge.speed, plan = {},
                 lat = edgeLaneLat(edge, s, lane), latV = 0,
             }
             ensureNextEdge(candidate)
@@ -669,6 +689,7 @@ local function fill(limit)
             end
             if clear then
                 nextId = nextId + 1
+                candidate.cfgIdx = chooseConfig(nextId)
                 ghosts[nextId] = applyDriverProfile(nextId, candidate)
                 spawned[#spawned + 1] = nextId
                 total = total + 1
@@ -685,7 +706,7 @@ local function snapshot()
         local x, y, hx, hy = ghostPose(ghost)
         local yaw = math.floor(math.deg(math.atan2(hx, hy)) + 0.5) % 360
         rows[#rows + 1] = { id, math.floor(x * 10 + 0.5), math.floor(y * 10 + 0.5),
-            yaw, math.floor(ghost.speed * 10 + 0.5), ghost.flags }
+            yaw, math.floor(ghost.speed * 10 + 0.5), ghost.cfgIdx }
     end
     return rows
 end
@@ -701,13 +722,17 @@ M.restore = restore
 M.pause = function(id)
     if ghosts[id] then ghosts[id].paused = true end
 end
-M.resume = function(id, x, y, yaw, speed)
+M.resume = function(id, x, y, yaw, speed, cfgIdx)
     local previous = ghosts[id]
-    ghosts[id] = project(id, x, y, yaw, speed, previous and previous.flags or 0, 60)
+    ghosts[id] = project(id, x, y, yaw, speed, cfgIdx or (previous and previous.cfgIdx), 60)
     nextId = math.max(nextId, id)
 end
 M.setFoci = setFoci
+M.setCatalog = setCatalog
 M.setObstacles = function(list) obstacles = list or {} end
 M.setSignals = function(mapSignals) signals = type(mapSignals) == "table" and mapSignals or nil end
-M.reset = function() ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0 end
+M.reset = function()
+    ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
+    setCatalog()
+end
 return M

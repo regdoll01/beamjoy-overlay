@@ -701,6 +701,53 @@ assert(math.abs(approxRoll - 0.10) > 0.01 and math.abs(exactRoll - 0.10) < 0.01,
     "incomplete bank roll probe is not cached and recovers exact roll next frame")
 castRayStatic = origCast
 
+do
+    sim.reset()
+    sim.setCatalog({ { weight = 2 }, { weight = 1 } })
+    sim.setFoci({ { 1, -130, 0 } })
+    sim.fill(12)
+    local configs, rows = {}, sim.snapshot()
+    for _, row in ipairs(rows) do configs[row[6]] = true end
+    assert(configs[1] and configs[2], "sim picks multiple configs")
+    sim.restore(rows)
+    for _, row in ipairs(rows) do sim.resume(row[1], row[2], row[3], row[4], row[5]) end
+    local restored = {}
+    for _, row in ipairs(sim.snapshot()) do restored[row[1]] = row[6] end
+    for _, row in ipairs(rows) do assert(restored[row[1]] == row[6]) end
+    sim.restore({ { 1, 100, 0, 90, 0, 0 } })
+    assert(sim.snapshot()[1][6] == 1, "legacy zero becomes the first config")
+
+    local oldCreate, instances = createObject, {}
+    createObject = function(kind)
+        local object = oldCreate(kind)
+        local originalSetHidden, originalSetField = object.setHidden, object.setField
+        object.setHidden = function(self, hidden)
+            self.hidden = hidden
+            originalSetHidden(self, hidden)
+        end
+        object.setField = function(self, key, index, value)
+            if key == "shapeName" then self.shape = value end
+            originalSetField(self, key, index, value)
+        end
+        instances[#instances + 1] = object
+        return object
+    end
+    local shapes = { [1] = "stock.dae", default = "stock.dae" }
+    local camera = vec3(0, 0, 3)
+    render.receive({ { 1, 100, 0, 90, 0, 2 } })
+    render.update(0, camera, shapes)
+    assert(#instances == 1 and instances[1].shape == "stock.dae" and not instances[1].hidden)
+    shapes[2] = "custom.dae"
+    render.update(0, camera, shapes)
+    assert(#instances == 2 and instances[1].hidden and instances[2].shape == "custom.dae" and not instances[2].hidden)
+    local updates = renderDataUpdates
+    render.receive({ { 2, 200, 0, 90, 0, 0 } })
+    render.update(0, camera, shapes)
+    assert(#instances == 2 and instances[2].hidden and not instances[1].hidden and renderDataUpdates == updates + 1)
+    render.reset()
+    createObject = oldCreate
+end
+
 local configReads, spawnCalls, bakeLogs = {}, 0, {}
 jsonReadFile = function(path)
     configReads[#configReads + 1] = path
@@ -746,15 +793,23 @@ local function buffer(values)
     end
 end
 GPUMesh.bng_getGPUMesh = function()
+    local meshes = {
+        { "body", 0 }, { "CABIN_INTERIOR", 1 }, { "ENGINE", 2 }, { "badmaterial", 3 },
+        { "glass", 4 }, { "mirror", 5 }, { "plate", 6 },
+    }
     return {
         verticesCount = 3, normalsCount = 3, uv1Count = 3, indicesCount = 3,
-        flexmeshesCount = 1, propmeshesCount = 0,
+        flexmeshesCount = #meshes, propmeshesCount = 0,
         verticesGet = buffer({ 0, -1, 0, 1, -1, 0, 0, 0, -1 }),
         normalsGet = buffer({ 0, 0, 1, 0, 0, 1, 0, 0, 1 }),
         uv1Get = buffer({ 0, 0.25, 1, 0, 0, 1 }), indicesGet = buffer({ 0, 1, 2 }),
-        flexmeshes = function()
-            return { meshName = "body", primitivesCount = 1,
-                primitivesGet = function(_, primitives) primitives[0].indexCount = 3 end }
+        flexmeshes = function(_, index)
+            local name, material = unpack(meshes[index + 1])
+            return { meshName = name, primitivesCount = 1,
+                primitivesGet = function(_, primitives)
+                    primitives[0].indexCount = 3
+                    primitives[0].materialId = material
+                end }
         end,
         free = function() end,
     }
@@ -762,7 +817,10 @@ end
 spawn.spawnVehicle = function()
     return {
         getID = function() return 9 end, delete = function() end,
-        getMaterialNames = function() return { "traffic_paint" } end,
+        getMaterialNames = function()
+            return { "traffic_paint", "cab_paint", "engine_paint", "INVISIBLE", "windscreen_main",
+                "mirror_glass", "mod_licenseplate" }
+        end,
         getDirectionVector = function() return vec3(0, 1, 0) end,
         getDirectionVectorUp = function() return vec3(0, 0, 1) end,
     }
@@ -771,12 +829,21 @@ local dae, shape
 FS.directoryCreate = function() end
 FS.fileExists = function(_, path) return path == shape or path == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae" end
 writeFile = function(path, data) shape, dae = path, data end
-assert(bake.update(1, vec3(0, 0, 0), true) == "/settings/beamjoy/ghostTraffic/vivace_base_v3.dae"
-    and shape == "/settings/beamjoy/ghostTraffic/vivace_base_v3.dae")
+local baked = bake.update(1, vec3(0, 0, 0), true)
+assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v4%.dae$"))
 local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
-for _, name in ipairs({ "ghost1_L2", "base00", "start01", "nulldetail1" }) do
+for _, name in ipairs({ "base00", "start01", "nulldetail4" }) do
     assert(dae:find('id="' .. name .. '" name="' .. name .. '" type="NODE">' .. matrix, 1, true))
 end
+local levels = {}
+for lod, material in dae:gmatch('<node id="ghost%d+_L(%d+)"[^>]+>.-symbol="([^"]+)"') do
+    levels[material] = (levels[material] or "") .. " " .. lod
+end
+assert(levels.traffic_paint == " 110 45 18")
+assert(levels.windscreen_main == " 110 45")
+assert(levels.cab_paint == " 110" and levels.mirror_glass == " 110")
+assert(not dae:find("engine_paint", 1, true) and not dae:find("INVISIBLE", 1, true)
+    and not dae:find("mod_licenseplate", 1, true))
 assert(dae:find('<material id="traffic_paint" name="traffic_paint">', 1, true))
 assert(dae:find('<triangles material="traffic_paint"', 1, true))
 assert(dae:find('symbol="traffic_paint" target="#traffic_paint"', 1, true))
@@ -787,10 +854,35 @@ local materialPath = "/vehicles/simple_traffic/main.materials.json"
 local loadedMaterial
 FS.findFiles = function() return { materialPath } end
 loadJsonMaterialsFile = function(path) loadedMaterial = path end
-assert(bake.update(0, nil, false) == shape and loadedMaterial == materialPath, "cache hit loads stock materials")
+assert(bake.update(0, nil, false)[1] == shape and loadedMaterial == materialPath, "cache hit loads stock materials")
+
+local materialsLoaded, invalidReads = {}, 0
+local cached = shape
+loadJsonMaterialsFile = function(path) materialsLoaded[path] = (materialsLoaded[path] or 0) + 1 end
+FS.findFiles = function(_, directory) return { directory .. "main.materials.json" } end
+FS.fileExists = function(_, path) return path == cached or path == shape end
+jsonReadFile = function(path)
+    if path:find("/missing.pc", 1, true) then invalidReads = invalidReads + 1; return nil end
+    return { parts = {} }
+end
+bake.reset()
+bake.setCatalog({
+    { model = "agenty_traffic_fixture", config = "missing" },
+    { model = "simple_traffic", config = "vivace_base" },
+    { model = "agenty_traffic_fixture", config = "sub/van" },
+})
+local partial = bake.update(0, nil, false)
+assert(partial[2] == cached and partial.default == cached and partial[1] == nil and partial[3] == nil)
+for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
+assert(invalidReads == 5 and partial[1] == nil and partial[3] == nil)
+bake.update(1, vec3(0, 0, 0), true)
+assert(partial[3] and partial[3]:match("sub~van_v4%.dae$") and partial.default == cached)
+assert(materialsLoaded["/vehicles/agenty_traffic_fixture/main.materials.json"] == 1)
+assert(materialsLoaded["/vehicles/simple_traffic/main.materials.json"] == 1)
 
 local snapHandler, statePublishes = nil, 0
 local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
+local catalogs = {}
 local function noop() end
 local callOrder = {}
 package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
@@ -798,14 +890,15 @@ package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
     beginFrame = function() callOrder[#callOrder + 1] = "beginFrame" end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
-    reset = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop, snapshot = function() return {} end,
+    reset = noop, setCatalog = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop,
+    snapshot = function() return {} end,
     fill = function() return newIds end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
     reset = noop,
     update = function() callOrder[#callOrder + 1] = "render" end,
 }
-package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, update = noop }
+package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, setCatalog = noop, update = function() return {} end }
 AddEventHandler = function(_, callback) snapHandler = callback end
 jsonDecode = function() return malformedPacket end
 jsonEncode = function() return "[]" end
@@ -818,7 +911,50 @@ beamjoy_communications = {
     removeHandler = noop,
     send = function(name, gen, ids)
         if name == "ghostTrafficMeta" then meta[#meta + 1] = { gen, ids } end
+        if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, ids } end
     end,
+}
+local files = {
+    ["/vehicles/simple_traffic/"] = { "/vehicles/simple_traffic/vivace_base.pc", "/vehicles/simple_traffic/sedan_parked.pc",
+        "/vehicles/simple_traffic/sedan.pc" },
+    ["/vehicles/agenty_traffic_fixture/"] = {},
+}
+for i = 1, 12 do
+    files["/vehicles/agenty_traffic_fixture/"][i] = "/vehicles/agenty_traffic_fixture/car" .. i .. ".pc"
+end
+local existing = { ["/vehicles/van/regional/van.pc"] = true, ["/vehicles/trailer/base.pc"] = true }
+for _, paths in pairs(files) do
+    for _, path in ipairs(paths) do existing[path] = true end
+end
+FS = {
+    findFiles = function(_, directory, pattern) return pattern == "*.pc" and files[directory] or {} end,
+    fileExists = function(_, path) return existing[path] end,
+}
+beamjoy_vehicles = { modelTypeCache = { trailer = "Trailer" } }
+beamjoy_traffic = {
+    data = { backend = "ghost", models = { "simple_traffic" } },
+    isNativeIdle = function() return true end,
+    vehGroups = {
+        regional = { entries = {
+            { model = "van", config = "/vehicles/van/regional/van.pc" },
+            { model = "agenty_traffic_fixture", config = "car1" },
+            { model = "trailer", config = "base" },
+            { model = "van", config = "missing" },
+        } },
+    },
+    getMapRegion = function() return "northAmerica" end,
+    getSmartSelectionWeight = function(info, region)
+        assert(region == "northAmerica")
+        return info.Population or 0
+    end,
+}
+jsonReadFile = function(path)
+    if path:find("info_sedan", 1, true) then return { Population = 100 } end
+    if path:find("info_vivace_base", 1, true) then return { Population = 300 } end
+end
+local selection = {
+    models = { "simple_traffic", "agenty_traffic_fixture", "vehGroup:regional" },
+    weights = { simple_traffic = 20, agenty_traffic_fixture = 100, ["vehGroup:regional"] = 10 },
 }
 beamjoy_communications_ui = {
     send = function(name) assert(name == "BJGhostTrafficState"); statePublishes = statePublishes + 1 end,
@@ -838,12 +974,23 @@ for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "
     malformedPacket = bad
     assert(pcall(snapHandler, "malformed"), "malformed snapshot fields are ignored")
 end
-handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {} })
+handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {}, selection = selection })
 newIds = { 42, 42 }
 callOrder = {}
 ghostTraffic.onUpdate(4)
 assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
     "onUpdate resets ray budget once before pool and render updates")
+assert(#catalogs == 1 and catalogs[1][1] == 5 and #catalogs[1][2] == 8)
+local firstCatalog, present, modelWeights = catalogs[1][2], {}, {}
+for _, entry in ipairs(firstCatalog) do
+    local key = entry.model .. ":" .. entry.config
+    assert(not present[key] and entry.weight >= 1 and entry.weight <= 10000)
+    present[key] = true
+    modelWeights[entry.model] = (modelWeights[entry.model] or 0) + entry.weight
+end
+assert(present["van:regional/van"] and modelWeights.agenty_traffic_fixture > modelWeights.simple_traffic)
+assert(not present["simple_traffic:sedan_parked"] and not present["trailer:base"] and not present["van:missing"])
+handlers.ghostTrafficCatalog(5, firstCatalog)
 beamjoy_ghostTrafficPool.update = origPoolUpdate
 assert(#meta == 0)
 ghostTraffic.onUpdate(1)
@@ -861,6 +1008,27 @@ assert(#meta == 3 and meta[3][2][1] == 44)
 handlers.ghostTrafficHostAssign({ generation = 6, lastSnapshot = {}, foci = {} })
 ghostTraffic.onUpdate(5)
 assert(#meta == 4 and meta[4][1] == 6 and meta[4][2][1] == 44)
+assert(#catalogs == 2 and #catalogs[2][2] == 2, "the host proposes at most once per generation")
+selection.models = { "vehGroup:regional", "agenty_traffic_fixture", "simple_traffic" }
+handlers.ghostTrafficHostAssign({ generation = 7, lastSnapshot = {}, foci = {}, selection = selection })
+ghostTraffic.onUpdate(1)
+for i, entry in ipairs(catalogs[3][2]) do
+    assert(entry.model == firstCatalog[i].model and entry.config == firstCatalog[i].config
+        and entry.weight == firstCatalog[i].weight, "deterministic catalog and source weights")
+end
+handlers.ghostTrafficHostAssign({ generation = 8, lastSnapshot = {}, foci = {},
+    selection = { models = { "simple_traffic" }, smartSelection = true } })
+ghostTraffic.onUpdate(1)
+assert(catalogs[4][2][1].config == "vivace_base" and catalogs[4][2][1].weight > catalogs[4][2][2].weight)
+handlers.ghostTrafficHostAssign({ generation = 9, lastSnapshot = {}, foci = {},
+    catalog = firstCatalog, catalogConfirmed = true })
+ghostTraffic.onUpdate(1)
+assert(#catalogs == 4, "a replacement host keeps the confirmed catalog")
+handlers.ghostTrafficCatalog(10, firstCatalog)
+handlers.ghostTrafficState({ active = true, generation = 10, catalogConfirmed = false })
+handlers.ghostTrafficHostAssign({ generation = 10, lastSnapshot = {}, foci = {}, selection = selection })
+ghostTraffic.onUpdate(1)
+assert(#catalogs == 4, "a catalog received ahead of state is preserved for its generation")
 ghostTraffic.onClientEndMission()
 assert(statePublishes > 0, "clear publishes inactive state")
 print("ghost traffic client regression PASS")

@@ -1,6 +1,8 @@
 -- SPDX-License-Identifier: GPL-3.0-only
 local M = {}
-local MODEL, PLATE = "simple_traffic", "BJGPOOL"
+local PLATE = "BJGPOOL"
+local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
+local catalog, allowedModels = DEFAULT_CATALOG, { simple_traffic = true }
 local PROMOTE_DIST, DEMOTE_DIST = 95, 135
 local ACK_TIMEOUT, COOLDOWN = 3, 5
 local generation, host, limit, ready, foci, clock
@@ -132,7 +134,7 @@ local function release(slot, pose, silent)
     if ghost then ghost.mode, ghost.pose = "GHOST", pose end
     occupied[id], cooldowns[id] = nil, now() + COOLDOWN
     if not silent then realState(slot, false, nil, pose) end
-    if host then send(host, "ghostTrafficSimResume", id, pose[2], pose[3], pose[4], pose[5]) end
+    if host then send(host, "ghostTrafficSimResume", id, pose[2], pose[3], pose[4], pose[5], pose[6]) end
     slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
     return pose
 end
@@ -157,12 +159,23 @@ local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePos
     end
 end
 
+local function setCatalog(gen, entries)
+    if gen ~= generation then return end
+    catalog, allowedModels = entries, {}
+    for _, entry in ipairs(catalog) do allowedModels[entry.model] = true end
+end
+
+local function hasPoolPlate(data)
+    return type(data) == "table" and type(data.vcf) == "table" and data.vcf.licenseName == PLATE
+end
+
 local function isPoolSpawn(jbeam, data)
-    return jbeam == MODEL and type(data.vcf) == "table" and data.vcf.licenseName == PLATE
+    return allowedModels[jbeam] == true and hasPoolPlate(data)
 end
 
 local function denySpawn(player, jbeam, data)
-    if not isPoolSpawn(jbeam, data) then return false end
+    if not hasPoolPlate(data) then return false end
+    if not isPoolSpawn(jbeam, data) then return true end
     local owned, total = 0, 0
     for _, slot in pairs(vehicles) do
         total = total + 1
@@ -177,7 +190,7 @@ local function admitSpawn(player, jbeam, data, vid)
     local serverVID = pid .. "-" .. vid
     slotSeq = slotSeq + 1
     vehicles[serverVID] = { generation = generation, serverVID = serverVID, pid = pid, vid = vid,
-        admittedAt = now(), slotSeq = slotSeq }
+        admittedAt = now(), slotSeq = slotSeq, model = jbeam }
     return true
 end
 
@@ -185,13 +198,16 @@ local function authorized(ctxt, gen)
     return host and gen == generation and ctxt.sender and ready[ctxt.senderID]
 end
 
-local function register(ctxt, gen, vid)
+local function register(ctxt, gen, vid, cfgIdx)
     if not authorized(ctxt, gen) or not finite(vid, 2147483647) or vid < 0 or vid % 1 ~= 0 then return end
     local slot = vehicles[ctxt.senderID .. "-" .. vid]
     if not slot or slot.generation ~= gen or slot.ghostId then return end
     if slot.registered then return realState(slot, false, slot.pid) end
     local own = MP.GetPlayerVehicles(ctxt.senderID)
     if type(own) ~= "table" or not (own[vid] or own[tostring(vid)]) then return end
+    cfgIdx = (finite(cfgIdx, #catalog) and cfgIdx >= 1 and cfgIdx % 1 == 0) and cfgIdx or 1
+    if catalog[cfgIdx].model ~= slot.model then return end
+    slot.cfgIdx = cfgIdx
     slot.registered = true
     realState(slot, false)
     publishAvailability()
@@ -202,9 +218,9 @@ end
 local PREEMPT_MIN_AGE, PREEMPT_MIN_DIST, PREEMPT_MARGIN = 2, 55, 25
 
 --- Picks the REAL slot to give back to the ghost sim for an urgent promotion, or nil.
---- Prefers the requester's own slot (no network re-sync), then the farthest from every focus.
-local function findVictim(pid, ghostDist2)
-    local time, victim, victimPose, victimLocal, victimD2 = now(), nil, nil, nil, nil
+--- Prefers the same config, then a local slot, then the farthest from every focus.
+local function findVictim(pid, ghostDist2, wantCfg)
+    local time, victim, victimPose, victimRank, victimD2 = now(), nil, nil, nil, nil
     for _, slot in pairs(vehicles) do
         if slot.generation == generation and slot.ghostId and not slot.deadline
             and occupied[slot.ghostId] == slot and time - (slot.promotedAt or 0) >= PREEMPT_MIN_AGE then
@@ -216,11 +232,11 @@ local function findVictim(pid, ghostDist2)
                     if not minD2 or d2 < minD2 then minD2 = d2 end
                 end
                 if minD2 and minD2 > PREEMPT_MIN_DIST ^ 2 and minD2 > ghostDist2 + PREEMPT_MARGIN ^ 2 then
-                    local isLocal = slot.pid == pid
-                    if not victim or (isLocal and not victimLocal)
-                        or (isLocal == victimLocal and (minD2 > victimD2
+                    local rank = (slot.cfgIdx == wantCfg and 2 or 0) + (slot.pid == pid and 1 or 0)
+                    if not victim or rank > victimRank
+                        or (rank == victimRank and (minD2 > victimD2
                             or (minD2 == victimD2 and slot.serverVID < victim.serverVID))) then
-                        victim, victimPose, victimLocal, victimD2 = slot, pose, isLocal, minD2
+                        victim, victimPose, victimRank, victimD2 = slot, pose, rank, minD2
                     end
                 end
             end
@@ -239,20 +255,22 @@ local function promote(ctxt, gen, id, urgent)
     if not ghost or ghost.mode ~= "GHOST" or (cooldowns[id] or 0) > now() or not focus
         or distanceSquared(focus, ghost.pose) >= PROMOTE_DIST ^ 2 then return end
 
-    local counts, best, bestDistance = slotCounts(), nil, nil
+    local wantCfg = (ghost.pose[6] and ghost.pose[6] >= 1) and ghost.pose[6] or 1
+    local counts, best, bestRank, bestDistance = slotCounts(), nil, nil, nil
     for _, slot in pairs(vehicles) do
         if isIdle(slot, counts) then
             local ownerFocus = foci[slot.pid]
-            local distance = slot.pid == pid and -1 or ownerFocus and distanceSquared(ownerFocus, ghost.pose)
-            if distance and (not best or distance < bestDistance or
-                (distance == bestDistance and slot.serverVID < best.serverVID)) then
-                best, bestDistance = slot, distance
+            local rank = (slot.cfgIdx == wantCfg and 2 or 0) + (slot.pid == pid and 1 or 0)
+            local distance = ownerFocus and distanceSquared(ownerFocus, ghost.pose)
+            if distance and (not best or rank > bestRank or rank == bestRank and
+                (distance < bestDistance or (distance == bestDistance and slot.serverVID < best.serverVID))) then
+                best, bestRank, bestDistance = slot, rank, distance
             end
         end
     end
     if not best then
         if not urgent then return end
-        local victim, victimPose = findVictim(pid, distanceSquared(focus, ghost.pose))
+        local victim, victimPose = findVictim(pid, distanceSquared(focus, ghost.pose), wantCfg)
         if not victim then return end
         release(victim, victimPose)
         best = victim
@@ -393,6 +411,7 @@ function M.onUpdate()
 end
 
 M.reset = reset
+M.setCatalog = setCatalog
 M.rebalance = rebalance
 M.clientReady = clientReady
 M.slowUpdate = slowUpdate

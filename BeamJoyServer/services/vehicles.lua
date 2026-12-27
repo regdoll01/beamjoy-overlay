@@ -94,7 +94,7 @@ local function addVehicle(player, group, vehID, vehData, jbeam, modeOwned)
         jbeam = jbeam,
         parts = vehData.vcf.parts,
         paints = vehData.vcf.paints,
-        isAi = isAi(jbeam),
+        isAi = isAi(jbeam) or (services_ghostTrafficPool and services_ghostTrafficPool.ownsVehicle(player.playerID, vehID)) or false,
     }
 
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "updatePlayer",
