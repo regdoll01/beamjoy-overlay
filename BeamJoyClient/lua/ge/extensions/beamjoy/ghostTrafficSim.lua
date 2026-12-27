@@ -20,7 +20,7 @@ end
 local function restore(rows)
     ghosts, nextId = {}, 0
     for _, row in ipairs(rows or {}) do
-        local id, x, y, yaw, speed, flags = unpack(row)
+        local id, x, y, yaw, speed, flags = (table.unpack or unpack)(row)
         local angle = math.rad(yaw)
         local edge, s, lane = roads.closest(x / 10, y / 10, math.sin(angle), math.cos(angle), 25)
         if edge then

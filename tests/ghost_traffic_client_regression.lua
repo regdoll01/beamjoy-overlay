@@ -78,4 +78,59 @@ assert(allocated == 1, "TSStatic reused across visibility changes")
 render.receive({})
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+
+local configReads, spawnCalls, bakeLogs = {}, 0, {}
+jsonReadFile = function(path)
+    configReads[#configReads + 1] = path
+    return { parts = {} }
+end
+log = function(level, _, message) bakeLogs[#bakeLogs + 1] = { level, message } end
+extensions = { MPVehicleGE = { onVehicleSpawned = function() end }, hookUpdate = function() end }
+be = { getObjectByID = function() end }
+FS = { fileExists = function() return false end }
+GPUMesh = { bng_getGPUMesh = function() return nil end }
+quat = function(...) return {...} end
+spawn = { spawnVehicle = function(_, vehicleConfig)
+    spawnCalls = spawnCalls + 1
+    assert(type(vehicleConfig) == "table" and vehicleConfig.parts, "spawn receives config table")
+    if spawnCalls == 1 then return nil end
+    return { getID = function() return 9 end, delete = function() end }
+end }
+serialize = function() error("serialize must not be used for spawn config") end
+local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
+bake.update(1, vec3(0, 0, 0), true)
+assert(configReads[1] == "/vehicles/simple_traffic/vivace_base.pc", "jsonReadFile uses VFS-rooted path")
+assert(spawnCalls == 1 and #bakeLogs > 0, "failed spawn is logged")
+bake.update(2, vec3(0, 0, 0), true)
+assert(spawnCalls == 2, "spawn retries after cooldown")
+bake.reset()
+local snapHandler, statePublishes = nil, 0
+local malformedPacket
+package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = { reset = function() end }
+package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = { reset = function() end }
+package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = { reset = function() end }
+package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = function() end }
+AddEventHandler = function(_, callback) snapHandler = callback end
+jsonDecode = function() return malformedPacket end
+beamjoy_communications = {
+    addHandler = function() return 1 end, removeHandler = function() end,
+}
+beamjoy_communications_ui = {
+    send = function(name) assert(name == "BJGhostTrafficState"); statePublishes = statePublishes + 1 end,
+    addHandler = function() end,
+}
+local ghostTraffic = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTraffic.lua")
+ghostTraffic.onInit()
+beamjoy_communications.addHandler = function(name, callback)
+    if name == "ghostTrafficState" then callback({ active = true, generation = 5, maxGhosts = 20 }) end
+    return 1
+end
+ghostTraffic.onInit()
+for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "bad", 1, {} },
+    { "snapshot", 5, 1, 1, "bad", {} } }) do
+    malformedPacket = bad
+    assert(pcall(snapHandler, "malformed"), "malformed snapshot fields are ignored")
+end
+ghostTraffic.onClientEndMission()
+assert(statePublishes > 0, "clear publishes inactive state")
 print("ghost traffic client regression PASS")

@@ -4,8 +4,10 @@ local MODEL = "simple_traffic"
 local TEMP_NAME = "BJGhostTrafficBakeSource"
 local DIRECTORY = "/settings/beamjoy/ghostTraffic"
 local SHAPE = DIRECTORY .. "/vivace_base_v1.dae"
-local CONFIG = "vehicles/simple_traffic/vivace_base.pc"
+local CONFIG = "/vehicles/simple_traffic/vivace_base.pc"
 local vehicle, elapsed, attempted, asset
+local retryAt, retryClock, attempts = 0, 0, 0
+local MAX_ATTEMPTS, RETRY_COOLDOWN = 5, 2
 local ffi, restoreSpawnHook
 
 local function source(id, axis, values, width, names)
@@ -155,9 +157,15 @@ end
 
 local function spawnSource(pos)
     local mp = extensions.MPVehicleGE
-    if not mp or type(mp.onVehicleSpawned) ~= "function" then return end
+    if not mp or type(mp.onVehicleSpawned) ~= "function" then
+        if log then log("W", "BeamJoy Ghost Traffic", "Bake deferred: MPVehicleGE is not ready") end
+        return
+    end
     local config = jsonReadFile(CONFIG)
-    if not config then return end
+    if type(config) ~= "table" then
+        if log then log("E", "BeamJoy Ghost Traffic", "Bake failed: stock vehicle config is missing or invalid") end
+        return
+    end
     local original = mp.onVehicleSpawned
     local function localOnly(vid)
         local object = be:getObjectByID(vid)
@@ -172,22 +180,29 @@ local function spawnSource(pos)
         if mp.onVehicleSpawned == localOnly then mp.onVehicleSpawned = original end
         if extensions.hookUpdate then extensions.hookUpdate("onVehicleSpawned") end
     end
-    local ok, spawned = pcall(spawn.spawnVehicle, MODEL, serialize(config), vec3(pos.x, pos.y, pos.z - 500),
+    local ok, spawned = pcall(spawn.spawnVehicle, MODEL, config, vec3(pos.x, pos.y, pos.z - 500),
         quat(0, 0, 0, 1), { autoEnterVehicle = false, vehicleName = TEMP_NAME, cling = false,
             centeredPosition = false, removeWhenNoPositionFound = false })
     if ok and spawned then return spawned end
+    if log then log("E", "BeamJoy Ghost Traffic", "Bake failed: spawnVehicle " .. (ok and "returned nil" or tostring(spawned))) end
     removeSource()
 end
 
 local function update(dt, pos, canStart)
+    retryClock = retryClock + dt
     if asset then return asset end
     if not attempted and FS:fileExists(SHAPE) then asset = SHAPE; return asset end
-    if not attempted and canStart and pos then
-        attempted = true
-        if not GPUMesh or not GPUMesh.bng_getGPUMesh then return end
+    if not attempted and canStart and pos and attempts < MAX_ATTEMPTS and retryClock >= retryAt then
+        if not GPUMesh or not GPUMesh.bng_getGPUMesh then
+            if log then log("W", "BeamJoy Ghost Traffic", "Bake deferred: GPUMesh is not ready") end
+            retryAt = retryClock + RETRY_COOLDOWN
+            return
+        end
         ffi = require("ffi")
+        attempts = attempts + 1
         vehicle = spawnSource(pos)
-        elapsed = 0
+        if not vehicle then retryAt = retryClock + RETRY_COOLDOWN; return end
+        attempted, elapsed = true, 0
     end
     if not vehicle then return end
     elapsed = elapsed + dt
@@ -215,6 +230,6 @@ end
 M.update = update
 M.reset = function()
     removeSource()
-    attempted, asset = false, nil
+    attempted, asset, retryAt, retryClock, attempts, elapsed = false, nil, 0, 0, 0, nil
 end
 return M

@@ -141,6 +141,15 @@ pid, assignment = lastAssignment()
 assert(pid == 1 and #assignment.lastSnapshot == 0)
 send(1, assignment.generation, 1, 1, 1, { { 1, -9000000, -9000000, 0, 0, 0 } })
 assert(svc.getSnapshot()[1])
+-- Rows are copied to a dense numeric array before relay, dropping hostile object keys.
+send(1, assignment.generation, 2, 1, 1, { { 2, 10, 20, 90, 50, 0, extra = "bad" } })
+assert(svc.getSnapshot()[2] and svc.getSnapshot()[2].pose.extra == nil)
+assert(#svc.getSnapshot()[2].pose == 6 and svc.getSnapshot()[2].pose[6] == 0)
+-- A malformed newer frame must not discard the partially received valid frame.
+send(1, assignment.generation, 3, 1, 2, { { 3, 10, 20, 90, 50, 0 } })
+send(1, assignment.generation, 4, 1, 1, { { 4, "bad", 20, 90, 50, 0 } })
+send(1, assignment.generation, 3, 2, 2, { { 4, 30, 40, 90, 50, 0 } })
+assert(svc.getSnapshot()[3] and svc.getSnapshot()[4], "valid incoming frame survives malformed newer seq")
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
 conf.backend = "native"

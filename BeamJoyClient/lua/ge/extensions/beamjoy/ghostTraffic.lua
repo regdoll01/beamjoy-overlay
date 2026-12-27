@@ -50,8 +50,8 @@ local function onPacket(data)
     if not active or type(data) ~= "string" or #data >= 3800 then return end
     local ok, packet = pcall(jsonDecode, data)
     if not ok or type(packet) ~= "table" then return end
-    local kind, gen, sequence, part, count, chunk = unpack(packet)
-    if gen ~= generation or (kind ~= "snapshot" and kind ~= "foci") or
+    local kind, gen, sequence, part, count, chunk = (table.unpack or unpack)(packet)
+    if type(gen) ~= "number" or type(sequence) ~= "number" or type(part) ~= "number" or type(count) ~= "number" or gen ~= generation or (kind ~= "snapshot" and kind ~= "foci") or sequence % 1 ~= 0 or part % 1 ~= 0 or count % 1 ~= 0 or part < 1 or count < 1 or part > count or
         sequence <= (received[kind] or -1) or type(chunk) ~= "table" then return end
     local frame = frames[kind]
     if frame and sequence < frame.sequence then return end
@@ -135,6 +135,7 @@ local function clear()
     render.reset()
     roads.reset()
     bake.reset()
+    publishState()
 end
 
 local function onInit()
@@ -145,7 +146,7 @@ local function onInit()
     handlers[1] = beamjoy_communications.addHandler("ghostTrafficState", acceptState)
     handlers[2] = beamjoy_communications.addHandler("ghostTrafficHostAssign", hostAssign)
     handlers[3] = beamjoy_communications.addHandler("ghostTrafficMeta", function(gen, ids, model, paint)
-        if gen == generation and model == "simple_traffic" then
+        if gen == generation and model == "simple_traffic" and type(ids) == "table" then
             for _, id in ipairs(ids) do metadata[id] = { model = model, paint = paint } end
         end
     end)

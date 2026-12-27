@@ -245,9 +245,10 @@ local function onPlayerDisconnect(playerID)
 end
 
 local function validRow(row)
-    return type(row) == "table" and #row == 6 and integer(row[1], 1, 2147483647) and
-        integer(row[2], -10000000, 10000000) and integer(row[3], -10000000, 10000000) and
-        integer(row[4], 0, 359) and integer(row[5], 0, 1000) and integer(row[6], 0, 255)
+    if type(row) ~= "table" or #row ~= 6 or not integer(row[1], 1, 2147483647) or
+        not integer(row[2], -10000000, 10000000) or not integer(row[3], -10000000, 10000000) or
+        not integer(row[4], 0, 359) or not integer(row[5], 0, 1000) or not integer(row[6], 0, 255) then return nil end
+    return { row[1], row[2], row[3], row[4], row[5], row[6] }
 end
 
 local function onSnapshot(playerID, data)
@@ -262,12 +263,16 @@ local function onSnapshot(playerID, data)
         not integer(count, 1, 6) or not integer(part, 1, count) or
         type(rows) ~= "table" or #rows > PART_SIZE then return end
     if incoming and seq < incoming.seq then return end
+    local cleanRows = {}
+    for i, row in ipairs(rows) do
+        cleanRows[i] = validRow(row)
+        if not cleanRows[i] then return end
+    end
     if not incoming or incoming.seq ~= seq then
         incoming = { seq = seq, count = count, parts = {}, received = 0 }
     end
     if incoming.count ~= count or incoming.parts[part] then return end
-    for _, row in ipairs(rows) do if not validRow(row) then return end end
-    incoming.parts[part] = rows
+    incoming.parts[part] = cleanRows
     incoming.received = incoming.received + 1
     if incoming.received ~= count then return end
     local nextSnapshot, total = {}, 0
