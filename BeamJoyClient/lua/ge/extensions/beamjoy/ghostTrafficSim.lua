@@ -13,6 +13,14 @@ local function hash01(id, salt)
     return (id * 0.6180339887 + salt * 0.3819660113) % 1
 end
 
+local function edgeLaneLat(edge, distance, lane)
+    if roads.laneLat then
+        return roads.laneLat(edge, distance, lane)
+    end
+    local idx = math.max(1, math.min(lane, #edge.lanes))
+    return edge.lanes[idx]
+end
+
 local function applyDriverProfile(id, ghost)
     ghost.v0mul = 0.85 + hash01(id, 1) * 0.30
     ghost.s0 = STOP_GAP_GHOST * (0.85 + hash01(id, 2) * 0.35)
@@ -20,6 +28,8 @@ local function applyDriverProfile(id, ghost)
     ghost.aMax = A_MAX * (0.78 + hash01(id, 4) * 0.44)
     ghost.stillT = 0
     ghost.edgeVisit = 0
+    ghost.lat = edgeLaneLat(ghost.edge, ghost.s, ghost.lane)
+    ghost.latV = 0
     return ghost
 end
 
@@ -134,36 +144,25 @@ local function edgePointLat(edge, distance, lateral)
         edge.a.z + (edge.b.z - edge.a.z) * t
 end
 
-local function edgeLaneLat(edge, distance, lane)
-    if roads.laneLat then
-        return roads.laneLat(edge, distance, lane)
-    end
-    local idx = math.max(1, math.min(lane, #edge.lanes))
-    return edge.lanes[idx]
-end
-
 local function ghostPose(ghost)
     local e, s, lane = ghost.edge, ghost.s, ghost.lane
-    local pe, l0, pf, l2, ps
+    local lat = ghost.lat ~= nil and ghost.lat or edgeLaneLat(e, s, lane)
+    local pe, pf, ps
     local nextEdge = ghost.nextEdge
     local prevEdge = ghost.prevEdge
     local dNext = nextEdge and blendDist(e, nextEdge) or 0
     local dPrev = prevEdge and blendDist(prevEdge, e) or 0
     if nextEdge and dNext > 0 and s > e.length - dNext then
-        pe, l0 = e, math.max(1, math.min(lane, #e.lanes))
-        pf, l2 = nextEdge, math.max(1, math.min(lane, #nextEdge.lanes))
-        ps = s - (e.length - dNext)
+        pe, pf, ps = e, nextEdge, s - (e.length - dNext)
     elseif prevEdge and dPrev > 0 and s < dPrev then
-        pe, l0 = prevEdge, math.max(1, math.min(ghost.prevLane or lane, #prevEdge.lanes))
-        pf, l2 = e, math.max(1, math.min(lane, #e.lanes))
-        ps = s + dPrev
+        pe, pf, ps = prevEdge, e, s + dPrev
     end
     if pe then
         local d = blendDist(pe, pf)
         if d > 0 then
-            local x0, y0 = edgePointLat(pe, pe.length - d, edgeLaneLat(pe, pe.length - d, l0))
-            local x3, y3 = edgePointLat(pf, d, edgeLaneLat(pf, d, l2))
-            -- Handle length 2d/3 guarantees |dB/ds| == 1 identically at t = 0 and t = 1 (exact C1).
+            local x0, y0 = edgePointLat(pe, pe.length - d, lat)
+            local x3, y3 = edgePointLat(pf, d, lat)
+            -- Single continuous lat + handle length 2d/3 guarantees |dB/ds| == 1 identically at t = 0 and t = 1 (exact C1).
             local h = (2 * d) / 3
             local x1, y1 = x0 + pe.dx * h, y0 + pe.dy * h
             local x2, y2 = x3 - pf.dx * h, y3 - pf.dy * h
@@ -179,7 +178,7 @@ local function ghostPose(ghost)
             return x, y, sx, sy
         end
     end
-    local x, y = roads.point(e, s, lane)
+    local x, y = edgePointLat(e, s, lat)
     return x, y, e.dx, e.dy
 end
 
@@ -564,6 +563,14 @@ local function move(ghost, dt, grid, position, occupancy)
     else
         ghost.stillT = 0
     end
+    local tgt = edgeLaneLat(ghost.edge, ghost.s, ghost.lane)
+    local curLat = ghost.lat ~= nil and ghost.lat or tgt
+    local vmax = math.min(1.8, 0.12 * ghost.speed)
+    local want = math.max(-vmax, math.min(vmax, (tgt - curLat) / 0.8))
+    local latDv = want - (ghost.latV or 0)
+    local latAcc = 1.5 * dt
+    ghost.latV = (ghost.latV or 0) + (latDv > latAcc and latAcc or latDv < -latAcc and -latAcc or latDv)
+    ghost.lat = curLat + ghost.latV * dt
 end
 
 local function advance(dt)
@@ -618,7 +625,10 @@ local function fill(limit)
         if #list > 0 then
             local edge = list[math.random(#list)]
             local s, lane = math.random() * edge.length, math.random(#edge.lanes)
-            local candidate = { edge = edge, s = s, lane = lane, speed = edge.speed, flags = 0, plan = {} }
+            local candidate = {
+                edge = edge, s = s, lane = lane, speed = edge.speed, flags = 0, plan = {},
+                lat = edgeLaneLat(edge, s, lane), latV = 0,
+            }
             ensureNextEdge(candidate)
             local x, y = ghostPose(candidate)
             local closestFocus, d2 = nearest(x, y)

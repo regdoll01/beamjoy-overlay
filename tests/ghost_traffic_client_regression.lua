@@ -463,6 +463,34 @@ for _ = 1, 600 do
     sim.advance((px < -0.2705) and 0.0005 or 0.000005)
 end
 assert(checkedShortBefore and checkedShortAfter, "short 0.6 m edge C1 entry check completed on both sides")
+-- Full traversal on the 0.6 m short edge (+ -> ++ 90 deg, start (-5, 0), speed 8 m/s, dt = 0.01).
+sim.reset()
+sim.restore({ { 1, -50, 0, 90, 80, 0 } })
+prevRow = states()[1]
+maxPosStep, maxYawStep = 0, 0
+local sawExitEdge, maxLatStep = false, 0
+local prevX = sim.pose(1)
+for _ = 1, 500 do
+    sim.advance(0.01)
+    local row = states()[1]
+    assert(row)
+    local cx, cy = sim.pose(1)
+    local dx, dy = (row[2] - prevRow[2]) / 10, (row[3] - prevRow[3]) / 10
+    maxPosStep = math.max(maxPosStep, math.sqrt(dx * dx + dy * dy))
+    maxYawStep = math.max(maxYawStep, yawDelta(prevRow[4], row[4]))
+    if cy > 1.0 then
+        sawExitEdge = true
+        maxLatStep = math.max(maxLatStep, math.abs(cx - prevX))
+    end
+    prevX = cx
+    prevRow = row
+end
+assert(sawExitEdge, "full traversal reaches straight 2-lane exit edge past 0.6 m corner")
+assert(maxPosStep < 0.5 and maxYawStep <= 30,
+    "short 0.6 m edge (+ -> ++) completes smoothly (maxYawStep=" .. tostring(maxYawStep) .. ")")
+local exitX = sim.pose(1)
+assert(exitX > 1.0 and maxLatStep < 0.05,
+    "lateral offset smoothly converges to 2-lane target lane without snapping (exitX=" .. tostring(exitX) .. ", maxLatStep=" .. tostring(maxLatStep) .. ")")
 
 -- fill() validates spawn ring against published Bezier pose (focus at (0, 140.1)).
 nodes = {
