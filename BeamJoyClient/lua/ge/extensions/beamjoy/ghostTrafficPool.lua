@@ -5,11 +5,25 @@ local MODEL, CONFIG, PLATE = "simple_traffic", "/vehicles/simple_traffic/vivace_
 local PARK_DEPTH, PROMOTE_DIST, DEMOTE_DIST = 500, 95, 135
 local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.12, 1, 4
 local DEMOTE_COOLDOWN, CAP_INTERVAL = 4.5, 0.12
+local PAINTS = { { 0.72, 0.74, 0.76 }, { 0.28, 0.38, 0.55 }, { 0.64, 0.26, 0.20 }, { 0.30, 0.32, 0.33 } }
+local PAINT_FINISH = { metallic = 0.4, roughness = 0.6, clearcoat = 1, clearcoatRoughness = 0.05 }
+local QUIET_T, REV_AT = 1.2, { 0.1, 0.5, 1.2 }
+local WORN_DAMAGE = 30
+local LEARN_K, LEARN_MIN_H, LEARN_MAX_H, LEARN_INTERVAL = 0.04, -0.35, 0.65, 0.25
+local WORN_CMD = ' if beamstate and (beamstate.damage or 0) > %d then obj:queueGameEngineLua("if beamjoy_ghostTrafficPool and beamjoy_ghostTrafficPool.onRealWorn then beamjoy_ghostTrafficPool.onRealWorn(" .. obj:getId() .. ") end") end'
+local QUIET_CMD = ' if particlefilter and particlefilter.nodeCollision and os.clockhp then if not particlefilter.gtEmit then particlefilter.gtEmit = particlefilter.nodeCollision particlefilter.nodeCollision = function(p) if os.clockhp() >= (particlefilter.gtQuiet or 0) then particlefilter.gtEmit(p) end end end particlefilter.gtQuiet = os.clockhp() + %.2f end'
+local QUIET_RESTORE_CMD = ' if particlefilter and particlefilter.gtEmit then particlefilter.nodeCollision = particlefilter.gtEmit particlefilter.gtEmit = nil particlefilter.gtQuiet = nil end'
+local SPIN_CMD = ' do local V = %.2f local L = obj:getDirectionVectorUp():cross(obj:getDirectionVector()) if wheels and wheels.wheels and v and v.data and v.data.nodes and physicsDt and physicsDt > 0 then local cen = {} for i, wd in pairs(wheels.wheels) do if wd.node1 and wd.node2 and wd.radius and wd.radius > 0 then cen[i] = (obj:getNodePosition(wd.node1) + obj:getNodePosition(wd.node2)) * 0.5 end end for _, n in pairs(v.data.nodes) do local wd = n.wheelID and wheels.wheels[n.wheelID] if wd and cen[n.wheelID] and n.nodeWeight then obj:applyForceVector(n.cid, L:cross(obj:getNodePosition(n.cid) - cen[n.wheelID]) * (V / wd.radius * n.nodeWeight / physicsDt)) end end end end'
+local REV_CMD = 'do local e, g = powertrain and powertrain.getDevice and powertrain.getDevice("mainEngine"), powertrain and powertrain.getDevice and powertrain.getDevice("gearbox") if e and g and e.outputAV1 and e.maxAV and e.idleAV and type(g.outputAV1) == "number" and g.gearRatios and (g.gearIndex or 0) >= 1 then local out, best = math.abs(g.outputAV1), nil for i = g.maxGearIndex or #g.gearRatios, 1, -1 do local r = g.gearRatios[i] if r and r > 0 and out * r >= e.idleAV * 1.7 then best = i break end end if best and best > g.gearIndex and g.setGearIndex then g:setGearIndex(best) end local w = math.min(out * math.abs(g.gearRatios[g.gearIndex] or 0), e.maxAV * 0.8) if w > e.outputAV1 then e.outputAV1 = w end end end'
+local HOLD_OFF_CMD = ' gtHoldT = os.clockhp and os.clockhp() or 0 for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" and m.gearboxHandling.arcadeAutoBrakeAVThreshold then local h = m.gearboxHandling if gtHoldV == nil then gtHoldV = h.arcadeAutoBrakeAVThreshold end h.arcadeAutoBrakeAVThreshold = 0 end end'
+local HOLD_ON_CMD = ' if gtHoldV ~= nil and (not gtHoldT or not os.clockhp or os.clockhp() - gtHoldT > 1) then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = gtHoldV end end gtHoldV, gtHoldT = nil, nil end'
+local HOLD_FORCE_ON_CMD = ' if gtHoldV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = gtHoldV end end gtHoldV, gtHoldT = nil, nil end'
 local generation, pending
 local quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
 local freeSlots, nextPromote, frame = 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
-local parkingVehicles = {}
+local parkingVehicles, pendingRev = {}, {}
+local releasedVehicles, releasedServerVIDs = {}, {}
 local render
 
 local function network()
@@ -106,6 +120,156 @@ local function surface(x, y, hx, hy, radius, profile)
     return z
 end
 
+local function quietCmd()
+    return QUIET_T > 0 and string.format(QUIET_CMD, QUIET_T) or ""
+end
+
+local function spinCmd(speed)
+    return speed > 1 and string.format(SPIN_CMD, speed) or ""
+end
+
+local function holdCmd(speed)
+    return speed > 3 and HOLD_OFF_CMD or ""
+end
+
+local function cancelPendingRev(id, serverVID)
+    for i = #pendingRev, 1, -1 do
+        local p = pendingRev[i]
+        if (id and p.id == id) or (serverVID and p.serverVID == serverVID) then
+            table.remove(pendingRev, i)
+        end
+    end
+end
+
+local function revLater(serverVID, id, speed)
+    cancelPendingRev(id, serverVID)
+    if speed > 3 then
+        for i, delay in ipairs(REV_AT) do
+            pendingRev[#pendingRev + 1] = {
+                id = id,
+                serverVID = serverVID,
+                at = time + delay,
+                last = i == #REV_AT,
+            }
+        end
+    elseif QUIET_T > 0 then
+        pendingRev[#pendingRev + 1] = {
+            id = id,
+            serverVID = serverVID,
+            at = time + QUIET_T,
+            quietOnly = true,
+        }
+    end
+end
+
+local function restoreVehicleState(entry, veh, forceHold)
+    if not (entry and veh) then return end
+    local restore = ""
+    if entry.holdOff then
+        restore = restore .. (forceHold and HOLD_FORCE_ON_CMD or HOLD_ON_CMD)
+    end
+    if entry.quieted then
+        restore = restore .. QUIET_RESTORE_CMD
+    end
+    if restore ~= "" then
+        veh:queueLuaCommand(restore)
+    end
+    entry.holdOff, entry.quieted = nil, nil
+end
+
+local function updatePendingRev()
+    for i = #pendingRev, 1, -1 do
+        local p = pendingRev[i]
+        if time >= p.at then
+            local entry = p.serverVID and owned[p.serverVID]
+            local st = p.serverVID and active[p.serverVID]
+            local veh = be:getObjectByID(p.id)
+            local isActive = entry and st and st.shown and veh and isVehicleActive(veh) and not parkingVehicles[p.id]
+            if p.quietOnly then
+                if veh then
+                    veh:queueLuaCommand(QUIET_RESTORE_CMD)
+                    if entry then entry.quieted = nil end
+                end
+            elseif isActive then
+                if p.last then
+                    veh:queueLuaCommand(REV_CMD .. HOLD_ON_CMD .. QUIET_RESTORE_CMD)
+                    entry.holdOff, entry.quieted = nil, nil
+                else
+                    veh:queueLuaCommand(REV_CMD)
+                end
+            elseif p.last and veh and entry and (entry.holdOff or entry.quieted) then
+                restoreVehicleState(entry, veh, false)
+            end
+            table.remove(pendingRev, i)
+        end
+    end
+end
+
+local function paintCar(entry, veh, ghostId)
+    if not (veh and type(ghostId) == "number") then return end
+    local idx = ghostId % #PAINTS + 1
+    if entry and entry.paintIdx == idx and entry.paintedVeh == veh then return end
+    local rgb = PAINTS[idx]
+    local ok = true
+    if ColorF then
+        local cOk, color = pcall(function()
+            return ColorF(rgb[1], rgb[2], rgb[3], 1):asLinear4F()
+        end)
+        if cOk and color then
+            veh.color = color
+            veh.colorPalette0 = color
+            veh.colorPalette1 = color
+        else
+            ok = false
+        end
+    end
+    local paint
+    if type(createVehiclePaint) == "function" then
+        local pOk, created = pcall(createVehiclePaint,
+            { x = rgb[1], y = rgb[2], z = rgb[3], w = 1 },
+            { PAINT_FINISH.metallic, PAINT_FINISH.roughness, PAINT_FINISH.clearcoat, PAINT_FINISH.clearcoatRoughness }
+        )
+        if pOk and created then paint = created end
+    end
+    if not paint then
+        paint = {
+            baseColor = { rgb[1], rgb[2], rgb[3], 1 },
+            metallic = PAINT_FINISH.metallic,
+            roughness = PAINT_FINISH.roughness,
+            clearcoat = PAINT_FINISH.clearcoat,
+            clearcoatRoughness = PAINT_FINISH.clearcoatRoughness,
+        }
+    end
+    if type(veh.setMetallicPaintData) == "function" then
+        local mOk = pcall(veh.setMetallicPaintData, veh, { paint, paint, paint })
+        if not mOk then ok = false end
+    end
+    if entry and ok then
+        entry.paintIdx, entry.paintedVeh = idx, veh
+    end
+end
+
+local function isWorn(entry, veh)
+    if entry and entry.worn then return true end
+    local id = (veh and veh.getID and veh:getID()) or (entry and entry.id)
+    if not id then return false end
+    local mo = map and map.objects and map.objects[id]
+    if mo and (tonumber(mo.damage) or 0) > WORN_DAMAGE then return true end
+    local bj = beamjoy_vehicles and beamjoy_vehicles.vehicles and beamjoy_vehicles.vehicles[id]
+    if bj and (tonumber(bj.damages) or 0) > WORN_DAMAGE then return true end
+    return false
+end
+
+local function onRealWorn(id)
+    if type(id) ~= "number" then return end
+    for _, entry in pairs(owned) do
+        if entry.id == id then
+            entry.worn = true
+            return
+        end
+    end
+end
+
 local function resetPhysics(veh)
     if veh.requestReset and RESET_PHYSICS ~= nil then
         veh:requestReset(RESET_PHYSICS)
@@ -114,16 +278,46 @@ local function resetPhysics(veh)
     end
 end
 
+local function repairVehicle(entry, veh)
+    if not veh then return end
+    if type(veh.resetBrokenFlexMesh) == "function" then
+        pcall(veh.resetBrokenFlexMesh, veh)
+    end
+    if type(veh.requestReset) == "function" and RESET_ALL ~= nil then
+        local ok = pcall(veh.requestReset, veh, RESET_ALL)
+        if not ok then
+            resetPhysics(veh)
+        end
+    elseif type(veh.reset) == "function" then
+        local ok = pcall(veh.reset, veh)
+        if not ok then
+            resetPhysics(veh)
+        end
+    else
+        veh:queueLuaCommand("obj:requestReset(RESET_ALL ~= nil and RESET_ALL or RESET_PHYSICS)")
+    end
+    if entry then
+        entry.worn = nil
+        entry.paintIdx, entry.paintedVeh = nil, nil
+    end
+end
+
 local function park(entry, veh)
     local id = veh:getID()
     if parkingVehicles[id] then return end
+    cancelPendingRev(id, entry and entry.serverVID)
     if entry.driving then
         extensions.gameplay_traffic.removeTraffic(entry.driving)
         entry.driving = nil
     end
     veh.playerUsable, veh.uiState = false, 0
+    restoreVehicleState(entry, veh, true)
+    if isWorn(entry, veh) then
+        repairVehicle(entry, veh)
+    else
+        resetPhysics(veh)
+    end
     veh:queueLuaCommand('ai.setMode("disabled")')
-    resetPhysics(veh)
     local p = entry.parking
     veh:setPositionRotation(p.x, p.y, p.z, 0, 0, 0, 1)
     veh:setMeshAlpha(1, "")
@@ -131,6 +325,7 @@ local function park(entry, veh)
 end
 
 local function hideParked(serverVID)
+    if releasedServerVIDs[serverVID] then return end
     local veh = vehicle(serverVID)
     local entry = owned[serverVID]
     if entry and (not entry.parked or (veh and (parkedServerVIDs[serverVID] ~= veh or isVehicleActive(veh)))) then
@@ -147,6 +342,7 @@ end
 local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
+    if releasedServerVIDs[serverVID] then return end
     if state.active then
         if previous and previous.lease == state.lease then return end
         state.wasParked = parkedServerVIDs[serverVID] ~= nil or (previous and previous.wasParked)
@@ -158,7 +354,10 @@ local function onRealState(gen, state)
             requested[state.ghostId] = time + 5
         end
         active[serverVID] = nil
-        if owned[serverVID] then owned[serverVID].registered = true end
+        if owned[serverVID] then
+            owned[serverVID].registered = true
+            cancelPendingRev(owned[serverVID].id, serverVID)
+        end
         hideParked(serverVID)
     end
 end
@@ -184,7 +383,8 @@ local function clear()
     quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
     freeSlots, nextPromote, frame = 0, 0, 0
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
-    parkingVehicles = {}
+    parkingVehicles, pendingRev = {}, {}
+    releasedVehicles, releasedServerVIDs = {}, {}
 end
 
 local function spawnOne(pos)
@@ -264,7 +464,8 @@ local function promotionPose(row)
 end
 
 local function restHeight(entry, veh)
-    if entry and entry.hOff and entry.hOff > 0.01 and entry.hOff <= 1.2 then
+    if entry and entry.hOff ~= nil and entry.hOff == entry.hOff
+        and entry.hOff >= LEARN_MIN_H and entry.hOff <= 1.2 then
         return entry.hOff
     end
     if veh and veh.initialNodePosBB and type(veh.getInitialNodePosition) == "function"
@@ -282,11 +483,47 @@ local function restHeight(entry, veh)
     return 0
 end
 
-local function placeOnRoad(veh, p, z, hx, hy, entry)
+local function placeOnRoad(veh, p, z, hx, hy, entry, repair)
     local q = quatFromDir(vec3(-hx, -hy, 0), vec3(0, 0, 1))
     local h = restHeight(entry, veh)
-    resetPhysics(veh)
+    if repair then
+        repairVehicle(entry, veh)
+    else
+        resetPhysics(veh)
+    end
     veh:setPositionRotation(p.x, p.y, z + h, q.x, q.y, q.z, q.w)
+end
+
+local function learnPose(state, entry, veh)
+    if not (state and entry and veh) or isWorn(entry, veh) then return end
+    local vel = veh:getVelocity()
+    local speed = vel and vel:length() or 0
+    if speed ~= speed or speed <= 3 or (state.lastLearnSpeed and math.abs(speed - state.lastLearnSpeed) > 1.0) then
+        state.lastLearnSpeed = speed
+        return
+    end
+    state.lastLearnSpeed = speed
+    local upZ = 1
+    if type(veh.getDirectionVectorUp) == "function" then
+        local up = veh:getDirectionVectorUp()
+        if up and type(up.z) == "number" then
+            if up.z < 0.9 then return end
+            upZ = up.z
+        end
+    end
+    local p = veh:getPosition()
+    local dir = veh:getDirectionVector()
+    local len = dir and math.sqrt(dir.x * dir.x + dir.y * dir.y) or 0
+    if not p or len < 0.9 then return end
+    local hx, hy = dir.x / len, dir.y / len
+    local z = surface(p.x, p.y, hx, hy, 25, true)
+    if not z or not (math.abs(z) <= 1000000) then return end
+    local measured = (p.z - z) / upZ
+    if measured ~= measured or math.abs(measured) > 2.0 then return end
+    local target = math.max(LEARN_MIN_H, math.min(LEARN_MAX_H, measured))
+    local current = (entry.hOff ~= nil and entry.hOff == entry.hOff) and entry.hOff or 0
+    local nextH = current + (target - current) * LEARN_K
+    entry.hOff = math.max(LEARN_MIN_H, math.min(LEARN_MAX_H, nextH))
 end
 
 local function wakeObserver(state, veh)
@@ -319,11 +556,15 @@ end
 local function promoteOwner(state, entry, veh)
     local p, z, hx, hy = promotionPose(state.pose)
     if not p then return end
+    cancelPendingRev(entry.id, state.serverVID)
     veh:setActive(1)
     veh:setMeshAlpha(0, "")
-    placeOnRoad(veh, p, z, hx, hy, entry)
+    local worn = isWorn(entry, veh)
+    placeOnRoad(veh, p, z, hx, hy, entry, worn)
+    paintCar(entry, veh, state.ghostId)
     entry.parked = false
-    state.shown = false
+    state.shown, state.shownAt, state.wornAsked = false, nil, nil
+    state.learnAt, state.lastLearnSpeed = nil, nil
     state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z }
     if render and render.setShell then
         render.setShell(state.ghostId, p.x, p.y, z, hx, hy)
@@ -334,12 +575,13 @@ local function finishPromotion(state, entry, veh)
     local launch = state.launch
     local speed = launch.speed or 0
     local p = veh:getPosition()
-    if p and launch.roadZ and not entry.hOff then
+    if p and launch.roadZ and entry.hOff == nil then
         local settledH = p.z - launch.roadZ
         if settledH == settledH and settledH > 0.01 and settledH <= 1.2 then
             entry.hOff = settledH
         end
     end
+    local appliedSpeed = 0
     if speed == speed and math.abs(speed) < math.huge then
         speed = math.max(0, math.min(speed, 25))
         local hx, hy = launch.hx, launch.hy
@@ -361,8 +603,8 @@ local function finishPromotion(state, entry, veh)
                 end
             end
         end
-        speed = speed * factor
-        veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, launch.hx * speed, launch.hy * speed, 0)
+        appliedSpeed = speed * factor
+        veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, launch.hx * appliedSpeed, launch.hy * appliedSpeed, 0)
     end
     -- Register the driver with the game engine without its separate vehicle pool or respawns.
     local id = veh:getID()
@@ -373,10 +615,18 @@ local function finishPromotion(state, entry, veh)
     local driver = traffic.getTrafficData()[id]
     if driver then driver.enableRespawn, driver.ignoreForceTeleport = false, true end
     veh.playerUsable, veh.uiState = false, 0
+    local qCmd = quietCmd()
+    local sCmd = spinCmd(appliedSpeed)
+    local hCmd = holdCmd(appliedSpeed)
+    local prepCmd = qCmd .. sCmd .. hCmd .. string.format(WORN_CMD, WORN_DAMAGE)
+    if prepCmd ~= "" then veh:queueLuaCommand(prepCmd) end
+    entry.quieted = qCmd ~= "" or nil
+    entry.holdOff = hCmd ~= "" or nil
     veh:queueLuaCommand('ai.setMode("traffic")')
+    revLater(state.serverVID, id, appliedSpeed)
     veh:setMeshAlpha(1, "")
     render.hideGhost(state.ghostId)
-    state.shown, state.hidden, entry.driving = true, true, id
+    state.shown, state.hidden, state.shownAt, entry.driving = true, true, time, id
     beamjoy_communications.send("ghostTrafficPromoteAck", generation, state.ghostId, state.serverVID, state.lease, launch.roadZ)
 end
 
@@ -390,6 +640,7 @@ local function validPosition(veh)
 end
 
 local function recoverVisual(state, entry)
+    cancelPendingRev(entry and entry.id, state and state.serverVID)
     if state.ghostId and render then
         if render.setShell then render.setShell(state.ghostId, nil) end
         if state.hidden then
@@ -400,9 +651,65 @@ local function recoverVisual(state, entry)
     if state.launch then
         local localVeh = entry and be:getObjectByID(entry.id)
         if localVeh then localVeh:setMeshAlpha(1, "") end
-        state.launch, state.shown = nil, nil
+        state.launch, state.shown, state.shownAt = nil, nil, nil
     end
     state.vehicle, state.cap, state.capT = nil, nil, nil
+end
+
+local function getPlayerVehId()
+    if be and type(be.getPlayerVehicleID) == "function" then
+        local id = be:getPlayerVehicleID(0)
+        if id and id >= 0 then return id end
+    end
+    if be and type(be.getPlayerVehicle) == "function" then
+        local pv = be:getPlayerVehicle(0)
+        if pv and pv.getID then
+            local id = pv:getID()
+            if id and id >= 0 then return id end
+        end
+    end
+    return nil
+end
+
+local function releasePlayerVehicle()
+    local pid = getPlayerVehId()
+    if not pid or releasedVehicles[pid] then return end
+    local foundServerVID, foundEntry
+    for serverVID, entry in pairs(owned) do
+        if entry.id == pid then
+            foundServerVID, foundEntry = serverVID, entry
+            break
+        end
+    end
+    if not foundEntry and pending and pending.id == pid then
+        foundEntry = pending
+        foundServerVID = pending.serverVID
+    end
+    if not foundEntry then return end
+    local state = foundServerVID and active[foundServerVID]
+    if state then recoverVisual(state, foundEntry) end
+    cancelPendingRev(pid, foundServerVID)
+    if foundEntry.driving then
+        extensions.gameplay_traffic.removeTraffic(foundEntry.driving)
+        foundEntry.driving = nil
+    end
+    local veh = be:getObjectByID(pid)
+    if veh then
+        restoreVehicleState(foundEntry, veh, true)
+        veh:setMeshAlpha(1, "")
+        veh:queueLuaCommand('ai.setMode("disabled")')
+    end
+    parkingVehicles[pid] = nil
+    releasedVehicles[pid] = true
+    if foundServerVID then
+        releasedServerVIDs[foundServerVID] = true
+        owned[foundServerVID] = nil
+        active[foundServerVID] = nil
+        parkedServerVIDs[foundServerVID] = nil
+    end
+    if pending == foundEntry or (pending and pending.id == pid) then
+        pending = nil
+    end
 end
 
 local function updateReal()
@@ -418,6 +725,15 @@ local function updateReal()
                 finishPromotion(state, entry, veh)
             elseif entry and state.launch and not state.shown and validPosition(veh) then
                 updateShell(state, entry, veh)
+            elseif entry and state.shown and isVehicleActive(veh) then
+                if not state.wornAsked and state.shownAt and time >= state.shownAt + 0.5 then
+                    state.wornAsked = true
+                    veh:queueLuaCommand(string.format(WORN_CMD, WORN_DAMAGE))
+                end
+                if state.shownAt and time - state.shownAt > 1 and time >= (state.learnAt or 0) then
+                    state.learnAt = time + LEARN_INTERVAL
+                    learnPose(state, entry, veh)
+                end
             end
             if state.vehicle == veh and not state.hidden and (not entry or state.shown) and validPosition(veh) then
                 render.hideGhost(state.ghostId)
@@ -601,6 +917,8 @@ function M.update(dt, pos, camera, roadReady, canSpawn)
     if not generation then return end
     time = time + dt
     frame = frame + 1
+    releasePlayerVehicle()
+    updatePendingRev()
     updateReal()
     for id, parking in pairs(parkingVehicles) do
         if frame >= parking.after then
@@ -632,6 +950,7 @@ end
 
 M.clear = clear
 M.collectVehicles = collectVehicles
+M.onRealWorn = onRealWorn
 M.ownsLocal = function(id)
     if pending and pending.id == id then return true end
     for _, entry in pairs(owned) do

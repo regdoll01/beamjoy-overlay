@@ -68,7 +68,9 @@ local function makeVehicle(id, pos)
             self.speed = vec3(x, y, z)
             trace[#trace + 1] = "impulse"
         end,
-        queueLuaCommand = function(self, cmd) self.ai = cmd end,
+        queueLuaCommand = function(self, cmd)
+            if cmd:find("ai.", 1, true) then self.ai = cmd end
+        end,
         delete = function(self) objects[self.id] = nil; self.deleted = true end,
     }
     objects[id] = v
@@ -515,4 +517,279 @@ service.onUpdate(1, 1)
 assert(late:getActive() == true, "clear drops old parked server IDs")
 service.onExtensionUnloaded()
 assert(not receive and not next(rx), "unload removes pool and simulation handlers")
+
+-- PR A seamless polish regressions: spin/quiet/hold/rev, paint sync, hidden repair, learnPose, player takeover.
+do
+    local function makePolishVehicle(id, pos)
+        local v = makeVehicle(id, pos)
+        v.cmds = {}
+        v.resets = {}
+        v.flexResets = 0
+        v.paintCalls = {}
+        v.up = vec3(0, 0, 1)
+        v.getDirectionVectorUp = function(self) return self.up end
+        v.requestReset = function(self, mode)
+            self.resets[#self.resets + 1] = mode
+            self.speed = vec3(0, 0, 0)
+            trace[#trace + 1] = mode == RESET_ALL and "reset_all" or "reset"
+        end
+        v.resetBrokenFlexMesh = function(self)
+            self.flexResets = self.flexResets + 1
+            trace[#trace + 1] = "flex_reset"
+        end
+        v.setMetallicPaintData = function(self, data)
+            self.paintCalls[#self.paintCalls + 1] = data
+            self.paintData = data
+        end
+        v.queueLuaCommand = function(self, cmd)
+            self.ai = cmd
+            self.cmds[#self.cmds + 1] = cmd
+        end
+        return v
+    end
+
+    local function hasCmd(v, needle, startIdx)
+        for i = startIdx or 1, #v.cmds do
+            if v.cmds[i]:find(needle, 1, true) then return i end
+        end
+        return nil
+    end
+
+    RESET_ALL = 15
+    ColorF = function(r, g, b, a)
+        return { asLinear4F = function() return { r, g, b, a } end }
+    end
+    createVehiclePaint = function(base, finish)
+        return {
+            baseColor = { base.x, base.y, base.z, base.w },
+            metallic = finish[1],
+            roughness = finish[2],
+            clearcoat = finish[3],
+            clearcoatRoughness = finish[4],
+        }
+    end
+    map.objects = {}
+
+    local savedSpawn = spawn.spawnVehicle
+    local nextId = 300
+    spawn.spawnVehicle = function(model, config, pos, _, options)
+        nextId = nextId + 1
+        return makePolishVehicle(nextId, pos)
+    end
+
+    objects, records, ids, drivers, tx, rx = {}, {}, {}, {}, {}, {}
+    beamjoy_vehicles.vehicles = {}
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 7 })
+    rx.ghostTrafficPoolQuota(7, 1)
+    player = vec3(5, 20, 10)
+    tick(1)
+    local car = objects[301]
+    assert(car, "polish test spawned a pool vehicle")
+    publishVehicle(301, "7-0")
+    tick(0.1)
+    tick(0.01)
+    assert(car:getActive() == false and car.pos.z == -490)
+    rx.ghostTrafficRealState(7, { serverVID = "7-0", active = false })
+
+    -- 1. SPIN_CMD / QUIET_CMD / HOLD_OFF_CMD / WORN_CMD + revLater at 0.1 / 0.5 / 1.2s + paint sync.
+    local fastRow = { 100, 250, 200, 90, 120, 0 } -- 12 m/s, ghostId 100 -> palette index 1
+    rx.ghostTrafficRealState(7, { ghostId = 100, serverVID = "7-0", active = true, pose = fastRow, lease = 1 })
+    tick(0.01)
+    assert(car.alpha == 0 and #car.paintCalls == 1, "promote paints the vehicle before reveal")
+    local p1 = car.paintCalls[1][1].baseColor
+    assert(p1[1] == 0.72 and p1[2] == 0.74 and p1[3] == 0.76, "ghostId 100 uses palette index 1")
+    local mark = #car.cmds + 1
+    tick(0.13)
+    assert(car.alpha == 1 and car.ai == 'ai.setMode("traffic")')
+    assert(hasCmd(car, "applyForceVector", mark), "phase two emits SPIN_CMD for moving car")
+    assert(hasCmd(car, "particlefilter.gtEmit", mark), "phase two emits QUIET_CMD")
+    assert(hasCmd(car, "arcadeAutoBrakeAVThreshold", mark), "phase two emits HOLD_OFF_CMD")
+    assert(hasCmd(car, "onRealWorn", mark), "phase two emits WORN_CMD")
+
+    -- revLater schedule: 0.1, 0.5, 1.2s.
+    mark = #car.cmds + 1
+    tick(0.08)
+    assert(not hasCmd(car, "powertrain", mark), "REV_CMD does not fire before 0.1s")
+    tick(0.03)
+    assert(hasCmd(car, "powertrain", mark), "REV_CMD fires at 0.1s")
+    mark = #car.cmds + 1
+    tick(0.37)
+    assert(not hasCmd(car, "powertrain", mark), "second REV_CMD waits for 0.5s")
+    tick(0.04)
+    assert(hasCmd(car, "powertrain", mark), "second REV_CMD fires at 0.5s")
+    mark = #car.cmds + 1
+    tick(0.66)
+    assert(not hasCmd(car, "powertrain", mark), "final REV_CMD waits for 1.2s")
+    tick(0.06)
+    assert(hasCmd(car, "powertrain", mark), "final REV_CMD fires at 1.2s")
+    assert(hasCmd(car, "gtHoldV, gtHoldT = nil, nil", mark), "final REV step emits HOLD_ON_CMD")
+    assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "final REV step restores particlefilter")
+
+    -- Demote and re-promote with ghostId 104 (104 % 4 + 1 == 1): skips redundant repaint.
+    rx.ghostTrafficRealState(7, { ghostId = 100, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    assert(car:getActive() == false)
+    rx.ghostTrafficRealState(7, { ghostId = 104, serverVID = "7-0", active = true, pose = fastRow, lease = 2 })
+    tick(0.01)
+    assert(#car.paintCalls == 1, "same palette index skips redundant repaint")
+    tick(0.13)
+    -- Early demote before 0.1s cancels pending REV_CMD and forces HOLD_ON + QUIET_RESTORE on park.
+    mark = #car.cmds + 1
+    rx.ghostTrafficRealState(7, { ghostId = 104, serverVID = "7-0", active = false, pose = fastRow })
+    assert(hasCmd(car, "gtHoldV, gtHoldT = nil, nil", mark), "park restores arcadeAutoBrakeAVThreshold immediately")
+    assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "park restores particlefilter immediately")
+    assert(car.ai == 'ai.setMode("disabled")')
+    tick(0.01)
+    mark = #car.cmds + 1
+    tick(1.5)
+    assert(not hasCmd(car, "powertrain", mark), "early demote cancels all pending REV_CMD calls")
+
+    -- Different palette index repaints (ghostId 101 -> index 2). Also verify quietOnly restore for slow car (<= 3 m/s).
+    render.reset()
+    local slowRow = { 101, 250, 200, 90, 20, 0 } -- 2 m/s
+    rx.ghostTrafficRealState(7, { ghostId = 101, serverVID = "7-0", active = true, pose = slowRow, lease = 3 })
+    tick(0.01)
+    assert(#car.paintCalls == 2, "different palette index repaints")
+    local p2 = car.paintCalls[2][1].baseColor
+    assert(p2[1] == 0.28 and p2[2] == 0.38 and p2[3] == 0.55, "ghostId 101 uses palette index 2")
+    mark = #car.cmds + 1
+    tick(0.13)
+    assert(hasCmd(car, "applyForceVector", mark), "speed 2 m/s (> 1) still emits SPIN_CMD")
+    assert(not hasCmd(car, "arcadeAutoBrakeAVThreshold", mark), "speed 2 m/s (<= 3) skips HOLD_OFF_CMD")
+    mark = #car.cmds + 1
+    tick(1.25)
+    assert(not hasCmd(car, "powertrain", mark), "speed 2 m/s skips REV_CMD")
+    assert(hasCmd(car, "particlefilter.nodeCollision = particlefilter.gtEmit", mark), "quietOnly restore runs after 1.2s")
+
+    -- 2. learnPose smooth adjustment and bounds clamp [-0.35, 0.65].
+    local baseZ = 10
+    car.pos = vec3(25, 20, baseZ + 0.5)
+    car.speed = vec3(8, 0, 0)
+    tick(0.3)
+    car.pos = vec3(25, 20, baseZ + 2.0)
+    tick(0.3)
+    car.pos = vec3(25, 20, baseZ + 0.5)
+    for _ = 1, 20 do tick(0.3) end
+    rx.ghostTrafficRealState(7, { ghostId = 101, serverVID = "7-0", active = false, pose = slowRow })
+    tick(0.01)
+    render.reset()
+    -- Re-promote to inspect learned placement height.
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = true, pose = fastRow, lease = 4 })
+    tick(0.01)
+    local learnedUp = car.pos.z - baseZ
+    assert(learnedUp > 0.2 and learnedUp <= 0.65, "learnPose raises hOff gently within upper clamp 0.65")
+    local p3 = car.paintCalls[#car.paintCalls][1].baseColor
+    assert(p3[1] == 0.64 and p3[2] == 0.26 and p3[3] == 0.20, "ghostId 102 uses palette index 3")
+    tick(0.13)
+    -- Sudden speed spike (> 1.0 m/s delta) must not learn.
+    car.pos = vec3(25, 20, baseZ + learnedUp)
+    car.speed = vec3(8, 0, 0)
+    tick(1.1) -- prime lastLearnSpeed = 8 at current hOff
+    car.pos = vec3(25, 20, baseZ - 1.0)
+    car.speed = vec3(20, 0, 0) -- sudden delta = 12
+    tick(0.3)
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = true, pose = fastRow, lease = 5 })
+    tick(0.01)
+    assert(math.abs((car.pos.z - baseZ) - learnedUp) < 1e-6, "learnPose ignores sample with sudden speed spike")
+    tick(0.13)
+    -- Drive steadily below road to verify lower clamp -0.35.
+    car.pos = vec3(25, 20, baseZ - 1.0)
+    car.speed = vec3(8, 0, 0)
+    tick(1.1)
+    for _ = 1, 150 do tick(0.3) end
+    rx.ghostTrafficRealState(7, { ghostId = 102, serverVID = "7-0", active = false, pose = fastRow })
+    tick(0.01)
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 6 })
+    tick(0.01)
+    local learnedDown = car.pos.z - baseZ
+    assert(learnedDown < -0.25 and learnedDown >= -0.35, "learnPose clamps negative hOff at -0.35 and restHeight keeps it")
+    local p4 = car.paintCalls[#car.paintCalls][1].baseColor
+    assert(p4[1] == 0.30 and p4[2] == 0.32 and p4[3] == 0.33, "ghostId 103 uses palette index 4")
+
+    -- 3. Hidden repair via onRealWorn on park() and via map.objects damage before promote.
+    local paintCountBeforeRepair = #car.paintCalls
+    local flexBefore = car.flexResets
+    beamjoy_ghostTrafficPool.onRealWorn(301)
+    car.resets = {}
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = false, pose = fastRow })
+    assert(car.flexResets == flexBefore + 1 and car.resets[#car.resets] == RESET_ALL,
+        "worn vehicle gets resetBrokenFlexMesh and RESET_ALL on park")
+    assert(car.pos.z == -490 and car.speed.x == 0 and car:getActive() == true)
+    tick(0.01)
+    assert(car:getActive() == false and car.speed.x == 0, "repaired parked vehicle deactivates cleanly with zero speed")
+    -- Paint cache cleared after RESET_ALL so next promote repaints even with same ghostId 103.
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 7 })
+    tick(0.01)
+    assert(#car.paintCalls == paintCountBeforeRepair + 1, "repair clears paint cache so next promote repaints")
+    -- Damage via map.objects triggers hidden repair on park too.
+    tick(0.13)
+    car.resets = {}
+    map.objects[301] = { damage = 55 }
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = false, pose = fastRow })
+    assert(car.resets[#car.resets] == RESET_ALL, "map.objects damage > 30 triggers RESET_ALL on park")
+    map.objects[301] = nil
+    tick(0.01)
+    -- Unworn vehicle still uses RESET_PHYSICS on park.
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 8 })
+    tick(0.01)
+    tick(0.13)
+    car.resets = {}
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = false, pose = fastRow })
+    assert(car.resets[#car.resets] == RESET_PHYSICS, "unworn vehicle keeps lightweight RESET_PHYSICS on park")
+    tick(0.01)
+    -- Damage via beamjoy_vehicles.vehicles[id].damages triggers repair on promoteOwner.
+    beamjoy_vehicles.vehicles[301] = { isAi = true, damages = 80 }
+    car.resets = {}
+    rx.ghostTrafficRealState(7, { ghostId = 103, serverVID = "7-0", active = true, pose = fastRow, lease = 9 })
+    tick(0.01)
+    assert(car.resets[#car.resets] == RESET_ALL, "beamjoy_vehicles damage > 30 triggers RESET_ALL before promote")
+    beamjoy_vehicles.vehicles[301] = nil
+
+    -- 4. clear() cancels pending REV_CMD calls without leaking across sessions.
+    tick(0.13)
+    mark = #car.cmds + 1
+    service.onClientEndMission()
+    assert(car.deleted)
+    local car2 = makePolishVehicle(301, vec3(25, 20, 10))
+    service.onInit()
+    rx.ghostTrafficState({ active = true, generation = 8 })
+    tick(1.5)
+    assert(#car2.cmds == 0, "clear cancels pending revLater entries from previous generation")
+
+    -- 5. Player takeover protection via be:getPlayerVehicleID(0).
+    rx.ghostTrafficPoolQuota(8, 1)
+    tick(1)
+    local car3 = objects[302]
+    assert(car3)
+    publishVehicle(302, "8-0")
+    tick(0.1)
+    tick(0.01)
+    rx.ghostTrafficRealState(8, { serverVID = "8-0", active = false })
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = true, pose = fastRow, lease = 1 })
+    tick(0.01)
+    tick(0.13)
+    assert(beamjoy_ghostTrafficPool.ownsLocal(302) == true and drivers[302] ~= nil)
+    be.getPlayerVehicleID = function(_, idx) return idx == 0 and 302 or -1 end
+    mark = #car3.cmds + 1
+    tick(0.05)
+    assert(beamjoy_ghostTrafficPool.ownsLocal(302) == false, "pool releases vehicle when player enters it")
+    assert(drivers[302] == nil, "traffic driver removed when player takes over")
+    assert(car3.alpha == 1 and car3.ai == 'ai.setMode("disabled")', "AI disabled and body visible on takeover")
+    -- Stale server demotion must NOT freeze or teleport the player's vehicle underground.
+    car3.pos = vec3(50, 20, 10)
+    rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
+    tick(0.05)
+    assert(car3:getActive() == true and car3.pos.z == 10, "server demote does not park player-driven vehicle")
+    service.onClientEndMission()
+    assert(not car3.deleted, "clear does not delete vehicle taken over by player")
+    service.onExtensionUnloaded()
+
+    be.getPlayerVehicleID = nil
+    spawn.spawnVehicle = savedSpawn
+    map.objects = nil
+    ColorF, createVehiclePaint, RESET_ALL = nil, nil, nil
+end
 print("ghost traffic pool client regression PASS")
