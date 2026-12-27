@@ -5,7 +5,8 @@ local PLATE = "BJGPOOL"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local catalog, heights, configRetry, nextConfig = DEFAULT_CATALOG, {}, {}, 1
 local CONFIG_RETRY = 15
-local PARK_DEPTH, PROMOTE_DIST, DEMOTE_DIST = 500, 95, 135
+local PARK_DEPTH = 500
+local PROMOTE_DIST, DEMOTE_DIST = 95, 135
 local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.12, 1, 4
 local URGENT_PROMOTE_INTERVAL, URGENT_GHOST_COOLDOWN = 0.25, 1.5
 local DEMOTE_COOLDOWN, CAP_INTERVAL = 4.5, 0.12
@@ -1286,6 +1287,11 @@ function M.handlers()
 end
 
 M.clear = clear
+M.setSettings = function(settings)
+    local distance = settings and settings.ghostPromoteDist
+    PROMOTE_DIST = distance or 95
+    DEMOTE_DIST = distance and math.max(distance + 25, math.floor(distance * 1.35 + 0.5)) or 135
+end
 M.collectVehicles = collectVehicles
 M.getOwnPlayerVehicle = getOwnPlayerVehicle
 M.onRealWorn = onRealWorn

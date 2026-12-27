@@ -4,6 +4,8 @@ local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local FRAME = 1 / 5
 local VISIBLE, RAY_DISTANCE, NEAR_RAY_DISTANCE = 475, 160, 70
 local LIGHT_DISTANCE, MAX_LIGHTS = 65, 8
+local DEFAULT_BRIGHTNESS = 0.7
+local lampBrightness = DEFAULT_BRIGHTNESS
 local tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
 local lights = {}
 local time, snapshotTime = 0, 0
@@ -167,7 +169,7 @@ local function updateLights(nearby)
             light:setField("range", 0, "24")
             light:setField("innerAngle", 0, "25")
             light:setField("outerAngle", 0, "60")
-            light:setField("brightness", 0, "0.7")
+            light:setField("brightness", 0, tostring(lampBrightness))
             light:registerObject("")
             local group = scenetree.findObject("MissionCleanup")
             if group then group:addObject(light) end
@@ -265,6 +267,16 @@ local function update(dt, camera, shapes)
         end
     end
     if #nearby > 0 or #lights > 0 then updateLights(nearby) end
+end
+
+function M.setSettings(settings)
+    local s = settings or {}
+    VISIBLE = math.max(300, (s.ghostSpawnRadius or 340) + 135)
+    LIGHT_DISTANCE = s.ghostLampDist or 65
+    local brightness = DEFAULT_BRIGHTNESS * ((s.ghostLampScale or 25) / 25)
+    if brightness == lampBrightness then return end
+    lampBrightness = brightness
+    for _, light in ipairs(lights) do light:setField("brightness", 0, tostring(lampBrightness)) end
 end
 
 local function reset()

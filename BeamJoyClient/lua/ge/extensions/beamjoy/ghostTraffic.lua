@@ -11,13 +11,21 @@ local META_INTERVAL, META_LIMIT = 5, 300
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
-local maxGhosts, restorePending = 120, false
+local settings, restorePending = {}, false
 local frames, received, metadata = {}, {}, {}
 local foci = {}
 local handlers, listening = {}, false
 local pendingMeta, seenMeta, metaElapsed = {}, {}, 0
 local catalog, catalogSent, catalogConfirmed
 local pendingCatalog, pendingCatalogGeneration
+local SERVICE_CONFIGS = { "_taxi", "delivery", "cargobox", "pickup_d45", "beamcom", "turboburger" }
+
+local function isServiceConfig(config)
+    for _, name in ipairs(SERVICE_CONFIGS) do
+        if config:find(name, 1, true) then return true end
+    end
+    return false
+end
 
 local function vehicleModel(model)
     return type(model) == "string" and #model <= 64 and model:match("^[%w_%-]+$")
@@ -68,6 +76,7 @@ local function buildCatalog(native, selection)
                 end
                 local cfg = configKey(model, config)
                 if not eligibleType(modelTypes[model]) or not cfg or cfg:lower():match("_parked$") then return end
+                if model == "simple_traffic" and settings.ghostAllowServices == false and isServiceConfig(cfg:lower()) then return end
                 local pair = model .. ":" .. cfg
                 if byKey[pair] or not FS:fileExists(directory .. cfg .. ".pc") then return end
                 local subdir, name = cfg:match("^(.*)/(.-)$")
@@ -204,6 +213,13 @@ local function publishState()
     beamjoy_communications_ui.send("BJGhostTrafficState", active)
 end
 
+local function applySettings(values, maxGhosts)
+    settings = values or { ghostMaxGhosts = maxGhosts or settings.ghostMaxGhosts }
+    sim.setSettings(values)
+    render.setSettings(values)
+    beamjoy_ghostTrafficPool.setSettings(values)
+end
+
 local function acceptState(state)
     if state.generation < generation then return end
     if state.generation > generation then
@@ -228,7 +244,7 @@ local function acceptState(state)
         acceptCatalog(pendingCatalogGeneration, pendingCatalog)
         pendingCatalog, pendingCatalogGeneration = nil, nil
     end
-    maxGhosts = state.maxGhosts or maxGhosts
+    applySettings(state.settings, state.maxGhosts)
     if not active then
         beamjoy_ghostTrafficPool.clear()
         bake.reset()
@@ -247,7 +263,9 @@ local function hostAssign(data)
     if data.generation < generation then return end
     if data.generation > generation then
         acceptState({ active = true, generation = data.generation, maxGhosts = data.maxGhosts, reset = data.reset,
-            catalog = data.catalog, catalogConfirmed = data.catalogConfirmed })
+            settings = data.settings, catalog = data.catalog, catalogConfirmed = data.catalogConfirmed })
+    else
+        applySettings(data.settings, data.maxGhosts)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
     assignment, restorePending, seq, elapsed = data, true, 0, 0
@@ -363,7 +381,7 @@ local function onUpdate(dt, dtSim)
         elapsed = elapsed + dt
         if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
-            local ids = roadReady and catalog and sim.fill(maxGhosts) or {}
+            local ids = roadReady and catalog and sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer) or {}
             for _, id in ipairs(ids) do
                 if not seenMeta[id] then
                     seenMeta[id] = true
@@ -395,6 +413,7 @@ local function clear()
     pendingMeta, seenMeta, metaElapsed = {}, {}, 0
     sim.reset()
     beamjoy_ghostTrafficPool.clear()
+    applySettings(nil, 120)
     render.reset()
     roads.reset()
     bake.reset()

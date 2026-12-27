@@ -3,9 +3,9 @@ local M = {}
 local PLATE = "BJGPOOL"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local catalog, allowedModels = DEFAULT_CATALOG, { simple_traffic = true }
-local PROMOTE_DIST, DEMOTE_DIST = 95, 135
 local ACK_TIMEOUT, COOLDOWN, URGENT_COOLDOWN = 3, 5, 1.5
 local generation, host, limit, ready, foci, clock
+local perPlayerLimit, promoteDist, demoteDist
 local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
 local lease, freeSlots, slotSeq = 0, nil, 0
 
@@ -81,6 +81,11 @@ local function rebalance(readyPID)
             if slot.ghostId ~= nil then busy[slot.pid] = busy[slot.pid] + 1 end
         end
     end
+    for _, pid in ipairs(ordered) do
+        local target = math.max(busy[pid], math.min(targets[pid], perPlayerLimit))
+        totalCurrent = totalCurrent - (targets[pid] - target)
+        targets[pid] = target
+    end
     for _ = limit + 1, totalCurrent do
         local most
         for _, pid in ipairs(ordered) do
@@ -90,10 +95,11 @@ local function rebalance(readyPID)
         targets[most] = targets[most] - 1
     end
     for _ = physical + 1, limit do
-        local least = ordered[1]
+        local least
         for _, pid in ipairs(ordered) do
-            if targets[pid] < targets[least] then least = pid end
+            if targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then least = pid end
         end
+        if not least then break end
         targets[least] = targets[least] + 1
     end
     for _, pid in ipairs(ordered) do
@@ -106,10 +112,15 @@ local function rebalance(readyPID)
     publishAvailability(readyPID)
 end
 
-local function setLimit(maxReal)
-    if limit == maxReal then return end
-    limit = maxReal
-    rebalance()
+local function configure(maxReal, perPlayer, distance)
+    limit, perPlayerLimit, promoteDist = maxReal, perPlayer or maxReal, distance or 95
+    demoteDist = math.max(promoteDist + 25, math.floor(promoteDist * 1.35 + 0.5))
+end
+
+local function setSettings(maxReal, perPlayer, distance)
+    local quotasChanged = limit ~= maxReal or perPlayerLimit ~= perPlayer
+    configure(maxReal, perPlayer, distance)
+    if quotasChanged then rebalance() end
 end
 
 local function readPose(slot, fallback)
@@ -152,7 +163,7 @@ local function release(slot, pose, silent)
     return pose
 end
 
-local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePoses)
+local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePoses, perPlayer, distance)
     if preservePoses then
         for id, slot in pairs(occupied) do
             local ghost = services_ghostTraffic.getSnapshot()[id]
@@ -162,7 +173,8 @@ local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePos
             end
         end
     end
-    generation, host, limit, ready, foci = gen, hostPID, maxReal, readyPlayers, positions
+    generation, host, ready, foci = gen, hostPID, readyPlayers, positions
+    configure(maxReal, perPlayer, distance)
     quotas, occupied, cooldowns = {}, {}, {}
     freeSlots = nil
     -- Keep native admissions across generation changes until deletion is confirmed.
@@ -293,7 +305,7 @@ local function promote(ctxt, gen, id, urgent)
         return
     end
     local ghostDist2 = distanceSquared(focus, ghost.pose)
-    local maxDistance = urgent and PROMOTE_DIST + 15 or PROMOTE_DIST
+    local maxDistance = urgent and promoteDist + 15 or promoteDist
     if ghostDist2 >= maxDistance ^ 2 then return end
 
     local wantCfg = (ghost.pose[6] and ghost.pose[6] >= 1) and ghost.pose[6] or 1
@@ -335,7 +347,7 @@ local function checkDistance(slot, fallback)
     slot.lastPose = pose
     if not next(foci) then return end
     for _, pos in pairs(foci) do
-        if distanceSquared(pos, pose) <= DEMOTE_DIST ^ 2 then return end
+        if distanceSquared(pos, pose) <= demoteDist ^ 2 then return end
     end
     release(slot, pose)
 end
@@ -448,7 +460,7 @@ end
 
 M.reset = reset
 M.setCatalog = setCatalog
-M.setLimit = setLimit
+M.setSettings = setSettings
 M.rebalance = rebalance
 M.clientReady = clientReady
 M.slowUpdate = slowUpdate

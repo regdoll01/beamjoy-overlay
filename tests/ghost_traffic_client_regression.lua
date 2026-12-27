@@ -42,6 +42,27 @@ for _, row in ipairs(sim.snapshot()) do
     seen[row[1]] = true
 end
 assert(seen[1] and not seen[2], "keep if near either converging focus; cull distant bubble")
+do
+    sim.reset()
+    sim.setSettings({ ghostSpawnRadius = 400, ghostMinDist = 275 })
+    sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
+    assert(#sim.fill(30, 0) == 0)
+    for _ = 1, 30 do sim.fill(30, 2) end
+    local byFocus = { [0] = 0, [2500] = 0 }
+    for _, row in ipairs(sim.snapshot()) do
+        local focus = row[2] < 12500 and 0 or 2500
+        local d = math.sqrt((row[2] / 10 - focus) ^ 2 + (row[3] / 10) ^ 2)
+        assert(d >= 275 and d <= 400)
+        byFocus[focus] = byFocus[focus] + 1
+    end
+    assert(byFocus[0] == 2 and byFocus[2500] == 2, "existing cars count toward each focus's spawn limit")
+    local kept = sim.snapshot()[1][1]
+    sim.pause(kept)
+    sim.fill(0, 0)
+    assert(#sim.snapshot() == 1 and sim.snapshot()[1][1] == kept, "trimming preserves the active lease")
+    sim.setSettings()
+    sim.reset()
+end
 local edge = roads.closest(10, 10, 1, 0, 10)
 assert(edge and edge.dx > 0)
 sim.advance(0.1)
@@ -241,6 +262,39 @@ assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survive
 render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+do
+    local createStatic, makeVec3 = createObject, vec3
+    local fields = {}
+    createObject = function(kind)
+        if kind ~= "SpotLight" then return createStatic(kind) end
+        return {
+            setField = function(_, name, _, value) fields[name] = value end,
+            setPosRot = function() end, registerObject = function() end, delete = function() end,
+        }
+    end
+    vec3 = function(x, y, z)
+        local v = makeVec3(x, y, z)
+        v.normalized = function(self) return self end
+        return v
+    end
+    quatFromDir = function(direction) return direction end
+    core_environment = { getLightState = function() return { isNight = true } end }
+    render.setShell(7, 500, 0, 5, 1, 0)
+    render.setShell(8, 115, 0, 5, 1, 0)
+    render.setSettings({ ghostSpawnRadius = 340, ghostLampDist = 100, ghostLampScale = 25 })
+    local before = allocated
+    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    assert(allocated == before + 1 and not fields.brightness, "the far shell and lights stay outside their radii")
+    render.setSettings({ ghostSpawnRadius = 400, ghostLampDist = 120, ghostLampScale = 25 })
+    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    assert(allocated == before + 2 and tonumber(fields.brightness) == 0.7 and fields.isEnabled == "true")
+    render.setSettings({ ghostSpawnRadius = 400, ghostLampDist = 50, ghostLampScale = 50 })
+    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    assert(tonumber(fields.brightness) == 1.4 and fields.isEnabled == "false", "existing lamps update and turn off")
+    render.reset()
+    render.setSettings()
+    createObject, vec3, quatFromDir, core_environment = createStatic, makeVec3, nil, nil
+end
 
 render.receive({ { 1, 0, 0, 90, 100, 0 } })
 render.update(0.2)
@@ -377,6 +431,16 @@ sim.restore({ { 1, 0, 0, 90, 100, 0 }, { 2, 0, 200, 90, 100, 0 } })
 for _ = 1, 40 do sim.advance(0.15) end
 cars = states()
 assert(cars[1][5] ~= cars[2][5], "different ghost IDs drive with distinct deterministic speeds")
+local function speedWithAggression(aggression)
+    sim.reset()
+    sim.setSettings({ ghostAggression = aggression })
+    sim.restore({ { 1, 0, 0, 90, 100, 0 } })
+    for _ = 1, 40 do sim.advance(0.15) end
+    return states()[1][5]
+end
+assert(speedWithAggression(0.30) == speedWithAggression(nil))
+assert(speedWithAggression(1) > speedWithAggression(0.30))
+sim.setSettings()
 
 -- STOP sign (action = 3) pauses briefly then releases; stuck ghosts auto-remove after 45 s outside red light.
 nodes = {
@@ -975,18 +1039,22 @@ local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
 local catalogs = {}
 local function noop() end
 local callOrder = {}
-local poolPos, poolVehicle, renderPos
+local poolPos, poolVehicle, renderPos, fillLimit, fillPerPlayer, renderSettings
 package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = {
     reset = noop, build = function() return true end,
     beginFrame = function() callOrder[#callOrder + 1] = "beginFrame" end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
-    reset = noop, setCatalog = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop,
+    reset = noop, setCatalog = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop, setSettings = noop,
     snapshot = function() return {} end,
-    fill = function() return newIds end,
+    fill = function(limit, perPlayer)
+        fillLimit, fillPerPlayer = limit, perPlayer
+        return newIds
+    end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
     reset = noop,
+    setSettings = function(settings) renderSettings = settings end,
     nearby = function() return {} end,
     update = function(_, camera)
         renderPos = camera
@@ -1134,6 +1202,26 @@ handlers.ghostTrafficState({ active = true, generation = 10, catalogConfirmed = 
 handlers.ghostTrafficHostAssign({ generation = 10, lastSnapshot = {}, foci = {}, selection = selection })
 ghostTraffic.onUpdate(1)
 assert(#catalogs == 4, "a catalog received ahead of state is preserved for its generation")
+local serviceConfigs = { "bastion_taxi", "van_delivery", "fullsize_taxi", "van_cargobox",
+    "pickup_d45", "van_beamcom", "midsize_turboburger" }
+for _, config in ipairs(serviceConfigs) do
+    local path = "/vehicles/simple_traffic/" .. config .. ".pc"
+    table.insert(files["/vehicles/simple_traffic/"], path)
+    existing[path] = true
+end
+handlers.ghostTrafficHostAssign({ generation = 11, lastSnapshot = {}, foci = {}, settings = { ghostAllowServices = true } })
+ghostTraffic.onUpdate(1)
+assert(#catalogs[5][2] == 8, "services are allowed by default")
+handlers.ghostTrafficHostAssign({ generation = 12, lastSnapshot = {}, foci = {},
+    settings = { ghostAllowServices = false, ghostMaxGhosts = 32, ghostGhostsPerPlayer = 4 } })
+ghostTraffic.onUpdate(1)
+assert(#catalogs[6][2] == 2, "all seven service presets are excluded")
+assert(fillLimit == 32 and fillPerPlayer == 4)
+handlers.ghostTrafficState({ active = true, generation = 12,
+    settings = { ghostAllowServices = false, ghostMaxGhosts = 16, ghostGhostsPerPlayer = 2, ghostLampScale = 40 } })
+ghostTraffic.onUpdate(1)
+assert(#catalogs == 6 and fillLimit == 16 and fillPerPlayer == 2 and renderSettings.ghostLampScale == 40,
+    "live state updates reach the existing host without rebuilding the catalog")
 ghostTraffic.onClientEndMission()
 assert(statePublishes > 0, "clear publishes inactive state")
 print("ghost traffic client regression PASS")
