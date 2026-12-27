@@ -8,12 +8,197 @@ local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
 local INTERVAL = 1 / 3
 local META_INTERVAL, META_LIMIT = 5, 300
+local MAX_CATALOG = 8
+local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
 local maxGhosts, restorePending = 120, false
 local frames, received, metadata = {}, {}, {}
 local foci = {}
 local handlers, listening = {}, false
 local pendingMeta, seenMeta, metaElapsed = {}, {}, 0
+local catalog, catalogSent, catalogConfirmed
+local pendingCatalog, pendingCatalogGeneration
+
+local function vehicleModel(model)
+    return type(model) == "string" and #model <= 64 and model:match("^[%w_%-]+$")
+        and model ~= "unicycle" and model ~= "roof_crush_tester"
+end
+
+local function configKey(model, config)
+    if type(config) ~= "string" then return end
+    local prefix = "/vehicles/" .. model .. "/"
+    if config:sub(1, #prefix) == prefix then config = config:sub(#prefix + 1) end
+    config = config:gsub("%.pc$", "")
+    if #config <= 128 and config:match("^[%w_%-][%w_%-%./]*$")
+        and not config:find("..", 1, true) and not config:find("//", 1, true) and not config:find("/%.")
+        and config:sub(-1) ~= "/" and config:lower():sub(-3) ~= ".pc" then
+        return config
+    end
+end
+
+local function readInfo(path)
+    local ok, info = pcall(jsonReadFile, path)
+    return ok and type(info) == "table" and info or {}
+end
+
+local function eligibleType(kind)
+    return kind ~= "Trailer" and kind ~= "Prop"
+end
+
+local function buildCatalog(native, selection)
+    selection = selection or native.data
+    local models, weights = selection.models or {}, selection.weights or {}
+    local smart = selection.smartSelection and #models == 1 and models[1] == "simple_traffic"
+    local region = smart and native.getMapRegion()
+    local vehicles = beamjoy_vehicles
+    local modelTypes, sources, seenSource = {}, {}, {}
+    local anyPositiveWeight = false
+    for _, key in ipairs(models) do
+        if type(key) == "string" and not seenSource[key] then
+            seenSource[key] = true
+            local weight = weights[key]
+            weight = type(weight) == "number" and weight >= 0 and weight <= 10000 and weight or 100
+            local candidates, byKey = {}, {}
+            local function add(model, config, info)
+                if not vehicleModel(model) then return end
+                local directory = "/vehicles/" .. model .. "/"
+                if modelTypes[model] == nil then
+                    local cached = vehicles and vehicles.modelTypeCache
+                    modelTypes[model] = (cached and cached[model]) or readInfo(directory .. "info.json").Type or false
+                end
+                local cfg = configKey(model, config)
+                if not eligibleType(modelTypes[model]) or not cfg or cfg:lower():match("_parked$") then return end
+                local pair = model .. ":" .. cfg
+                if byKey[pair] or not FS:fileExists(directory .. cfg .. ".pc") then return end
+                local subdir, name = cfg:match("^(.*)/(.-)$")
+                info = info or readInfo(directory .. (subdir and subdir .. "/" or "") .. "info_" .. (name or cfg) .. ".json")
+                if not eligibleType(info.Type) or not eligibleType(info["Config Type"]) then return end
+                local population = smart and native.getSmartSelectionWeight(info, region) or 1
+                if not (population >= 0 and population < math.huge) then population = 0 end
+                local entry = { model = model, config = cfg, key = pair, weight = population }
+                candidates[#candidates + 1], byKey[pair] = entry, entry
+            end
+            local groupId = key:match("^vehGroup:(.+)$")
+            if groupId then
+                local group = native.vehGroups and native.vehGroups[groupId]
+                for _, entry in ipairs(group and group.entries or {}) do
+                    if type(entry) == "table" then add(entry.model, entry.config) end
+                end
+            elseif vehicleModel(key) then
+                local data = vehicles and ((vehicles.allTrafficConfigs or {})[key] or (vehicles.allVehicleConfigs or {})[key])
+                for cfg, info in pairs(data and data.configs or {}) do add(key, cfg, info) end
+                for _, file in ipairs(FS:findFiles("/vehicles/" .. key .. "/", "*.pc", 0, false, false) or {}) do
+                    add(key, file)
+                end
+            end
+            if #candidates > 0 then
+                table.sort(candidates, function(a, b)
+                    if smart and a.weight ~= b.weight then return a.weight > b.weight end
+                    return a.key < b.key
+                end)
+                if smart and candidates[1].weight > 0 then
+                    while candidates[#candidates].weight <= 0 do
+                        byKey[candidates[#candidates].key] = nil
+                        table.remove(candidates)
+                    end
+                else
+                    -- Visit the middle of each remaining range to spread picks across trims.
+                    local ranges, ordered = { { 1, #candidates } }, {}
+                    for _, range in ipairs(ranges) do
+                        local first, last = range[1], range[2]
+                        local middle = math.floor((first + last) / 2)
+                        local entry = candidates[middle]
+                        entry.weight = 1
+                        ordered[#ordered + 1] = entry
+                        if first < middle then ranges[#ranges + 1] = { first, middle - 1 } end
+                        if middle < last then ranges[#ranges + 1] = { middle + 1, last } end
+                    end
+                    candidates = ordered
+                end
+                sources[#sources + 1] = { key = key, weight = weight, candidates = candidates, byKey = byKey, next = 1, picks = 0 }
+                anyPositiveWeight = anyPositiveWeight or weight > 0
+            end
+        end
+    end
+    table.sort(sources, function(a, b) return a.key < b.key end)
+    local chosen, seen, representedModels = {}, {}, {}
+    while #chosen < MAX_CATALOG do
+        local best, bestScore
+        for _, source in ipairs(sources) do
+            local entry = source.candidates[source.next]
+            while entry and seen[entry.key] do
+                source.next = source.next + 1
+                entry = source.candidates[source.next]
+            end
+            if entry and (source.weight > 0 or not anyPositiveWeight) then
+                local firstPick = source.picks == 0
+                local bestFirstPick = best and best.picks == 0
+                local score = (anyPositiveWeight and source.weight or 1) / (source.picks + 1)
+                if not best or (firstPick and not bestFirstPick) or (firstPick == bestFirstPick and score > bestScore) then
+                    best, bestScore = source, score
+                end
+            end
+        end
+        if not best then break end
+        if best.picks == 0 then
+            for index = best.next, #best.candidates do
+                local alternative = best.candidates[index]
+                if not representedModels[alternative.model] then
+                    best.candidates[best.next], best.candidates[index] = alternative, best.candidates[best.next]
+                    break
+                end
+            end
+        end
+        local entry = best.candidates[best.next]
+        chosen[#chosen + 1], seen[entry.key], best.picks = entry, true, best.picks + 1
+        representedModels[entry.model] = true
+    end
+    if #chosen == 0 then return DEFAULT_CATALOG end
+    local totals, maxWeight = {}, 0
+    for _, source in ipairs(sources) do
+        local total = 0
+        for _, entry in ipairs(chosen) do
+            local candidate = source.byKey[entry.key]
+            if candidate then total = total + candidate.weight end
+        end
+        if total > 0 then
+            for _, entry in ipairs(chosen) do
+                local candidate = source.byKey[entry.key]
+                if candidate then
+                    local weight = (totals[entry.key] or 0) +
+                        (anyPositiveWeight and source.weight or 1) * (candidate.weight / total)
+                    totals[entry.key], maxWeight = weight, math.max(maxWeight, weight)
+                end
+            end
+        end
+    end
+    local result = {}
+    for i, entry in ipairs(chosen) do
+        result[i] = { model = entry.model, config = entry.config, weight = math.max(1, totals[entry.key] / maxWeight * 10000) }
+    end
+    return result
+end
+
+local function useCatalog(entries)
+    catalog = entries
+    sim.setCatalog(entries)
+    bake.setCatalog(entries)
+    beamjoy_ghostTrafficPool.setCatalog(entries)
+end
+
+local function acceptCatalog(gen, entries)
+    if type(gen) ~= "number" or gen < generation or type(entries) ~= "table" or #entries == 0 then return end
+    if gen > generation then
+        if not pendingCatalogGeneration or gen >= pendingCatalogGeneration then
+            pendingCatalog, pendingCatalogGeneration = entries, gen
+        end
+        return
+    end
+    if catalogConfirmed or not active then return end
+    -- The host has already installed the proposed catalog. Keep its bake queue.
+    if not catalogSent then useCatalog(entries) end
+    catalogConfirmed = true
+end
 
 local function publishState()
     beamjoy_communications_ui.send("BJGhostTrafficState", active)
@@ -28,12 +213,21 @@ local function acceptState(state)
         frames, received, metadata = {}, {}, {}
         pendingMeta, seenMeta, metaElapsed = {}, {}, 0
         sim.reset()
+        catalog, catalogSent, catalogConfirmed = nil, false, false
         restorePending = false
         beamjoy_ghostTrafficPool.clear()
-        if state.reset then render.reset() end
+        if state.reset then
+            bake.setCatalog(nil)
+            render.reset()
+        end
         if state.active then beamjoy_ghostTrafficPool.start(generation, render) end
     end
     active = state.active
+    if active and state.catalogConfirmed then acceptCatalog(state.generation, state.catalog) end
+    if pendingCatalogGeneration and pendingCatalogGeneration <= generation then
+        acceptCatalog(pendingCatalogGeneration, pendingCatalog)
+        pendingCatalog, pendingCatalogGeneration = nil, nil
+    end
     maxGhosts = state.maxGhosts or maxGhosts
     if not active then
         beamjoy_ghostTrafficPool.clear()
@@ -52,8 +246,10 @@ end
 local function hostAssign(data)
     if data.generation < generation then return end
     if data.generation > generation then
-        acceptState({ active = true, generation = data.generation, maxGhosts = data.maxGhosts, reset = data.reset })
+        acceptState({ active = true, generation = data.generation, maxGhosts = data.maxGhosts, reset = data.reset,
+            catalog = data.catalog, catalogConfirmed = data.catalogConfirmed })
     end
+    if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
     assignment, restorePending, seq, elapsed = data, true, 0, 0
     setFoci(data.foci)
 end
@@ -146,9 +342,14 @@ local function onUpdate(dt, dtSim)
     local roadReady = roads.build()
     if roadReady and roads.beginFrame then roads.beginFrame() end
     local native = beamjoy_traffic
+    if assignment and not catalogConfirmed and not catalogSent and native then
+        useCatalog(buildCatalog(native, assignment.selection))
+        catalogSent = true
+        beamjoy_communications.send("ghostTrafficCatalog", generation, catalog)
+    end
     local canBake = roadReady and native and native.data.backend == "ghost" and native.isNativeIdle()
-    local shape = bake.update(dt, pos or cameraPosition, canBake)
-    beamjoy_ghostTrafficPool.update(dt, pos, cameraPosition, roadReady, canBake and shape ~= nil)
+    local shapes = catalog and bake.update(dt, pos or cameraPosition, canBake) or {}
+    beamjoy_ghostTrafficPool.update(dt, pos, cameraPosition, roadReady, canBake and catalogConfirmed and shapes.default ~= nil)
     if assignment then
         if roadReady and restorePending then
             restorePending = false
@@ -161,7 +362,7 @@ local function onUpdate(dt, dtSim)
         elapsed = elapsed + dt
         if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
-            local ids = roadReady and sim.fill(maxGhosts) or {}
+            local ids = roadReady and catalog and sim.fill(maxGhosts) or {}
             for _, id in ipairs(ids) do
                 if not seenMeta[id] then
                     seenMeta[id] = true
@@ -181,11 +382,13 @@ local function onUpdate(dt, dtSim)
             pendingMeta, metaElapsed = remaining, 0
         end
     end
-    if roadReady then render.update(dt, cameraPosition, shape) end
+    if roadReady then render.update(dt, cameraPosition, shapes) end
 end
 
 local function clear()
     active, generation, assignment = false, -1, nil
+    catalog, catalogSent, catalogConfirmed = nil, false, false
+    pendingCatalog, pendingCatalogGeneration = nil, nil
     frames, received, metadata = {}, {}, {}
     foci = {}
     pendingMeta, seenMeta, metaElapsed = {}, {}, 0
@@ -205,21 +408,22 @@ local function onInit()
     handlers[1] = beamjoy_communications.addHandler("ghostTrafficState", acceptState)
     handlers[2] = beamjoy_communications.addHandler("ghostTrafficHostAssign", hostAssign)
     handlers[3] = beamjoy_communications.addHandler("ghostTrafficMeta", function(gen, ids, model, paint)
-        if gen == generation and model == "simple_traffic" and type(ids) == "table" then
+        if gen == generation and type(model) == "string" and type(ids) == "table" then
             for _, id in ipairs(ids) do metadata[id] = { model = model, paint = paint } end
         end
     end)
     handlers[4] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
         uiHelpers.toastError(beamjoy_lang.translate(key))
     end)
+    handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficCatalog", acceptCatalog)
     for name, handler in pairs(beamjoy_ghostTrafficPool.handlers()) do
         handlers[#handlers + 1] = beamjoy_communications.addHandler(name, handler)
     end
     handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimPause", function(gen, id)
         if assignment and gen == generation then sim.pause(id) end
     end)
-    handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimResume", function(gen, id, x, y, yaw, speed)
-        if assignment and gen == generation then sim.resume(id, x, y, yaw, speed) end
+    handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimResume", function(gen, id, x, y, yaw, speed, cfgIdx)
+        if assignment and gen == generation then sim.resume(id, x, y, yaw, speed, cfgIdx) end
     end)
     beamjoy_communications_ui.addHandler("BJGhostTrafficStateRequest", publishState)
 end

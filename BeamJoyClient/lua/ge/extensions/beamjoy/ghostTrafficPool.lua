@@ -1,7 +1,10 @@
 -- SPDX-License-Identifier: GPL-3.0-only
 local M = { dependencies = { "beamjoy_vehicles" } }
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
-local MODEL, CONFIG, PLATE = "simple_traffic", "/vehicles/simple_traffic/vivace_base.pc", "BJGPOOL"
+local PLATE = "BJGPOOL"
+local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
+local catalog, heights, configRetry, nextConfig = DEFAULT_CATALOG, {}, {}, 1
+local CONFIG_RETRY = 15
 local PARK_DEPTH, PROMOTE_DIST, DEMOTE_DIST = 500, 95, 135
 local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.12, 1, 4
 local DEMOTE_COOLDOWN, CAP_INTERVAL = 4.5, 0.12
@@ -113,7 +116,7 @@ local function vehicle(serverVID)
 end
 
 local function poseFromRow(row)
-    return { x = row[2] / 10, y = row[3] / 10, yaw = row[4], speed = (row[5] or 0) / 10 }
+    return { x = row[2] / 10, y = row[3] / 10, yaw = row[4], speed = (row[5] or 0) / 10, cfgIdx = row[6] }
 end
 
 local function surface(x, y, hx, hy, radius, profile)
@@ -363,6 +366,17 @@ local function isReleasedServerVID(serverVID, veh, incomingSlotSeq)
     return true
 end
 
+local function markRemoteAi(veh)
+    local id = veh:getID()
+    local record = beamjoy_vehicles.vehicles[id]
+    if record then
+        record.isAi = true
+    else
+        beamjoy_vehicles.markVehicleAsAi(id)
+    end
+    veh.playerUsable, veh.uiState = false, 0
+end
+
 local function hideParked(serverVID, incomingSlotSeq)
     if isReleasedServerVID(serverVID, nil, incomingSlotSeq) then return end
     local veh = vehicle(serverVID)
@@ -372,6 +386,7 @@ local function hideParked(serverVID, incomingSlotSeq)
         if localVehicle then park(entry, localVehicle) end
         entry.parked = true
     elseif not entry and veh and parkedServerVIDs[serverVID] ~= veh then
+        markRemoteAi(veh)
         veh:setActive(0)
     end
     -- Keep the flag for queued remote spawns and rematerialized objects.
@@ -433,21 +448,37 @@ local function clear()
     parkingVehicles, pendingRev = {}, {}
     releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
     lastSlotSeq, forgottenSlotSeq = {}, {}
+    catalog, heights, configRetry, nextConfig = DEFAULT_CATALOG, {}, {}, 1
 end
 
-local function spawnOne(pos)
-    local config = jsonReadFile(CONFIG)
-    if type(config) ~= "table" then return nil end
+local function selectConfig()
+    local counts = {}
+    for _, entry in pairs(owned) do counts[entry.cfgIdx] = (counts[entry.cfgIdx] or 0) + 1 end
+    local best, least = nil, math.huge
+    for offset = 0, #catalog - 1 do
+        local index = (nextConfig + offset - 1) % #catalog + 1
+        local count = counts[index] or 0
+        if count < least and time >= (configRetry[index] or 0) then best, least = index, count end
+    end
+    if best then nextConfig = best % #catalog + 1 end
+    return best
+end
+
+local function spawnOne(pos, cfgIdx)
+    local entry = catalog[cfgIdx]
+    local path = "/vehicles/" .. entry.model .. "/" .. entry.config .. ".pc"
+    local read, config = pcall(jsonReadFile, path)
+    if not read or type(config) ~= "table" then return nil end
     config.licenseName = PLATE
     local p = vec3(pos.x, pos.y, pos.z - PARK_DEPTH)
-    local ok, veh = pcall(spawn.spawnVehicle, MODEL, config, p, quat(0, 0, 0, 1), {
+    local ok, veh = pcall(spawn.spawnVehicle, entry.model, config, p, quat(0, 0, 0, 1), {
         licenseText = PLATE, autoEnterVehicle = false, cling = false,
         centeredPosition = false, removeWhenNoPositionFound = false,
     })
     if not ok or not veh then return nil end
     local id = veh:getID()
     beamjoy_vehicles.markVehicleAsAi(id)
-    return { id = id, parking = p, untilTime = time + 20, registerAt = time }
+    return { id = id, cfgIdx = cfgIdx, parking = p, untilTime = time + 20, registerAt = time }
 end
 
 local function updateInventory(pos, canSpawn)
@@ -467,8 +498,10 @@ local function updateInventory(pos, canSpawn)
     if pending then
         local veh = be:getObjectByID(pending.id)
         if pending.registered or not veh then
+            if not veh and not pending.registered then configRetry[pending.cfgIdx] = time + CONFIG_RETRY end
             pending = nil
         elseif count + (pending.serverVID and 0 or 1) > quota or time >= pending.untilTime then
+            if time >= pending.untilTime then configRetry[pending.cfgIdx] = time + CONFIG_RETRY end
             veh:delete()
             if pending.serverVID then owned[pending.serverVID] = nil end
             pending = nil
@@ -490,7 +523,7 @@ local function updateInventory(pos, canSpawn)
                 end
                 if not parkingVehicles[pending.id] then
                     pending.registerAt = time + 1
-                    beamjoy_communications.send("ghostTrafficPoolRegister", generation, vid)
+                    beamjoy_communications.send("ghostTrafficPoolRegister", generation, vid, pending.cfgIdx)
                 end
             end
         end
@@ -498,10 +531,12 @@ local function updateInventory(pos, canSpawn)
     end
     if count < quota and pos and canSpawn and network() and time >= nextSpawn then
         nextSpawn = time + 1
-        pending = spawnOne(pos)
+        local cfgIdx = selectConfig()
+        if not cfgIdx then return end
+        pending = spawnOne(pos, cfgIdx)
         if not pending then
-            nextSpawn = time + 5
-            if log then log("W", "BeamJoy Ghost Traffic", "Could not spawn a stock pool vehicle") end
+            configRetry[cfgIdx] = time + CONFIG_RETRY
+            if log then log("W", "BeamJoy Ghost Traffic", "Could not spawn a pool vehicle") end
         end
     end
 end
@@ -517,9 +552,9 @@ local function promotionPose(row)
 end
 
 local function restHeight(entry, veh)
-    if entry and entry.hOff ~= nil and entry.hOff == entry.hOff
-        and entry.hOff >= LEARN_MIN_H and entry.hOff <= 1.2 then
-        return entry.hOff
+    local height = entry and heights[entry.cfgIdx]
+    if height and height >= LEARN_MIN_H and height <= 1.2 then
+        return height
     end
     if veh and veh.initialNodePosBB and type(veh.getInitialNodePosition) == "function"
         and type(veh.getRefNodeId) == "function" then
@@ -528,7 +563,7 @@ local function restHeight(entry, veh)
         if ok and ref and minExt and type(ref.z) == "number" and type(minExt.z) == "number" then
             local h = ref.z - minExt.z
             if h == h and h >= 0 and h <= 1.2 then
-                if entry and h > 0.01 then entry.hOff = h end
+                if entry and h > 0.01 then heights[entry.cfgIdx] = h end
                 return h
             end
         end
@@ -601,9 +636,9 @@ local function learnPose(state, entry, veh)
         return
     end
     local target = math.max(LEARN_MIN_H, math.min(LEARN_MAX_H, measured))
-    local current = (entry.hOff ~= nil and entry.hOff == entry.hOff) and entry.hOff or 0
+    local current = heights[entry.cfgIdx] or 0
     local nextH = current + (target - current) * LEARN_K
-    entry.hOff = math.max(LEARN_MIN_H, math.min(LEARN_MAX_H, nextH))
+    heights[entry.cfgIdx] = math.max(LEARN_MIN_H, math.min(LEARN_MAX_H, nextH))
 end
 
 local function wakeObserver(state, veh)
@@ -630,7 +665,7 @@ local function updateShell(state, entry, veh)
     local len = dir and math.sqrt(dir.x * dir.x + dir.y * dir.y) or 0
     if len > 0.1 then hx, hy = dir.x / len, dir.y / len end
     local h = restHeight(entry, veh)
-    render.setShell(state.ghostId, p.x, p.y, p.z - h, hx, hy)
+    render.setShell(state.ghostId, p.x, p.y, p.z - h, hx, hy, entry.cfgIdx)
 end
 
 local function promoteOwner(state, entry, veh)
@@ -647,7 +682,7 @@ local function promoteOwner(state, entry, veh)
     state.learnAt, state.lastLearnSpeed, state.steadySince = nil, nil, nil
     state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z }
     if render and render.setShell then
-        render.setShell(state.ghostId, p.x, p.y, z, hx, hy)
+        render.setShell(state.ghostId, p.x, p.y, z, hx, hy, entry.cfgIdx)
     end
 end
 
@@ -655,10 +690,10 @@ local function finishPromotion(state, entry, veh)
     local launch = state.launch
     local speed = launch.speed or 0
     local p = veh:getPosition()
-    if p and launch.roadZ and entry.hOff == nil then
+    if p and launch.roadZ and heights[entry.cfgIdx] == nil then
         local settledH = p.z - launch.roadZ
         if settledH == settledH and settledH > 0.01 and settledH <= 1.2 then
-            entry.hOff = settledH
+            heights[entry.cfgIdx] = settledH
         end
     end
     local appliedSpeed = 0
@@ -815,6 +850,7 @@ local function updateReal()
         local veh, entry = vehicle(serverVID), owned[serverVID]
         if veh and not parkingVehicles[veh:getID()] then
             if state.vehicle ~= veh and (entry or wakeObserver(state, veh)) then
+                if not entry then markRemoteAi(veh) end
                 state.vehicle, state.launch, state.shown, state.cap, state.capT = veh, nil, nil, nil, nil
             end
             if entry and not state.launch then
@@ -1066,6 +1102,10 @@ end
 
 function M.start(gen, renderer)
     generation, render = gen, renderer
+end
+
+function M.setCatalog(entries)
+    catalog, heights, configRetry, nextConfig = entries, {}, {}, 1
 end
 
 local function updateDeferredWakes()

@@ -184,9 +184,9 @@ local function rxSettings(ctxt, settings)
     conf.enabled = settings.enabled
     conf.amount = tonumber(settings.amount) or conf.amount
     conf.maxPerPlayer = tonumber(settings.maxPerPlayer) or conf.maxPerPlayer
-    conf.models = settings.models
-    conf.weights = settings.weights or conf.weights
-    conf.smartSelection = settings.smartSelection and true or false
+    if type(settings.models) == "table" then conf.models = settings.models end
+    if type(settings.weights) == "table" then conf.weights = settings.weights end
+    if type(settings.smartSelection) == "boolean" then conf.smartSelection = settings.smartSelection end
     conf.parkedAmount = tonumber(settings.parkedAmount) or conf.parkedAmount
     conf.parkedMaxPerPlayer = tonumber(settings.parkedMaxPerPlayer) or conf.parkedMaxPerPlayer
     conf.plateFrontUsage = settings.plateFrontUsage or conf.plateFrontUsage

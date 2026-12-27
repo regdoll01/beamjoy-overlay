@@ -423,6 +423,7 @@ local function onVehicleDestroyed(vid)
     -- is cleared by BeamMP itself now : BeamMP/BeamMP#974)
     M.vehicles[vid] = nil
     M.ghostReasons[vid] = nil
+    M.forcedAiVids[vid] = nil
 end
 
 local lastShut = {}

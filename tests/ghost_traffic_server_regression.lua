@@ -87,6 +87,39 @@ local pid, assignment = lastAssignment()
 assert(pid == 2 and #assignment.foci == 3)
 local gen = assignment.generation
 local ctx = { senderID = pid, sender = players[pid] }
+local entries = {
+    { model = "simple_traffic", config = "vivace_base" },
+    { model = "agenty_traffic_fixture", config = "family/van", weight = 25.5 },
+}
+assert(assignment.catalogConfirmed == false and assignment.catalog[1].config == "vivace_base")
+local before = #messages
+callbacks.ghostTrafficCatalog({ senderID = 1, sender = players[1] }, gen, entries)
+callbacks.ghostTrafficCatalog(ctx, gen - 1, entries)
+for _, invalid in ipairs({
+    { "../evil", "base", 1 }, { "car", "../base", 1 }, { "car", "/vehicles/car/base.pc", 1 },
+    { "car", "a\\base", 1 }, { "car", "a//base", 1 }, { "car", "base.pc", 1 },
+    { "car", "base", math.huge }, { "car", "base", 0 / 0 }, { "car", "base", 0 },
+    { ("a"):rep(65), "base", 1 }, { "car", ("a"):rep(129), 1 }, { "car", "base", 10001 },
+}) do
+    callbacks.ghostTrafficCatalog(ctx, gen, { { model = invalid[1], config = invalid[2], weight = invalid[3] } })
+end
+callbacks.ghostTrafficCatalog(ctx, gen, {})
+callbacks.ghostTrafficCatalog(ctx, gen, { entries[1], entries[1] })
+callbacks.ghostTrafficCatalog(ctx, gen, { [1] = entries[1], [3] = entries[2] })
+local oversized = {}
+for i = 1, 13 do oversized[i] = { model = "car", config = "config" .. i } end
+callbacks.ghostTrafficCatalog(ctx, gen, oversized)
+assert(#messages == before, "invalid catalogs leave the current generation pending")
+callbacks.ghostTrafficCatalog(ctx, gen, entries)
+local broadcast = messages[#messages]
+assert(broadcast[1] == -1 and broadcast[2] == "ghostTrafficCatalog" and broadcast[3] == gen
+    and broadcast[4][1].weight == 100 and broadcast[4][2].config == "family/van" and broadcast[4][2].weight == 25.5)
+callbacks.ghostTrafficCatalog(ctx, gen, { { model = "other", config = "example" } })
+assert(#messages == before + 1, "a confirmed catalog is immutable")
+before = #messages
+connect(3)
+assert(messages[before + 1][2] == "ghostTrafficState" and messages[before + 1][3].catalogConfirmed
+    and messages[before + 1][3].catalog[2].model == "agenty_traffic_fixture")
 for _, name in ipairs(grids) do
     for _, action in ipairs({ "Start", "StartNow", "Join" }) do
         assert(svc.rejectModeEvent(name .. action, ctx), name .. action)
@@ -127,6 +160,7 @@ svc.onPlayerDisconnect(2)
 pid, assignment = lastAssignment()
 assert(pid == 1 and #assignment.lastSnapshot == 150 and #assignment.foci == 2)
 assert(assignment.generation > gen)
+assert(assignment.catalogConfirmed and assignment.catalog[2].model == "agenty_traffic_fixture")
 send(2, gen, 2, 1, 1, {})
 send(1, gen, 2, 1, 1, {})
 assert(svc.getSnapshot()[150])
@@ -188,6 +222,22 @@ for _, packet in ipairs(packets) do
 end
 assert(aiOnlyCleared, "AI-only vehicle list does not preserve stale player focus")
 players[1].vehicles = { [0] = {} }
+local settingsGen = assignment.generation
+for _, change in ipairs({
+    function() conf.models = { "agenty_traffic_fixture" } end,
+    function() conf.weights = { agenty_traffic_fixture = 50 } end,
+    function() conf.weights.agenty_traffic_fixture = 10 end,
+    function() conf.smartSelection = true end,
+}) do
+    change()
+    svc.settingsChanged()
+    local _, updated = lastAssignment()
+    assert(updated.generation > settingsGen and not updated.catalogConfirmed and #updated.lastSnapshot == 0)
+    settingsGen = updated.generation
+    svc.settingsChanged()
+    local _, unchanged = lastAssignment()
+    assert(unchanged.generation == settingsGen, "unchanged model settings do not rebuild the generation")
+end
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
 conf.backend = "native"
