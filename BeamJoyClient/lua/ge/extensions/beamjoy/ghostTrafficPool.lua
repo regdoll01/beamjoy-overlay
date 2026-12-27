@@ -16,6 +16,38 @@ local function network()
     return extensions.MPVehicleGE
 end
 
+local function collectVehicles(withMotion, excludeId)
+    local vehicles = {}
+    local mp = network()
+    for i = 0, be:getObjectCount() - 1 do
+        local veh = be:getObject(i)
+        if veh and (veh.active == 1 or veh.active == true) then
+            local id = veh:getID()
+            if id ~= excludeId and not parkingVehicles[id] and not (pending and not pending.serverVID and pending.id == id) then
+                local p = veh:getPosition()
+                if p and p.z > -200 and math.abs(p.x) <= 1000000 and math.abs(p.y) <= 1000000 then
+                    local record = mp and mp.getVehicleByGameID(id)
+                    local serverVID = record and record.serverVehicleString
+                    if not parkedServerVIDs[serverVID] then
+                        local obstacle = { x = p.x, y = p.y }
+                        if withMotion then
+                            local dir = veh:getDirectionVector()
+                            local length = math.sqrt(dir.x * dir.x + dir.y * dir.y)
+                            if length > 0 then obstacle.hx, obstacle.hy = dir.x / length, dir.y / length end
+                            obstacle.speed = veh:getVelocity():length()
+                            if record and not record.isAi and not active[serverVID] then
+                                obstacle.playerId = tonumber(record.ownerID)
+                            end
+                        end
+                        vehicles[#vehicles + 1] = obstacle
+                    end
+                end
+            end
+        end
+    end
+    return vehicles
+end
+
 local function vehicle(serverVID)
     local mp = network()
     local record = mp and mp.getVehicleByServerID(serverVID)
@@ -204,11 +236,13 @@ local function wakeObserver(state, veh)
     local p, z, hx, hy = promotionPose(state.pose)
     if not p then return false end
     local current = veh:getPosition()
-    if state.wasParked or veh.active == 0 or (current and current.z < z - PARK_DEPTH / 2) then
-        -- Place the parked car before BeamMP starts applying the owner's motion.
+    local needsPlacement = state.wasParked or veh.active == 0 or veh.active == false
+        or (current and current.z == current.z and current.z < z - PARK_DEPTH / 2)
+    veh:setActive(1)
+    if needsPlacement then
+        -- BeamNG only applies the reset and transform while physics is active.
         placeOnRoad(veh, p, z, hx, hy)
     end
-    veh:setActive(1)
     state.wasParked = nil
     return true
 end
@@ -229,6 +263,16 @@ local function finishPromotion(state, entry, veh)
     local speed = launch.speed or 0
     if speed == speed and math.abs(speed) < math.huge then
         speed = math.max(0, math.min(speed, 25))
+        local p, hx, hy = veh:getPosition(), launch.hx, launch.hy
+        local factor = 1
+        for _, other in ipairs(collectVehicles(false, veh:getID())) do
+            local dx, dy = other.x - p.x, other.y - p.y
+            local ahead = dx * hx + dy * hy
+            if ahead > 0 and ahead < 28 and math.abs(dx * hy - dy * hx) < 3 then
+                factor = math.min(factor, math.max(0, (ahead - 14) / 14))
+            end
+        end
+        speed = speed * factor
         veh:applyClusterVelocityScaleAdd(veh:getRefNodeId(), 0, launch.hx * speed, launch.hy * speed, 0)
     end
     -- Register the driver with the game engine without its separate vehicle pool or respawns.
@@ -301,14 +345,25 @@ local function capReal(veh, state, p, direction)
     end
 end
 
+local function clearForPromotion(pose, vehicles)
+    for _, other in ipairs(vehicles) do
+        if (other.x - pose.x) ^ 2 + (other.y - pose.y) ^ 2 < 10 ^ 2 then return false end
+    end
+    return true
+end
+
 local function scan(pos)
     for id, untilTime in pairs(requested) do
         if untilTime <= time then requested[id] = nil end
     end
     if freeSlots > 0 and time >= nextPromote then
+        local vehicles = collectVehicles(false)
         local nearest
         for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
-            if not requested[ghost.id] and (not nearest or ghost.distance < nearest.distance) then nearest = ghost end
+            if not requested[ghost.id] and (not nearest or ghost.distance < nearest.distance)
+                and clearForPromotion(ghost.pose, vehicles) then
+                nearest = ghost
+            end
         end
         if nearest then
             requested[nearest.id], nextPromote = time + GHOST_COOLDOWN, time + PROMOTE_INTERVAL
@@ -364,6 +419,7 @@ function M.handlers()
 end
 
 M.clear = clear
+M.collectVehicles = collectVehicles
 M.ownsLocal = function(id)
     if pending and pending.id == id then return true end
     for _, entry in pairs(owned) do

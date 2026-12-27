@@ -2,7 +2,8 @@
 local M = {}
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local KEEP, SPAWN, DESPAWN = 350, 450, 520
-local ghosts, foci, nextId = {}, {}, 0
+local CELL, LOOK_AHEAD = 25, 32
+local ghosts, foci, obstacles, nextId = {}, {}, {}, 0
 
 local function nearest(x, y)
     local index, best = nil, math.huge
@@ -63,25 +64,107 @@ local function pickNext(edge)
     return best or edge.next[1]
 end
 
-local function advance(dt)
-    laneOccupancy()
-    for _, ghost in pairs(ghosts) do
+local function indexPositions()
+    local grid, positions = {}, {}
+    local function insert(position)
+        local ix, iy = math.floor(position.x / CELL), math.floor(position.y / CELL)
+        local column = grid[ix] or {}
+        grid[ix] = column
+        local cell = column[iy] or {}
+        column[iy] = cell
+        cell[#cell + 1] = position
+    end
+    for id, ghost in pairs(ghosts) do
         if not ghost.paused then
-            local desired = ghost.edge.speed
-            if ghost.leader then
-                local gap = ghost.leader.s - ghost.s
-                desired = math.min(desired, math.max(0, (gap - 6) * 0.8))
-            end
-            ghost.speed = math.max(0, math.min(ghost.speed + 4 * dt, math.max(desired, ghost.speed - 9 * dt)))
-            ghost.s = ghost.s + ghost.speed * dt
-            while ghost.s >= ghost.edge.length do
-                local edge = pickNext(ghost.edge)
-                if not edge then
-                    ghost.s, ghost.speed = ghost.edge.length - 0.01, 0
-                    break
+            local x, y = roads.point(ghost.edge, ghost.s, ghost.lane)
+            local position = { id = id, x = x, y = y, hx = ghost.edge.dx, hy = ghost.edge.dy, speed = ghost.speed }
+            positions[ghost] = position
+            insert(position)
+        end
+    end
+    for _, obstacle in ipairs(obstacles) do insert(obstacle) end
+    return grid, positions
+end
+
+local function mustYield(position, other, dx, dy)
+    if not other.id then return true end
+    local cross = position.hx * other.hy - position.hy * other.hx
+    local distance = (dx * other.hy - dy * other.hx) / cross
+    local otherDistance = (dx * position.hy - dy * position.hx) / cross
+    if distance < 0 then return false end
+    local difference = distance - math.max(0, otherDistance)
+    return difference > 0.1 or (math.abs(difference) <= 0.1 and other.id < position.id)
+end
+
+local function trafficLimit(grid, position, desired)
+    local x, y, hx, hy = position.x, position.y, position.hx, position.hy
+    local gap = math.huge
+    local r = LOOK_AHEAD + 1 -- Includes the lateral tolerance at the far end of the search.
+    for ix = math.floor((x - r) / CELL), math.floor((x + r) / CELL) do
+        local column = grid[ix]
+        if column then
+            for iy = math.floor((y - r) / CELL), math.floor((y + r) / CELL) do
+                local cell = column[iy]
+                if cell then
+                    for _, other in ipairs(cell) do
+                        local dx, dy = other.x - x, other.y - y
+                        local ahead = dx * hx + dy * hy
+                        if ahead > 0 and ahead < LOOK_AHEAD then
+                            local lateral = math.abs(dx * hy - dy * hx)
+                            local dot = other.hx and other.hy and (hx * other.hx + hy * other.hy)
+                            local crossing = ahead < 20 and lateral < 5.5 and dot and dot > -0.3 and dot < 0.45
+                            if crossing and mustYield(position, other, dx, dy) then
+                                desired = 0
+                                gap = math.min(gap, ahead)
+                            end
+                            -- A stopped crossing ghost still follows the intersection priority.
+                            if lateral < 2.4 and not (crossing and other.id)
+                                and (not dot or dot > 0.4 or (other.speed and other.speed < 1.5)) then
+                                gap = math.min(gap, ahead)
+                                desired = math.min(desired, math.max(0, (ahead - 7) * 0.8))
+                            end
+                        end
+                    end
                 end
-                ghost.s = ghost.s - ghost.edge.length
-                ghost.edge, ghost.lane = edge, math.min(ghost.lane, #edge.lanes)
+            end
+        end
+    end
+    return desired, gap
+end
+
+local function move(ghost, dt, grid, position)
+    local desired, gap = trafficLimit(grid, position, ghost.edge.speed)
+    local leader = ghost.leader
+    if leader then
+        local laneGap = leader.s - ghost.s
+        desired = math.min(desired, math.max(0, (laneGap - 6) * 0.8))
+        gap = math.min(gap, laneGap)
+    end
+    local braking = gap < 6.5 and 14 or 9
+    ghost.speed = math.max(0, math.min(ghost.speed + 4 * dt, math.max(desired, ghost.speed - braking * dt)))
+    if gap < 5.5 then ghost.speed = 0 end
+    local step = math.min(ghost.speed * dt, math.max(0, gap - 6))
+    if dt > 0 then ghost.speed = step / dt end
+    ghost.s = ghost.s + step
+    if leader then ghost.s = math.max(0, math.min(ghost.s, leader.s - 6)) end
+    while ghost.s >= ghost.edge.length do
+        local edge = pickNext(ghost.edge)
+        if not edge then
+            ghost.s, ghost.speed = ghost.edge.length - 0.01, 0
+            break
+        end
+        ghost.s = ghost.s - ghost.edge.length
+        ghost.edge, ghost.lane = edge, math.min(ghost.lane, #edge.lanes)
+    end
+end
+
+local function advance(dt)
+    local grid, positions = indexPositions()
+    for _, lanes in pairs(laneOccupancy()) do
+        for _, queue in pairs(lanes) do
+            -- Queue order keeps the leader on its original edge until its follower moves.
+            for _, ghost in ipairs(queue) do
+                move(ghost, dt, grid, positions[ghost])
             end
         end
     end
@@ -124,6 +207,11 @@ local function fill(limit)
             local x, y = roads.point(edge, s, lane)
             local closestFocus, d2 = nearest(x, y)
             local clear = d2 > KEEP ^ 2 and d2 < SPAWN ^ 2
+            if clear then
+                for _, obstacle in ipairs(obstacles) do
+                    if (x - obstacle.x) ^ 2 + (y - obstacle.y) ^ 2 < 15 ^ 2 then clear = false; break end
+                end
+            end
             if clear then
                 for _, other in pairs(ghosts) do
                     if not other.paused then
@@ -168,5 +256,6 @@ M.resume = function(id, x, y, yaw, speed)
     nextId = math.max(nextId, id)
 end
 M.setFoci = setFoci
-M.reset = function() ghosts, foci, nextId = {}, {}, 0 end
+M.setObstacles = function(list) obstacles = list or {} end
+M.reset = function() ghosts, foci, obstacles, nextId = {}, {}, {}, 0 end
 return M

@@ -17,9 +17,25 @@ local nodes = {
     b = { pos = vec3(600, 20, 10), radius = 4, links = {} },
 }
 map = { getMap = function() return { nodes = nodes } end, request = function() end }
+local sceneVehicles = {}
 be = {
     getObjectByID = function(_, id) return objects[id] end,
     getPlayerVehicle = function() return player and { getPosition = function() return player end } end,
+    getObjectCount = function()
+        sceneVehicles = {}
+        for _, veh in pairs(objects) do sceneVehicles[#sceneVehicles + 1] = veh end
+        if player then
+            sceneVehicles[#sceneVehicles + 1] = {
+                active = 1,
+                getID = function() return -1 end,
+                getPosition = function() return player end,
+                getDirectionVector = function() return vec3(1, 0, 0) end,
+                getVelocity = function() return { length = function() return 0 end } end,
+            }
+        end
+        return #sceneVehicles
+    end,
+    getObject = function(_, index) return sceneVehicles[index + 1] end,
 }
 
 local function makeVehicle(id, pos)
@@ -173,6 +189,12 @@ rx.ghostTrafficPoolAvailability(4, 2)
 tick(0.5)
 assert(#statics == 2 and not last("ghostTrafficPromote"), "an exhausted pool suppresses promotion requests")
 rx.ghostTrafficPoolAvailability(5, 2)
+local blocker = makeVehicle(21, vec3(26, 20, 10))
+local secondBlocker = makeVehicle(22, vec3(50, 20, 10))
+tick(0.35)
+assert(not last("ghostTrafficPromote"), "both candidates are within ten metres of a real car")
+blocker:delete()
+secondBlocker:delete()
 tick(0.35)
 assert(count("ghostTrafficPromote") == 1 and last("ghostTrafficPromote")[3] == 100)
 tick(0.36)
@@ -197,9 +219,12 @@ roads.closest = savedClosest
 roads.profile = function() return 11 end
 trace = {}
 tick(0.01)
-assert(table.concat(trace, ",") == "reset,teleport,activate", "observer places the car before activating physics")
+assert(table.concat(trace, ",") == "activate,reset,teleport", "observer enables physics before resetting and placing the car")
 assert(remote.active == 1 and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
     and remote.pos.z == 11.35 and ghostHides == oldHide + 1)
+trace = {}
+tick(0.01)
+assert(#trace == 0, "observer wakes the same physical object only once")
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
 assert(remote.active == 0)
 local oldShow = ghostShows
@@ -217,9 +242,13 @@ rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, 
 tick(0.01)
 
 oldHide = ghostHides
-remote = makeVehicle(20, vec3(0, 0, 0))
+remote = makeVehicle(20, vec3(25, 20, 0 / 0))
 rx.ghostTrafficPoolRemove(5, "2-0")
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 3 })
+trace = {}
+tick(0.01)
+assert(table.concat(trace, ",") == "activate" and ghostHides == oldHide, "NaN is neither a parking depth nor a valid pose")
+remote.pos = vec3(0, 0, 0)
 tick(0.01)
 assert(ghostHides == oldHide, "an unresolved zero pose does not hide the ghost")
 remote.pos = vec3(25, 20, 10)
@@ -271,6 +300,16 @@ tick(0.01)
 assert(owner.alpha == 0 and owner.speed.x == 0)
 tick(0.13)
 assert(owner.alpha == 1 and owner.speed.x == 25)
+for _, gap in ipairs({ 21, 13 }) do
+    owner = makeVehicle(1, vec3(25, 20, -490))
+    tick(0.01)
+    blocker = makeVehicle(21, vec3(40 + gap, 20, 10))
+    blocker.speed.x = 0
+    tick(0.13)
+    local expected = gap == 21 and 12.5 or 0
+    assert(owner.alpha == 1 and owner.speed.x == expected, "phase two limits the launch for a car ahead")
+    blocker:delete()
+end
 rx.ghostTrafficPoolQuota(5, 1)
 tick(0.35)
 assert(not objects[2] and objects[1], "quota reductions delete only idle owned vehicles")
@@ -304,6 +343,18 @@ assert(sim.snapshot()[1][2] > position and sim.snapshot()[1][5] == 70)
 position = sim.snapshot()[1][2]
 sim.advance(0.1)
 assert(sim.snapshot()[1][2] > position, "resumed car advances on its new lane")
+
+local hostObstacle = makeVehicle(21, vec3(60, 20, 10))
+hostObstacle.speed.x = 0
+rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
+tick(0.15)
+assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host reads active vehicles from the scene")
+hostObstacle:delete()
+packet = { "foci", 5, 1, 1, 1, { { 2, 60, 20 } } }
+receive("foci")
+rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
+tick(0.15)
+assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host also uses foci with no scene vehicle")
 
 service.onClientEndMission()
 assert(owner.deleted and not next(drivers) and not next(sim.snapshot()))
