@@ -221,10 +221,11 @@ assert(roads.build())
 render.receive({ { 3, 0, 100, 359, 100, 0 } })
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 assert(allocated == 1 and rays == 4 and position.z == 3)
+render.update(0.2)
 render.receive({ { 3, 80, 100, 1, 100, 0 } })
-render.update(1 / 6, vec3(0, 0, 3), "traffic.dae")
+render.update(0.1, vec3(0, 0, 3), "traffic.dae")
 local pose = render.getPose(3)
-assert(math.abs(pose.x - 4) < 0.001 and math.abs(pose.yaw - 360) < 0.001)
+assert(math.abs(pose.x - 4) < 0.001 and math.abs(pose.yaw - 360) < 0.001, "halfway through a 5 Hz frame")
 render.hideGhost(3)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 render.showGhost(3)
@@ -240,6 +241,24 @@ assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survive
 render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+
+render.receive({ { 1, 0, 0, 90, 100, 0 } })
+render.update(0.2)
+render.receive({ { 1, 20, 0, 90, 100, 0 } })
+render.update(0.55)
+local delayedPose = render.getPose(1)
+local extra = delayedPose.x - 2
+assert(extra > 0 and extra < 0.35 * delayedPose.speed, "late snapshots damp extrapolation")
+render.receive({ { 1, 400, 0, 90, 0, 0 } })
+assert(render.getPose(1).x == 40, "teleports skip interpolation")
+render.reset()
+
+render.receive({ { 1, 0, 0, 90, 0, 0 } })
+render.update(0.4)
+render.receive({ { 1, 100, 0, 90, 0, 0 } })
+render.update(0.14)
+assert(math.abs(render.getPose(1).x - 5) < 0.001, "a late packet lengthens the smoothed interpolation span")
+render.reset()
 
 -- Roads width interpolation, reverse-lane minimum offset, roll profile, bridge guard, and ray budget.
 nodes = {
@@ -309,6 +328,12 @@ local dotRF = colR.x * colF.x + colR.y * colF.y + colR.z * colF.z
 local dotFU = colF.x * colU.x + colF.y * colU.y + colF.z * colU.z
 local lenU = math.sqrt(colU.x ^ 2 + colU.y ^ 2 + colU.z ^ 2)
 assert(math.abs(dotRF) < 1e-4 and math.abs(dotFU) < 1e-4 and math.abs(lenU - 1) < 1e-4, "transform basis stays orthonormal")
+render.receive({ { 1, 0, 0, 90, 100, 0 } })
+render.setShell(1, 0, 0, 5, 1, 0)
+render.update(0, vec3(0, 10, 5), "traffic.dae")
+assert(math.abs(lastTransform[1].z - colF.z) < 1e-6 and math.abs(lastTransform[0].z - colR.z) < 1e-6,
+    "shell keeps the previous ghost pitch and roll across snapshots")
+render.setShell(1)
 -- Mid zone (100 m away) uses 3-ray roads.profile (z, roll) + edge slope pitch.
 render.receive({ { 2, 0, 0, 90, 100, 0 } })
 render.update(0.1, vec3(0, 100, 5), "traffic.dae")

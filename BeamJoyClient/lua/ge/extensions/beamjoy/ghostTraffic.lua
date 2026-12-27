@@ -6,7 +6,7 @@ local sim = require(base .. "Sim")
 local render = require(base .. "Render")
 local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
-local INTERVAL = 1 / 3
+local INTERVAL = 1 / 5
 local META_INTERVAL, META_LIMIT = 5, 300
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }

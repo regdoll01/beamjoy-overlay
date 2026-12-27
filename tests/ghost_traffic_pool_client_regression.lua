@@ -348,6 +348,32 @@ assert(owner.alpha == 1 and owner.speed.x == 0 and owner.pos.z == -490 and owner
 tick(0.11)
 assert(owner:getActive() == false and inserted == 0 and not last("ghostTrafficPromoteAck"), "early demote cancels phase two")
 
+do
+    local fastPose = { 101, 400, 200, 90, 200, 0 }
+    for _, scenario in ipairs({
+        { roadZ = 10.5, x = 41.2, z = 10.5 },
+        { x = 40, z = 10 },
+        { roadZ = 12, x = 40, z = 10 },
+    }) do
+        roads.closest = function(x, y, hx, hy, radius)
+            if radius ~= 25 then return savedClosest(x, y, hx, hy, radius) end
+            if x <= 40 then return { height = 10 } end
+            if scenario.roadZ then return { height = scenario.roadZ } end
+        end
+        roads.profile = function(edge, s, lane)
+            if edge.height then return edge.height end
+            return savedProfile(edge, s, lane)
+        end
+        rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = fastPose, lease = 3 })
+        tick(0.01)
+        assert(math.abs(owner.pos.x - scenario.x) < 1e-6 and owner.pos.y == 20 and owner.pos.z == scenario.z,
+            "owner leads by 1.2 m only when the road continues at a safe height")
+        rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = fastPose })
+        tick(0.01)
+    end
+    roads.closest, roads.profile = savedClosest, savedProfile
+end
+
 oldHide = ghostHides
 local savedSetShell = render.setShell
 local shellCalls = {}
@@ -398,7 +424,7 @@ assert(owner.alpha == 1 and owner.speed.x == 25)
 for _, gap in ipairs({ 24, 13 }) do
     owner = makeVehicle(1, vec3(25, 20, -490))
     tick(0.01)
-    blocker = makeVehicle(21, vec3(40 + gap, 20, 10))
+    blocker = makeVehicle(21, vec3(owner.pos.x + gap, 20, 10))
     blocker.speed.x = 0
     tick(0.13)
     local expected = gap == 24 and 12.5 or 0
@@ -538,7 +564,11 @@ packet = { "foci", 5, 1, 1, 1, { { 2, 60, 20 } } }
 receive("foci")
 rx.ghostTrafficSimResume(5, 100, 550, 200, 90, 70)
 tick(0.15)
-assert(sim.snapshot()[1][2] == 550 and sim.snapshot()[1][5] == 0, "host also uses foci with no scene vehicle")
+local stoppedAtFocus = false
+for _, row in ipairs(sim.snapshot()) do
+    if row[1] == 100 then stoppedAtFocus = row[2] == 550 and row[5] == 0 end
+end
+assert(stoppedAtFocus, "host also uses foci with no scene vehicle")
 
 service.onClientEndMission()
 assert(owner.deleted and not next(drivers) and not next(sim.snapshot()))

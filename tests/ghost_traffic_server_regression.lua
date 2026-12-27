@@ -272,6 +272,22 @@ for _, change in ipairs({
     local _, unchanged = lastAssignment()
     assert(unchanged.generation == settingsGen, "unchanged model settings do not rebuild the generation")
 end
+clock = clock + 1
+for seq = 1, 8 do
+    local row = { seq, -9000000, -9000000, 0, 0, 0 }
+    packets = {}
+    send(1, settingsGen, seq, 1, 2, { row })
+    assert(#packets == 0, "an incomplete snapshot must not relay")
+    send(1, settingsGen, seq, 2, 2, { { 100, -9000000, -9000000, 0, 0, 0 } })
+    assert(#packets == 1 and packets[1][2]:find(encode(row), 1, true), "relays complete snapshot " .. seq)
+end
+packets = {}
+local ninth = { 9, -9000000, -9000000, 0, 0, 0 }
+send(1, settingsGen, 9, 1, 1, { ninth })
+assert(#packets == 0 and svc.getSnapshot()[8], "drops the ninth complete snapshot in the same second")
+clock = clock + 1
+send(1, settingsGen, 9, 1, 1, { ninth })
+assert(#packets == 1 and svc.getSnapshot()[9], "resumes relay in the next second")
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
 conf.backend = "native"
