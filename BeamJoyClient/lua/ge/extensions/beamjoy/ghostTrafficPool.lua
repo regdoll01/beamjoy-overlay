@@ -23,7 +23,7 @@ local quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
 local freeSlots, nextPromote, frame = 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
 local parkingVehicles, pendingRev = {}, {}
-local releasedVehicles, releasedServerVIDs = {}, {}
+local releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
 local render
 
 local function network()
@@ -99,9 +99,13 @@ local function collectVehicles(withMotion, excludeId)
     return vehicles
 end
 
-local function vehicle(serverVID)
+local function mpRecord(serverVID)
     local mp = network()
-    local record = mp and mp.getVehicleByServerID(serverVID)
+    return mp and mp.getVehicleByServerID(serverVID)
+end
+
+local function vehicle(serverVID)
+    local record = mpRecord(serverVID)
     if record and record.isSpawned ~= false and record.gameVehicleID and record.gameVehicleID > 0 then
         return be:getObjectByID(record.gameVehicleID)
     end
@@ -321,9 +325,22 @@ end
 local function isReleasedServerVID(serverVID, veh)
     local rel = releasedServerVIDs[serverVID]
     if not rel then return false end
+    local record = mpRecord(serverVID)
+    local recordId = record and record.gameVehicleID and record.gameVehicleID > 0 and record.gameVehicleID or nil
+    if rel.id ~= nil and recordId and recordId ~= rel.id then
+        releasedServerVIDs[serverVID] = nil
+        return false
+    end
     local target = veh or vehicle(serverVID)
     if not target then
-        if rel.id == nil and rel.veh == nil and time >= (rel.untilTime or 0) then
+        if rel.id ~= nil then
+            if (not recordId or recordId ~= rel.id) and not be:getObjectByID(rel.id) then
+                releasedServerVIDs[serverVID] = nil
+                return false
+            end
+            return true
+        end
+        if rel.veh == nil and time >= (rel.untilTime or 0) then
             releasedServerVIDs[serverVID] = nil
             return false
         end
@@ -367,6 +384,7 @@ local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
     if isReleasedServerVID(serverVID) then return end
+    wakeServerVIDs[serverVID] = nil
     if state.active then
         if previous and previous.lease == state.lease then return end
         state.wasParked = parkedServerVIDs[serverVID] ~= nil or (previous and previous.wasParked)
@@ -412,7 +430,7 @@ local function clear()
     freeSlots, nextPromote, frame = 0, 0, 0
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
     parkingVehicles, pendingRev = {}, {}
-    releasedVehicles, releasedServerVIDs = {}, {}
+    releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
 end
 
 local function spawnOne(pos)
@@ -987,6 +1005,25 @@ function M.start(gen, renderer)
     generation, render = gen, renderer
 end
 
+local function updateDeferredWakes()
+    for serverVID, wake in pairs(wakeServerVIDs) do
+        if active[serverVID] or parkedServerVIDs[serverVID] or time >= wake.untilTime then
+            wakeServerVIDs[serverVID] = nil
+        else
+            local veh = vehicle(serverVID)
+            if veh then
+                local id = veh.getID and veh:getID()
+                if wake.id == nil or id == wake.id then
+                    if id then parkingVehicles[id] = nil end
+                    if not isVehicleActive(veh) then veh:setActive(1) end
+                    releasedServerVIDs[serverVID] = { id = id, veh = veh }
+                end
+                wakeServerVIDs[serverVID] = nil
+            end
+        end
+    end
+end
+
 function M.update(dt, pos, camera, roadReady, canSpawn)
     if not generation then return end
     time = time + dt
@@ -994,6 +1031,7 @@ function M.update(dt, pos, camera, roadReady, canSpawn)
     releasePlayerVehicle()
     updatePendingRev()
     updateReal()
+    updateDeferredWakes()
     for id, parking in pairs(parkingVehicles) do
         if frame >= parking.after then
             if be:getObjectByID(id) == parking.vehicle then parking.vehicle:setActive(0) end
@@ -1035,16 +1073,24 @@ function M.handlers()
             end
             parkedServerVIDs[serverVID] = nil
             if forgotten then
+                local record = mpRecord(serverVID)
+                local recordId = record and record.gameVehicleID and record.gameVehicleID > 0 and record.gameVehicleID or nil
                 local remoteVeh = vehicle(serverVID)
                 if remoteVeh then
                     local remoteId = remoteVeh.getID and remoteVeh:getID()
                     if remoteId then parkingVehicles[remoteId] = nil end
                     releasedServerVIDs[serverVID] = { id = remoteId, veh = remoteVeh }
+                    wakeServerVIDs[serverVID] = nil
                     if not isVehicleActive(remoteVeh) then
                         remoteVeh:setActive(1)
                     end
-                elseif not releasedServerVIDs[serverVID] then
-                    releasedServerVIDs[serverVID] = { untilTime = time + 2 }
+                else
+                    if recordId then
+                        releasedServerVIDs[serverVID] = { id = recordId }
+                    elseif not releasedServerVIDs[serverVID] then
+                        releasedServerVIDs[serverVID] = { untilTime = time + 2 }
+                    end
+                    wakeServerVIDs[serverVID] = { id = recordId, untilTime = time + 10 }
                 end
                 local targetGhost = ghostId or (prev and prev.ghostId)
                 if targetGhost and render then

@@ -964,6 +964,42 @@ do
     tick(0.05)
     assert(remoteFrozen:getActive() == true, "forgotten remove wakes car frozen by earlier active=false")
 
+    -- Observer reused serverVID with late be:getObjectByID materialization:
+    -- old object deleted, new record.gameVehicleID assigned, active=false & active=true arrive before object spawns.
+    local remoteOld = makePolishVehicle(410, vec3(55, 20, 10))
+    publishVehicle(410, "9-4")
+    rx.ghostTrafficRealState(8, { ghostId = 110, serverVID = "9-4", active = true, pose = fastRow, lease = 1 })
+    tick(0.05)
+    rx.ghostTrafficPoolRemove(8, "9-4", 110, fastRow, true)
+    remoteOld:delete()
+    records["9-4"] = { gameVehicleID = 411, isSpawned = true, serverVehicleString = "9-4", serverVehicleID = 4 }
+    ids[411] = "9-4"
+    -- objects[411] is still nil when server states arrive!
+    rx.ghostTrafficRealState(8, { ghostId = 111, serverVID = "9-4", active = false, pose = fastRow })
+    rx.ghostTrafficRealState(8, { ghostId = 111, serverVID = "9-4", active = true, pose = fastRow, lease = 2 })
+    tick(0.05)
+    -- Now the new vehicle materializes underground and inactive.
+    local remoteLate = makePolishVehicle(411, vec3(25, 20, -490))
+    remoteLate:setActive(0)
+    tick(0.05)
+    assert(remoteLate:getActive() == true and math.abs(remoteLate.pos.z - 10) < 1e-6,
+        "reused serverVID with late be:getObjectByID materialization wakes and places new car on road")
+
+    -- Observer deferred wake: active=false deactivates vehicle, PoolRemove(..., true) arrives while isSpawned=false,
+    -- then isSpawned returns to true -> deferred wake restores setActive(1) on the same vehicle!
+    local remoteDelayed = makePolishVehicle(412, vec3(55, 20, 10))
+    publishVehicle(412, "9-5")
+    rx.ghostTrafficRealState(8, { ghostId = 112, serverVID = "9-5", active = false, pose = fastRow })
+    tick(0.05)
+    assert(remoteDelayed:getActive() == false, "pre-condition: observer deactivated remote car")
+    records["9-5"].isSpawned = false
+    rx.ghostTrafficPoolRemove(8, "9-5", 112, fastRow, true)
+    tick(0.05)
+    assert(remoteDelayed:getActive() == false, "still unstreamed while isSpawned==false")
+    records["9-5"].isSpawned = true
+    tick(0.05)
+    assert(remoteDelayed:getActive() == true, "deferred wake activates same vehicle once isSpawned returns to true")
+
     -- Owner reused serverVID: replacement car spawned under same "8-0" registers, parks, and promotes cleanly.
     be.getPlayerVehicleID = nil
     rx.ghostTrafficPoolQuota(8, 1)
