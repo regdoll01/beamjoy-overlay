@@ -31,7 +31,7 @@ local lastSlotSeq, forgottenSlotSeq = {}, {}
 local render
 
 local function network()
-    return extensions.MPVehicleGE
+    return extensions and extensions.MPVehicleGE
 end
 
 local function isVehicleActive(veh)
@@ -61,6 +61,31 @@ local function isAiVehicle(id, serverVID)
     local bjVehicles = beamjoy_vehicles and beamjoy_vehicles.vehicles
     local bjRecord = bjVehicles and bjVehicles[id]
     return bjRecord ~= nil and bjRecord.isAi == true
+end
+
+local function isOwnPlayerRecord(record, id)
+    return record and record.isLocal == true and not record.isAi and not isAiVehicle(id, record.serverVehicleString)
+end
+
+local function getCurrentOwnVehicle(mp)
+    local veh = be and type(be.getPlayerVehicle) == "function" and be:getPlayerVehicle(0)
+    if not veh then return nil end
+    if not mp then return veh end
+    local id = veh:getID()
+    if isOwnPlayerRecord(mp.getVehicleByGameID(id), id) then return veh end
+end
+
+local function getOwnPlayerVehicle()
+    local mp = network()
+    local veh = getCurrentOwnVehicle(mp)
+    if veh or not mp then return veh end
+    for _, record in pairs(mp.getVehicles()) do
+        local id = record.gameVehicleID
+        if id and id > 0 and isOwnPlayerRecord(record, id) then
+            veh = be:getObjectByID(id)
+            if veh then return veh end
+        end
+    end
 end
 
 local function collectVehicles(withMotion, excludeId)
@@ -1044,9 +1069,9 @@ end
 M.relevance = relevance
 
 ---@return {x: number, y: number, fx: number, fy: number, vx: number, vy: number}
-local function playerFocus(pos)
+local function playerFocus(pos, ownVehicle)
     local focus = { x = pos.x, y = pos.y, fx = 0, fy = 1, vx = 0, vy = 0 }
-    local pv = be and type(be.getPlayerVehicle) == "function" and be:getPlayerVehicle(0)
+    local pv = ownVehicle or getCurrentOwnVehicle(network())
     if not pv then return focus end
     local dir = type(pv.getDirectionVector) == "function" and pv:getDirectionVector()
     if dir and type(dir.x) == "number" and type(dir.y) == "number" then
@@ -1060,13 +1085,13 @@ local function playerFocus(pos)
     return focus
 end
 
-local function scan(pos)
+local function scan(pos, ownVehicle)
     for id, untilTime in pairs(requested) do
         if untilTime <= time then requested[id] = nil end
     end
     if time >= nextPromote then
         local vehicles = collectVehicles(true)
-        local focus = playerFocus(pos)
+        local focus = playerFocus(pos, ownVehicle)
         local best, bestScore, bestUrgent
         for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
             if not requested[ghost.id] then
@@ -1129,7 +1154,8 @@ local function updateDeferredWakes()
     end
 end
 
-function M.update(dt, pos, camera, roadReady, canSpawn)
+-- Keep the third argument for callers using the previous signature.
+function M.update(dt, pos, _, roadReady, canSpawn, ownVehicle)
     if not generation then return end
     time = time + dt
     frame = frame + 1
@@ -1143,14 +1169,14 @@ function M.update(dt, pos, camera, roadReady, canSpawn)
             parkingVehicles[id] = nil
         end
     end
-    updateInventory(pos or camera, canSpawn)
+    if pos then updateInventory(pos, canSpawn) end
     if roadReady and pos and time >= nextCap then
         nextCap = time + CAP_INTERVAL
         updateCaps()
     end
     if roadReady and pos and time >= nextScan then
         nextScan = time + 0.35
-        scan(pos)
+        scan(pos, ownVehicle)
     end
 end
 
@@ -1213,6 +1239,7 @@ end
 
 M.clear = clear
 M.collectVehicles = collectVehicles
+M.getOwnPlayerVehicle = getOwnPlayerVehicle
 M.onRealWorn = onRealWorn
 M.ownsLocal = function(id)
     if pending and pending.id == id then return true end

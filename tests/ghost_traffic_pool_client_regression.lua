@@ -4,13 +4,13 @@ local base = "ge/extensions/beamjoy/ghostTraffic"
 local roads, sim, render = require(base .. "Roads"), require(base .. "Sim"), require(base .. "Render")
 local rx, tx, objects, records, ids, trace = {}, {}, {}, {}, {}, {}
 local spawns, marks, ghostHides, ghostShows, inserted, removed = 0, 0, 0, 0, 0, 0
-local player
+local player, camera
 RESET_PHYSICS = 7
 
 vec3 = function(x, y, z) return { x = x, y = y, z = z } end
 quat = function(x, y, z, w) return { x = x, y = y, z = z, w = w } end
 quatFromDir = function() return quat(0, 0, 0, 1) end
-getCameraPosition = function() return player end
+getCameraPosition = function() return camera or player end
 castRayStatic = function() return 3 end
 local nodes = {
     a = { pos = vec3(-100, 20, 10), radius = 4, links = { b = { inNode = "a" } } },
@@ -20,7 +20,9 @@ map = { getMap = function() return { nodes = nodes } end, request = function() e
 local sceneVehicles = {}
 be = {
     getObjectByID = function(_, id) return objects[id] end,
-    getPlayerVehicle = function() return player and { getPosition = function() return player end } end,
+    getPlayerVehicle = function()
+        return player and { getID = function() return 1000 end, getPosition = function() return player end }
+    end,
     getObjectCount = function()
         sceneVehicles = {}
         for _, veh in pairs(objects) do sceneVehicles[#sceneVehicles + 1] = veh end
@@ -80,7 +82,11 @@ end
 local drivers = {}
 extensions = {
     MPVehicleGE = {
-        getVehicleByGameID = function(id) return records[ids[id]] end,
+        getVehicleByGameID = function(id)
+            if id == 1000 and player then return { isLocal = true } end
+            return records[ids[id]]
+        end,
+        getVehicles = function() return records end,
         getVehicleByServerID = function(serverVID) return records[serverVID] end,
     },
     gameplay_traffic = {
@@ -104,7 +110,7 @@ jsonReadFile = function(path)
 end
 spawn = { spawnVehicle = function(model, config, pos, _, options)
     assert(model == "simple_traffic" and type(config.parts) == "table" and config.licenseName == "BJGPOOL")
-    assert(options.licenseText == config.licenseName and options.autoEnterVehicle == false and pos.z == -490)
+    assert(options.licenseText == config.licenseName and options.autoEnterVehicle == false and pos.z == (player or camera).z - 500)
     spawns = spawns + 1
     return makeVehicle(spawns, pos)
 end }
@@ -162,8 +168,16 @@ local stock = { { model = "simple_traffic", config = "vivace_base", weight = 100
 rx.ghostTrafficState({ active = true, generation = 5, catalogConfirmed = true, catalog = stock })
 rx.ghostTrafficPoolQuota(4, 25)
 rx.ghostTrafficPoolQuota(5, 2)
-player = vec3(5, 20, 10)
 local function tick(dt) service.onUpdate(dt, dt) end
+camera = vec3(900, 900, 50)
+local savedNearby = render.nearby
+render.nearby = function() error("no pool scan without an own vehicle") end
+beamjoy_ghostTrafficPool.update(1, nil, camera, true, true)
+assert(spawns == 0, "pool update without a position ignores the camera argument")
+tick(1)
+assert(spawns == 0, "free camera cannot spawn pool vehicles")
+render.nearby, camera = savedNearby, nil
+player = vec3(5, 20, 10)
 tick(1)
 tick(1)
 assert(spawns == 1 and marks == 1 and not last("ghostTrafficPoolRegister"), "only one unresolved spawn at a time")
@@ -184,6 +198,15 @@ tick(0.1)
 rx.ghostTrafficRealState(5, { serverVID = "1-1", active = false })
 for _ = 1, 4 do tick(1) end
 assert(spawns == 2, "steady quota does not spawn repeatedly")
+local parkedPosition = owner.pos
+player, camera = nil, vec3(900, 900, 50)
+rx.ghostTrafficPoolQuota(5, 0)
+render.nearby = function() error("no pool scan without an own vehicle") end
+tick(1)
+assert(spawns == 2 and objects[1] == owner and owner.pos == parkedPosition and objects[2],
+    "no focus leaves existing parked slots in place")
+rx.ghostTrafficPoolQuota(5, 2)
+render.nearby, player, camera = savedNearby, vec3(5, 20, 10), nil
 
 -- Verify collectVehicles relies on veh:getActive() and beamjoy_vehicles.vehicles[vid].isAi.
 do
@@ -1127,8 +1150,9 @@ do
         }
     end
     local playerCar = sceneCar(1000, 0, 0, 20)
+    local selectedCar = playerCar
     be = {
-        getPlayerVehicle = function() return playerCar end,
+        getPlayerVehicle = function() return selectedCar end,
         getObjectCount = function() return #scene end,
         getObject = function(_, index) return scene[index + 1] end,
         getObjectByID = function() end,
@@ -1146,7 +1170,7 @@ do
         scene = { playerCar }
         return pool
     end
-    local function step(pool) pool.update(0.4, vec3(0, 0, 10), nil, true, false) end
+    local function step(pool, ownVehicle) pool.update(0.4, vec3(0, 0, 10), nil, true, false, ownVehicle) end
     local function promotes()
         local list = {}
         for _, packet in ipairs(tx) do if packet[1] == "ghostTrafficPromote" then list[#list + 1] = packet end end
@@ -1195,6 +1219,45 @@ do
     step(pool)
     assert(#promotes() == 0, "non-urgent ghost keeps the 16 m spacing")
 
+    selectedCar = sceneCar(1003, 900, 900, -20)
+    selectedCar.getDirectionVector = function() return vec3(-1, 0, 0) end
+    local aiCar = sceneCar(1004, 300, 300, 0)
+    aiCar.jbeam = "simple_traffic"
+    playerCar.jbeam = "unicycle"
+    local savedGetByGameID, savedGetVehicles = extensions.MPVehicleGE.getVehicleByGameID,
+        extensions.MPVehicleGE.getVehicles
+    local savedRegistry = beamjoy_vehicles.vehicles
+    local mpRecords = {
+        { gameVehicleID = 1003, isLocal = false },
+        { gameVehicleID = 1004, isLocal = true },
+        { gameVehicleID = 1005, isLocal = true },
+        { gameVehicleID = 1000, isLocal = true },
+    }
+    local localObjects = { [1000] = playerCar, [1003] = selectedCar, [1004] = aiCar }
+    be.getObjectByID = function(_, id) return localObjects[id] end
+    extensions.MPVehicleGE.getVehicles = function() return mpRecords end
+    extensions.MPVehicleGE.getVehicleByGameID = function(id)
+        for _, record in ipairs(mpRecords) do
+            if record.gameVehicleID == id then return record end
+        end
+    end
+    beamjoy_vehicles.vehicles = { [1004] = { isAi = true } }
+    local targets = { { id = 1, x = 0, y = 6 }, { id = 2, x = 12, y = 0 }, { id = 3, x = -40, y = 0 } }
+    pool = newPool(1, targets)
+    step(pool, playerCar)
+    assert(#promotes() == 1 and promotes()[1][3] == 2,
+        "pool ranks ghosts using the supplied own vehicle's direction and speed while spectating")
+    assert(pool.getOwnPlayerVehicle() == playerCar, "remote, AI and missing cars are skipped; own unicycle counts")
+    pool = newPool(1, targets)
+    step(pool)
+    assert(#promotes() == 1 and promotes()[1][3] == 1,
+        "without an explicit own vehicle, pool ignores the spectated vehicle's motion")
+    local mp = extensions.MPVehicleGE
+    extensions.MPVehicleGE = nil
+    assert(pool.getOwnPlayerVehicle() == selectedCar, "without BeamMP the current vehicle is the fallback")
+    extensions.MPVehicleGE = mp
+    extensions.MPVehicleGE.getVehicleByGameID, extensions.MPVehicleGE.getVehicles = savedGetByGameID, savedGetVehicles
+    beamjoy_vehicles.vehicles = savedRegistry
     be, tx, rx = savedBe, savedTx, savedRx
 end
 

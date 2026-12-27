@@ -165,7 +165,12 @@ send(2, gen, 2, 1, 1, {})
 send(1, gen, 2, 1, 1, {})
 assert(svc.getSnapshot()[150])
 
-clock = clock + 4
+clock = clock + 5
+svc.onSlowUpdate()
+local currentHost, currentAssignment = lastAssignment()
+assert(currentHost == 1 and currentAssignment.generation == assignment.generation,
+    "five seconds of host silence do not reset the generation")
+clock = clock + 5
 svc.onSlowUpdate()
 local nextPID, nextAssignment = lastAssignment()
 assert(nextPID == 3 and nextAssignment.generation > assignment.generation)
@@ -203,25 +208,54 @@ for _, packet in ipairs(packets) do
     if packet[1] == 1 and not packet[2]:match("%[%]%]$") then preserved = true end
 end
 assert(preserved, "transient GetPositionRaw failure keeps last known focus and AOI stream")
--- Removing the player's last non-AI vehicle (empty or AI-only) clears lastFoci immediately.
+-- Keep the last focus while a vehicle is being replaced, then expire both focus and AOI cache.
 MP.GetPositionRaw = originalGetPos
 players[1].vehicles = {}
+clock = clock + 3
 packets = {}
 svc.onSlowUpdate()
-local clearedFoci = false
-for _, packet in ipairs(packets) do
-    if packet[1] == 1 and packet[2]:match('"foci"') and packet[2]:match("%[%]%]$") then clearedFoci = true end
+local function assertFocus(suffix)
+    for _, packet in ipairs(packets) do
+        if packet[1] == 1 and packet[2]:match('^%["foci"') then
+            assert(packet[2]:sub(-#suffix) == suffix, "unexpected host foci: " .. packet[2])
+            return
+        end
+    end
+    error("host did not receive a focus update")
 end
-assert(clearedFoci, "deleting last ordinary vehicle clears focus and lastFoci")
+assertFocus("[[1,-900000,-900000]]]")
+assert(svc.getSnapshot()[5], "the ghost snapshot survives a short vehicle replacement")
+send(1, assignment.generation, 6, 1, 1, { { 5, -9000000, -9000000, 0, 0, 0 } })
 players[1].vehicles = { [1] = { isAi = true } }
+clock = clock + 8
 packets = {}
 svc.onSlowUpdate()
-local aiOnlyCleared = false
-for _, packet in ipairs(packets) do
-    if packet[1] == 1 and packet[2]:match('"foci"') and packet[2]:match("%[%]%]$") then aiOnlyCleared = true end
-end
-assert(aiOnlyCleared, "AI-only vehicle list does not preserve stale player focus")
+assertFocus("[]]")
+local distant = { 6, 9000000, -9000000, 0, 0, 0 }
+send(1, assignment.generation, 7, 1, 1, { distant })
+assert(packets[#packets][2]:find(encode(distant), 1, true), "expired lastFoci no longer filters the AOI stream")
+
+-- A disconnect clears grace immediately, including if the player reconnects without a vehicle.
 players[1].vehicles = { [0] = {} }
+connect(3)
+svc.refreshFoci()
+players[1].vehicles = {}
+svc.onPlayerDisconnect(1)
+local reconnectHost, reconnectAssignment = lastAssignment()
+assert(reconnectHost == 3 and #reconnectAssignment.foci == 1 and reconnectAssignment.foci[1][1] == 3,
+    "a disconnected player is removed from the focus list immediately")
+connect(1)
+packets = {}
+send(3, reconnectAssignment.generation, 1, 1, 1, { distant })
+local reconnected = false
+for _, packet in ipairs(packets) do
+    if packet[1] == 1 and packet[2]:find(encode(distant), 1, true) then reconnected = true end
+end
+assert(reconnected, "reconnecting without a vehicle does not restore stale lastFoci")
+svc.onPlayerDisconnect(3)
+players[1].vehicles = { [0] = {} }
+pid, assignment = lastAssignment()
+assert(pid == 1)
 local settingsGen = assignment.generation
 for _, change in ipairs({
     function() conf.models = { "agenty_traffic_fixture" } end,

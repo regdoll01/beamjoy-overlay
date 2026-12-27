@@ -4,10 +4,11 @@ local EVENT = "BJGhostTrafficSnap"
 local AOI = 550
 local MAX_BYTES = 3799
 local PART_SIZE = 50
-local HOST_TIMEOUT = 4
+local HOST_TIMEOUT = 10
+local FOCUS_GRACE = 10
 local generation, sequence = 0, 0
 local hostPID, lastReceived, incoming
-local snapshot, foci, lastFoci, ready = {}, {}, {}, {}
+local snapshot, foci, lastFoci, lastFociAt, ready = {}, {}, {}, {}, {}
 local enabled, maxGhosts
 local retryAt = {}
 local relaySecond, relayed, metaSecond = 0, 0, nil
@@ -128,19 +129,20 @@ local function position(player)
 end
 
 local function refreshFoci()
+    local now = GetCurrentTime()
     for pid in pairs(foci) do
-        if not ready[pid] then foci[pid], lastFoci[pid] = nil, nil end
+        if not ready[pid] then foci[pid], lastFoci[pid], lastFociAt[pid] = nil, nil, nil end
     end
     for _, player in pairs(services_players.players) do
         local pid = player.playerID
         if ready[pid] then
             local pos, hasVehicle = position(player)
             if pos then
-                foci[pid], lastFoci[pid] = pos, pos
-            elseif hasVehicle and lastFoci[pid] then
+                foci[pid], lastFoci[pid], lastFociAt[pid] = pos, pos, now
+            elseif lastFoci[pid] and (hasVehicle or (lastFociAt[pid] and now - lastFociAt[pid] <= FOCUS_GRACE)) then
                 foci[pid] = lastFoci[pid]
             else
-                foci[pid], lastFoci[pid] = nil, nil
+                foci[pid], lastFoci[pid], lastFociAt[pid] = nil, nil, nil
             end
         end
     end
@@ -273,7 +275,7 @@ local function settingsChanged()
 end
 
 local function onMapChanged()
-    ready, foci, lastFoci = {}, {}, {}
+    ready, foci, lastFoci, lastFociAt = {}, {}, {}, {}
     if enabled then reset() end
 end
 
@@ -294,7 +296,7 @@ local function clientReady(ctxt)
 end
 
 local function onPlayerDisconnect(playerID)
-    ready[playerID], foci[playerID], lastFoci[playerID], retryAt[playerID] = nil, nil, nil, nil
+    ready[playerID], foci[playerID], lastFoci[playerID], lastFociAt[playerID], retryAt[playerID] = nil, nil, nil, nil, nil
     services_ghostTrafficPool.disconnect(playerID)
     if not enabled then return end
     if not next(ready) then
