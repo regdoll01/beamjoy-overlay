@@ -214,6 +214,7 @@ local function roadValues(track, id, x, y, hx, hy, near)
     end
     local s, lane
     edge, s, lane = roads.closest(x, y, hx, hy, 12)
+    if track.roadEdge ~= edge then track.nearZ = nil end
     track.roadEdge, track.roadProfOk = edge, false
     if not edge then return end
     local _, _, z = roads.point(edge, s, lane)
@@ -284,6 +285,9 @@ local function update(dt, camera, shapes)
             local rmax = 0.5
             if useProfile and near then
                 local nz, npt, nrt, nrmax
+                if track and track.nearZ ~= nil and (track.nearEdge ~= edge or math.abs(track.nearZ - edgeZ) > 1.5) then
+                    track.nearZ = nil
+                end
                 if track and track.nearZ ~= nil then
                     local dx, dy = x - track.nearX, y - track.nearY
                     local dist2 = dx * dx + dy * dy
@@ -298,6 +302,7 @@ local function update(dt, camera, shapes)
                     if track and nz ~= nil then
                         track.nearX, track.nearY, track.nearHx, track.nearHy = x, y, hx, hy
                         track.nearZ, track.nearPt, track.nearRt, track.nearRmax = nz, npt, nrt, nrmax
+                        track.nearEdge = edge
                     end
                 end
                 if nz then

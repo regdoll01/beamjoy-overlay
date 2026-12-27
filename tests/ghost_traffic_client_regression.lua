@@ -664,6 +664,34 @@ do
     be = previousBe
 end
 
+do
+    local closest, point, surface = roads.closest, roads.point, roads.surface
+    local camera = vec3(0, 10, 5)
+    for _, switchEdge in ipairs({ true, false }) do
+        local firstEdge = { dx = 1, dy = 0, dz = 0, length = 10 }
+        local nextEdge = switchEdge and { dx = 1, dy = 0, dz = 0, length = 10 } or firstEdge
+        local height, samples = 5, 0
+        roads.closest = function(x) return x < 0.5 and firstEdge or nextEdge, x, 1 end
+        roads.point = function() return 0, 0, height end
+        roads.surface = function()
+            samples = samples + 1
+            return height
+        end
+        roads.beginFrame()
+        render.receive({ { 1, 0, 0, 90, 0, 0 } })
+        render.update(0.2, camera, "traffic.dae")
+        assert(samples == 4 and position.z == 5, "the initial near pose is sampled")
+        height = switchEdge and 5.75 or 7
+        render.receive({ { 1, 10, 0, 90, 0, 0 } })
+        render.update(0.2, camera, "traffic.dae")
+        assert(samples == 8 and position.z == height, switchEdge
+            and "a new edge invalidates near height even on rayHalf"
+            or "an edge height gap above 1.5 m invalidates near height even on rayHalf")
+        render.reset()
+    end
+    roads.closest, roads.point, roads.surface = closest, point, surface
+end
+
 -- Smooth Bezier corner trajectory and bendV2 deceleration in ghostTrafficSim.
 nodes = {
     a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
