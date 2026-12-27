@@ -21,7 +21,7 @@ local sceneVehicles = {}
 be = {
     getObjectByID = function(_, id) return objects[id] end,
     getPlayerVehicle = function() return player and { getPosition = function() return player end } end,
-    getObjectsCount = function()
+    getObjectCount = function()
         sceneVehicles = {}
         for _, veh in pairs(objects) do sceneVehicles[#sceneVehicles + 1] = veh end
         if player then

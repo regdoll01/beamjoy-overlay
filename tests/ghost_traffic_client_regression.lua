@@ -257,7 +257,7 @@ jsonEncode = function() return "[]" end
 TriggerServerEvent = noop
 getCameraPosition = noop
 be.getPlayerVehicle = noop
-be.getObjectsCount = function() return 0 end
+be.getObjectCount = function() return 0 end
 beamjoy_communications = {
     addHandler = function(name, callback) handlers[name] = callback; return name end,
     removeHandler = noop,

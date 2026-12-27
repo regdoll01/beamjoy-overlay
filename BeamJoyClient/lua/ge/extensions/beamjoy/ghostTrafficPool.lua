@@ -19,7 +19,7 @@ end
 local function collectVehicles(withMotion, excludeId)
     local vehicles = {}
     local mp = network()
-    for i = 0, be:getObjectsCount() - 1 do
+    for i = 0, be:getObjectCount() - 1 do
         local veh = be:getObject(i)
         if veh and (veh.active == 1 or veh.active == true) then
             local id = veh:getID()
