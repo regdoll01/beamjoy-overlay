@@ -208,7 +208,8 @@ local function roadValues(track, id, x, y, hx, hy, near)
         local projectedS = track.roadS + dx * edge.dx + dy * edge.dy
         if projectedS >= 0 and projectedS <= edge.length and ((dist2 < 0.25 and dot > 0.995)
             or (not near and (frameNo + id) % 3 ~= 0 and dist2 < 4.0 and dot > 0.985)) then
-            return edge, track.roadS, track.roadLane, track.roadZ, track.roadSlope
+            local offset = (dx * hx + dy * hy) * track.roadSlope
+            return edge, track.roadS, track.roadLane, track.roadZ + offset, track.roadSlope, offset
         end
     end
     local s, lane
@@ -220,7 +221,7 @@ local function roadValues(track, id, x, y, hx, hy, near)
     track.roadS, track.roadLane = s, lane
     track.roadX, track.roadY, track.roadHx, track.roadHy = x, y, hx, hy
     track.roadZ, track.roadSlope = z, slope
-    return edge, s, lane, z, slope
+    return edge, s, lane, z, slope, 0
 end
 
 local function profileValues(track, edge, s, lane)
@@ -234,6 +235,11 @@ local function profileValues(track, edge, s, lane)
     return z, roll
 end
 
+local function cameraForwardXY()
+    local direction = getCameraForward()
+    if direction then return direction.x, direction.y end
+end
+
 local function update(dt, camera, shapes)
     frameNo = frameNo + 1
     time = time + dt
@@ -245,11 +251,13 @@ local function update(dt, camera, shapes)
     local nearby = lightState and lightState.isNight and {} or nil
     local cfx, cfy
     if getCameraForward then
-        local ok, direction = pcall(getCameraForward)
-        if ok and direction then
-            local x, y = direction.x, direction.y
-            local length = math.sqrt(x * x + y * y)
-            if length > 1e-6 then cfx, cfy = x / length, y / length end
+        local ok, x, y = pcall(cameraForwardXY)
+        if ok and type(x) == "number" and type(y) == "number" then
+            local length2 = x * x + y * y
+            if length2 > 1e-12 and length2 < math.huge then
+                local length = math.sqrt(length2)
+                cfx, cfy = x / length, y / length
+            end
         end
     end
     local rendered = {}
@@ -268,7 +276,7 @@ local function update(dt, camera, shapes)
         local track = tracks[id]
         if z == nil then
             local near = d2 < NEAR_RAY_DISTANCE ^ 2
-            local edge, s, lane, edgeZ, slope = roadValues(track, id, x, y, hx, hy, near)
+            local edge, s, lane, edgeZ, slope, offset = roadValues(track, id, x, y, hx, hy, near)
             if not edge then
                 release(id)
                 return
@@ -296,11 +304,11 @@ local function update(dt, camera, shapes)
                     z, pt, rt, rmax = nz, npt, nrt, nrmax
                 else
                     local pz, prl = profileValues(track, edge, s, lane)
-                    z, pt, rt, rmax = pz, slope, prl or 0, BANK_MAX
+                    z, pt, rt, rmax = pz + offset, slope, prl or 0, BANK_MAX
                 end
             elseif useProfile and d2 <= RAY_DISTANCE ^ 2 then
                 local pz, prl = profileValues(track, edge, s, lane)
-                z, pt, rt, rmax = pz, slope, prl or 0, BANK_MAX
+                z, pt, rt, rmax = pz + offset, slope, prl or 0, BANK_MAX
             else
                 z, pt, rt = edgeZ, slope, 0
             end

@@ -110,7 +110,8 @@ local function buildCatalog(native, selection)
                     if smart and a.weight ~= b.weight then return a.weight > b.weight end
                     return a.key < b.key
                 end)
-                if smart and candidates[1].weight > 0 then
+                local weighted = smart and candidates[1].weight > 0
+                if weighted then
                     while candidates[#candidates].weight <= 0 do
                         byKey[candidates[#candidates].key] = nil
                         table.remove(candidates)
@@ -120,6 +121,7 @@ local function buildCatalog(native, selection)
                     local families, familyKeys, ordered = {}, {}, {}
                     local rounds = 0
                     for _, entry in ipairs(candidates) do
+                        if not weighted then entry.weight = 1 end
                         local family = entry.config:match("^([^_/]+)") or entry.config
                         if entry.config:find("/", 1, true) then family = entry.model .. ":" .. family end
                         if not families[family] then
@@ -132,7 +134,7 @@ local function buildCatalog(native, selection)
                     end
                     table.sort(familyKeys, function(a, b)
                         local wa, wb = families[a][1].weight, families[b][1].weight
-                        if smart and wa ~= wb then return wa > wb end
+                        if weighted and wa ~= wb then return wa > wb end
                         return a < b
                     end)
                     for round = 1, rounds do
@@ -142,7 +144,7 @@ local function buildCatalog(native, selection)
                         end
                     end
                     candidates = ordered
-                elseif not smart or candidates[1].weight <= 0 then
+                elseif not weighted then
                     -- Visit the middle of each remaining range to spread picks across trims.
                     local ranges, ordered = { { 1, #candidates } }, {}
                     for _, range in ipairs(ranges) do
@@ -370,10 +372,11 @@ local function sendSnapshot()
 end
 
 local function flushSnapshotChunks()
-    local remaining = #pendingChunks - nextChunk + 1
+    local count = #pendingChunks
+    local remaining = count - nextChunk + 1
     if remaining == 0 then return end
-    -- Keep the batch's budget until it drains so the tail fits before the next snapshot.
-    local budget = math.min(remaining, 4, math.ceil(#pendingChunks / 4))
+    -- Drain larger batches in at most three frames, including at low frame rates.
+    local budget = math.min(remaining, count > 4 and math.ceil(count / 3) or 1)
     for _ = 1, budget do
         local data = jsonEncode(pendingChunks[nextChunk])
         if #data < 3800 then TriggerServerEvent(EVENT, data) end
@@ -440,11 +443,10 @@ local function onUpdate(dt, dtSim)
         end
         if roadReady then
             local stepDt = dtSim or dt
-            for slice = 1, SIM_SLICES do sliceDt[slice] = (sliceDt[slice] or 0) + stepDt end
+            for slice = 1, SIM_SLICES do sliceDt[slice] = math.min(0.15, (sliceDt[slice] or 0) + stepDt) end
             if simSlice == 1 then updateObstacles() end
-            local advanceDt = math.min(sliceDt[simSlice], 0.15)
-            sim.advanceStep(advanceDt, simSlice, SIM_SLICES)
-            sliceDt[simSlice] = sliceDt[simSlice] - advanceDt
+            sim.advanceStep(sliceDt[simSlice], simSlice, SIM_SLICES)
+            sliceDt[simSlice] = 0
             simSlice = simSlice % SIM_SLICES + 1
         end
         elapsed = elapsed + dt

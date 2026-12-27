@@ -389,11 +389,44 @@ do
     render.showGhost(1)
     render.update(0, camera, "traffic.dae")
     assert(shown == initialShown + 3 and allocated == initialAllocated + 2, "a pooled slot is shown once again")
+    previousTransforms = transformed
+    getCameraForward = function() return { x = "invalid", y = 1 } end
+    render.update(0, camera, "traffic.dae")
+    getCameraForward = function() return vec3(0, 0, 1) end
+    render.update(0, camera, "traffic.dae")
+    assert(transformed == previousTransforms + 4, "invalid and vertical camera directions disable culling")
     render.reset()
     render.update(0, camera, "traffic.dae")
     assert(polls == 3, "reset clears the cached light state")
     render.reset()
     roads.closest, roads.profile, core_environment, getCameraForward = closest, profile, nil, nil
+end
+do
+    local flatNodes, closest = nodes, roads.closest
+    local searches = 0
+    roads.closest = function(...)
+        searches = searches + 1
+        return closest(...)
+    end
+    nodes = {
+        a = { pos = vec3(-20, 12, -7), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(20, 12, 13), radius = 4 },
+    }
+    assert(roads.build())
+    roads.beginFrame()
+    render.receive({ { 2, 0, 120, 90, 0, 1 } })
+    render.update(0, vec3(-100, 12, 3), "traffic.dae")
+    local x, z = position.x, position.z
+    render.receive({ { 2, 15, 120, 90, 0, 1 } })
+    render.update(0.12, vec3(-100, 12, 3), "traffic.dae")
+    assert(searches == 1 and position.x - x > 0.5 and math.abs(position.z - z - (position.x - x) * 0.5) < 1e-6,
+        "a staggered frame corrects the cached profile height on a grade")
+    render.update(0.12, vec3(-180, 12, 3), "traffic.dae")
+    assert(searches == 1 and math.abs(position.z - z - (position.x - x) * 0.5) < 1e-6,
+        "the cached graph height follows the same grade outside profile range")
+    render.reset()
+    nodes, roads.closest = flatNodes, closest
+    assert(roads.build())
 end
 do
     local surface = roads.surface
@@ -1442,8 +1475,8 @@ assert(simSteps[5][2] == 1 and math.abs(simSteps[5][1] - 0.08) < 1e-6 and obstac
 ghostTraffic.onUpdate(0, 0.20)
 assert(simSteps[6][2] == 2 and simSteps[6][1] == 0.15, "a long interval caps the simulation step")
 for _ = 1, 4 do ghostTraffic.onUpdate(0, 0) end
-assert(simSteps[10][2] == 2 and math.abs(simSteps[10][1] - 0.11) < 1e-6,
-    "the next visit to a slice picks up the time left by a capped step")
+assert(simSteps[10][2] == 2 and simSteps[10][1] == 0,
+    "elapsed time above the cap is discarded instead of delaying later frames")
 assert(#catalogs == 1 and catalogs[1][1] == 5 and #catalogs[1][2] == 8)
 local firstCatalog, present, modelWeights = catalogs[1][2], {}, {}
 for _, entry in ipairs(firstCatalog) do
@@ -1548,6 +1581,19 @@ do
                 "smart selection ranks the best-weighted family and trim first")
         end
     end
+    jsonReadFile = function() return { Population = 0 } end
+    handlers.ghostTrafficHostAssign({ generation = 15, lastSnapshot = {}, foci = {},
+        selection = { models = { "simple_traffic" }, smartSelection = true } })
+    ghostTraffic.onUpdate(1)
+    local choices = catalogs[9][2]
+    assert(#choices == 8)
+    local families = {}
+    for _, entry in ipairs(choices) do
+        local family = entry.config:match("^([^_/]+)")
+        assert(not families[family] and entry.weight == 10000,
+            "all-zero smart weights fall back to equal weight across distinct families")
+        families[family] = true
+    end
 end
 do
     local function compactJson(value)
@@ -1597,11 +1643,11 @@ do
     packets = {}
     for i = 1, 1001 do snapshotIds[i] = 2147483647 - i end
     ghostTraffic.onUpdate(5.01)
-    assert(#packets == 4, "a twenty-part snapshot starts with four chunks")
-    for _ = 1, 4 do
+    assert(#packets == 7, "a twenty-part snapshot starts with seven chunks")
+    for _ = 1, 2 do
         local sent = #packets
-        ghostTraffic.onUpdate(0.04)
-        assert(#packets > sent and #packets - sent <= 4, "a large snapshot keeps draining across frames")
+        ghostTraffic.onUpdate(0.05)
+        assert(#packets > sent and #packets - sent <= 7, "a large snapshot keeps draining at 20 FPS")
     end
     assert(#packets == 20, "all twenty chunks arrive within one snapshot interval")
     for part, packet in ipairs(packets) do
