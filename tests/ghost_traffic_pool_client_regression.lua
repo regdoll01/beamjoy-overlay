@@ -410,10 +410,52 @@ do
     sim.setObstacles({ { x = 15, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
     for _ = 1, 20 do sim.advance(0.15) end
     assert(sim.snapshot()[1][3] > 0, "ghost clears the intersection after the real AI passes")
+
+    -- Oblique crossing (yaw = 28 deg -> dot ~= 0.47, inside former [0.45, 0.50) dead zone):
+    -- ghost yields to real AI at (-6.5, 0), and capReal must NOT stop the real AI.
+    local obliqueNodes = {
+        wx = { pos = vec3(-40, 0, 10), radius = 4, links = { ex = { inNode = "wx", oneWay = true } } },
+        ex = { pos = vec3(40, 0, 10), radius = 4 },
+        sa = { pos = vec3(-1.6 - 20 * math.sin(math.rad(28)), -3.1 - 20 * math.cos(math.rad(28)), 10), radius = 4,
+            links = { na = { inNode = "sa", oneWay = true } } },
+        na = { pos = vec3(-1.6 + 20 * math.sin(math.rad(28)), -3.1 + 20 * math.cos(math.rad(28)), 10), radius = 4 },
+    }
+    nodes = obliqueNodes
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 201, -16, -31, 28, 0, 0 } })
+    sim.setObstacles({ { x = -6.5, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    sim.advance(0.15)
+    assert(sim.snapshot()[1][5] == 0, "oblique crossing ghost yields to the real AI car")
+    drawSnapshot({ { 201, -16, -31, 28, 0, 0 } }, 4)
+    owner.pos = vec3(-6.5, 0, 10)
+    owner.speed.x = 10
+    owner.ai = 'ai.setMode("traffic")'
+    tick(0.15)
+    assert(owner.ai == 'ai.setMode("traffic")', "capReal does not stop real AI for an oblique yielding ghost (dot ~= 0.47)")
+    sim.setObstacles({ { x = 15, y = 0, hx = 1, hy = 0, speed = 10, vx = 10, vy = 0 } })
+    for _ = 1, 20 do sim.advance(0.15) end
+    assert(sim.snapshot()[1][3] > 0, "oblique ghost clears after real AI passes")
+
+    -- Fork/junction at (0, 0): ghost at (-7, 0) ahead of real AI at (-11, 0) along +X must NOT yield backwards.
+    local forkNodes = {
+        a = { pos = vec3(-40, 0, 10), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(0, 0, 10), radius = 4, links = { c = { inNode = "b", oneWay = true }, d = { inNode = "b", oneWay = true } } },
+        c = { pos = vec3(40, 0, 10), radius = 4 },
+        d = { pos = vec3(0, 40, 10), radius = 4 },
+    }
+    nodes = forkNodes
+    assert(roads.build())
+    sim.reset()
+    sim.restore({ { 202, -70, 0, 90, 0, 0 } })
+    sim.setObstacles({ { x = -11, y = 0, hx = 1, hy = 0, speed = 5, vx = 5, vy = 0 } })
+    for _ = 1, 15 do sim.advance(0.15) end
+    assert(sim.snapshot()[1][2] > -40 and sim.snapshot()[1][5] > 0, "ghost ahead of a real car at a fork keeps driving instead of yielding backwards")
+
     nodes = savedNodes
     assert(roads.build())
     sim.reset()
-    drawSnapshot({ row1, row2 }, 4)
+    drawSnapshot({ row1, row2 }, 5)
 end
 
 rx.ghostTrafficPoolQuota(5, 1)

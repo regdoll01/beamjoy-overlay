@@ -233,7 +233,7 @@ local function trafficLimit(grid, position, desired, reach, state)
     return desired
 end
 
-local function nextEdgeLimit(ghost, occupancy, grid, reach, state)
+local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state)
     local nextEdge = ensureNextEdge(ghost)
     local toEnd = ghost.edge.length - ghost.s
     if nextEdge and toEnd < reach then
@@ -275,6 +275,7 @@ local function nextEdgeLimit(ghost, occupancy, grid, reach, state)
     end
     if ghost.edge.next and #ghost.edge.next >= 2 and toEnd >= 7 and toEnd < 30 then
         local jx, jy = ghost.edge.b.x, ghost.edge.b.y
+        local gx, gy, hx, hy = position.x, position.y, position.hx, position.hy
         local r = 12
         for ix = math.floor((jx - r) / CELL), math.floor((jx + r) / CELL) do
             local column = grid[ix]
@@ -284,8 +285,9 @@ local function nextEdgeLimit(ghost, occupancy, grid, reach, state)
                     if cell then
                         for _, other in ipairs(cell) do
                             if not other.id then
+                                local ahead = (other.x - gx) * hx + (other.y - gy) * hy
                                 local dx, dy = other.x - jx, other.y - jy
-                                if dx * dx + dy * dy < r * r then
+                                if ahead > 0 and dx * dx + dy * dy < r * r then
                                     considerConstraint(state, math.max(0, toEnd - 7), 0, true, 0, 0)
                                 end
                             end
@@ -303,7 +305,7 @@ local function move(ghost, dt, grid, position, occupancy)
     local reach = math.max(LOOK_AHEAD, math.min(MAX_LOOK_AHEAD, 12 + v * 1.8))
     local state = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
     local desired = trafficLimit(grid, position, ghost.edge.speed, reach, state)
-    local nextEdge = nextEdgeLimit(ghost, occupancy, grid, reach, state)
+    local nextEdge = nextEdgeLimit(ghost, occupancy, grid, position, reach, state)
     local leader = ghost.leader
     if leader then
         considerConstraint(state, leader.s - ghost.s, leader.speed, false, STOP_GAP_GHOST, MIN_GAP_GHOST)

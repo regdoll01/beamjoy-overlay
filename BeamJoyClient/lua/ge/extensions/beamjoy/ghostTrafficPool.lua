@@ -453,7 +453,7 @@ local function capReal(veh, state, p, direction, vehicles)
         local dot = ohx and ohy and (hx * ohx + hy * ohy) or nil
         -- Ghosts yield to real cars in ghostTrafficSim; avoid capping a real AI car for a
         -- stopped/yielding crossing or oncoming ghost so the two never deadlock at an intersection.
-        if not isReal and dot and dot < 0.45 then
+        if not isReal and dot and dot < 0.55 then
             if dot <= -0.35 or (ospeed or 0) < 1.5 or lateral >= 2.2 or along >= 10 then
                 return
             end
