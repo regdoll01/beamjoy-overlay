@@ -11,6 +11,7 @@ local META_INTERVAL, META_LIMIT = 5, 300
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
 local maxGhosts, restorePending = 120, false
 local frames, received, metadata = {}, {}, {}
+local foci = {}
 local handlers, listening = {}, false
 local pendingMeta, seenMeta, metaElapsed = {}, {}, 0
 
@@ -23,6 +24,7 @@ local function acceptState(state)
     if state.generation > generation then
         generation = state.generation
         assignment, seq, elapsed = nil, 0, 0
+        foci = {}
         frames, received, metadata = {}, {}, {}
         pendingMeta, seenMeta, metaElapsed = {}, {}, 0
         sim.reset()
@@ -42,13 +44,18 @@ local function acceptState(state)
     publishState()
 end
 
+local function setFoci(rows)
+    foci = rows or {}
+    sim.setFoci(foci)
+end
+
 local function hostAssign(data)
     if data.generation < generation then return end
     if data.generation > generation then
         acceptState({ active = true, generation = data.generation, maxGhosts = data.maxGhosts, reset = data.reset })
     end
     assignment, restorePending, seq, elapsed = data, true, 0, 0
-    sim.setFoci(data.foci)
+    setFoci(data.foci)
 end
 
 local function onPacket(data)
@@ -78,7 +85,7 @@ local function onPacket(data)
         for _, row in ipairs(rows) do relevant[row[1]] = metadata[row[1]] end
         metadata = relevant
     elseif assignment then
-        sim.setFoci(rows)
+        setFoci(rows)
     end
 end
 
@@ -97,6 +104,30 @@ local function sendSnapshot()
     end
 end
 
+local function updateObstacles()
+    local obstacles = beamjoy_ghostTrafficPool.collectVehicles(true)
+    local covered = {}
+    for _, obstacle in ipairs(obstacles) do
+        if obstacle.playerId then covered[obstacle.playerId] = true end
+    end
+    local vehicleCount = #obstacles
+    for _, focus in ipairs(foci) do
+        local pid, x, y = focus[1], focus[2], focus[3]
+        if not covered[pid] then
+            local nearby = false
+            for i = 1, vehicleCount do
+                local car = obstacles[i]
+                if (car.x - x) ^ 2 + (car.y - y) ^ 2 < 3 ^ 2 then
+                    nearby = true
+                    break
+                end
+            end
+            if not nearby then obstacles[#obstacles + 1] = { x = x, y = y } end
+        end
+    end
+    sim.setObstacles(obstacles)
+end
+
 local function onUpdate(dt, dtSim)
     if not active then return end
     local cameraPosition = getCameraPosition()
@@ -112,7 +143,10 @@ local function onUpdate(dt, dtSim)
             restorePending = false
             sim.restore(assignment.lastSnapshot)
         end
-        if roadReady then sim.advance(math.min(dtSim or dt, 0.15)) end
+        if roadReady then
+            updateObstacles()
+            sim.advance(math.min(dtSim or dt, 0.15))
+        end
         elapsed = elapsed + dt
         if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
@@ -142,6 +176,7 @@ end
 local function clear()
     active, generation, assignment = false, -1, nil
     frames, received, metadata = {}, {}, {}
+    foci = {}
     pendingMeta, seenMeta, metaElapsed = {}, {}, 0
     sim.reset()
     beamjoy_ghostTrafficPool.clear()

@@ -47,6 +47,63 @@ assert(edge and edge.dx > 0)
 sim.advance(0.1)
 assert(rays == 0)
 
+nodes = {
+    a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(50, 0, 3) },
+    d = { pos = vec3(0, -20, 3), links = { e = { inNode = "d", oneWay = true } } },
+    e = { pos = vec3(0, 40, 3) },
+}
+assert(roads.build())
+local function states()
+    local result = {}
+    for _, row in ipairs(sim.snapshot()) do result[row[1]] = row end
+    return result
+end
+
+sim.restore({ { 1, -30, 0, 90, 140, 0 }, { 2, 20, 0, 90, 0, 0 } })
+sim.advance(0.15)
+local cars = states()
+assert(cars[1][5] == 0 and cars[1][2] == -30, "stop behind a ghost on the next edge")
+
+sim.restore({ { 1, -260, 0, 90, 140, 0 } })
+sim.setObstacles({ { x = -5, y = 0, hx = 0, hy = 1, speed = 0 } })
+sim.advance(0.15)
+assert(states()[1][5] < 140, "brake for a stationary player even with a different heading")
+for _ = 1, 60 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][5] == 0 and cars[1][2] <= -110, "stop with space before the player's car")
+sim.setObstacles({ { x = -5, y = 0 } })
+sim.restore({ { 1, -100, 0, 90, 100, 0 } })
+sim.advance(0.15)
+assert(states()[1][5] == 0, "a focus without heading is still an obstacle")
+sim.setObstacles({})
+
+sim.restore({ { 1, -40, 0, 90, 0, 0 }, { 2, 0, -40, 0, 0, 0 } })
+sim.advance(0.15)
+cars = states()
+assert(cars[1][5] > 0 and cars[2][5] == 0, "only the lower ID proceeds at equal crossing distances")
+for _ = 1, 40 do sim.advance(0.15) end
+cars = states()
+assert(cars[1][2] > 0 and cars[2][3] > 0, "both ghosts eventually clear the intersection")
+
+sim.restore({ { 1, -200, 0, 90, 360, 0 }, { 2, -120, 0, 90, 0, 0 } })
+sim.advance(0.15)
+cars = states()
+assert(cars[2][2] - cars[1][2] >= 60, "a fast follower cannot close the same-edge gap below six metres")
+
+nodes = {
+    a = { pos = vec3(360, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(370, 0, 3) },
+}
+assert(roads.build())
+sim.reset()
+sim.setFoci({ { 1, 0, 0 } })
+sim.setObstacles({ { x = 365, y = 0 } })
+assert(#sim.fill(1) == 0, "do not spawn beside a real car")
+sim.setObstacles({})
+assert(#sim.fill(1) == 1, "the same road can spawn traffic once clear")
+
 local allocated, deleted = 0, 0
 local position
 MatrixF = function()
@@ -75,6 +132,11 @@ createObject = function(kind)
     }
 end
 scenetree = { findObject = function() end }
+nodes = {
+    a = { pos = vec3(-20, 12, 3), radius = 4, links = { b = { inNode = "a" } } },
+    b = { pos = vec3(20, 12, 3), radius = 4 },
+}
+assert(roads.build())
 render.receive({ { 3, 0, 100, 359, 100, 0 } })
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 assert(allocated == 1 and rays == 1 and position.z == 3)
@@ -184,7 +246,7 @@ local malformedPacket, newIds, handlers, meta = nil, {}, {}, {}
 local function noop() end
 package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"] = { reset = noop, build = function() return true end }
 package.loaded["ge/extensions/beamjoy/ghostTrafficSim"] = {
-    reset = noop, setFoci = noop, restore = noop, advance = noop, snapshot = function() return {} end,
+    reset = noop, setFoci = noop, setObstacles = noop, restore = noop, advance = noop, snapshot = function() return {} end,
     fill = function() return newIds end,
 }
 package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = { reset = noop, update = noop }
@@ -195,6 +257,7 @@ jsonEncode = function() return "[]" end
 TriggerServerEvent = noop
 getCameraPosition = noop
 be.getPlayerVehicle = noop
+be.getObjectsCount = function() return 0 end
 beamjoy_communications = {
     addHandler = function(name, callback) handlers[name] = callback; return name end,
     removeHandler = noop,
