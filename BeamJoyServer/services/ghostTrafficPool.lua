@@ -4,8 +4,9 @@ local PLATE = "BJGPOOL"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local catalog, allowedModels = DEFAULT_CATALOG, { simple_traffic = true }
 local ACK_TIMEOUT, COOLDOWN, URGENT_COOLDOWN = 3, 5, 1.5
-local generation, host, limit, ready, foci, clock
-local perPlayerLimit, promoteDist, demoteDist
+local PAUSE_RETRY_INTERVAL = 1
+local generation, host, ready, foci, clock
+local activeLimit, poolLimit, perPlayerLimit, promoteDist, demoteDist
 local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
 local lease, freeSlots, slotSeq = 0, nil, 0
 
@@ -23,6 +24,18 @@ end
 
 local function send(pid, event, ...)
     communications_tx.sendToPlayer(pid, event, generation, ...)
+end
+
+local function pauseSimulation(slot, time)
+    slot.nextPauseAt = time + PAUSE_RETRY_INTERVAL
+    send(host, "ghostTrafficSimPause", slot.ghostId, slot.lastPose or slot.pose)
+end
+
+local function reconcileMissingPause(id)
+    local slot = occupied[id]
+    if not host or not slot then return end
+    local time = now()
+    if time >= slot.nextPauseAt then pauseSimulation(slot, time) end
 end
 
 local function realState(slot, active, pid, pose)
@@ -45,10 +58,21 @@ local function isIdle(slot, counts)
         and counts[slot.pid] <= (quotas[slot.pid] or 0)
 end
 
+local function countOccupied()
+    local count = 0
+    for _ in pairs(occupied) do count = count + 1 end
+    return count
+end
+
 local function publishAvailability(pid)
-    local count, counts = 0, slotCounts()
-    for _, slot in pairs(vehicles) do
-        if isIdle(slot, counts) then count = count + 1 end
+    local count = 0
+    local capacity = activeLimit - countOccupied()
+    if capacity > 0 then
+        local counts = slotCounts()
+        for _, slot in pairs(vehicles) do
+            if isIdle(slot, counts) then count = count + 1 end
+            if count == capacity then break end
+        end
     end
     if count ~= freeSlots then
         freeSlots = count
@@ -86,7 +110,7 @@ local function rebalance(readyPID)
         totalCurrent = totalCurrent - (targets[pid] - target)
         targets[pid] = target
     end
-    for _ = limit + 1, totalCurrent do
+    for _ = poolLimit + 1, totalCurrent do
         local most
         for _, pid in ipairs(ordered) do
             if targets[pid] > busy[pid] and (not most or targets[pid] >= targets[most]) then most = pid end
@@ -94,7 +118,7 @@ local function rebalance(readyPID)
         if not most then break end
         targets[most] = targets[most] - 1
     end
-    for _ = physical + 1, limit do
+    for _ = physical + 1, poolLimit do
         local least
         for _, pid in ipairs(ordered) do
             if targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then least = pid end
@@ -112,15 +136,20 @@ local function rebalance(readyPID)
     publishAvailability(readyPID)
 end
 
-local function configure(maxReal, perPlayer, distance)
-    limit, perPlayerLimit, promoteDist = maxReal, perPlayer or maxReal, distance or 95
+local function configure(maxReal, poolSize, perPlayer, distance)
+    activeLimit, poolLimit, perPlayerLimit, promoteDist = maxReal, poolSize, perPlayer, distance
     demoteDist = math.max(promoteDist + 25, math.floor(promoteDist * 1.35 + 0.5))
 end
 
-local function setSettings(maxReal, perPlayer, distance)
-    local quotasChanged = limit ~= maxReal or perPlayerLimit ~= perPlayer
-    configure(maxReal, perPlayer, distance)
-    if quotasChanged then rebalance() end
+local function setSettings(maxReal, poolSize, perPlayer, distance)
+    local quotasChanged = poolLimit ~= poolSize or perPlayerLimit ~= perPlayer
+    local activeChanged = activeLimit ~= maxReal
+    configure(maxReal, poolSize, perPlayer, distance)
+    if quotasChanged then
+        rebalance()
+    elseif host and activeChanged then
+        publishAvailability()
+    end
 end
 
 local function readPose(slot, fallback)
@@ -163,7 +192,7 @@ local function release(slot, pose, silent)
     return pose
 end
 
-local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePoses, perPlayer, distance)
+local function reset(gen, hostPID, readyPlayers, positions, preservePoses, maxReal, poolSize, perPlayer, distance)
     if preservePoses then
         for id, slot in pairs(occupied) do
             local ghost = services_ghostTraffic.getSnapshot()[id]
@@ -174,7 +203,7 @@ local function reset(gen, hostPID, maxReal, readyPlayers, positions, preservePos
         end
     end
     generation, host, ready, foci = gen, hostPID, readyPlayers, positions
-    configure(maxReal, perPlayer, distance)
+    configure(maxReal, poolSize, perPlayer, distance)
     quotas, occupied, cooldowns = {}, {}, {}
     freeSlots = nil
     -- Keep native admissions across generation changes until deletion is confirmed.
@@ -207,7 +236,7 @@ local function denySpawn(player, jbeam, data)
         if slot.pid == pid and slot.generation == generation then owned = owned + 1 end
     end
     local quota = quotas[pid] or 0
-    local denied = not host or owned >= quota or total >= limit or not allowedModels[jbeam]
+    local denied = not host or owned >= quota or total >= poolLimit or not allowedModels[jbeam]
     if denied and host and ready[pid] then
         send(pid, "ghostTrafficPoolQuota", quota)
         send(pid, "ghostTrafficPoolDenied")
@@ -309,12 +338,13 @@ local function promote(ctxt, gen, id, urgent)
     if ghostDist2 >= maxDistance ^ 2 then return end
 
     local wantCfg = (ghost.pose[6] and ghost.pose[6] >= 1) and ghost.pose[6] or 1
-    local best = findIdle(pid, ghost.pose, wantCfg)
+    local canActivate = countOccupied() < activeLimit
+    local best = canActivate and findIdle(pid, ghost.pose, wantCfg)
     if not best then
         if not urgent then return end
         local victimPose
         best, victimPose = findVictim(pid, ghostDist2, wantCfg)
-        if not best then best = findIdle(pid, ghost.pose) end
+        if not best and canActivate then best = findIdle(pid, ghost.pose) end
         if not best then best, victimPose = findVictim(pid, ghostDist2) end
         if not best then return end
         if victimPose then release(best, victimPose) end
@@ -327,7 +357,7 @@ local function promote(ctxt, gen, id, urgent)
     best.ghostId, best.deadline, best.pose, best.lease = id, time + ACK_TIMEOUT, pose, lease
     best.promotedAt = time
     occupied[id], ghost.mode = best, "PROMOTING"
-    send(host, "ghostTrafficSimPause", id)
+    pauseSimulation(best, time)
     realState(best, true, nil, best.pose)
     publishAvailability()
 end
@@ -460,6 +490,7 @@ end
 
 M.reset = reset
 M.setCatalog = setCatalog
+M.reconcileMissingPause = reconcileMissingPause
 M.setSettings = setSettings
 M.rebalance = rebalance
 M.clientReady = clientReady

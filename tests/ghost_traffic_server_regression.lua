@@ -56,9 +56,40 @@ end
 
 assert(svc.getConfig().backend == "native" and not svc.isActive())
 assert(svc.getConfig().ghostMaxGhosts == 120 and svc.getConfig().ghostMaxRealVehicles == 10)
+assert(svc.getConfig().ghostRealPoolSize == 16)
+do
+    local config = assert(loadfile("BeamJoyServer/services/config.lua"))
+    local stored = { Traffic = { ghostMaxRealVehicles = 25 } }
+    local function assign(target, source)
+        for key, value in pairs(source) do
+            target[key] = type(value) == "table" and assign(target[key] or {}, value) or value
+        end
+        return target
+    end
+    setfenv(config, setmetatable({
+        dao_config = { get = function() return stored end, save = function() end },
+        services_lang = { langs = { ["en-US"] = true } },
+        services_consoleCommands = { register = function() end },
+        table = setmetatable({
+            assign = assign,
+            clone = function(value) return assign({}, value) end,
+            forEach = function(values, fn) for key, value in pairs(values) do fn(value, key) end end,
+            length = function(values) return #values end,
+            filter = function(values) return values end,
+        }, { __index = table }),
+    }, { __index = _G }))
+    local original = services_config
+    services_config = config()
+    assert(services_config.data.Traffic.ghostRealPoolSize == 16)
+    services_config.onInit()
+    assert(svc.getConfig().ghostRealPoolSize == 25, "old saved config keeps a pool large enough for 25 active cars")
+    assert(svc.validateSettings({}).ghostRealPoolSize == 25)
+    services_config = original
+end
 assert(svc.validateSettings({ backend = "ghost", ghostMaxGhosts = 0, ghostMaxRealVehicles = 1 }))
+assert(svc.validateSettings({ ghostMaxRealVehicles = 1, ghostRealPoolSize = 1 }).ghostRealPoolSize == 1)
 local maxSettings = { ghostMaxGhosts = 1000, ghostGhostsPerPlayer = 1000, ghostMaxRealVehicles = 50,
-    ghostRealPerPlayer = 50, ghostAutoDistribute = true }
+    ghostRealPoolSize = 50, ghostRealPerPlayer = 50, ghostAutoDistribute = true }
 local validatedMax = svc.validateSettings(maxSettings)
 for key, value in pairs(maxSettings) do assert(validatedMax[key] == value, key) end
 local ranges = {
@@ -92,6 +123,12 @@ for _, minDist in ipairs({ 200, 300 }) do
     local config, reason = svc.validateSettings({ ghostMinDist = minDist, ghostSpawnRadius = 200 })
     assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
 end
+for _, poolSize in ipairs({ 0, 1, 9, 10.5, 51, "16" }) do
+    local config, reason = svc.validateSettings({ ghostRealPoolSize = poolSize })
+    assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
+end
+local tooManyActive, invalidLimit = svc.validateSettings({ ghostMaxRealVehicles = 17 })
+assert(tooManyActive == nil and invalidLimit == "beamjoy.ghostTraffic.invalidSettings")
 assert(svc.getConfig().ghostAllowServices and svc.validateSettings({ ghostAllowServices = true }).ghostAllowServices)
 assert(svc.validateSettings({ ghostAllowServices = false }).ghostAllowServices == false)
 assert(not svc.validateSettings({ ghostAllowServices = "false" }))
@@ -345,6 +382,7 @@ assert(#packets == 1 and not packets[1][2]:find(encode(outerRow), 1, true))
 
 conf.ghostSpawnRadius, conf.ghostPromoteDist, conf.ghostMaxGhosts = 600, 135, 30
 conf.ghostGhostsPerPlayer, conf.ghostRealPerPlayer, conf.ghostMaxRealVehicles = 15, 2, 4
+conf.ghostRealPoolSize = 20
 conf.ghostLampScale, conf.ghostLampDist = 80, 225
 conf.ghostAggression, conf.ghostOvertake, conf.ghostMinDist = 0.65, 0, 140
 conf.ghostAutoDistribute = true
@@ -354,7 +392,7 @@ for i = #messages, 1, -1 do
     if messages[i][2] == "ghostTrafficState" then updated = messages[i][3]; break end
 end
 assert(updated.generation == settingsGen and not updated.reset and updated.catalogConfirmed)
-assert(updated.settings.ghostAutoDistribute == true)
+assert(updated.settings.ghostAutoDistribute == true and updated.settings.ghostRealPoolSize == 20)
 assert(updated.catalog[1].config == "bastion_taxi")
 for key, value in pairs(svc.getConfig()) do
     if key:match("^ghost") then assert(updated.settings[key] == value, key) end
@@ -404,6 +442,30 @@ do
 end
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
+do
+    conf.ghostMaxGhosts = 2
+    svc.settingsChanged()
+    connect(1)
+    connect(3)
+    local host, assigned = lastAssignment()
+    local generation = assigned.generation
+    local one, two, three = { 1, 100, 0, 90, 50, 1 }, { 2, 200, 0, 90, 50, 1 }, { 3, 300, 0, 90, 50, 1 }
+    assert(host == 1)
+    send(host, generation, 1, 1, 1, { one, two })
+    assert(svc.setGhostMode(1, "REAL"))
+    local accepted = svc.getSnapshot()
+    for seq = 2, 11 do
+        clock = clock + 1
+        packets = {}
+        send(host, generation, seq, 1, 1, { two, three })
+        assert(svc.getSnapshot() == accepted and accepted[1].mode == "REAL" and #packets == 0,
+            "a frame exceeding the budget after reconciliation is rejected in full")
+        svc.onSlowUpdate()
+    end
+    local nextHost, nextAssigned = lastAssignment()
+    assert(nextHost == 3 and nextAssigned.generation > generation,
+        "only an accepted frame can extend the ten-second host deadline")
+end
 conf.backend = "native"
 svc.settingsChanged()
 assert(not svc.isActive() and not svc.rejectModeEvent("raceStart", ctx))

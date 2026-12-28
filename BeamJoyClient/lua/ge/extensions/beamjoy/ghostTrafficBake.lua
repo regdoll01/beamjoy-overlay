@@ -212,14 +212,22 @@ local function capture(mesh, veh)
 end
 
 local function removeSource()
-    if vehicle then
-        vehicle:delete()
-        vehicle = nil
+    local source, restore = vehicle, restoreSpawnHook
+    vehicle, restoreSpawnHook = nil, nil
+    local restored, restoreError = true, nil
+    if restore then
+        restored, restoreError = pcall(restore)
     end
-    if restoreSpawnHook then
-        restoreSpawnHook()
-        restoreSpawnHook = nil
+    local deleted, deleteError = true, nil
+    if source then
+        deleted, deleteError = pcall(function() source:delete() end)
     end
+    if log then
+        if not restored then log("E", "BeamJoy Ghost Traffic", tostring(restoreError)) end
+        if not deleted then log("E", "BeamJoy Ghost Traffic", tostring(deleteError)) end
+    end
+    if not restored then return false, restoreError end
+    return deleted, deleteError
 end
 
 local function spawnSource(entry, pos)
@@ -243,17 +251,16 @@ local function spawnSource(entry, pos)
     -- This source is a single local capture object placed outside the playable map.
     -- Preserve normal BeamMP handling for every other vehicle.
     mp.onVehicleSpawned = localOnly
-    if extensions.hookUpdate then extensions.hookUpdate("onVehicleSpawned") end
     restoreSpawnHook = function()
         if mp.onVehicleSpawned == localOnly then mp.onVehicleSpawned = original end
         if extensions.hookUpdate then extensions.hookUpdate("onVehicleSpawned") end
     end
+    if extensions.hookUpdate then extensions.hookUpdate("onVehicleSpawned") end
     local ok, spawned = pcall(spawn.spawnVehicle, entry.model, config, vec3(pos.x, pos.y, pos.z - 500),
         quat(0, 0, 0, 1), { autoEnterVehicle = false, vehicleName = TEMP_NAME, cling = false,
             centeredPosition = false, removeWhenNoPositionFound = false })
     if ok and spawned then return spawned end
     if log then log("E", "BeamJoy Ghost Traffic", "Bake failed: spawnVehicle " .. (ok and "returned nil" or tostring(spawned))) end
-    removeSource()
 end
 
 local function readyShape(index, path)
@@ -311,13 +318,15 @@ local function prepareQueue()
 end
 
 local function finishAttempt(item, path)
-    removeSource()
+    local cleaned, err = removeSource()
     if path then readyShape(item.fallback and nil or item.index, path) end
     if path or attempts >= MAX_ATTEMPTS then
         cursor, attempts, retryAt = cursor + 1, 0, retryClock
     else
         retryAt = retryClock + RETRY_COOLDOWN
     end
+    if not cleaned then error(err, 0) end
+    return shapes
 end
 
 local function update(dt, pos, canStart)
@@ -343,17 +352,14 @@ local function update(dt, pos, canStart)
         ffi = require("ffi")
         attempts = attempts + 1
         vehicle, elapsed = spawnSource(item.fallback and { model = item.model, config = item.config } or item.entry, pos), 0
-        if not vehicle then
-            finishAttempt(item)
-            return shapes
-        end
+        if not vehicle then return finishAttempt(item) end
     end
     elapsed = elapsed + dt
     if elapsed < 0.75 then return shapes end
     local okMesh, mesh = pcall(function() return GPUMesh.bng_getGPUMesh(vehicle:getID()) end)
     if not okMesh or not mesh or mesh.verticesCount == 0 then
         if okMesh and mesh then mesh:free() end
-        if not okMesh or elapsed > 5 then finishAttempt(item) end
+        if not okMesh or elapsed > 5 then return finishAttempt(item) end
         return shapes
     end
     local ok, data = pcall(capture, mesh, vehicle)
@@ -365,17 +371,27 @@ local function update(dt, pos, canStart)
             return FS:fileExists(item.path)
         end)
         if ok and data then
-            finishAttempt(item, item.path)
-            return shapes
+            return finishAttempt(item, item.path)
         end
     end
     local failedEntry = item.fallback and item or item.entry
     if log then log("W", "BeamJoy Ghost Traffic", "Could not bake " .. failedEntry.model .. "/" .. failedEntry.config) end
-    finishAttempt(item)
-    return shapes
+    return finishAttempt(item)
 end
 
-M.update = update
+function M.getStatus(pos, canStart)
+    if canStart and (vehicle or (pos and GPUMesh and GPUMesh.bng_getGPUMesh and queue and queue[cursor])) then
+        return "baking"
+    end
+end
+
+function M.update(dt, pos, canStart)
+    local ok, result = pcall(update, dt, pos, canStart)
+    if ok then return result end
+    -- An exception during a spawn or capture still ends that attempt.
+    if vehicle or restoreSpawnHook then pcall(finishAttempt, queue[cursor]) end
+    error(result, 0)
+end
 M.setCatalog = setCatalog
 M.reset = function()
     setCatalog(nil)

@@ -19,6 +19,60 @@ for _, offset in ipairs({ 0, 2500, 5000 }) do
     end
 end
 assert(roads.build())
+do
+    local real = { 1, 150, 120, 90, 120, 1 }
+    local near = { 2, 2000, 120, 90, 120, 1 }
+    local far = { 3, 3000, 120, 90, 120, 1 }
+    sim.setFoci({ { 1, 0, 0 } })
+    sim.restore({ { 1, 25000, 120, 90, 120, 1 }, near, far })
+    sim.fill(2)
+    assert(not sim.pose(1) and sim.pose(2) and sim.pose(3), "fixture culls ID 1 before pause")
+    sim.pause(1, real)
+    sim.pause(1, real)
+    sim.advanceStep(0.1, 1, 4)
+    sim.fill(2)
+    assert(#sim.snapshot() == 2 and sim.pose(2) and not sim.pose(3), "a missing REAL ID still occupies the global budget")
+    sim.fill(0)
+    local reserved = sim.snapshot()
+    assert(#reserved == 1 and reserved[1][1] == 1, "zero limit keeps the REAL reservation")
+    sim.resume(1, 999990, 999990, 90, 100, 1)
+    assert(#sim.snapshot() == 0, "a late resume outside the road network frees the reserve")
+
+    sim.pause(1, real)
+    assert(#sim.fill(2, 1) == 0, "a reserve with a pose also occupies the focus quota")
+    sim.resume(1, 999990, 999990, 90, 100, 1)
+    sim.pause(4)
+    assert(#sim.fill(1) == 0, "a pause without a pose still reserves capacity and the ID")
+    math.randomseed(19)
+    local spawned = sim.fill(2)
+    assert(#spawned == 1 and spawned[1] > 4, "fill cannot reuse the reserved ID")
+    sim.resume(4, real[2], real[3], real[4], real[5], real[6])
+    assert(sim.pose(4), "resume on a road replaces the reserve with a live track")
+    sim.reset()
+end
+do
+    local left = { 1, 2500, 120, 90, 120, 0 }
+    local right = { 2, 27500, 120, 90, 120, 0 }
+    sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
+    sim.restore({ left, right })
+    assert(#sim.snapshot() == 2, "both manual quotas are full with room under the global limit")
+
+    local nearby, nearbyCalls = roads.nearby, 0
+    roads.nearby = function(...)
+        nearbyCalls = nearbyCalls + 1
+        return nearby(...)
+    end
+    assert(#sim.fill(3, 1) == 0 and nearbyCalls == 0, "full manual quotas skip road lookup")
+
+    sim.restore({ left })
+    math.randomseed(19)
+    local spawned = sim.fill(3, 1)
+    assert(nearbyCalls > 0 and #spawned == 1, "a focus below quota still looks up roads and spawns")
+    local x = sim.pose(spawned[1])
+    assert(math.abs(x - 2500) < 340, "spawn goes to the focus below quota")
+    roads.nearby = nearby
+    sim.reset()
+end
 math.randomseed(19)
 sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
 for _ = 1, 100 do sim.fill(36) end
@@ -351,6 +405,32 @@ assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survive
 render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+do
+    render.receive({
+        { 1, 130, 240, 90, 25, 2 },
+        { 2, 160, 280, 0, 0, 1 },
+        { 3, 160, 200, 0, 0, 1 },
+        { 4, 110, 210, 0, 0, 1 },
+        { 5, 100, 200, 0, 0, 3 },
+    })
+    render.hideGhost(4)
+    local center = vec3(10, 20, 100)
+    local found = render.nearby(center, 6)
+    assert(#found == 2, "nearby excludes hidden ghosts and ghosts at or beyond the radius")
+    local byId = {}
+    for _, entry in ipairs(found) do byId[entry.id] = entry end
+    assert(byId[1] and byId[5], "nearby returns the visible ghosts inside the radius")
+    local entry = byId[1]
+    local p = entry.pose
+    assert(entry.distance == 25 and p.x == 13 and p.y == 24 and p.yaw == 90
+        and p.speed == 2.5 and p.cfgIdx == 2, "nearby returns squared XY distance and a full pose")
+    assert(byId[5].distance == 0 and byId[5].pose.cfgIdx == 3, "nearby includes a ghost at the center")
+    render.update(5)
+    assert(#render.nearby(center, 6) == 2, "nearby still uses a snapshot at exactly five seconds")
+    render.update(0.01)
+    assert(#render.nearby(center, 6) == 0, "nearby ignores snapshots older than five seconds")
+    render.reset()
+end
 do
     local closest, profile = roads.closest, roads.profile
     local searches, profiles, polls, cameraReads = 0, 0, 0, 0
@@ -1156,7 +1236,10 @@ spawn = { spawnVehicle = function(_, vehicleConfig)
 end }
 serialize = function() error("serialize must not be used for spawn config") end
 local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
+bake.update(0, nil, true)
+assert(not bake.getStatus(nil, true), "a missing position does not start a bake notice")
 bake.update(1, vec3(0, 0, 0), true)
+assert(bake.getStatus(vec3(0, 0, 0), true) == "baking", "bake stays busy during retry cooldown")
 assert(configReads[1] == "/vehicles/simple_traffic/vivace_base.pc", "jsonReadFile uses VFS-rooted path")
 assert(spawnCalls == 1 and #bakeLogs > 0, "failed spawn is logged")
 bake.update(2, vec3(0, 0, 0), true)
@@ -1391,7 +1474,9 @@ package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
         callOrder[#callOrder + 1] = "render"
     end,
 }
-package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, setCatalog = noop, update = function() return {} end }
+package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = {
+    reset = noop, setCatalog = noop, update = function() return {} end, getStatus = noop,
+}
 AddEventHandler = function(_, callback) snapHandler = callback end
 jsonDecode = function() return malformedPacket end
 jsonEncode = function() return "[]" end
@@ -1641,6 +1726,24 @@ do
         packets[#packets + 1], encoded = encoded, nil
     end
     packets, snapshotIds = {}, {}
+    handlers.ghostTrafficHostAssign({ generation = 16, lastSnapshot = {}, foci = {} })
+    for i = 1, 152 do snapshotIds[i] = i end
+    for _ = 1, 12 * 15 do
+        local sent = #packets
+        ghostTraffic.onUpdate(1 / 15)
+        assert(#packets - sent <= 1, "a four-part snapshot sends at most one chunk per frame")
+    end
+    local completed = 0
+    for i, packet in ipairs(packets) do
+        local part = (i - 1) % 4 + 1
+        assert(packet[2] == completed + 1 and packet[3] == part and packet[4] == 4
+            and #packet[5] == (part == 4 and 2 or 50), "152 rows arrive in one ordered sequence")
+        if part == 4 then completed = completed + 1 end
+    end
+    assert(completed > 0, "at 15 FPS complete 152-row snapshots arrive within 12 seconds")
+
+    packets, snapshotIds = {}, {}
+    handlers.ghostTrafficHostAssign({ generation = 17, lastSnapshot = {}, foci = {} })
     for i = 1, 201 do snapshotIds[i] = i end
     ghostTraffic.onUpdate(0.2)
     assert(#packets == 2 and packets[1][4] == 5, "a five-part snapshot starts with two chunks")
@@ -1653,20 +1756,29 @@ do
     end
     assert(#packets[5][5] == 1)
     ghostTraffic.onUpdate(0.2)
-    local superseded = packets[6][2]
+    local inFlight = packets[6][2]
+    snapshotIds[1], snapshotIds[101] = 1001, 1101
     ghostTraffic.onUpdate(0.2)
-    assert(#packets == 9 and packets[8][2] == superseded + 1 and packets[8][3] == 1,
-        "a new sequence supersedes unsent chunks")
+    assert(#packets == 9 and packets[8][2] == inFlight and packets[8][3] == 3 and packets[8][5][1][1] == 101,
+        "the next scheduled tick drains the original snapshot within the frame budget")
+    ghostTraffic.onUpdate(1.01)
+    assert(#packets == 10 and packets[10][2] == inFlight and packets[10][3] == 5,
+        "a long frame finishes the original snapshot without sending a new one")
+    ghostTraffic.onUpdate(0)
+    assert(#packets == 10, "skipped snapshot ticks do not accumulate")
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 12 and packets[11][2] == inFlight + 1 and packets[11][3] == 1
+        and packets[11][5][1][1] == 1001, "the next snapshot uses fresh rows")
     ghostTraffic.onClientEndMission()
     handlers.ghostTrafficHostAssign({ generation = 20, lastSnapshot = {}, foci = {} })
     ghostTraffic.onUpdate(0)
-    assert(#packets == 9, "clearing and reassigning discards pending chunks")
+    assert(#packets == 12, "clearing and reassigning discards pending chunks")
     ghostTraffic.onUpdate(0.2)
-    assert(#packets == 11 and packets[10][1] == 20)
+    assert(#packets == 14 and packets[13][1] == 20)
     handlers.ghostTrafficState({ active = true, generation = 21 })
     handlers.ghostTrafficHostAssign({ generation = 21, lastSnapshot = {}, foci = {} })
     ghostTraffic.onUpdate(0)
-    assert(#packets == 11, "a generation change discards pending chunks")
+    assert(#packets == 14, "a generation change discards pending chunks")
 
     packets = {}
     for i = 1, 1001 do snapshotIds[i] = 2147483647 - i end
@@ -1683,10 +1795,245 @@ do
             "the client sends at most 1000 rows in order")
     end
     assert(#meta[#meta][2] == 300, "client keeps the metadata batches capped at 300 IDs")
+
+    for count = 1, 20 do
+        packets, snapshotIds = {}, {}
+        for i = 1, 50 * count do snapshotIds[i] = i end
+        local budget = count > 4 and math.ceil(count / 3) or 1
+        for _ = 1, math.ceil(count / budget) do
+            local sent = #packets
+            ghostTraffic.onUpdate(0.2)
+            assert(#packets - sent == math.min(budget, count - sent), "every snapshot respects its frame budget")
+        end
+        for part, packet in ipairs(packets) do
+            assert(packet[2] == packets[1][2] and packet[3] == part and packet[4] == count and #packet[5] == 50,
+                "all parts of each snapshot arrive in order")
+        end
+    end
+
+    packets = {}
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 7)
+    handlers.ghostTrafficState({ active = false, generation = 21 })
+    ghostTraffic.onUpdate(0.2)
+    handlers.ghostTrafficState({ active = true, generation = 21 })
+    ghostTraffic.onUpdate(0)
+    assert(#packets == 7, "disabling traffic immediately discards pending chunks")
+end
+do
+    local hostSim = package.loaded["ge/extensions/beamjoy/ghostTrafficSim"]
+    local changes = {}
+    hostSim.restore = function() changes[#changes + 1] = { "restore" } end
+    hostSim.pause = function(...) changes[#changes + 1] = { "pause", ... } end
+    hostSim.resume = function(...) changes[#changes + 1] = { "resume", ... } end
+    local row = { 1, 250, 120, 90, 100, 1 }
+    handlers.ghostTrafficHostAssign({ generation = 22, lastSnapshot = { row }, foci = {} })
+    handlers.ghostTrafficSimPause(22, 1, row)
+    assert(#changes == 0, "pause waits for the host to restore its initial snapshot")
+    ghostTraffic.onUpdate(0)
+    assert(#changes == 2 and changes[1][1] == "restore" and changes[2][3] == row)
+
+    changes = {}
+    handlers.ghostTrafficHostAssign({ generation = 23, lastSnapshot = { row }, foci = {} })
+    handlers.ghostTrafficSimPause(23, 1, row)
+    handlers.ghostTrafficHostAssign({ generation = 24, lastSnapshot = { row }, foci = {} })
+    handlers.ghostTrafficSimPause(23, 1, row)
+    handlers.ghostTrafficSimResume(23, 1, 20, 0, 90, 0, 1)
+    handlers.ghostTrafficSimPause(24, 1, row)
+    handlers.ghostTrafficSimResume(24, 1, 40, 0, 90, 0, 1)
+    ghostTraffic.onUpdate(0)
+    assert(#changes == 2 and changes[1][1] == "restore" and changes[2][1] == "resume" and changes[2][3] == 40,
+        "new generation discards old pause and resume commands and applies the latest current command after restore")
 end
 ghostTraffic.onClientEndMission()
 assert(beamjoy_communications_ui.handlers[1])
 ghostTraffic.onExtensionUnloaded()
 assert(not beamjoy_communications_ui.handlers[1], "unload removes the state request handler from the upstream registry")
 assert(statePublishes > 0, "clear publishes inactive state")
+
+-- Run the loading lifecycle through the real bake and pool with engine stand-ins.
+do
+    local path = "ge/extensions/beamjoy/ghostTraffic"
+    package.loaded[path .. "Bake"] = bake
+    local client = require(path)
+    local mp, nativeIdle = extensions.MPVehicleGE, true
+    local originalHook, getMesh = mp.onVehicleSpawned, GPUMesh.bng_getGPUMesh
+    local loading, toasts, poolIds, objects = {}, {}, {}, {}
+    local bakeKey, poolKey = "beamjoy.ghostTraffic.baking", "beamjoy.ghostTraffic.spawningPool"
+    local bakeAttempts, deletes, hookUpdates = 0, 0, 0
+    local failSpawn, failDelete, failHook, showPosition
+    uiHelpers = {
+        applyLoading = function(value) loading[#loading + 1] = value end,
+        toastInfo = function(value) toasts[#toasts + 1] = value end,
+    }
+    beamjoy_lang = { translate = function(key) return "translated " .. key end }
+    beamjoy_traffic.isNativeIdle = function() return nativeIdle end
+    beamjoy_vehicles.markVehicleAsAi = noop
+    be.getObjectByID = function(_, id) return id == 1 and ownVehicle or objects[id] end
+    mp.getVehicleByServerID = function(serverVID) return mpVehicles[tonumber(serverVID:match("%d+$"))] end
+    ownVehicle.getPosition = function() if showPosition then return ownPos end end
+    getCameraPosition = ownVehicle.getPosition
+    FS.fileExists = function(_, filename) return filename == shape end
+    FS.directoryCreate = noop
+    jsonReadFile = function() return { parts = {} } end
+    extensions.hookUpdate = function()
+        hookUpdates = hookUpdates + 1
+        if failHook then error("hook update failed") end
+    end
+    spawn.spawnVehicle = function(_, _, _, _, options)
+        if options.vehicleName then
+            bakeAttempts = bakeAttempts + 1
+            if failSpawn then failSpawn = false; return end
+            local source = spawnValidSource()
+            source.delete = function()
+                assert(mp.onVehicleSpawned == originalHook, "restore the native hook before deleting the bake source")
+                deletes = deletes + 1
+                if failDelete then error("source delete failed") end
+            end
+            return source
+        end
+        local id = #poolIds + 10
+        poolIds[#poolIds + 1] = id
+        mpVehicles[id] = { gameVehicleID = id, serverVehicleString = "0-" .. id, isLocal = true }
+        objects[id] = {
+            getID = function() return id end, queueLuaCommand = noop, setActive = noop,
+            setPositionRotation = noop, setMeshAlpha = noop,
+            delete = function() objects[id], mpVehicles[id] = nil, nil end,
+        }
+        return objects[id]
+    end
+    local gen = 30
+    local function start(cachedShape)
+        gen = gen + 1
+        loading, toasts, poolIds = {}, {}, {}
+        shape = cachedShape
+        handlers.ghostTrafficState({ active = true, generation = gen, reset = true, catalogConfirmed = true,
+            catalog = { { model = "simple_traffic", config = "vivace_base" } } })
+        handlers.ghostTrafficPoolQuota(gen, 2)
+    end
+    local function assertStopped()
+        assert(#loading == 2 and loading[1] == true and loading[2] == false, "loading starts and stops exactly once")
+    end
+    client.onInit()
+    start()
+    client.onUpdate(0)
+    showPosition, GPUMesh.bng_getGPUMesh = true, nil
+    client.onUpdate(0)
+    assert(#loading == 0 and #toasts == 0, "no loading while waiting for a position or GPUMesh")
+    GPUMesh.bng_getGPUMesh, failSpawn = getMesh, true
+    client.onUpdate(0.1)
+    client.onUpdate(0.1)
+    assert(#loading == 1 and #toasts == 1 and toasts[1] == "translated " .. bakeKey and bakeAttempts == 1)
+    client.onUpdate(2)
+    assert(#loading == 1 and #toasts == 2 and toasts[2] == "translated " .. poolKey and bakeAttempts == 2,
+        "bake retry moves directly to the spawn notice")
+    for i = 1, 2 do
+        client.onUpdate(0.2)
+        client.onUpdate(0.2)
+        assert(#poolIds == i and #toasts == 2 and #loading == 1)
+        handlers.ghostTrafficRealState(gen, { serverVID = "0-" .. poolIds[i], active = false })
+        client.onUpdate(0.2)
+        if i == 1 then client.onUpdate(1) end
+    end
+    assertStopped()
+    local cachedShape = shape
+    client.onServerLeave()
+
+    start(cachedShape)
+    local pool = beamjoy_ghostTrafficPool
+    client.onUpdate(0.1)
+    assert(#poolIds == 1 and pool.getStatus(ownPos, true) == "spawning" and loading[1] == true)
+
+    showPosition = false
+    assert(not pool.getStatus(nil, true), "a pending vehicle does not hold loading without a position")
+    client.onUpdate(0.1)
+    assertStopped()
+    assert(objects[poolIds[1]], "losing the position leaves the pending vehicle in the pool")
+
+    showPosition = true
+    client.onUpdate(0.1)
+    assert(#loading == 3 and loading[3] == true and #toasts == 1, "loading resumes without repeating the toast")
+    extensions.MPVehicleGE = nil
+    assert(not pool.getStatus(ownPos, true), "a pending vehicle does not hold loading without BeamMP")
+    client.onUpdate(0.1)
+    assert(#loading == 4 and loading[4] == false and objects[poolIds[1]])
+    extensions.MPVehicleGE = mp
+    client.onServerLeave()
+
+    start()
+    client.onUpdate(0.1)
+    assert(mp.onVehicleSpawned ~= originalHook and #toasts == 1)
+    handlers.ghostTrafficState({ active = false, generation = gen })
+    assertStopped()
+    assert(mp.onVehicleSpawned == originalHook)
+
+    start(cachedShape)
+    assert(not pool.getStatus(nil, true) and not pool.getStatus(ownPos, false))
+    extensions.MPVehicleGE = nil
+    assert(not pool.getStatus(ownPos, true), "no pool loading while BeamMP is unavailable")
+    extensions.MPVehicleGE = mp
+    client.onUpdate(0.1)
+    assert(#poolIds == 1 and toasts[1] == "translated " .. poolKey)
+    handlers.ghostTrafficState({ active = true, generation = gen + 1, reset = true })
+    assertStopped()
+    assert(not objects[poolIds[1]], "generation change removes the pending pool vehicle")
+    gen = gen + 1
+
+    start()
+    client.onUpdate(0.1)
+    client.onClientEndMission()
+    client.onServerLeave()
+    assertStopped()
+    assert(mp.onVehicleSpawned == originalHook, "mission end restores the hook during an active bake")
+
+    start()
+    client.onUpdate(0.1)
+    local beforeDeletes, beforeHooks = deletes, hookUpdates
+    failDelete = true
+    local ok, err = pcall(client.onUpdate, 1)
+    assert(not ok and err:find("source delete failed", 1, true))
+    assertStopped()
+    client.onClientEndMission()
+    assert(mp.onVehicleSpawned == originalHook and deletes == beforeDeletes + 1 and hookUpdates == beforeHooks + 1,
+        "clear after a failed delete does not reuse the source or restore the hook again")
+    failDelete = false
+
+    start()
+    failSpawn = true
+    client.onUpdate(0.1)
+    failHook, beforeHooks = true, hookUpdates
+    ok, err = pcall(client.onUpdate, 2)
+    assert(not ok and err:find("hook update failed", 1, true))
+    assertStopped()
+    client.onServerLeave()
+    assert(mp.onVehicleSpawned == originalHook and hookUpdates == beforeHooks + 2,
+        "hook installation and restoration may both fail without retaining the temporary hook")
+    failHook = false
+
+    start()
+    nativeIdle = false
+    uiHelpers.applyLoading(true)
+    client.onUpdate(0.1)
+    assert(#loading == 1 and #toasts == 0, "native spawning blocks ghost baking")
+    uiHelpers.applyLoading(false)
+    nativeIdle = true
+    client.onUpdate(0.1)
+    assert(#loading == 3 and loading[3] == true and #toasts == 1)
+    nativeIdle = false
+    uiHelpers.applyLoading(true)
+    handlers.ghostTrafficState({ active = false, generation = gen })
+    assert(#loading == 4 and loading[4] == true, "ghost cancellation preserves native loading")
+    nativeIdle = true
+    uiHelpers.applyLoading(false)
+    client.onUpdate(0.1)
+    assert(#loading == 5 and loading[5] == false)
+
+    start(cachedShape)
+    client.onUpdate(0.1)
+    assert(#poolIds == 1 and toasts[1] == "translated " .. poolKey)
+    client.onExtensionUnloaded()
+    client.onServerLeave()
+    assertStopped()
+    assert(not objects[poolIds[1]], "unload removes the pending pool vehicle")
+end
 print("ghost traffic client regression PASS")

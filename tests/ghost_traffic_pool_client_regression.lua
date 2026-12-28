@@ -150,11 +150,19 @@ local function count(event)
 end
 
 local statics = {}
-MatrixF = function() return { setColumn = function() end } end
+MatrixF = function()
+    return { setColumn = function(self, column, value)
+        if column == 3 then self.position = value end
+    end }
+end
 createObject = function(kind)
     assert(kind == "TSStatic")
     local obj = {
-        setField = function() end, registerObject = function() end, setTransform = function() end,
+        setField = function() end, registerObject = function() end,
+        setTransform = function(self, transform)
+            local p = transform.position
+            self.pos = vec3(p.x, p.y, p.z)
+        end,
         setHidden = function(self, hidden)
             if hidden then ghostHides = ghostHides + 1 else ghostShows = ghostShows + 1 end
             self.hidden = hidden
@@ -169,7 +177,8 @@ beamjoy_ghostTrafficPool = require(base .. "Pool")
 local service = require(base)
 service.onInit()
 local stock = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
-rx.ghostTrafficState({ active = true, generation = 5, catalogConfirmed = true, catalog = stock })
+rx.ghostTrafficState({ active = true, generation = 5, catalogConfirmed = true, catalog = stock,
+    settings = { ghostMaxRealVehicles = 1, ghostRealPoolSize = 2 } })
 rx.ghostTrafficPoolQuota(4, 25)
 rx.ghostTrafficPoolQuota(5, 2)
 local function tick(dt) service.onUpdate(dt, dt) end
@@ -196,7 +205,7 @@ assert(last("ghostTrafficPoolRegister")[3] == 0)
 rx.ghostTrafficRealState(5, { serverVID = "1-0", active = false })
 tick(1)
 tick(1)
-assert(spawns == 2 and marks == 2)
+assert(spawns == 2 and marks == 2, "the spawn quota can exceed the active car limit")
 publishVehicle(2, "1-1")
 tick(0.1)
 rx.ghostTrafficRealState(5, { serverVID = "1-1", active = false })
@@ -247,8 +256,8 @@ drawSnapshot({ row1, row2 }, 1)
 rx.ghostTrafficPoolAvailability(5, 0)
 rx.ghostTrafficPoolAvailability(4, 2)
 tick(0.5)
-assert(#statics == 2 and not last("ghostTrafficPromote"), "an exhausted pool suppresses promotion requests")
-rx.ghostTrafficPoolAvailability(5, 2)
+assert(#statics == 2 and not last("ghostTrafficPromote"), "no active capacity suppresses ordinary requests even with parked cars")
+rx.ghostTrafficPoolAvailability(5, 1)
 local blocker = makeVehicle(21, vec3(26, 20, 10))
 local secondBlocker = makeVehicle(22, vec3(50, 20, 10))
 tick(0.35)
@@ -296,9 +305,9 @@ do
     roads.profile = function(edge) return edge.a.z end
     trace = {}
     tick(0.01)
-    assert(table.concat(trace, ",") == "activate,reset,teleport", "observer enables physics before resetting and placing the car")
-    assert(remote:getActive() == true and remote.speed.x == 0 and remote.pos.x == 25 and remote.pos.y == 20
-        and remote.pos.z == 11 and ghostHides == oldHide + 1, "observer uses the same 12 m edge as the renderer")
+    assert(table.concat(trace, ",") == "activate,hide,reset,teleport", "observer hides the mesh before placing the parked car")
+    assert(remote:getActive() == true and remote.pos.y == 20 and remote.pos.z == 11
+        and ghostHides == oldHide and remote.alpha == 0, "observer uses the 12 m edge and keeps the shell during the wake")
     nodes, roads.profile = savedNodes, savedProfile
     assert(roads.build())
 end
@@ -306,10 +315,9 @@ trace = {}
 tick(0.01)
 assert(#trace == 0, "observer wakes the same physical object only once")
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
-assert(remote:getActive() == false)
-local oldShow = ghostShows
+assert(remote:getActive() == false and remote.alpha == 1)
 tick(0.01)
-assert(ghostShows > oldShow and #statics == 2, "demotion restores the pooled ghost")
+assert(render.getHandoffPose(100) and #statics == 2, "demotion restores the pooled ghost")
 
 -- An already active, rematerialized remote can still be underground.
 remote = makeVehicle(20, vec3(25, 20, -490))
@@ -327,16 +335,19 @@ rx.ghostTrafficPoolRemove(5, "2-0")
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = true, pose = row1, lease = 3 })
 trace = {}
 tick(0.01)
-assert(table.concat(trace, ",") == "activate" and ghostHides == oldHide, "NaN is neither a parking depth nor a valid pose")
+assert(table.concat(trace, ",") == "hide" and ghostHides == oldHide, "NaN is neither a parking depth nor a valid pose")
 remote.pos = vec3(0, 0, 0)
 tick(0.01)
 assert(ghostHides == oldHide, "an unresolved zero pose does not hide the ghost")
 remote.pos = vec3(25, 20, 10)
+remote.speed = vec3(0, 0, 0)
 tick(0.01)
-assert(ghostHides == oldHide + 1, "valid remote pose hides the ghost in the same update")
+assert(ghostHides == oldHide and remote.alpha == 0, "a valid but stationary remote pose leaves the shell visible")
+tick(0.25)
+assert(ghostHides == oldHide + 1 and remote.alpha == 1, "a stationary remote car becomes visible at the handoff deadline")
 rx.ghostTrafficRealState(5, { ghostId = 100, serverVID = "2-0", active = false, pose = row1 })
 assert(remote:getActive() == false)
-oldShow = ghostShows
+local oldShow = ghostShows
 tick(0.01)
 assert(ghostShows > oldShow and #statics == 2, "demotion restores the pooled ghost")
 
@@ -366,9 +377,10 @@ tick(0.11)
 assert(owner:getActive() == false and inserted == 0 and not last("ghostTrafficPromoteAck"), "early demote cancels phase two")
 
 do
+    render.reset()
     local fastPose = { 101, 400, 200, 90, 200, 0 }
     for _, scenario in ipairs({
-        { roadZ = 10.5, x = 41.2, z = 10.5 },
+        { roadZ = 10.5, x = 42.4, z = 10.5 },
         { x = 40, z = 10 },
         { roadZ = 12, x = 40, z = 10 },
     }) do
@@ -384,7 +396,7 @@ do
         rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true, pose = fastPose, lease = 3 })
         tick(0.01)
         assert(math.abs(owner.pos.x - scenario.x) < 1e-6 and owner.pos.y == 20 and owner.pos.z == scenario.z,
-            "owner leads by 1.2 m only when the road continues at a safe height")
+            "owner settles at the shell's launch point when the road continues at a safe height")
         assert(placementDirection.z == (scenario.x > 40 and -0.15 or -0.1),
             "owner pitches to match the accepted placement edge")
         rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = fastPose })
@@ -393,6 +405,8 @@ do
     roads.closest, roads.profile = savedClosest, savedProfile
 end
 
+drawSnapshot({ row1, row2 }, 3)
+tick(0.01)
 oldHide = ghostHides
 local savedSetShell = render.setShell
 local shellCalls = {}
@@ -414,6 +428,7 @@ assert(owner.alpha == 1 and shellCalls[#shellCalls].id == 101 and shellCalls[#sh
     "lost vehicle mid-stabilization clears shell and restores alpha")
 records["1-0"].isSpawned = true
 render.setShell = savedSetShell
+tick(0.01)
 tick(0.01)
 tick(0.05)
 assert(owner.alpha == 0 and owner.speed.x == 0 and ghostHides == oldHide)
@@ -449,15 +464,56 @@ assert(owner.alpha == 1 and math.abs(velocity.z - 0.15 * 25 / math.sqrt(1 + 0.15
     "the delayed launch uses the slope saved at placement")
 assert(math.abs(math.sqrt(velocity.x ^ 2 + velocity.y ^ 2 + velocity.z ^ 2) - 25) < 1e-6,
     "sloped launch preserves the total applied speed")
-for _, gap in ipairs({ 24, 13 }) do
-    owner = makeVehicle(1, vec3(25, 20, -490))
-    tick(0.01)
-    blocker = makeVehicle(21, vec3(owner.pos.x + gap, 20, 10))
-    blocker.speed.x = 0
-    tick(0.13)
-    local expected = gap == 24 and 12.5 or 0
-    assert(owner.alpha == 1 and owner.speed.x == expected, "phase two limits the launch for a car ahead (16-32 m)")
-    blocker:delete()
+do
+    local launchPose = { 101, 400, 200, 90, 200, 0 }
+    local scenarios = {
+        { label = "real leader at 24 m", gap = 24, vx = 20, expected = 20 },
+        { label = "real leader at 15 m", gap = 15, vx = 20, expected = 20 },
+        { label = "nearly matching real leader", gap = 16, vx = 19, expected = 19 },
+        { label = "faster real leader", gap = 15, vx = 25, expected = 20 },
+        { label = "real leader at unsafe spacing", gap = 7, vx = 20, expected = 0 },
+        { label = "stationary real car at 24 m", gap = 24, vx = 0, expected = 10 },
+        { label = "stationary real car within 16 m", gap = 13, vx = 0, expected = 0 },
+        { label = "slow real leader", gap = 15, vx = 5, expected = 5 },
+        { label = "oncoming real car", gap = 15, vx = -20, expected = 0 },
+        { label = "diagonally crossing real car", gap = 15, vx = 20, vy = 20, expected = 0 },
+        { label = "real car without velocity", gap = 15, expected = 0 },
+        { label = "real car with NaN velocity", gap = 15, vx = 0 / 0, expected = 0 },
+        { label = "ghost leader at 24 m", gap = 24, yaw = 90, speed = 20, expected = 20 },
+        { label = "ghost leader at 15 m", gap = 15, yaw = 90, speed = 20, expected = 20 },
+        { label = "slow ghost leader", gap = 15, yaw = 90, speed = 5, expected = 5 },
+        { label = "oncoming ghost", gap = 15, yaw = 270, speed = 20, expected = 0 },
+        { label = "diagonally crossing ghost", gap = 15, yaw = 45, speed = 30, expected = 0 },
+        { label = "ghost without speed", gap = 15, yaw = 90, expected = 0 },
+        { label = "ghost with NaN speed", gap = 15, yaw = 90, speed = 0 / 0, expected = 0 },
+        { label = "clear road above the launch ceiling", expected = 25 },
+    }
+    for index, scenario in ipairs(scenarios) do
+        owner = makeVehicle(1, vec3(25, 20, -490))
+        rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true,
+            pose = scenario.gap and launchPose or row2, lease = 4 + index })
+        tick(0.01)
+        assert(owner.alpha == 0, scenario.label .. ": owner settles before launch")
+        local obstacle
+        if scenario.yaw then
+            local pose = { x = owner.pos.x + scenario.gap, y = 20, yaw = scenario.yaw, speed = scenario.speed }
+            render.nearby = function()
+                return { { id = 202, pose = pose, distance = scenario.gap ^ 2 } }
+            end
+        elseif scenario.gap then
+            obstacle = makeVehicle(21, vec3(owner.pos.x + scenario.gap, 20, 10))
+            if scenario.vx then
+                obstacle.speed = vec3(scenario.vx, scenario.vy or 0, 0)
+            else
+                obstacle.getVelocity = function() return nil end
+            end
+        end
+        tick(0.13)
+        assert(owner.alpha == 1 and math.abs(owner.speed.x - scenario.expected) < 1e-6,
+            string.format("%s: expected launch at %.1f m/s, got %.1f", scenario.label, scenario.expected, owner.speed.x))
+        if obstacle then obstacle:delete() end
+        render.nearby = savedNearby
+    end
 end
 -- capReal responds to active real vehicles ahead and restores legal speed mode once clear.
 local aheadCar = makeVehicle(25, vec3(52, 20, 10))
@@ -562,7 +618,7 @@ assert(count("ghostTrafficDemote") == 2, "the same slot can request demotion aft
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
 assert(owner:getActive() == true and owner.pos.z == -490 and owner.speed.x == 0 and owner.ai == 'ai.setMode("disabled")')
 tick(0.01)
-assert(owner:getActive() == false and removed == 1)
+assert(owner:getActive() == false and not drivers[1])
 assert(spawns == 2, "promotions and demotions reuse existing vehicles")
 
 assert(roads.build())
@@ -1517,7 +1573,7 @@ do
     assert(roads.build())
     pool.start(gen, {
         nearby = function() return {} end,
-        hideGhost = function() end, showGhost = function() end,
+        hideGhost = function() shell = nil end, showGhost = function() shell = nil end,
         setShell = function(_, x) shell = x end,
     })
     local handlers = pool.handlers()
@@ -1546,8 +1602,9 @@ do
         if positionReads ~= 2 then return position(self) end
     end
     step(0.2)
-    assert(car.alpha == 1 and last("ghostTrafficPromoteAck")[3] == 1,
-        "a position lost during finalization still completes the handoff visibly")
+    car.getPosition = position
+    assert(car.alpha == 1 and not shell and car.speed.x > 0 and last("ghostTrafficPromoteAck")[3] == 1,
+        "the verified position is used for both launch and reveal")
 
     local demotes = count("ghostTrafficDemote")
     car.pos.x = focus.x + 250
@@ -1593,5 +1650,189 @@ do
     handlers.ghostTrafficPoolRemove(gen, serverVID, nil, nil, true, 53)
     assert(not pool.ownsLocal(id), "removal of the current slot clears ownership")
     pool.clear()
+end
+do
+    local pool, gen = beamjoy_ghostTrafficPool, 19
+    local focus = vec3(5, 20, 10)
+    local serverVID, id, ghostId = "19-1", 4900, 100
+    local handlers = pool.handlers()
+    local function row(x) return { ghostId, x * 10, 200, 90, 200, 1 } end
+    local function ground(x) return 10 + 0.15 * x end
+    local savedNodes = nodes
+    nodes = {
+        a = { pos = vec3(-100, 20, ground(-100)), radius = 4, links = { b = { inNode = "a" } } },
+        b = { pos = vec3(600, 20, ground(600)), radius = 4, links = {} },
+    }
+    assert(roads.build())
+    spawn.spawnVehicle = function(_, _, pos) return makeVehicle(id, pos) end
+
+    local function step(dt, canSpawn)
+        pool.update(dt, focus, nil, true, canSpawn)
+        render.update(dt, focus, "traffic.dae")
+    end
+
+    local function start()
+        objects, records, ids, drivers, statics, tx = {}, {}, {}, {}, {}, {}
+        pool.start(gen, render)
+    end
+
+    local function lease(seq, active)
+        handlers.ghostTrafficRealState(gen, { ghostId = ghostId, serverVID = serverVID,
+            active = active, lease = seq, pose = row(40), slotSeq = 51 })
+    end
+
+    local function drawLeadIn(dt)
+        render.receive({ row(36) })
+        step(0.2)
+        render.receive({ row(40) })
+        for _ = 1, math.ceil(0.05 / dt) do step(dt) end
+        assert(#statics == 1 and not statics[1].hidden and statics[1].pos.x < 39)
+        return statics[1].pos
+    end
+
+    local function visible(car)
+        local real = car.alpha == 1 and car:getActive()
+        local ghost = not statics[1].hidden
+        assert(real ~= ghost and #statics == 1, "each frame shows exactly one car")
+        if ghost then return statics[1].pos end
+        return vec3(car.pos.x, car.pos.y, car.pos.z - 0.4)
+    end
+
+    local function checkStep(previous, current, dt)
+        local dx = current.x - previous.x
+        assert(dx > 0 and math.abs(dx - 20 * dt) <= 0.5, "handoff keeps moving within the XY step budget")
+        assert(math.abs(current.y - previous.y) < 1e-6 and math.abs(current.z - previous.z) <= 0.150001,
+            "handoff follows the road without a height jump")
+    end
+
+    for _, fps in ipairs({ 40, 50, 60, 70 }) do
+        local dt = 1 / fps
+        start()
+        handlers.ghostTrafficPoolQuota(gen, 1)
+        step(1, true)
+        local car = objects[id]
+        publishVehicle(id, serverVID)
+        step(dt)
+        step(dt)
+        handlers.ghostTrafficRealState(gen, { serverVID = serverVID, active = false, slotSeq = 51 })
+        car.initialNodePosBB = { minExtents = vec3(0, 0, -0.35) }
+        car.getInitialNodePosition = function() return vec3(0, 0, 0.05) end
+        local previous = drawLeadIn(dt)
+        local placement, setPosition = nil, car.setPositionRotation
+        car.setPositionRotation = function(_, ...) placement = { ... } end
+        lease(1, true)
+        local launchFrame = math.ceil(0.12 / dt)
+        for frame = 0, launchFrame do
+            if frame == launchFrame then
+                car.setPositionRotation = setPosition
+                car:setPositionRotation(unpack(placement))
+            end
+            step(dt)
+            local current = visible(car)
+            checkStep(previous, current, dt)
+            if frame * dt < 0.12 then
+                assert(car.alpha == 0 and car.speed.x == 0 and car.pos.z < -200,
+                    "the shell moves while the owner transform is pending")
+            end
+            previous = current
+        end
+        assert(car.alpha == 1 and math.abs(car.pos.z - ground(car.pos.x) - 0.4) < 0.01)
+        assert(car.speed.x > 19 and car.speed.z > 2 and count("ghostTrafficPromoteAck") == 1)
+        pool.clear()
+        render.reset()
+
+        for _, early in ipairs({ true, false }) do
+            start()
+            car = makeVehicle(id, vec3(25, 20, -490))
+            car.initialNodePosBB = { minExtents = vec3(0, 0, -0.35) }
+            car.getInitialNodePosition = function() return vec3(0, 0, 0.05) end
+            publishVehicle(id, serverVID)
+            lease(1, false)
+            previous = drawLeadIn(dt)
+            local receivedAt = early and 1 or math.ceil(0.19 / dt)
+            local function receiveTransform(x)
+                car.pos = vec3(x, 20, ground(x) + 0.4)
+                car.speed = vec3(20, 0, 3)
+            end
+            if early then
+                car:setActive(1)
+                receiveTransform(previous.x + 20 * dt)
+            end
+            trace = {}
+            lease(2, true)
+            local drivingBefore = inserted
+            for frame = 1, receivedAt + 2 do
+                if (early and frame > 1) or (not early and frame >= receivedAt) then
+                    receiveTransform(previous.x + 20 * dt)
+                end
+                step(dt)
+                local current = visible(car)
+                checkStep(previous, current, dt)
+                assert(car.alpha == (frame <= math.max(1, receivedAt - 1) and 0 or 1))
+                previous = current
+            end
+            local placements = 0
+            for _, event in ipairs(trace) do if event == "teleport" then placements = placements + 1 end end
+            assert(placements == (early and 0 or 1), "observer preserves an early transform and places a deep car only once")
+            assert(car.ai == nil and inserted == drivingBefore and count("ghostTrafficPromoteAck") == 0)
+
+            lease(2, false)
+            step(dt)
+            assert(car.alpha == 1 and not car:getActive() and not statics[1].hidden)
+            car.pos = vec3(0, 0, 0)
+            lease(3, true)
+            step(dt)
+            assert(car.alpha == 0 and not statics[1].hidden)
+            for _ = 1, math.ceil(0.25 / dt) + 1 do step(dt) end
+            assert(car.alpha == 1 and render.getHandoffPose(ghostId), "invalid transform restores the ghost and releases alpha")
+            lease(3, false)
+            step(dt)
+            receiveTransform(statics[1].pos.x + 20 * dt)
+            lease(4, true)
+            step(dt)
+            assert(car.alpha == 0 and not statics[1].hidden)
+            handlers.ghostTrafficPoolRemove(gen, serverVID, ghostId, row(40), true, 51)
+            assert(car.alpha == 1 and car:getActive(), "forgotten slot releases a hidden vehicle")
+            pool.clear()
+            render.reset()
+        end
+
+        for _, offset in ipairs({ 2.2, -2.0 }) do
+            start()
+            car = makeVehicle(id, vec3(40, 20, ground(40) + 0.4))
+            car.initialNodePosBB = { minExtents = vec3(0, 0, -0.35) }
+            car.getInitialNodePosition = function() return vec3(0, 0, 0.05) end
+            publishVehicle(id, serverVID)
+            drawLeadIn(dt)
+            lease(1, true)
+            step(dt)
+            assert(car.alpha == 0)
+            local first = visible(car)
+            previous = first
+            local corrected = false
+            for frame = 1, math.ceil(0.25 / dt) + 1 do
+                local predictedX = first.x + 20 * frame * dt
+                local networkX = predictedX + offset
+                car.pos = vec3(networkX, 20, ground(networkX) + 0.4)
+                car.speed = vec3(20, 0, 3)
+                step(dt)
+                local current = visible(car)
+                assert(current.x >= previous.x - 0.25 and math.abs(current.z - previous.z) <= 0.3,
+                    "observer catch-up and reveal stay within the step limits")
+                if car.alpha == 0 then
+                    corrected = corrected or (current.x - predictedX) * offset > 0
+                    local climb = ground(current.x) - ground(first.x)
+                    assert(math.abs(current.z - first.z - climb) < 0.01,
+                        "observer shell climbs with its corrected horizontal position")
+                end
+                previous = current
+            end
+            assert(corrected and car.alpha == 1, "the shell corrects its trajectory and hands off to the remote car")
+            pool.clear()
+            render.reset()
+        end
+    end
+    nodes = savedNodes
+    assert(roads.build())
 end
 print("ghost traffic pool client regression PASS")

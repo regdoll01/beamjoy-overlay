@@ -38,6 +38,7 @@ local numericSettings = {
     ghostMaxGhosts = { 120, 0, MAX_GHOSTS },
     ghostGhostsPerPlayer = { 120, 0, MAX_GHOSTS },
     ghostMaxRealVehicles = { 10, 1, 50 },
+    ghostRealPoolSize = { 16, 1, 50 },
     ghostRealPerPlayer = { 10, 1, 50 },
     ghostSpawnRadius = { 340, 200, 600 },
     ghostPromoteDist = { 95, 45, 180 },
@@ -59,6 +60,9 @@ local function ghostSettings(config)
     for key, rule in pairs(numericSettings) do
         local value = config[key]
         result[key] = validNumber(value, rule) and value or rule[1]
+    end
+    if config.ghostRealPoolSize == nil then
+        result.ghostRealPoolSize = math.max(result.ghostMaxRealVehicles, result.ghostRealPoolSize)
     end
     return result
 end
@@ -106,7 +110,7 @@ local function validateSettings(values)
             config[key] = value
         end
     end
-    if config.ghostMinDist >= config.ghostSpawnRadius then
+    if config.ghostMinDist >= config.ghostSpawnRadius or config.ghostRealPoolSize < config.ghostMaxRealVehicles then
         return nil, "beamjoy.ghostTraffic.invalidSettings"
     end
     local backend = values.backend or config.backend
@@ -232,8 +236,8 @@ local function assignHost(playerID, fullReset)
     generation, sequence = generation + 1, 0
     relayed, metaSecond = 0, nil
     local pool = services_ghostTrafficPool
-    pool.reset(generation, hostPID, settings.ghostMaxRealVehicles, ready, foci, not fullReset,
-        settings.ghostRealPerPlayer, settings.ghostPromoteDist)
+    pool.reset(generation, hostPID, ready, foci, not fullReset,
+        settings.ghostMaxRealVehicles, settings.ghostRealPoolSize, settings.ghostRealPerPlayer, settings.ghostPromoteDist)
     pool.setCatalog(generation, catalog)
     for _, ghost in pairs(snapshot) do ghost.mode = "GHOST" end
     communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficState", state(fullReset))
@@ -315,7 +319,8 @@ local function settingsChanged()
         reset()
         onSlowUpdate()
     elseif active and changed then
-        services_ghostTrafficPool.setSettings(config.ghostMaxRealVehicles, config.ghostRealPerPlayer, config.ghostPromoteDist)
+        services_ghostTrafficPool.setSettings(config.ghostMaxRealVehicles, config.ghostRealPoolSize,
+            config.ghostRealPerPlayer, config.ghostPromoteDist)
         communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficState", state())
     end
 end
@@ -426,11 +431,13 @@ local function onSnapshot(playerID, data)
         if ghost.mode ~= "GHOST" and not nextSnapshot[id] then
             total = total + 1
             nextSnapshot[id] = ghost
+            services_ghostTrafficPool.reconcileMissingPause(id)
         end
     end
     -- A lower limit can leave more leased real vehicles than the new ghost budget.
-    if total > settings.ghostMaxGhosts and unlocked > 0 then incoming = nil; return end
-    snapshot, sequence, lastReceived, incoming = nextSnapshot, seq, now, nil
+    incoming = nil
+    if total > settings.ghostMaxGhosts and unlocked > 0 then return end
+    snapshot, sequence, lastReceived = nextSnapshot, seq, now
     relayed = relayed + 1
     for pid in pairs(ready) do emit(pid, "snapshot", rowsFor(pid)) end
 end

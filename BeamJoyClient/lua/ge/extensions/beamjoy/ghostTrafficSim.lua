@@ -695,8 +695,14 @@ local function fill(limit, perPlayer, autoDistribute)
     local counts, candidates, spawned = {}, {}, {}
     local unpaused, total = {}, 0
     for id, ghost in pairs(ghosts) do
-        local x, y = ghostPose(ghost)
-        local index, d2 = nearest(x, y)
+        local x, y
+        if ghost.edge then
+            x, y = ghostPose(ghost)
+        elseif ghost.reservedPose then
+            x, y = ghost.reservedPose[2] / 10, ghost.reservedPose[3] / 10
+        end
+        local index, d2
+        if x then index, d2 = nearest(x, y) end
         if not ghost.paused and d2 > DESPAWN ^ 2 then
             ghosts[id] = nil
         else
@@ -725,7 +731,15 @@ local function fill(limit, perPlayer, autoDistribute)
             end
         end
     end
-    if total >= limit or focusCount == 0 or (not automatic and perPlayer == 0) then return spawned end
+    if total >= limit then return spawned end
+    local hasFreeQuota = false
+    for i, quota in ipairs(quotas) do
+        if (counts[i] or 0) < quota then
+            hasFreeQuota = true
+            break
+        end
+    end
+    if not hasFreeQuota then return spawned end
     local keepDist = math.max(KEEP, MIN_DIST)
     local spawnMinDist = math.max(SPAWN_MIN, MIN_DIST)
     for i, focus in ipairs(foci) do candidates[i] = roads.nearby(focus[2], focus[3], SPAWN) end
@@ -785,25 +799,36 @@ end
 local function snapshot()
     local rows = {}
     for id, ghost in pairs(ghosts) do
-        local x, y, hx, hy = ghostPose(ghost)
-        local yaw = math.floor(math.deg(math.atan2(hx, hy)) + 0.5) % 360
-        rows[#rows + 1] = { id, math.floor(x * 10 + 0.5), math.floor(y * 10 + 0.5),
-            yaw, math.floor(ghost.speed * 10 + 0.5), ghost.cfgIdx }
+        if ghost.edge then
+            local x, y, hx, hy = ghostPose(ghost)
+            local yaw = math.floor(math.deg(math.atan2(hx, hy)) + 0.5) % 360
+            rows[#rows + 1] = { id, math.floor(x * 10 + 0.5), math.floor(y * 10 + 0.5),
+                yaw, math.floor(ghost.speed * 10 + 0.5), ghost.cfgIdx }
+        elseif ghost.reservedPose then
+            rows[#rows + 1] = ghost.reservedPose
+        end
     end
     return rows
 end
 
 M.pose = function(id)
     local ghost = ghosts[id]
-    if ghost then return ghostPose(ghost) end
+    if ghost and ghost.edge then return ghostPose(ghost) end
 end
 M.advance = advance
 M.advanceStep = advanceStep
 M.fill = fill
 M.snapshot = snapshot
 M.restore = restore
-M.pause = function(id)
-    if ghosts[id] then ghosts[id].paused = true end
+M.pause = function(id, pose)
+    local ghost = ghosts[id]
+    if not ghost then
+        ghost = {}
+        ghosts[id] = ghost
+    end
+    ghost.paused = true
+    if not ghost.edge and pose then ghost.reservedPose = pose end
+    nextId = math.max(nextId, id)
 end
 M.resume = function(id, x, y, yaw, speed, cfgIdx)
     local previous = ghosts[id]

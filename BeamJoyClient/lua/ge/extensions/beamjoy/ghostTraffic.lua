@@ -15,7 +15,7 @@ local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", we
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
 local simSlice, sliceDt = 1, {}
 local pendingChunks, nextChunk = {}, 1
-local settings, restorePending = {}, false
+local settings, pendingSimChanges = {}, nil
 local frames, received, metadata = {}, {}, {}
 local foci = {}
 local handlers, listening = {}, false
@@ -23,6 +23,8 @@ local seenMeta, metaElapsed = {}, 0
 local stateRequestHandler
 local catalog, catalogSent, catalogConfirmed
 local pendingCatalog, pendingCatalogGeneration
+local ghostLoading, ghostPhase = false, nil
+local announcedBake, announcedPool = false, false
 local SERVICE_CONFIGS = { "_taxi", "delivery", "cargobox", "pickup_d45", "beamcom", "turboburger" }
 
 local function isServiceConfig(config)
@@ -254,8 +256,39 @@ local function applySettings(values, maxGhosts)
     beamjoy_ghostTrafficPool.setSettings(values)
 end
 
+local function setGhostLoading(busy, phase)
+    local ui, native = uiHelpers, beamjoy_traffic
+    if busy then
+        if not ui or not beamjoy_lang then return end
+        if not ghostLoading and (not native or native.isNativeIdle()) then
+            ghostLoading = true
+            ui.applyLoading(true)
+        end
+        if ghostPhase == phase then return end
+        ghostPhase = phase
+        if phase == "baking" and not announcedBake then
+            announcedBake = true
+            ui.toastInfo(beamjoy_lang.translate("beamjoy.ghostTraffic.baking"))
+        elseif phase == "spawning" and not announcedPool then
+            announcedPool = true
+            ui.toastInfo(beamjoy_lang.translate("beamjoy.ghostTraffic.spawningPool"))
+        end
+    else
+        ghostPhase = nil
+        if not ghostLoading then return end
+        ghostLoading = false
+        if ui and (not native or native.isNativeIdle()) then ui.applyLoading(false) end
+    end
+end
+
+local function resetLoading()
+    setGhostLoading(false)
+    announcedBake, announcedPool = false, false
+end
+
 local function acceptState(state)
     if state.generation < generation then return end
+    if state.generation > generation or not state.active then resetLoading() end
     if state.generation > generation then
         generation = state.generation
         assignment, seq, elapsed = nil, 0, 0
@@ -266,7 +299,7 @@ local function acceptState(state)
         seenMeta, metaElapsed = {}, 0
         sim.reset()
         catalog, catalogSent, catalogConfirmed = nil, false, false
-        restorePending = false
+        pendingSimChanges = nil
         beamjoy_ghostTrafficPool.clear()
         if state.reset then
             bake.setCatalog(nil)
@@ -282,6 +315,7 @@ local function acceptState(state)
     end
     applySettings(state.settings, state.maxGhosts)
     if not active then
+        pendingChunks, nextChunk = {}, 1
         beamjoy_ghostTrafficPool.clear()
         bake.reset()
         render.reset()
@@ -304,7 +338,7 @@ local function hostAssign(data)
         applySettings(data.settings, data.maxGhosts)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
-    assignment, restorePending, seq, elapsed = data, true, 0, 0
+    assignment, pendingSimChanges, seq, elapsed = data, {}, 0, 0
     simSlice, sliceDt = 1, {}
     pendingChunks, nextChunk = {}, 1
     setFoci(data.foci)
@@ -419,8 +453,7 @@ local function updateObstacles()
     if sim.setSignals then sim.setSignals(getSignals()) end
 end
 
-local function onUpdate(dt, dtSim)
-    if not active then return end
+local function update(dt, dtSim)
     local cameraPosition = getCameraPosition()
     local playerVehicle = beamjoy_ghostTrafficPool.getOwnPlayerVehicle()
     local pos = playerVehicle and playerVehicle:getPosition()
@@ -433,13 +466,15 @@ local function onUpdate(dt, dtSim)
         beamjoy_communications.send("ghostTrafficCatalog", generation, catalog)
     end
     local canBake = roadReady and native and native.data.backend == "ghost" and native.isNativeIdle()
-    local shapes = catalog and bake.update(dt, pos or cameraPosition, canBake) or {}
-    beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady,
-        canBake and catalogConfirmed and shapes.default ~= nil, playerVehicle)
+    local bakePosition = pos or cameraPosition
+    local shapes = catalog and bake.update(dt, bakePosition, canBake) or {}
+    local canSpawn = canBake and catalogConfirmed and shapes.default ~= nil
+    beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady, canSpawn, playerVehicle)
     if assignment then
-        if roadReady and restorePending then
-            restorePending = false
+        if roadReady and pendingSimChanges then
             sim.restore(assignment.lastSnapshot)
+            for _, apply in pairs(pendingSimChanges) do apply() end
+            pendingSimChanges = nil
         end
         if roadReady then
             local stepDt = dtSim or dt
@@ -456,15 +491,29 @@ local function onUpdate(dt, dtSim)
             if roadReady and catalog then
                 sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute)
             end
-            sendSnapshot()
+            if nextChunk > #pendingChunks then sendSnapshot() end
         end
         flushSnapshotChunks()
     end
     if roadReady then render.update(dt, cameraPosition, shapes) end
+    local phase = (catalog and bake.getStatus(bakePosition, canBake))
+        or beamjoy_ghostTrafficPool.getStatus(pos, canSpawn)
+    setGhostLoading(phase ~= nil, phase)
+end
+
+local function onUpdate(dt, dtSim)
+    if not active then return end
+    local ok, err = pcall(update, dt, dtSim)
+    if not ok then
+        setGhostLoading(false)
+        error(err, 0)
+    end
 end
 
 local function clear()
+    resetLoading()
     active, generation, assignment = false, -1, nil
+    pendingSimChanges = nil
     simSlice, sliceDt = 1, {}
     pendingChunks, nextChunk = {}, 1
     catalog, catalogSent, catalogConfirmed = nil, false, false
@@ -503,11 +552,21 @@ local function onInit()
     for name, handler in pairs(beamjoy_ghostTrafficPool.handlers()) do
         handlers[#handlers + 1] = beamjoy_communications.addHandler(name, handler)
     end
-    handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimPause", function(gen, id)
-        if assignment and gen == generation then sim.pause(id) end
+    handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimPause", function(gen, id, pose)
+        if not assignment or gen ~= generation then return end
+        if pendingSimChanges then
+            pendingSimChanges[id] = function() sim.pause(id, pose) end
+        else
+            sim.pause(id, pose)
+        end
     end)
     handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficSimResume", function(gen, id, x, y, yaw, speed, cfgIdx)
-        if assignment and gen == generation then sim.resume(id, x, y, yaw, speed, cfgIdx) end
+        if not assignment or gen ~= generation then return end
+        if pendingSimChanges then
+            pendingSimChanges[id] = function() sim.resume(id, x, y, yaw, speed, cfgIdx) end
+        else
+            sim.resume(id, x, y, yaw, speed, cfgIdx)
+        end
     end)
     stateRequestHandler = beamjoy_communications_ui.addHandler("BJGhostTrafficStateRequest", publishState)
 end

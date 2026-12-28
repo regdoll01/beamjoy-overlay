@@ -102,6 +102,7 @@ local M = {
             ghostAutoDistribute = false,
             ghostGhostsPerPlayer = 120,
             ghostMaxRealVehicles = 10,
+            ghostRealPoolSize = 16,
             ghostRealPerPlayer = 10,
             ghostSpawnRadius = 340,
             ghostPromoteDist = 95,
@@ -270,7 +271,12 @@ end
 
 local function onInit()
     M.default = table.clone(M.data)
-    M.data = table.assign(M.data, dao_config.get() or {})
+    local stored = dao_config.get() or {}
+    M.data = table.assign(M.data, stored)
+    if type(stored.Traffic) == "table" and stored.Traffic.ghostRealPoolSize == nil then
+        -- Let Ghost Traffic derive the pool size from the saved active limit.
+        M.data.Traffic.ghostRealPoolSize = nil
+    end
     sanitizeOnStart()
 
     communications_rx.addHandler("setConfig", M.set)
