@@ -725,7 +725,15 @@ local function fill(limit, perPlayer, autoDistribute)
             end
         end
     end
-    if total >= limit or focusCount == 0 or (not automatic and perPlayer == 0) then return spawned end
+    if total >= limit then return spawned end
+    local hasFreeQuota = false
+    for i, quota in ipairs(quotas) do
+        if (counts[i] or 0) < quota then
+            hasFreeQuota = true
+            break
+        end
+    end
+    if not hasFreeQuota then return spawned end
     local keepDist = math.max(KEEP, MIN_DIST)
     local spawnMinDist = math.max(SPAWN_MIN, MIN_DIST)
     for i, focus in ipairs(foci) do candidates[i] = roads.nearby(focus[2], focus[3], SPAWN) end
