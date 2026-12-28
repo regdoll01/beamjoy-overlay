@@ -1641,6 +1641,24 @@ do
         packets[#packets + 1], encoded = encoded, nil
     end
     packets, snapshotIds = {}, {}
+    handlers.ghostTrafficHostAssign({ generation = 16, lastSnapshot = {}, foci = {} })
+    for i = 1, 152 do snapshotIds[i] = i end
+    for _ = 1, 12 * 15 do
+        local sent = #packets
+        ghostTraffic.onUpdate(1 / 15)
+        assert(#packets - sent <= 1, "a four-part snapshot sends at most one chunk per frame")
+    end
+    local completed = 0
+    for i, packet in ipairs(packets) do
+        local part = (i - 1) % 4 + 1
+        assert(packet[2] == completed + 1 and packet[3] == part and packet[4] == 4
+            and #packet[5] == (part == 4 and 2 or 50), "152 rows arrive in one ordered sequence")
+        if part == 4 then completed = completed + 1 end
+    end
+    assert(completed > 0, "at 15 FPS complete 152-row snapshots arrive within 12 seconds")
+
+    packets, snapshotIds = {}, {}
+    handlers.ghostTrafficHostAssign({ generation = 17, lastSnapshot = {}, foci = {} })
     for i = 1, 201 do snapshotIds[i] = i end
     ghostTraffic.onUpdate(0.2)
     assert(#packets == 2 and packets[1][4] == 5, "a five-part snapshot starts with two chunks")
@@ -1653,20 +1671,29 @@ do
     end
     assert(#packets[5][5] == 1)
     ghostTraffic.onUpdate(0.2)
-    local superseded = packets[6][2]
+    local inFlight = packets[6][2]
+    snapshotIds[1], snapshotIds[101] = 1001, 1101
     ghostTraffic.onUpdate(0.2)
-    assert(#packets == 9 and packets[8][2] == superseded + 1 and packets[8][3] == 1,
-        "a new sequence supersedes unsent chunks")
+    assert(#packets == 9 and packets[8][2] == inFlight and packets[8][3] == 3 and packets[8][5][1][1] == 101,
+        "the next scheduled tick drains the original snapshot within the frame budget")
+    ghostTraffic.onUpdate(1.01)
+    assert(#packets == 10 and packets[10][2] == inFlight and packets[10][3] == 5,
+        "a long frame finishes the original snapshot without sending a new one")
+    ghostTraffic.onUpdate(0)
+    assert(#packets == 10, "skipped snapshot ticks do not accumulate")
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 12 and packets[11][2] == inFlight + 1 and packets[11][3] == 1
+        and packets[11][5][1][1] == 1001, "the next snapshot uses fresh rows")
     ghostTraffic.onClientEndMission()
     handlers.ghostTrafficHostAssign({ generation = 20, lastSnapshot = {}, foci = {} })
     ghostTraffic.onUpdate(0)
-    assert(#packets == 9, "clearing and reassigning discards pending chunks")
+    assert(#packets == 12, "clearing and reassigning discards pending chunks")
     ghostTraffic.onUpdate(0.2)
-    assert(#packets == 11 and packets[10][1] == 20)
+    assert(#packets == 14 and packets[13][1] == 20)
     handlers.ghostTrafficState({ active = true, generation = 21 })
     handlers.ghostTrafficHostAssign({ generation = 21, lastSnapshot = {}, foci = {} })
     ghostTraffic.onUpdate(0)
-    assert(#packets == 11, "a generation change discards pending chunks")
+    assert(#packets == 14, "a generation change discards pending chunks")
 
     packets = {}
     for i = 1, 1001 do snapshotIds[i] = 2147483647 - i end
@@ -1683,6 +1710,30 @@ do
             "the client sends at most 1000 rows in order")
     end
     assert(#meta[#meta][2] == 300, "client keeps the metadata batches capped at 300 IDs")
+
+    for count = 1, 20 do
+        packets, snapshotIds = {}, {}
+        for i = 1, 50 * count do snapshotIds[i] = i end
+        local budget = count > 4 and math.ceil(count / 3) or 1
+        for _ = 1, math.ceil(count / budget) do
+            local sent = #packets
+            ghostTraffic.onUpdate(0.2)
+            assert(#packets - sent == math.min(budget, count - sent), "every snapshot respects its frame budget")
+        end
+        for part, packet in ipairs(packets) do
+            assert(packet[2] == packets[1][2] and packet[3] == part and packet[4] == count and #packet[5] == 50,
+                "all parts of each snapshot arrive in order")
+        end
+    end
+
+    packets = {}
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 7)
+    handlers.ghostTrafficState({ active = false, generation = 21 })
+    ghostTraffic.onUpdate(0.2)
+    handlers.ghostTrafficState({ active = true, generation = 21 })
+    ghostTraffic.onUpdate(0)
+    assert(#packets == 7, "disabling traffic immediately discards pending chunks")
 end
 ghostTraffic.onClientEndMission()
 assert(beamjoy_communications_ui.handlers[1])
