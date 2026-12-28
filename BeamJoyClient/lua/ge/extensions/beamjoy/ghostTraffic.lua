@@ -282,6 +282,7 @@ local function acceptState(state)
     end
     applySettings(state.settings, state.maxGhosts)
     if not active then
+        pendingChunks, nextChunk = {}, 1
         beamjoy_ghostTrafficPool.clear()
         bake.reset()
         render.reset()
@@ -456,7 +457,7 @@ local function onUpdate(dt, dtSim)
             if roadReady and catalog then
                 sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute)
             end
-            sendSnapshot()
+            if nextChunk > #pendingChunks then sendSnapshot() end
         end
         flushSnapshotChunks()
     end
