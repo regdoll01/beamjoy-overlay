@@ -24,7 +24,7 @@ local vehicleList = { __index = { filter = function(list, predicate)
 end } }
 services_groups = { data = { { vehicleCap = 1 } }, getGroupIndex = function() return 1 end }
 services_players = { players = {}, publicView = function(player) return player end }
-local traffic = { enabled = true, backend = "ghost", ghostMaxRealVehicles = 3 }
+local traffic = { enabled = true, backend = "ghost", ghostMaxRealVehicles = 3, ghostRealPoolSize = 3 }
 services_config = { data = { Traffic = traffic } }
 services_vehicles = dofile("BeamJoyServer/services/vehicles.lua")
 services_ghostTrafficPool = dofile("BeamJoyServer/services/ghostTrafficPool.lua")
@@ -195,7 +195,7 @@ delete(1, 2)
 assert(last("ghostTrafficPoolQuota", 1)[4] == 3)
 
 for limit = 1, 25 do
-    traffic.ghostMaxRealVehicles = limit
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize = 1, limit
     services_ghostTraffic.settingsChanged()
     ready(2)
     ready(3)
@@ -213,7 +213,7 @@ end
 
 -- Player takeover forget: releases active lease and slot without sending active=false to observers.
 do
-    traffic.ghostMaxRealVehicles = 1
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize = 1, 1
     services_ghostTraffic.settingsChanged()
     ready(1)
     assert(last("ghostTrafficPoolQuota", 1)[4] == 1)
@@ -292,7 +292,7 @@ end
 -- Urgent promotion preempts a far REAL slot when the pool is exhausted.
 do
     services_ghostTraffic.onPlayerDisconnect(3)
-    traffic.ghostMaxRealVehicles = 3
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize = 3, 3
     services_ghostTraffic.settingsChanged()
     raw[1][0], raw[2][0] = at(0, 0), at(0, 500)
     ready(1)
@@ -396,7 +396,7 @@ do
     clock = clock + 100
     snapshot({ { 111, 200, 0, 90, 50, 2 }, { 112, 250, 0, 90, 50, 2 },
         { 113, 300, 0, 90, 50, 1 }, { 114, 50, 0, 90, 50, 2 },
-        { 115, 70, 0, 90, 50, 2 }, { 116, 1000, 0, 90, 50, 1 } }, clock)
+        { 115, 70, 0, 90, 50, 2 }, { 116, 1000, 0, 90, 50, 1 }, { 117, 60, 0, 90, 50, 2 } }, clock)
     local leases = {}
     local function promoteAndAck(id, urgent)
         rx.ghostTrafficPromote(context(1), generation, id, urgent)
@@ -448,12 +448,27 @@ do
     assert(ghosts()[116].mode == "GHOST", "ordinary promotion keeps its 95 m limit")
     promoteAndAck(116, true)
     assert(leases[116].pose[6] == 1, "urgent promotion allows 15 m for snapshot lag")
+
+    traffic.ghostRealPoolSize = 4
+    services_ghostTraffic.settingsChanged()
+    assert(gen() == generation and spawn(2, 11, "BJGPOOL", "custom_fleet"))
+    register(2, 11, generation, 2)
+    available(0)
+    rx.ghostTrafficPromote(context(1), generation, 117)
+    rx.ghostTrafficPromote(context(1), generation, 117, true)
+    assert(ghosts()[117].mode == "GHOST", "at the active cap even urgent requests wait without a safe victim")
+    raw[1][10], raw[1][11], raw[2][10] = at(75, 0), at(-85, 0), at(0, 468)
+    advance(1)
+    promoteAndAck(117, true)
+    assert(leases[117].serverVID == "2-10" and leases[117].pose[6] == 2 and ghosts()[114].mode == "GHOST",
+        "at the active cap urgent uses a matching safe victim despite another matching car being parked")
+    available(0)
 end
 
 do
-    delete(1, 10); delete(1, 11); delete(2, 10)
+    delete(1, 10); delete(1, 11); delete(2, 10); delete(2, 11)
     services_ghostTraffic.onMapChanged()
-    traffic.ghostMaxRealVehicles = 4
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize = 4, 4
     services_ghostTraffic.settingsChanged()
     ready(1)
     local generation = gen()
@@ -478,7 +493,7 @@ do
 
     raw[1][0] = at(0, 0)
     clock = clock + 100
-    snapshot({ { 121, 200, 0, 0, 50, 1 }, { 122, 300, 0, 0, 50, 1 } }, clock)
+    snapshot({ { 121, 200, 0, 0, 50, 1 }, { 122, 300, 0, 0, 50, 1 }, { 123, 50, 0, 0, 50, 1 } }, clock)
     local busy = {}
     for _, id in ipairs({ 121, 122 }) do
         rx.ghostTrafficPromote(context(1), generation, id)
@@ -489,8 +504,24 @@ do
         rx.ghostTrafficPromoteAck(context(1), generation, id, state.serverVID, state.lease, 10)
         busy[vid] = true
     end
-    traffic.ghostMaxRealVehicles = 2
+    local quotaUpdates = count("ghostTrafficPoolQuota")
+    traffic.ghostMaxRealVehicles = 1
     services_ghostTraffic.settingsChanged()
+    available(0)
+    assert(count("ghostTrafficPoolQuota") == quotaUpdates, "changing only the active cap leaves spawn quotas intact")
+    assert(gen() == generation and count("ghostTrafficPoolRemove") == removals)
+    rx.ghostTrafficPromote(context(1), generation, 123)
+    assert(ghosts()[123].mode == "GHOST", "lowering the active cap blocks ordinary promotion despite idle cars")
+    for _, id in ipairs({ 121, 122 }) do assert(ghosts()[id].mode == "REAL") end
+
+    traffic.ghostMaxRealVehicles = 3
+    services_ghostTraffic.settingsChanged()
+    available(1)
+    assert(count("ghostTrafficPoolQuota") == quotaUpdates)
+
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize = 2, 2
+    services_ghostTraffic.settingsChanged()
+    available(0)
     assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 2)
     assert(last("ghostTrafficPoolQuota", 2)[4] == 0 and not spawn(2, 1, "BJGPOOL"))
     for vid = 1, 4 do
@@ -501,7 +532,7 @@ do
     for _, id in ipairs({ 121, 122 }) do assert(ghosts()[id].mode == "REAL") end
 
     services_ghostTraffic.onPlayerDisconnect(2)
-    traffic.ghostMaxRealVehicles = 4
+    traffic.ghostRealPoolSize = 4
     services_ghostTraffic.settingsChanged()
     ready(2)
     assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 2)
@@ -514,7 +545,7 @@ do
         end
     end
     services_ghostTraffic.onMapChanged()
-    traffic.ghostMaxRealVehicles, traffic.ghostRealPerPlayer = 5, 3
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize, traffic.ghostRealPerPlayer = 2, 5, 3
     traffic.ghostPromoteDist = 60
     services_ghostTraffic.settingsChanged()
     ready(1)
