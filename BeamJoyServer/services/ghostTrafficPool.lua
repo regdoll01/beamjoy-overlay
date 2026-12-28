@@ -4,6 +4,7 @@ local PLATE = "BJGPOOL"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local catalog, allowedModels = DEFAULT_CATALOG, { simple_traffic = true }
 local ACK_TIMEOUT, COOLDOWN, URGENT_COOLDOWN = 3, 5, 1.5
+local PAUSE_RETRY_INTERVAL = 1
 local generation, host, limit, ready, foci, clock
 local perPlayerLimit, promoteDist, demoteDist
 local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
@@ -23,6 +24,18 @@ end
 
 local function send(pid, event, ...)
     communications_tx.sendToPlayer(pid, event, generation, ...)
+end
+
+local function pauseSimulation(slot, time)
+    slot.nextPauseAt = time + PAUSE_RETRY_INTERVAL
+    send(host, "ghostTrafficSimPause", slot.ghostId, slot.lastPose or slot.pose)
+end
+
+local function reconcileMissingPause(id)
+    local slot = occupied[id]
+    if not host or not slot then return end
+    local time = now()
+    if time >= slot.nextPauseAt then pauseSimulation(slot, time) end
 end
 
 local function realState(slot, active, pid, pose)
@@ -327,7 +340,7 @@ local function promote(ctxt, gen, id, urgent)
     best.ghostId, best.deadline, best.pose, best.lease = id, time + ACK_TIMEOUT, pose, lease
     best.promotedAt = time
     occupied[id], ghost.mode = best, "PROMOTING"
-    send(host, "ghostTrafficSimPause", id)
+    pauseSimulation(best, time)
     realState(best, true, nil, best.pose)
     publishAvailability()
 end
@@ -460,6 +473,7 @@ end
 
 M.reset = reset
 M.setCatalog = setCatalog
+M.reconcileMissingPause = reconcileMissingPause
 M.setSettings = setSettings
 M.rebalance = rebalance
 M.clientReady = clientReady

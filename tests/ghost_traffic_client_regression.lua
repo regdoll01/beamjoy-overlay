@@ -20,6 +20,37 @@ for _, offset in ipairs({ 0, 2500, 5000 }) do
 end
 assert(roads.build())
 do
+    local real = { 1, 150, 120, 90, 120, 1 }
+    local near = { 2, 2000, 120, 90, 120, 1 }
+    local far = { 3, 3000, 120, 90, 120, 1 }
+    sim.setFoci({ { 1, 0, 0 } })
+    sim.restore({ { 1, 25000, 120, 90, 120, 1 }, near, far })
+    sim.fill(2)
+    assert(not sim.pose(1) and sim.pose(2) and sim.pose(3), "fixture culls ID 1 before pause")
+    sim.pause(1, real)
+    sim.pause(1, real)
+    sim.advanceStep(0.1, 1, 4)
+    sim.fill(2)
+    assert(#sim.snapshot() == 2 and sim.pose(2) and not sim.pose(3), "a missing REAL ID still occupies the global budget")
+    sim.fill(0)
+    local reserved = sim.snapshot()
+    assert(#reserved == 1 and reserved[1][1] == 1, "zero limit keeps the REAL reservation")
+    sim.resume(1, 999990, 999990, 90, 100, 1)
+    assert(#sim.snapshot() == 0, "a late resume outside the road network frees the reserve")
+
+    sim.pause(1, real)
+    assert(#sim.fill(2, 1) == 0, "a reserve with a pose also occupies the focus quota")
+    sim.resume(1, 999990, 999990, 90, 100, 1)
+    sim.pause(4)
+    assert(#sim.fill(1) == 0, "a pause without a pose still reserves capacity and the ID")
+    math.randomseed(19)
+    local spawned = sim.fill(2)
+    assert(#spawned == 1 and spawned[1] > 4, "fill cannot reuse the reserved ID")
+    sim.resume(4, real[2], real[3], real[4], real[5], real[6])
+    assert(sim.pose(4), "resume on a road replaces the reserve with a live track")
+    sim.reset()
+end
+do
     local left = { 1, 2500, 120, 90, 120, 0 }
     local right = { 2, 27500, 120, 90, 120, 0 }
     sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
@@ -1788,6 +1819,31 @@ do
     handlers.ghostTrafficState({ active = true, generation = 21 })
     ghostTraffic.onUpdate(0)
     assert(#packets == 7, "disabling traffic immediately discards pending chunks")
+end
+do
+    local hostSim = package.loaded["ge/extensions/beamjoy/ghostTrafficSim"]
+    local changes = {}
+    hostSim.restore = function() changes[#changes + 1] = { "restore" } end
+    hostSim.pause = function(...) changes[#changes + 1] = { "pause", ... } end
+    hostSim.resume = function(...) changes[#changes + 1] = { "resume", ... } end
+    local row = { 1, 250, 120, 90, 100, 1 }
+    handlers.ghostTrafficHostAssign({ generation = 22, lastSnapshot = { row }, foci = {} })
+    handlers.ghostTrafficSimPause(22, 1, row)
+    assert(#changes == 0, "pause waits for the host to restore its initial snapshot")
+    ghostTraffic.onUpdate(0)
+    assert(#changes == 2 and changes[1][1] == "restore" and changes[2][3] == row)
+
+    changes = {}
+    handlers.ghostTrafficHostAssign({ generation = 23, lastSnapshot = { row }, foci = {} })
+    handlers.ghostTrafficSimPause(23, 1, row)
+    handlers.ghostTrafficHostAssign({ generation = 24, lastSnapshot = { row }, foci = {} })
+    handlers.ghostTrafficSimPause(23, 1, row)
+    handlers.ghostTrafficSimResume(23, 1, 20, 0, 90, 0, 1)
+    handlers.ghostTrafficSimPause(24, 1, row)
+    handlers.ghostTrafficSimResume(24, 1, 40, 0, 90, 0, 1)
+    ghostTraffic.onUpdate(0)
+    assert(#changes == 2 and changes[1][1] == "restore" and changes[2][1] == "resume" and changes[2][3] == 40,
+        "new generation discards old pause and resume commands and applies the latest current command after restore")
 end
 ghostTraffic.onClientEndMission()
 assert(beamjoy_communications_ui.handlers[1])
