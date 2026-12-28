@@ -1860,6 +1860,27 @@ do
     local cachedShape = shape
     client.onServerLeave()
 
+    start(cachedShape)
+    local pool = beamjoy_ghostTrafficPool
+    client.onUpdate(0.1)
+    assert(#poolIds == 1 and pool.getStatus(ownPos, true) == "spawning" and loading[1] == true)
+
+    showPosition = false
+    assert(not pool.getStatus(nil, true), "a pending vehicle does not hold loading without a position")
+    client.onUpdate(0.1)
+    assertStopped()
+    assert(objects[poolIds[1]], "losing the position leaves the pending vehicle in the pool")
+
+    showPosition = true
+    client.onUpdate(0.1)
+    assert(#loading == 3 and loading[3] == true and #toasts == 1, "loading resumes without repeating the toast")
+    extensions.MPVehicleGE = nil
+    assert(not pool.getStatus(ownPos, true), "a pending vehicle does not hold loading without BeamMP")
+    client.onUpdate(0.1)
+    assert(#loading == 4 and loading[4] == false and objects[poolIds[1]])
+    extensions.MPVehicleGE = mp
+    client.onServerLeave()
+
     start()
     client.onUpdate(0.1)
     assert(mp.onVehicleSpawned ~= originalHook and #toasts == 1)
@@ -1868,7 +1889,6 @@ do
     assert(mp.onVehicleSpawned == originalHook)
 
     start(cachedShape)
-    local pool = beamjoy_ghostTrafficPool
     assert(not pool.getStatus(nil, true) and not pool.getStatus(ownPos, false))
     extensions.MPVehicleGE = nil
     assert(not pool.getStatus(ownPos, true), "no pool loading while BeamMP is unavailable")

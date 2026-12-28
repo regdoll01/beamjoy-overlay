@@ -1252,8 +1252,9 @@ function M.update(dt, pos, _, roadReady, canSpawn, ownVehicle)
 end
 
 function M.getStatus(pos, canSpawn)
+    if not generation or not pos or not network() then return end
     if pending then return "spawning" end
-    if quota <= 0 or not pos or not canSpawn or not network() then return end
+    if quota <= 0 or not canSpawn then return end
     local count = 0
     for _, entry in pairs(owned) do
         if be:getObjectByID(entry.id) then count = count + 1 end
