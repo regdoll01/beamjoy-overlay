@@ -411,9 +411,13 @@ M.nearby = function(pos, radius)
     if time - snapshotTime > 5 then return found end
     for id, track in pairs(tracks) do
         if not hidden[id] then
-            local p = pose(track)
-            local d2 = (p.x - pos.x) ^ 2 + (p.y - pos.y) ^ 2
-            if d2 < radius ^ 2 then found[#found + 1] = { id = id, pose = p, distance = d2 } end
+            local x, y, yaw, speed, cfgIdx = poseValues(track)
+            local dx, dy = x - pos.x, y - pos.y
+            local d2 = dx ^ 2 + dy ^ 2
+            if d2 < radius ^ 2 then
+                local p = { x = x, y = y, yaw = yaw, speed = speed, cfgIdx = cfgIdx }
+                found[#found + 1] = { id = id, pose = p, distance = d2 }
+            end
         end
     end
     return found
