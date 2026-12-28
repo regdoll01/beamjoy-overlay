@@ -819,27 +819,47 @@ local function finishPromotion(state, entry, veh, p)
     end
     local appliedSpeed = 0
     if p and speed == speed and math.abs(speed) < math.huge then
+        -- Keep the owner's 25 m/s ceiling until the two-client in-game measurements.
         speed = math.max(0, math.min(speed, 25))
         local hx, hy = launch.hx, launch.hy
-        local factor = 1
-        local function dampFor(ox, oy)
+        appliedSpeed = speed
+        local function dampFor(ox, oy, ovx, ovy)
             local dx, dy = ox - p.x, oy - p.y
             local ahead = dx * hx + dy * hy
-            if ahead > 0 and ahead < 32 and math.abs(dx * hy - dy * hx) < 3.2 then
-                factor = math.min(factor, math.max(0, (ahead - 16) / 16))
+            if not (ahead > 0 and ahead < 32 and math.abs(dx * hy - dy * hx) < 3.2) then return end
+
+            local leaderSpeed = 0
+            if ovx and ovy and math.abs(ovx) < math.huge and math.abs(ovy) < math.huge then
+                local forward = ovx * hx + ovy * hy
+                local across = math.abs(ovx * hy - ovy * hx)
+                if forward > 0 and across <= forward * 0.25 then
+                    leaderSpeed = math.min(speed, forward)
+                end
             end
+            -- Keep the stationary-obstacle limit on closing speed. Allow matching the
+            -- leader's speed from 15 m, tapering that allowance to zero at 8 m.
+            local closingFactor = math.max(0, (ahead - 16) / 16)
+            local followingFactor = math.max(0, math.min(1, (ahead - 8) / 7))
+            local limit = (speed - leaderSpeed) * closingFactor + leaderSpeed * followingFactor
+            appliedSpeed = math.min(appliedSpeed, limit)
         end
-        for _, other in ipairs(collectVehicles(false, veh:getID())) do
-            dampFor(other.x, other.y)
+        for _, other in ipairs(collectVehicles(true, veh:getID())) do
+            dampFor(other.x, other.y, other.vx, other.vy)
         end
         if render and render.nearby then
             for _, ghost in ipairs(render.nearby(p, 34)) do
                 if ghost.id ~= state.ghostId then
-                    dampFor(ghost.pose.x, ghost.pose.y)
+                    local pose = ghost.pose
+                    local vx, vy
+                    if type(pose.speed) == "number" and pose.speed > 0 and pose.speed < math.huge
+                        and type(pose.yaw) == "number" and math.abs(pose.yaw) < math.huge then
+                        local angle = math.rad(pose.yaw)
+                        vx, vy = math.sin(angle) * pose.speed, math.cos(angle) * pose.speed
+                    end
+                    dampFor(pose.x, pose.y, vx, vy)
                 end
             end
         end
-        appliedSpeed = speed * factor
         local sl = (type(launch.slope) == "number" and launch.slope == launch.slope)
             and math.max(-0.25, math.min(0.25, launch.slope)) or 0
         local fl = math.sqrt(1 + sl * sl)
