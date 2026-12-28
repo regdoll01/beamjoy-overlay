@@ -426,11 +426,13 @@ local function onSnapshot(playerID, data)
         if ghost.mode ~= "GHOST" and not nextSnapshot[id] then
             total = total + 1
             nextSnapshot[id] = ghost
+            services_ghostTrafficPool.reconcileMissingPause(id)
         end
     end
     -- A lower limit can leave more leased real vehicles than the new ghost budget.
-    if total > settings.ghostMaxGhosts and unlocked > 0 then incoming = nil; return end
-    snapshot, sequence, lastReceived, incoming = nextSnapshot, seq, now, nil
+    incoming = nil
+    if total > settings.ghostMaxGhosts and unlocked > 0 then return end
+    snapshot, sequence, lastReceived = nextSnapshot, seq, now
     relayed = relayed + 1
     for pid in pairs(ready) do emit(pid, "snapshot", rowsFor(pid)) end
 end

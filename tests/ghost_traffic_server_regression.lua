@@ -404,6 +404,30 @@ do
 end
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
+do
+    conf.ghostMaxGhosts = 2
+    svc.settingsChanged()
+    connect(1)
+    connect(3)
+    local host, assigned = lastAssignment()
+    local generation = assigned.generation
+    local one, two, three = { 1, 100, 0, 90, 50, 1 }, { 2, 200, 0, 90, 50, 1 }, { 3, 300, 0, 90, 50, 1 }
+    assert(host == 1)
+    send(host, generation, 1, 1, 1, { one, two })
+    assert(svc.setGhostMode(1, "REAL"))
+    local accepted = svc.getSnapshot()
+    for seq = 2, 11 do
+        clock = clock + 1
+        packets = {}
+        send(host, generation, seq, 1, 1, { two, three })
+        assert(svc.getSnapshot() == accepted and accepted[1].mode == "REAL" and #packets == 0,
+            "a frame exceeding the budget after reconciliation is rejected in full")
+        svc.onSlowUpdate()
+    end
+    local nextHost, nextAssigned = lastAssignment()
+    assert(nextHost == 3 and nextAssigned.generation > generation,
+        "only an accepted frame can extend the ten-second host deadline")
+end
 conf.backend = "native"
 svc.settingsChanged()
 assert(not svc.isActive() and not svc.rejectModeEvent("raceStart", ctx))

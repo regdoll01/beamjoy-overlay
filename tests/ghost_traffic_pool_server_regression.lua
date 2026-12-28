@@ -553,5 +553,59 @@ do
     assert(ghosts()[201].mode == "GHOST", "85 m is the updated demotion threshold")
     snapshot({}, clock + 2)
     assert(not ghosts()[201], "the next frame can remove the released ghost")
+    delete(1, busyVID)
+end
+do
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxGhosts = 2
+    services_ghostTraffic.settingsChanged()
+    ready(1)
+    ready(2)
+    local generation = gen()
+    assert(spawn(1, 1, "BJGPOOL"))
+    register(1, 1)
+    raw[1][0], raw[1][1] = at(0, 0), at(15, 0)
+    local real, near, far = { 1, 150, 0, 90, 50, 1 }, { 2, 2000, 0, 90, 50, 1 }, { 3, 3000, 0, 90, 50, 1 }
+    snapshot({ real, near }, 1)
+    rx.ghostTrafficPromote(context(1), generation, 1)
+    local lease = last("ghostTrafficRealState", -1)[4]
+    rx.ghostTrafficPromoteAck(context(1), generation, 1, lease.serverVID, lease.lease, 10)
+    assert(ghosts()[1].mode == "REAL")
+    local pauses = count("ghostTrafficSimPause")
+    assert(last("ghostTrafficSimPause")[5][1] == 1 and last("ghostTrafficSimPause")[5][2] == real[2])
+
+    package.path = "BeamJoyClient/lua/?.lua;" .. package.path
+    local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
+    local sim = require("ge/extensions/beamjoy/ghostTrafficSim")
+    map = { getMap = function() return { nodes = {
+        a = { pos = { x = -600, y = 0, z = 0 }, radius = 4, links = { b = { inNode = "a" } } },
+        b = { pos = { x = 600, y = 0, z = 0 }, radius = 4, links = {} },
+    } } end }
+    assert(roads.build())
+    sim.setFoci({ { 1, 0, 0 } })
+    sim.restore({ near, far })
+    assert(#sim.snapshot() == 2 and sim.pose(2) and sim.pose(3) and not sim.pose(1))
+
+    snapshot(sim.snapshot(), 2)
+    assert(count("ghostTrafficSimPause") == pauses, "the original pause starts the retry interval")
+    clock = clock + 1
+    snapshot(sim.snapshot(), 3)
+    local retry = last("ghostTrafficSimPause")
+    assert(count("ghostTrafficSimPause") == pauses + 1 and retry[1] == 1 and retry[3] == generation
+        and retry[4] == 1 and retry[5][1] == 1, "only the missing REAL ID is retried on the host")
+    snapshot(sim.snapshot(), 4)
+    assert(count("ghostTrafficSimPause") == pauses + 1 and ghosts()[1].mode == "REAL"
+        and not ghosts()[3], "rejected frames preserve the lease and cannot trigger a burst of retries")
+
+    sim.pause(retry[4], retry[5])
+    sim.fill(2)
+    local repaired = sim.snapshot()
+    assert(#repaired == 2 and sim.pose(2) and not sim.pose(3))
+    snapshot(repaired, 4)
+    assert(ghosts()[1].mode == "REAL" and ghosts()[1].pose[2] == real[2] and ghosts()[2] and not ghosts()[3]
+        and count("ghostTrafficSimPause") == pauses + 1, "the repaired frame fits the budget and keeps REAL")
+    clock = clock + 9
+    services_ghostTraffic.onSlowUpdate()
+    assert(gen() == generation, "the repaired frame prevents host migration")
 end
 print("ghost traffic pool server regression PASS")
