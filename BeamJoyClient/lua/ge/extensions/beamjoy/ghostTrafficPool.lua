@@ -8,6 +8,7 @@ local CONFIG_RETRY = 15
 local PARK_DEPTH = 500
 local PROMOTE_DIST, DEMOTE_DIST = 95, 135
 local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.12, 1, 4
+local OBSERVER_HANDOFF_LIMIT = 0.25
 local URGENT_PROMOTE_INTERVAL, URGENT_GHOST_COOLDOWN = 0.25, 1.5
 local DEMOTE_COOLDOWN, CAP_INTERVAL = 4.5, 0.12
 local PAINTS = { { 0.72, 0.74, 0.76 }, { 0.28, 0.38, 0.55 }, { 0.64, 0.26, 0.20 }, { 0.30, 0.32, 0.33 } }
@@ -429,6 +430,23 @@ local function deferPromotion(id, cooldown)
     requested[id] = { normal = time + cooldown, urgent = time + URGENT_GHOST_COOLDOWN }
 end
 
+local function restoreMesh(state)
+    local veh = state.meshHidden
+    if veh and be:getObjectByID(state.meshHiddenId) == veh then veh:setMeshAlpha(1, "") end
+    state.meshHidden, state.meshHiddenId = nil, nil
+end
+
+local function clearVisual(state)
+    restoreMesh(state)
+    if not state.ghostId then return end
+    if state.hidden then
+        render.showGhost(state.ghostId)
+    elseif state.handoff and render.setShell then
+        render.setShell(state.ghostId, nil)
+    end
+    state.hidden = nil
+end
+
 local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
@@ -439,10 +457,11 @@ local function onRealState(gen, state)
     wakeServerVIDs[serverVID] = nil
     if state.active then
         if previous and previous.lease == state.lease then return end
-        state.wasParked = parkedServerVIDs[serverVID] ~= nil or (previous and previous.wasParked)
+        if previous then clearVisual(previous) end
         parkedServerVIDs[serverVID] = nil
         active[serverVID] = state
     else
+        if previous then clearVisual(previous) end
         if state.ghostId then
             render.showGhost(state.ghostId, state.pose and poseFromRow(state.pose))
             deferPromotion(state.ghostId, 5)
@@ -460,9 +479,9 @@ end
 
 local function clear()
     for serverVID, state in pairs(active) do
-        render.showGhost(state.ghostId)
         local veh = vehicle(serverVID)
         if veh then veh:setActive(0) end
+        clearVisual(state)
     end
     for _, entry in pairs(owned) do
         local veh = be:getObjectByID(entry.id)
@@ -693,64 +712,105 @@ local function learnPose(state, entry, veh)
     heights[entry.cfgIdx] = math.max(LEARN_MIN_H, math.min(LEARN_MAX_H, nextH))
 end
 
-local function wakeObserver(state, veh)
-    local p, z, hx, hy, slope = promotionPose(state.pose)
-    if not p then return false end
+local function handoffPose(state, dt, cap)
+    local row = state.pose
+    local x, y, z, hx, hy, speed
+    if render.getHandoffPose then x, y, z, hx, hy, speed = render.getHandoffPose(state.ghostId) end
+    if x then
+        -- The rendered pose already includes interpolation and snapshot age.
+        local lead = math.min(1, math.max(0, math.min(speed, cap)) * dt)
+        local lx, ly = x + hx * lead, y + hy * lead
+        local roadZ, slope = surface(lx, ly, hx, hy, 25, true)
+        if roadZ and math.abs(roadZ - z) < 1.5 then
+            local visibleZ = z + math.max(-0.15, math.min(0.15, roadZ - z))
+            return { x = lx, y = ly, speed = speed, cfgIdx = row[6] }, roadZ, hx, hy, slope, visibleZ
+        end
+        roadZ, slope = surface(x, y, hx, hy, 25, true)
+        if roadZ then return { x = x, y = y, speed = speed, cfgIdx = row[6] }, roadZ, hx, hy, slope, z end
+        return
+    end
+    return promotionPose(row)
+end
+
+local function setShell(state, x, y, z)
+    local handoff = state.handoff
+    if render.setShell then render.setShell(state.ghostId, x, y, z, handoff.hx, handoff.hy, handoff.cfgIdx) end
+    handoff.lastX, handoff.lastY, handoff.lastZ = x, y, z
+end
+
+local function beginHandoff(state, veh, handoff)
+    veh:setMeshAlpha(0, "")
+    state.meshHidden, state.meshHiddenId, state.handoff = veh, veh:getID(), handoff
+    setShell(state, handoff.x, handoff.y, handoff.z)
+end
+
+local function revealReal(state, veh)
+    veh:setMeshAlpha(1, "")
+    render.hideGhost(state.ghostId)
+    state.meshHidden, state.meshHiddenId, state.handoff = nil, nil, nil
+    state.shown, state.hidden, state.shownAt = true, true, time
+end
+
+local function wakeObserver(state, veh, dt)
+    local p, z, hx, hy, slope, visibleZ = handoffPose(state, dt, math.huge)
+    if not p then return end
     local current = veh:getPosition()
-    local needsPlacement = state.wasParked or not isVehicleActive(veh)
-        or (current and current.z == current.z and current.z < z - PARK_DEPTH / 2)
-    veh:setActive(1)
-    if needsPlacement then
-        -- BeamNG only applies the reset and transform while physics is active.
+    local handoff = {
+        x = p.x, y = p.y, z = visibleZ or z, hx = hx, hy = hy, speed = p.speed, slope = slope,
+        cfgIdx = p.cfgIdx, start = time, at = time + OBSERVER_HANDOFF_LIMIT,
+    }
+    if not isVehicleActive(veh) then veh:setActive(1) end
+    beginHandoff(state, veh, handoff)
+    if current and current.z < z - PARK_DEPTH / 2 then
+        -- Wake an underground object once. Subsequent transforms belong to BeamMP.
         placeOnRoad(veh, p, z, hx, hy, nil, nil, slope)
     end
-    state.wasParked = nil
+    markRemoteAi(veh)
     return true
 end
 
-local function updateShell(state, entry, veh)
-    if not (render and render.setShell and state.ghostId and veh) then return end
-    local p = veh:getPosition()
-    if not p then return end
-    local dir = veh:getDirectionVector()
-    local hx, hy = state.launch and state.launch.hx or 0, state.launch and state.launch.hy or 1
-    local len = dir and math.sqrt(dir.x * dir.x + dir.y * dir.y) or 0
-    if len > 0.1 then hx, hy = dir.x / len, dir.y / len end
-    local h = restHeight(entry, veh)
-    render.setShell(state.ghostId, p.x, p.y, p.z - h, hx, hy, state.pose[6] or entry.cfgIdx)
+local function updateShell(state, x, y, z)
+    local handoff = state.handoff
+    local t = math.min(1, (time - handoff.start) / PROMOTE_DELAY)
+    setShell(state, handoff.x + (x - handoff.x) * t, handoff.y + (y - handoff.y) * t, handoff.z + (z - handoff.z) * t)
 end
 
-local function promoteOwner(state, entry, veh)
-    local p, z, hx, hy, slope = promotionPose(state.pose)
+local function promoteOwner(state, entry, veh, dt)
+    local p, z, hx, hy, slope, visibleZ = handoffPose(state, dt, 25)
     if not p then return end
-    if p.speed > 0 and p.speed < math.huge then
-        local lead = math.min(3.0, p.speed * PROMOTE_DELAY * 0.5)
-        local lx, ly = p.x + hx * lead, p.y + hy * lead
-        local lz, lslope = surface(lx, ly, hx, hy, 25, true)
-        if lz and math.abs(lz) <= 1000000 and math.abs(lz - z) < 1.5 then
-            p.x, p.y, z = lx, ly, lz
-            slope = lslope or slope
-        end
+    local startZ = visibleZ or z
+    local distance = math.max(0, math.min(25, p.speed)) * PROMOTE_DELAY
+    local x, y = p.x + hx * distance, p.y + hy * distance
+    local roadZ, roadSlope = surface(x, y, hx, hy, 25, true)
+    local target = p
+    if roadZ and math.abs(roadZ - z) < 1.5 then
+        target, z, slope = { x = x, y = y }, roadZ, roadSlope
     end
     cancelPendingRev(entry.id, state.serverVID)
+    if entry.driving then
+        extensions.gameplay_traffic.removeTraffic(entry.driving)
+        entry.driving = nil
+    end
     veh:setActive(1)
-    veh:setMeshAlpha(0, "")
+    beginHandoff(state, veh, {
+        x = p.x, y = p.y, z = startZ,
+        hx = hx, hy = hy, cfgIdx = p.cfgIdx or entry.cfgIdx, start = time,
+    })
     local worn = isWorn(entry, veh)
-    placeOnRoad(veh, p, z, hx, hy, entry, worn, slope)
+    placeOnRoad(veh, target, z, hx, hy, entry, worn, slope)
     paintCar(entry, veh, state.ghostId)
     entry.parked = false
     state.shown, state.shownAt, state.wornAsked = false, nil, nil
     state.learnAt, state.lastLearnSpeed, state.steadySince = nil, nil, nil
-    state.launch = { at = time + PROMOTE_DELAY, hx = hx, hy = hy, speed = p.speed, roadZ = z, slope = slope }
-    if render and render.setShell then
-        render.setShell(state.ghostId, p.x, p.y, z, hx, hy, p.cfgIdx or entry.cfgIdx)
-    end
+    state.launch = {
+        at = time + PROMOTE_DELAY, x = target.x, y = target.y,
+        hx = hx, hy = hy, speed = p.speed, roadZ = z, slope = slope,
+    }
 end
 
-local function finishPromotion(state, entry, veh)
+local function finishPromotion(state, entry, veh, p)
     local launch = state.launch
     local speed = launch.speed or 0
-    local p = veh:getPosition()
     if p and launch.roadZ and heights[entry.cfgIdx] == nil then
         local settledH = p.z - launch.roadZ
         if settledH == settledH and settledH > 0.01 and settledH <= 1.2 then
@@ -806,19 +866,65 @@ local function finishPromotion(state, entry, veh)
     entry.holdOff = hCmd ~= "" or nil
     veh:queueLuaCommand('ai.setMode("traffic")')
     revLater(state.serverVID, id, appliedSpeed)
-    veh:setMeshAlpha(1, "")
-    render.hideGhost(state.ghostId)
-    state.shown, state.hidden, state.shownAt, entry.driving = true, true, time, id
+    revealReal(state, veh)
+    entry.driving = id
     beamjoy_communications.send("ghostTrafficPromoteAck", generation, state.ghostId, state.serverVID, state.lease, launch.roadZ)
 end
 
-local function validPosition(veh)
+local function roadPosition(veh)
     local p = veh:getPosition()
     if not p or not (math.abs(p.x) <= 1000000 and math.abs(p.y) <= 1000000 and math.abs(p.z) <= 1000000)
-        or (p.x == 0 and p.y == 0 and p.z == 0) then return false end
+        or (p.x == 0 and p.y == 0 and p.z == 0) then return end
     -- A remote object can exist and still be at the nonzero underground parking position.
     local z = surface(p.x, p.y, 0, 0, 40, false)
-    return z ~= nil and math.abs(p.z - z) < 50
+    if z and math.abs(p.z - z) < 50 then return p end
+end
+
+local function updateObserver(state, veh, dt)
+    local p = isVehicleActive(veh) and roadPosition(veh)
+    local handoff = state.handoff
+    if not handoff then
+        if p then revealReal(state, veh) end
+        return
+    end
+    local elapsed = math.min(time - handoff.start, OBSERVER_HANDOFF_LIMIT)
+    local distance = handoff.speed * elapsed
+    local hx, hy = handoff.hx, handoff.hy
+    local x, y, z = handoff.x + distance * hx, handoff.y + distance * hy, handoff.z + distance * handoff.slope
+    if p then
+        local v = veh:getVelocity()
+        local realZ = p.z - restHeight(nil, veh)
+        local moving = v and v.x * hx + v.y * hy >= 1
+        local dx, dy = p.x - x, p.y - y
+        local forward = (p.x - handoff.lastX) * hx + (p.y - handoff.lastY) * hy
+        if (handoff.speed < 1 or moving) and dx * dx + dy * dy <= 1
+            and forward >= -0.25 and math.abs(realZ - handoff.lastZ) <= 0.15 then
+            revealReal(state, veh)
+            return
+        end
+        if moving then
+            -- Close a small gap to the network position without moving the remote vehicle.
+            local baseX, baseY = x, y
+            local correction = math.min(1, 8 * dt / math.max(0.001, math.sqrt(dx * dx + dy * dy)))
+            x, y = x + dx * correction, y + dy * correction
+            local step = (x - handoff.lastX) * hx + (y - handoff.lastY) * hy
+            if step < 0 then x, y = x - step * hx, y - step * hy end
+            local heightShift = ((x - baseX) * hx + (y - baseY) * hy) * handoff.slope
+            z = z + heightShift
+            handoff.x, handoff.y = x - distance * hx, y - distance * hy
+            handoff.z = handoff.z + heightShift
+        end
+    end
+    if time >= handoff.at then
+        if p then
+            revealReal(state, veh)
+        else
+            clearVisual(state)
+            state.handoff = nil
+        end
+        return
+    end
+    setShell(state, x, y, z)
 end
 
 local function recoverVisual(state, entry)
@@ -827,18 +933,9 @@ local function recoverVisual(state, entry)
         restoreVehicleState(entry, localVeh)
     end
     cancelPendingRev(entry and entry.id, state and state.serverVID)
-    if state.ghostId and render then
-        if render.setShell then render.setShell(state.ghostId, nil) end
-        if state.hidden then
-            render.showGhost(state.ghostId)
-            state.hidden = nil
-        end
-    end
-    if state.launch then
-        if localVeh then localVeh:setMeshAlpha(1, "") end
-        state.launch, state.shown, state.shownAt = nil, nil, nil
-    end
-    state.vehicle, state.cap, state.capT = nil, nil, nil
+    clearVisual(state)
+    state.handoff, state.launch, state.shown, state.shownAt = nil, nil, nil, nil
+    state.vehicle, state.vehicleId, state.cap, state.capT = nil, nil, nil, nil
     state.learnAt, state.lastLearnSpeed, state.steadySince = nil, nil, nil
 end
 
@@ -913,29 +1010,43 @@ local function releasePlayerVehicle()
     end
 end
 
-local function updateReal()
+local function updateReal(dt)
     for serverVID, state in pairs(active) do
         local veh, entry = vehicle(serverVID), owned[serverVID]
-        if veh and not parkingVehicles[veh:getID()] then
-            if state.vehicle ~= veh and (entry or wakeObserver(state, veh)) then
-                if not entry then markRemoteAi(veh) end
-                state.vehicle, state.launch, state.shown, state.cap, state.capT = veh, nil, nil, nil, nil
+        if state.vehicle and state.vehicle ~= veh then
+            local previous = state.vehicle
+            if be:getObjectByID(state.vehicleId) == previous then
+                if entry then park(entry, previous) else previous:setActive(0) end
             end
-            if entry and not state.launch then
-                if not state.launchFailed then promoteOwner(state, entry, veh) end
-            elseif entry and not state.shown then
-                if validPosition(veh) then
-                    if time >= state.launch.at then
-                        finishPromotion(state, entry, veh)
-                    else
-                        updateShell(state, entry, veh)
-                    end
-                elseif time >= state.launch.at + 1.5 then
+            recoverVisual(state, entry)
+        end
+        if veh and not parkingVehicles[veh:getID()] then
+            if not entry then
+                if not state.vehicle then
+                    if wakeObserver(state, veh, dt) then state.vehicle, state.vehicleId = veh, veh:getID() end
+                elseif not state.shown then
+                    updateObserver(state, veh, dt)
+                end
+            elseif not state.launch then
+                state.vehicle, state.vehicleId = veh, veh:getID()
+                if not state.launchFailed then promoteOwner(state, entry, veh, dt) end
+            elseif not state.shown then
+                local launch = state.launch
+                local p = time >= launch.at and isVehicleActive(veh) and roadPosition(veh)
+                local dx, dy = p and p.x - launch.x, p and p.y - launch.y
+                if p and dx * dx + dy * dy <= 0.75 ^ 2
+                    and math.abs(p.z - restHeight(entry, veh) - launch.roadZ) <= 1.2 then
+                    finishPromotion(state, entry, veh, p)
+                elseif time >= launch.at + 1.5 then
+                    park(entry, veh)
+                    entry.parked = true
                     recoverVisual(state, entry)
                     -- Wait for the server to end this lease before attempting another launch.
                     state.launchFailed = true
+                else
+                    updateShell(state, launch.x, launch.y, launch.roadZ)
                 end
-            elseif entry and state.shown and isVehicleActive(veh) then
+            elseif isVehicleActive(veh) then
                 if not state.wornAsked and state.shownAt and time >= state.shownAt + 0.5 then
                     state.wornAsked = true
                     veh:queueLuaCommand(string.format(WORN_CMD, WORN_DAMAGE))
@@ -944,15 +1055,9 @@ local function updateReal()
                     state.learnAt = time + LEARN_INTERVAL
                     learnPose(state, entry, veh)
                 end
-            elseif entry and state.shown then
+            else
                 state.steadySince, state.lastLearnSpeed = nil, nil
             end
-            if state.vehicle == veh and not state.hidden and (not entry or state.shown) and validPosition(veh) then
-                render.hideGhost(state.ghostId)
-                state.hidden = true
-            end
-        else
-            recoverVisual(state, entry)
         end
     end
     for serverVID in pairs(parkedServerVIDs) do hideParked(serverVID) end
@@ -1232,7 +1337,7 @@ function M.update(dt, pos, _, roadReady, canSpawn, ownVehicle)
     frame = frame + 1
     releasePlayerVehicle()
     updatePendingRev()
-    updateReal()
+    updateReal(dt)
     updateDeferredWakes()
     for id, parking in pairs(parkingVehicles) do
         if frame >= parking.after then
@@ -1283,9 +1388,7 @@ function M.handlers()
             end
             if prev then
                 active[serverVID] = nil
-                if prev.ghostId and render and render.setShell then
-                    render.setShell(prev.ghostId, nil)
-                end
+                recoverVisual(prev, entry)
             end
             if entry then
                 cancelPendingRev(entry.id, serverVID)
