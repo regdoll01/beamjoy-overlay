@@ -19,6 +19,29 @@ for _, offset in ipairs({ 0, 2500, 5000 }) do
     end
 end
 assert(roads.build())
+do
+    local left = { 1, 2500, 120, 90, 120, 0 }
+    local right = { 2, 27500, 120, 90, 120, 0 }
+    sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
+    sim.restore({ left, right })
+    assert(#sim.snapshot() == 2, "both manual quotas are full with room under the global limit")
+
+    local nearby, nearbyCalls = roads.nearby, 0
+    roads.nearby = function(...)
+        nearbyCalls = nearbyCalls + 1
+        return nearby(...)
+    end
+    assert(#sim.fill(3, 1) == 0 and nearbyCalls == 0, "full manual quotas skip road lookup")
+
+    sim.restore({ left })
+    math.randomseed(19)
+    local spawned = sim.fill(3, 1)
+    assert(nearbyCalls > 0 and #spawned == 1, "a focus below quota still looks up roads and spawns")
+    local x = sim.pose(spawned[1])
+    assert(math.abs(x - 2500) < 340, "spawn goes to the focus below quota")
+    roads.nearby = nearby
+    sim.reset()
+end
 math.randomseed(19)
 sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
 for _ = 1, 100 do sim.fill(36) end
