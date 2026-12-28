@@ -904,11 +904,15 @@ local function updateObserver(state, veh, dt)
         end
         if moving then
             -- Close a small gap to the network position without moving the remote vehicle.
+            local baseX, baseY = x, y
             local correction = math.min(1, 8 * dt / math.max(0.001, math.sqrt(dx * dx + dy * dy)))
             x, y = x + dx * correction, y + dy * correction
             local step = (x - handoff.lastX) * hx + (y - handoff.lastY) * hy
             if step < 0 then x, y = x - step * hx, y - step * hy end
+            local heightShift = ((x - baseX) * hx + (y - baseY) * hy) * handoff.slope
+            z = z + heightShift
             handoff.x, handoff.y = x - distance * hx, y - distance * hy
+            handoff.z = handoff.z + heightShift
         end
     end
     if time >= handoff.at then

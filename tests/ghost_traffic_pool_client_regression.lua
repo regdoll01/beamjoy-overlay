@@ -1754,6 +1754,41 @@ do
             pool.clear()
             render.reset()
         end
+
+        for _, offset in ipairs({ 2.2, -2.0 }) do
+            start()
+            car = makeVehicle(id, vec3(40, 20, ground(40) + 0.4))
+            car.initialNodePosBB = { minExtents = vec3(0, 0, -0.35) }
+            car.getInitialNodePosition = function() return vec3(0, 0, 0.05) end
+            publishVehicle(id, serverVID)
+            drawLeadIn(dt)
+            lease(1, true)
+            step(dt)
+            assert(car.alpha == 0)
+            local first = visible(car)
+            previous = first
+            local corrected = false
+            for frame = 1, math.ceil(0.25 / dt) + 1 do
+                local predictedX = first.x + 20 * frame * dt
+                local networkX = predictedX + offset
+                car.pos = vec3(networkX, 20, ground(networkX) + 0.4)
+                car.speed = vec3(20, 0, 3)
+                step(dt)
+                local current = visible(car)
+                assert(current.x >= previous.x - 0.25 and math.abs(current.z - previous.z) <= 0.3,
+                    "observer catch-up and reveal stay within the step limits")
+                if car.alpha == 0 then
+                    corrected = corrected or (current.x - predictedX) * offset > 0
+                    local climb = ground(current.x) - ground(first.x)
+                    assert(math.abs(current.z - first.z - climb) < 0.01,
+                        "observer shell climbs with its corrected horizontal position")
+                end
+                previous = current
+            end
+            assert(corrected and car.alpha == 1, "the shell corrects its trajectory and hands off to the remote car")
+            pool.clear()
+            render.reset()
+        end
     end
     nodes = savedNodes
     assert(roads.build())
