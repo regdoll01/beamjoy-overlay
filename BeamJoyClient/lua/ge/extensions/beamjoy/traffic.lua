@@ -11,6 +11,7 @@ local M = {
         ghostAutoDistribute = false,
         ghostGhostsPerPlayer = 120,
         ghostMaxRealVehicles = 10,
+        ghostRealPoolSize = 16,
         ghostRealPerPlayer = 10,
         ghostSpawnRadius = 340,
         ghostPromoteDist = 95,
@@ -916,6 +917,7 @@ local function saveAndSend(payload)
             ghostAutoDistribute = newData.ghostAutoDistribute,
             ghostGhostsPerPlayer = newData.ghostGhostsPerPlayer,
             ghostMaxRealVehicles = newData.ghostMaxRealVehicles,
+            ghostRealPoolSize = newData.ghostRealPoolSize,
             ghostRealPerPlayer = newData.ghostRealPerPlayer,
             ghostSpawnRadius = newData.ghostSpawnRadius,
             ghostPromoteDist = newData.ghostPromoteDist,
@@ -960,6 +962,7 @@ local function sendSettingsToUI()
                 ghostAutoDistribute = M.data.ghostAutoDistribute,
                 ghostGhostsPerPlayer = M.data.ghostGhostsPerPlayer,
                 ghostMaxRealVehicles = M.data.ghostMaxRealVehicles,
+                ghostRealPoolSize = M.data.ghostRealPoolSize,
                 ghostRealPerPlayer = M.data.ghostRealPerPlayer,
                 ghostSpawnRadius = M.data.ghostSpawnRadius,
                 ghostPromoteDist = M.data.ghostPromoteDist,
@@ -1265,6 +1268,7 @@ local function retrieveCache(cache)
     if cache.ghostAutoDistribute == nil then cache.ghostAutoDistribute = false end
     if cache.ghostGhostsPerPlayer == nil then cache.ghostGhostsPerPlayer = 120 end
     if cache.ghostMaxRealVehicles == nil then cache.ghostMaxRealVehicles = 10 end
+    if cache.ghostRealPoolSize == nil then cache.ghostRealPoolSize = math.max(cache.ghostMaxRealVehicles, 16) end
     if cache.ghostRealPerPlayer == nil then cache.ghostRealPerPlayer = 10 end
     if cache.ghostSpawnRadius == nil then cache.ghostSpawnRadius = 340 end
     if cache.ghostPromoteDist == nil then cache.ghostPromoteDist = 95 end

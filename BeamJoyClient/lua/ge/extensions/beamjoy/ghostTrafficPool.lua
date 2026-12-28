@@ -25,9 +25,10 @@ local REV_CMD = 'do local e, g = powertrain and powertrain.getDevice and powertr
 local HOLD_OFF_CMD = ' for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" and m.gearboxHandling.arcadeAutoBrakeAVThreshold then local h = m.gearboxHandling if rawget(_G, "__bjGtHoldV") == nil then rawset(_G, "__bjGtHoldV", h.arcadeAutoBrakeAVThreshold) end h.arcadeAutoBrakeAVThreshold = 0 end end'
 local HOLD_ON_CMD = ' local holdV = rawget(_G, "__bjGtHoldV") if holdV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = holdV end end rawset(_G, "__bjGtHoldV", nil) end'
 local generation, pending
-local quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
+local spawnQuota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
 local spawnBackoff = 0
-local freeSlots, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
+-- Server availability is capped by the active limit even when more cars are parked.
+local availablePromotions, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
 local parkingVehicles, pendingRev = {}, {}
 local releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
@@ -499,9 +500,9 @@ local function clear()
         if veh then veh:delete() end
     end
     generation, pending = nil, nil
-    quota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
+    spawnQuota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
     spawnBackoff = 0
-    freeSlots, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
+    availablePromotions, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
     parkingVehicles, pendingRev = {}, {}
     releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
@@ -551,7 +552,7 @@ local function updateInventory(pos, canSpawn)
         if be:getObjectByID(entry.id) then count = count + 1 else owned[serverVID] = nil end
     end
     for serverVID, entry in pairs(owned) do
-        if count <= quota then break end
+        if count <= spawnQuota then break end
         if not active[serverVID] then
             local veh = be:getObjectByID(entry.id)
             if veh then veh:delete() end
@@ -564,7 +565,7 @@ local function updateInventory(pos, canSpawn)
         local expired = time >= pending.untilTime
         if pending.registered then
             pending = nil
-        elseif pending.denied or not veh or expired or count + (pending.serverVID and 0 or 1) > quota then
+        elseif pending.denied or not veh or expired or count + (pending.serverVID and 0 or 1) > spawnQuota then
             if not pending.denied and (not veh or expired) then
                 configRetry[pending.cfgIdx] = time + CONFIG_RETRY
                 backOffSpawn()
@@ -599,7 +600,7 @@ local function updateInventory(pos, canSpawn)
         end
         return
     end
-    if count < quota and pos and canSpawn and network() and time >= nextSpawn then
+    if count < spawnQuota and pos and canSpawn and network() and time >= nextSpawn then
         nextSpawn = time + 1
         local cfgIdx = selectConfig()
         if not cfgIdx then return end
@@ -1274,7 +1275,8 @@ local function scan(pos, ownVehicle)
     for id, retry in pairs(requested) do
         if retry.normal <= time then requested[id] = nil end
     end
-    local allowUrgent, allowNormal = time >= nextUrgentPromote, time >= nextPromote and freeSlots > 0
+    local allowUrgent = time >= nextUrgentPromote
+    local allowNormal = time >= nextPromote and availablePromotions > 0
     if allowUrgent or allowNormal then
         local vehicles = collectVehicles(true)
         local focus = playerFocus(pos, ownVehicle)
@@ -1379,24 +1381,24 @@ end
 function M.getStatus(pos, canSpawn)
     if not generation or not pos or not network() then return end
     if pending then return "spawning" end
-    if quota <= 0 or not canSpawn then return end
+    if spawnQuota <= 0 or not canSpawn then return end
     local count = 0
     for _, entry in pairs(owned) do
         if be:getObjectByID(entry.id) then count = count + 1 end
-        if count >= quota then return end
+        if count >= spawnQuota then return end
     end
     return "spawning"
 end
 
 function M.handlers()
     return {
-        ghostTrafficPoolQuota = function(gen, count) if gen == generation then quota = count end end,
+        ghostTrafficPoolQuota = function(gen, count) if gen == generation then spawnQuota = count end end,
         ghostTrafficPoolDenied = function(gen)
             if gen ~= generation then return end
             backOffSpawn()
             if pending and not pending.serverVID then pending.denied = true end
         end,
-        ghostTrafficPoolAvailability = function(gen, count) if gen == generation then freeSlots = count end end,
+        ghostTrafficPoolAvailability = function(gen, count) if gen == generation then availablePromotions = count end end,
         ghostTrafficRealState = onRealState,
         ghostTrafficPoolRemove = function(gen, serverVID, ghostId, pose, forgotten, slotSeq)
             if gen ~= generation then return end

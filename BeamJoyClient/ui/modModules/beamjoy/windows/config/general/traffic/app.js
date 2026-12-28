@@ -11,6 +11,7 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             ghostAutoDistribute: false,
             ghostGhostsPerPlayer: 120,
             ghostMaxRealVehicles: 10,
+            ghostRealPoolSize: 16,
             ghostRealPerPlayer: 10,
             ghostSpawnRadius: 340,
             ghostPromoteDist: 95,

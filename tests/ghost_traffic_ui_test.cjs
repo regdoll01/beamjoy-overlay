@@ -12,6 +12,7 @@ const ranges = [
     ["ghostMaxGhosts", 0, 1000, 1, 1000],
     ["ghostGhostsPerPlayer", 0, 1000, 1, 38],
     ["ghostMaxRealVehicles", 1, 50, 1, 50],
+    ["ghostRealPoolSize", 1, 50, 1, 50],
     ["ghostRealPerPlayer", 1, 50, 1, 7],
     ["ghostSpawnRadius", 200, 600, 1, 580],
     ["ghostPromoteDist", 45, 180, 1, 145],
@@ -36,6 +37,7 @@ const hints = {
     autoDistribute: "autoDistributeHint",
     ghostsPerPlayer: "ghostsPerPlayerHint",
     maxRealVehicles: "realVehiclesWarning",
+    realPoolSize: "realPoolSizeHint",
     realPerPlayer: "realPerPlayerHint",
     spawnRadius: "spawnRadiusHint",
     promoteDist: "promoteDistHint",
@@ -52,7 +54,10 @@ for (const [label, hint] of Object.entries(hints)) {
 }
 for (const locale of ["ru_RU", "en-US"]) {
     const translations = fs.readFileSync(`BeamJoyClient/beamjoy_locales/${locale}.json`, "utf8");
-    for (const hint of Object.values(hints)) assert.ok(translations.includes(`"beamjoy.ghostTraffic.${hint}":`), hint);
+    for (const [label, hint] of Object.entries(hints)) {
+        assert.ok(translations.includes(`"beamjoy.ghostTraffic.${label}":`), label);
+        assert.ok(translations.includes(`"beamjoy.ghostTraffic.${hint}":`), hint);
+    }
 }
 const modelSection = Array.from(markup.matchAll(/(<tbody[^>]*>)([\s\S]*?)<\/tbody>/g))
     .find(([, , body]) => body.includes("$ctrl.data.models"));
@@ -91,6 +96,7 @@ registered.controller.call(
 assert.equal(controller.data.backend, "native");
 assert.equal(controller.data.ghostMaxGhosts, 120);
 assert.equal(controller.data.ghostMaxRealVehicles, 10);
+assert.equal(controller.data.ghostRealPoolSize, 16);
 assert.equal(controller.default.ghostAutoDistribute, false);
 assert.equal(controller.default.ghostAllowServices, true);
 controller.useGhost = true;
@@ -123,6 +129,14 @@ receiveSettings(null, { models: modelLabels, data: {
     ...controller.data, backend: "ghost", models: ["simple_traffic"], weights: { simple_traffic: 100 },
 } });
 assert.equal(controller.useGhost, true);
+assert.equal(controller.dirty, false);
+controller.data.ghostRealPoolSize = 40;
+watchers.forEach((watch) => watch());
+assert.equal(controller.dirty, true);
+controller.cancel();
+watchers.forEach((watch) => watch());
+assert.equal(controller.data.ghostRealPoolSize, 50);
+assert.equal(controller.dirty, false);
 controller.useGhost = false;
 watchers.forEach((watch) => watch());
 controller.cancel();
