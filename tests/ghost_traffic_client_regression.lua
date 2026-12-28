@@ -352,6 +352,32 @@ render.hideGhost(3)
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
 do
+    render.receive({
+        { 1, 130, 240, 90, 25, 2 },
+        { 2, 160, 280, 0, 0, 1 },
+        { 3, 160, 200, 0, 0, 1 },
+        { 4, 110, 210, 0, 0, 1 },
+        { 5, 100, 200, 0, 0, 3 },
+    })
+    render.hideGhost(4)
+    local center = vec3(10, 20, 100)
+    local found = render.nearby(center, 6)
+    assert(#found == 2, "nearby excludes hidden ghosts and ghosts at or beyond the radius")
+    local byId = {}
+    for _, entry in ipairs(found) do byId[entry.id] = entry end
+    assert(byId[1] and byId[5], "nearby returns the visible ghosts inside the radius")
+    local entry = byId[1]
+    local p = entry.pose
+    assert(entry.distance == 25 and p.x == 13 and p.y == 24 and p.yaw == 90
+        and p.speed == 2.5 and p.cfgIdx == 2, "nearby returns squared XY distance and a full pose")
+    assert(byId[5].distance == 0 and byId[5].pose.cfgIdx == 3, "nearby includes a ghost at the center")
+    render.update(5)
+    assert(#render.nearby(center, 6) == 2, "nearby still uses a snapshot at exactly five seconds")
+    render.update(0.01)
+    assert(#render.nearby(center, 6) == 0, "nearby ignores snapshots older than five seconds")
+    render.reset()
+end
+do
     local closest, profile = roads.closest, roads.profile
     local searches, profiles, polls, cameraReads = 0, 0, 0, 0
     roads.closest = function(...)
