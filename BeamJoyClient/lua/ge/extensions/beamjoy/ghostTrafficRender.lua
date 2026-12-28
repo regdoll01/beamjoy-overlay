@@ -262,7 +262,7 @@ local function update(dt, camera, shapes)
         end
     end
     local rendered = {}
-    local function drawCar(id, x, y, z, hx, hy, useProfile, cfgIdx)
+    local function drawCar(id, x, y, z, hx, hy, useProfile, cfgIdx, speed)
         rendered[id] = true
         local dx, dy = x - camera.x, y - camera.y
         local d2 = dx * dx + dy * dy
@@ -338,6 +338,8 @@ local function update(dt, camera, shapes)
         end
         slot = slot or acquire(id, shape)
         place(slot.object, x, y, z, hx, hy, pt, rt)
+        slot.x, slot.y, slot.z, slot.hx, slot.hy = x, y, z, hx, hy
+        slot.speed, slot.frame = speed, frameNo
         if slot.hidden ~= false then
             slot.object:setHidden(false)
             slot.hidden = false
@@ -353,9 +355,9 @@ local function update(dt, camera, shapes)
         elseif hidden[id] or time - snapshotTime > 5 then
             release(id)
         else
-            local x, y, yaw, _, cfgIdx = poseValues(track)
+            local x, y, yaw, speed, cfgIdx = poseValues(track)
             local angle = math.rad(yaw)
-            drawCar(id, x, y, nil, math.sin(angle), math.cos(angle), true, cfgIdx)
+            drawCar(id, x, y, nil, math.sin(angle), math.cos(angle), true, cfgIdx, speed)
         end
     end
     for id, shell in pairs(shells) do
@@ -406,6 +408,12 @@ M.setShell = function(id, x, y, z, hx, hy, cfgIdx)
     shells[id] = { x = x, y = y, z = z, hx = hx, hy = hy, cfgIdx = cfgIdx }
 end
 M.getPose = function(id) return tracks[id] and pose(tracks[id]) or nil end
+M.getHandoffPose = function(id)
+    local slot = objects[id]
+    if slot and slot.frame == frameNo and slot.speed then
+        return slot.x, slot.y, slot.z, slot.hx, slot.hy, slot.speed
+    end
+end
 M.nearby = function(pos, radius)
     local found = {}
     if time - snapshotTime > 5 then return found end
