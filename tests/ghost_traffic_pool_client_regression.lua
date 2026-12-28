@@ -463,15 +463,56 @@ assert(owner.alpha == 1 and math.abs(velocity.z - 0.15 * 25 / math.sqrt(1 + 0.15
     "the delayed launch uses the slope saved at placement")
 assert(math.abs(math.sqrt(velocity.x ^ 2 + velocity.y ^ 2 + velocity.z ^ 2) - 25) < 1e-6,
     "sloped launch preserves the total applied speed")
-for _, gap in ipairs({ 24, 13 }) do
-    owner = makeVehicle(1, vec3(25, 20, -490))
-    tick(0.01)
-    blocker = makeVehicle(21, vec3(owner.pos.x + gap, 20, 10))
-    blocker.speed.x = 0
-    tick(0.13)
-    local expected = gap == 24 and 12.5 or 0
-    assert(owner.alpha == 1 and owner.speed.x == expected, "phase two limits the launch for a car ahead (16-32 m)")
-    blocker:delete()
+do
+    local launchPose = { 101, 400, 200, 90, 200, 0 }
+    local scenarios = {
+        { label = "real leader at 24 m", gap = 24, vx = 20, expected = 20 },
+        { label = "real leader at 15 m", gap = 15, vx = 20, expected = 20 },
+        { label = "nearly matching real leader", gap = 16, vx = 19, expected = 19 },
+        { label = "faster real leader", gap = 15, vx = 25, expected = 20 },
+        { label = "real leader at unsafe spacing", gap = 7, vx = 20, expected = 0 },
+        { label = "stationary real car at 24 m", gap = 24, vx = 0, expected = 10 },
+        { label = "stationary real car within 16 m", gap = 13, vx = 0, expected = 0 },
+        { label = "slow real leader", gap = 15, vx = 5, expected = 5 },
+        { label = "oncoming real car", gap = 15, vx = -20, expected = 0 },
+        { label = "diagonally crossing real car", gap = 15, vx = 20, vy = 20, expected = 0 },
+        { label = "real car without velocity", gap = 15, expected = 0 },
+        { label = "real car with NaN velocity", gap = 15, vx = 0 / 0, expected = 0 },
+        { label = "ghost leader at 24 m", gap = 24, yaw = 90, speed = 20, expected = 20 },
+        { label = "ghost leader at 15 m", gap = 15, yaw = 90, speed = 20, expected = 20 },
+        { label = "slow ghost leader", gap = 15, yaw = 90, speed = 5, expected = 5 },
+        { label = "oncoming ghost", gap = 15, yaw = 270, speed = 20, expected = 0 },
+        { label = "diagonally crossing ghost", gap = 15, yaw = 45, speed = 30, expected = 0 },
+        { label = "ghost without speed", gap = 15, yaw = 90, expected = 0 },
+        { label = "ghost with NaN speed", gap = 15, yaw = 90, speed = 0 / 0, expected = 0 },
+        { label = "clear road above the launch ceiling", expected = 25 },
+    }
+    for index, scenario in ipairs(scenarios) do
+        owner = makeVehicle(1, vec3(25, 20, -490))
+        rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = true,
+            pose = scenario.gap and launchPose or row2, lease = 4 + index })
+        tick(0.01)
+        assert(owner.alpha == 0, scenario.label .. ": owner settles before launch")
+        local obstacle
+        if scenario.yaw then
+            local pose = { x = owner.pos.x + scenario.gap, y = 20, yaw = scenario.yaw, speed = scenario.speed }
+            render.nearby = function()
+                return { { id = 202, pose = pose, distance = scenario.gap ^ 2 } }
+            end
+        elseif scenario.gap then
+            obstacle = makeVehicle(21, vec3(owner.pos.x + scenario.gap, 20, 10))
+            if scenario.vx then
+                obstacle.speed = vec3(scenario.vx, scenario.vy or 0, 0)
+            else
+                obstacle.getVelocity = function() return nil end
+            end
+        end
+        tick(0.13)
+        assert(owner.alpha == 1 and math.abs(owner.speed.x - scenario.expected) < 1e-6,
+            string.format("%s: expected launch at %.1f m/s, got %.1f", scenario.label, scenario.expected, owner.speed.x))
+        if obstacle then obstacle:delete() end
+        render.nearby = savedNearby
+    end
 end
 -- capReal responds to active real vehicles ahead and restores legal speed mode once clear.
 local aheadCar = makeVehicle(25, vec3(52, 20, 10))
