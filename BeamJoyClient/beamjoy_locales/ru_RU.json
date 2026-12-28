@@ -1,5 +1,7 @@
 {
     "beamjoy.ghostTraffic.backend": "Тип трафика",
+    "beamjoy.ghostTraffic.baking": "Подготовка моделей трафика... Возможны кратковременные задержки.",
+    "beamjoy.ghostTraffic.spawningPool": "Создание машин трафика... Это займёт немного времени.",
     "beamjoy.ghostTraffic.toggle": "Ghost Traffic",
     "beamjoy.ghostTraffic.toggleHint": "Заменяет штатный трафик призраками, у которых физика включается только рядом с игроками. Это снижает нагрузку на процессор.",
     "beamjoy.ghostTraffic.autoDistribute": "Умное распределение призраков по игрокам",

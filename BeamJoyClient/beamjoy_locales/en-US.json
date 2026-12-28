@@ -1,5 +1,7 @@
 {
     "beamjoy.ghostTraffic.backend": "Traffic backend",
+    "beamjoy.ghostTraffic.baking": "Preparing ghost traffic models... Short stutters may occur.",
+    "beamjoy.ghostTraffic.spawningPool": "Spawning ghost traffic vehicles... This will not take long.",
     "beamjoy.ghostTraffic.toggle": "Ghost Traffic",
     "beamjoy.ghostTraffic.toggleHint": "Replaces native traffic with ghost cars that only use physics near players, reducing CPU load.",
     "beamjoy.ghostTraffic.autoDistribute": "Automatically distribute ghosts across players",

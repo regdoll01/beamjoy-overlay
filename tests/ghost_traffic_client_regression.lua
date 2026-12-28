@@ -1205,7 +1205,10 @@ spawn = { spawnVehicle = function(_, vehicleConfig)
 end }
 serialize = function() error("serialize must not be used for spawn config") end
 local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
+bake.update(0, nil, true)
+assert(not bake.getStatus(nil, true), "a missing position does not start a bake notice")
 bake.update(1, vec3(0, 0, 0), true)
+assert(bake.getStatus(vec3(0, 0, 0), true) == "baking", "bake stays busy during retry cooldown")
 assert(configReads[1] == "/vehicles/simple_traffic/vivace_base.pc", "jsonReadFile uses VFS-rooted path")
 assert(spawnCalls == 1 and #bakeLogs > 0, "failed spawn is logged")
 bake.update(2, vec3(0, 0, 0), true)
@@ -1440,7 +1443,9 @@ package.loaded["ge/extensions/beamjoy/ghostTrafficRender"] = {
         callOrder[#callOrder + 1] = "render"
     end,
 }
-package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = { reset = noop, setCatalog = noop, update = function() return {} end }
+package.loaded["ge/extensions/beamjoy/ghostTrafficBake"] = {
+    reset = noop, setCatalog = noop, update = function() return {} end, getStatus = noop,
+}
 AddEventHandler = function(_, callback) snapHandler = callback end
 jsonDecode = function() return malformedPacket end
 jsonEncode = function() return "[]" end
@@ -1789,4 +1794,190 @@ assert(beamjoy_communications_ui.handlers[1])
 ghostTraffic.onExtensionUnloaded()
 assert(not beamjoy_communications_ui.handlers[1], "unload removes the state request handler from the upstream registry")
 assert(statePublishes > 0, "clear publishes inactive state")
+
+-- Run the loading lifecycle through the real bake and pool with engine stand-ins.
+do
+    local path = "ge/extensions/beamjoy/ghostTraffic"
+    package.loaded[path .. "Bake"] = bake
+    local client = require(path)
+    local mp, nativeIdle = extensions.MPVehicleGE, true
+    local originalHook, getMesh = mp.onVehicleSpawned, GPUMesh.bng_getGPUMesh
+    local loading, toasts, poolIds, objects = {}, {}, {}, {}
+    local bakeKey, poolKey = "beamjoy.ghostTraffic.baking", "beamjoy.ghostTraffic.spawningPool"
+    local bakeAttempts, deletes, hookUpdates = 0, 0, 0
+    local failSpawn, failDelete, failHook, showPosition
+    uiHelpers = {
+        applyLoading = function(value) loading[#loading + 1] = value end,
+        toastInfo = function(value) toasts[#toasts + 1] = value end,
+    }
+    beamjoy_lang = { translate = function(key) return "translated " .. key end }
+    beamjoy_traffic.isNativeIdle = function() return nativeIdle end
+    beamjoy_vehicles.markVehicleAsAi = noop
+    be.getObjectByID = function(_, id) return id == 1 and ownVehicle or objects[id] end
+    mp.getVehicleByServerID = function(serverVID) return mpVehicles[tonumber(serverVID:match("%d+$"))] end
+    ownVehicle.getPosition = function() if showPosition then return ownPos end end
+    getCameraPosition = ownVehicle.getPosition
+    FS.fileExists = function(_, filename) return filename == shape end
+    FS.directoryCreate = noop
+    jsonReadFile = function() return { parts = {} } end
+    extensions.hookUpdate = function()
+        hookUpdates = hookUpdates + 1
+        if failHook then error("hook update failed") end
+    end
+    spawn.spawnVehicle = function(_, _, _, _, options)
+        if options.vehicleName then
+            bakeAttempts = bakeAttempts + 1
+            if failSpawn then failSpawn = false; return end
+            local source = spawnValidSource()
+            source.delete = function()
+                assert(mp.onVehicleSpawned == originalHook, "restore the native hook before deleting the bake source")
+                deletes = deletes + 1
+                if failDelete then error("source delete failed") end
+            end
+            return source
+        end
+        local id = #poolIds + 10
+        poolIds[#poolIds + 1] = id
+        mpVehicles[id] = { gameVehicleID = id, serverVehicleString = "0-" .. id, isLocal = true }
+        objects[id] = {
+            getID = function() return id end, queueLuaCommand = noop, setActive = noop,
+            setPositionRotation = noop, setMeshAlpha = noop,
+            delete = function() objects[id], mpVehicles[id] = nil, nil end,
+        }
+        return objects[id]
+    end
+    local gen = 30
+    local function start(cachedShape)
+        gen = gen + 1
+        loading, toasts, poolIds = {}, {}, {}
+        shape = cachedShape
+        handlers.ghostTrafficState({ active = true, generation = gen, reset = true, catalogConfirmed = true,
+            catalog = { { model = "simple_traffic", config = "vivace_base" } } })
+        handlers.ghostTrafficPoolQuota(gen, 2)
+    end
+    local function assertStopped()
+        assert(#loading == 2 and loading[1] == true and loading[2] == false, "loading starts and stops exactly once")
+    end
+    client.onInit()
+    start()
+    client.onUpdate(0)
+    showPosition, GPUMesh.bng_getGPUMesh = true, nil
+    client.onUpdate(0)
+    assert(#loading == 0 and #toasts == 0, "no loading while waiting for a position or GPUMesh")
+    GPUMesh.bng_getGPUMesh, failSpawn = getMesh, true
+    client.onUpdate(0.1)
+    client.onUpdate(0.1)
+    assert(#loading == 1 and #toasts == 1 and toasts[1] == "translated " .. bakeKey and bakeAttempts == 1)
+    client.onUpdate(2)
+    assert(#loading == 1 and #toasts == 2 and toasts[2] == "translated " .. poolKey and bakeAttempts == 2,
+        "bake retry moves directly to the spawn notice")
+    for i = 1, 2 do
+        client.onUpdate(0.2)
+        client.onUpdate(0.2)
+        assert(#poolIds == i and #toasts == 2 and #loading == 1)
+        handlers.ghostTrafficRealState(gen, { serverVID = "0-" .. poolIds[i], active = false })
+        client.onUpdate(0.2)
+        if i == 1 then client.onUpdate(1) end
+    end
+    assertStopped()
+    local cachedShape = shape
+    client.onServerLeave()
+
+    start(cachedShape)
+    local pool = beamjoy_ghostTrafficPool
+    client.onUpdate(0.1)
+    assert(#poolIds == 1 and pool.getStatus(ownPos, true) == "spawning" and loading[1] == true)
+
+    showPosition = false
+    assert(not pool.getStatus(nil, true), "a pending vehicle does not hold loading without a position")
+    client.onUpdate(0.1)
+    assertStopped()
+    assert(objects[poolIds[1]], "losing the position leaves the pending vehicle in the pool")
+
+    showPosition = true
+    client.onUpdate(0.1)
+    assert(#loading == 3 and loading[3] == true and #toasts == 1, "loading resumes without repeating the toast")
+    extensions.MPVehicleGE = nil
+    assert(not pool.getStatus(ownPos, true), "a pending vehicle does not hold loading without BeamMP")
+    client.onUpdate(0.1)
+    assert(#loading == 4 and loading[4] == false and objects[poolIds[1]])
+    extensions.MPVehicleGE = mp
+    client.onServerLeave()
+
+    start()
+    client.onUpdate(0.1)
+    assert(mp.onVehicleSpawned ~= originalHook and #toasts == 1)
+    handlers.ghostTrafficState({ active = false, generation = gen })
+    assertStopped()
+    assert(mp.onVehicleSpawned == originalHook)
+
+    start(cachedShape)
+    assert(not pool.getStatus(nil, true) and not pool.getStatus(ownPos, false))
+    extensions.MPVehicleGE = nil
+    assert(not pool.getStatus(ownPos, true), "no pool loading while BeamMP is unavailable")
+    extensions.MPVehicleGE = mp
+    client.onUpdate(0.1)
+    assert(#poolIds == 1 and toasts[1] == "translated " .. poolKey)
+    handlers.ghostTrafficState({ active = true, generation = gen + 1, reset = true })
+    assertStopped()
+    assert(not objects[poolIds[1]], "generation change removes the pending pool vehicle")
+    gen = gen + 1
+
+    start()
+    client.onUpdate(0.1)
+    client.onClientEndMission()
+    client.onServerLeave()
+    assertStopped()
+    assert(mp.onVehicleSpawned == originalHook, "mission end restores the hook during an active bake")
+
+    start()
+    client.onUpdate(0.1)
+    local beforeDeletes, beforeHooks = deletes, hookUpdates
+    failDelete = true
+    local ok, err = pcall(client.onUpdate, 1)
+    assert(not ok and err:find("source delete failed", 1, true))
+    assertStopped()
+    client.onClientEndMission()
+    assert(mp.onVehicleSpawned == originalHook and deletes == beforeDeletes + 1 and hookUpdates == beforeHooks + 1,
+        "clear after a failed delete does not reuse the source or restore the hook again")
+    failDelete = false
+
+    start()
+    failSpawn = true
+    client.onUpdate(0.1)
+    failHook, beforeHooks = true, hookUpdates
+    ok, err = pcall(client.onUpdate, 2)
+    assert(not ok and err:find("hook update failed", 1, true))
+    assertStopped()
+    client.onServerLeave()
+    assert(mp.onVehicleSpawned == originalHook and hookUpdates == beforeHooks + 2,
+        "hook installation and restoration may both fail without retaining the temporary hook")
+    failHook = false
+
+    start()
+    nativeIdle = false
+    uiHelpers.applyLoading(true)
+    client.onUpdate(0.1)
+    assert(#loading == 1 and #toasts == 0, "native spawning blocks ghost baking")
+    uiHelpers.applyLoading(false)
+    nativeIdle = true
+    client.onUpdate(0.1)
+    assert(#loading == 3 and loading[3] == true and #toasts == 1)
+    nativeIdle = false
+    uiHelpers.applyLoading(true)
+    handlers.ghostTrafficState({ active = false, generation = gen })
+    assert(#loading == 4 and loading[4] == true, "ghost cancellation preserves native loading")
+    nativeIdle = true
+    uiHelpers.applyLoading(false)
+    client.onUpdate(0.1)
+    assert(#loading == 5 and loading[5] == false)
+
+    start(cachedShape)
+    client.onUpdate(0.1)
+    assert(#poolIds == 1 and toasts[1] == "translated " .. poolKey)
+    client.onExtensionUnloaded()
+    client.onServerLeave()
+    assertStopped()
+    assert(not objects[poolIds[1]], "unload removes the pending pool vehicle")
+end
 print("ghost traffic client regression PASS")
