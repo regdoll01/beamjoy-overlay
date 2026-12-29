@@ -1374,7 +1374,7 @@ function M.update(dt, pos, _, roadReady, canSpawn, ownVehicle)
             parkingVehicles[id] = nil
         end
     end
-    if pos then updateInventory(pos, canSpawn) end
+    updateInventory(pos, canSpawn)
     if roadReady and pos and time >= nextCap then
         nextCap = time + CAP_INTERVAL
         updateCaps()

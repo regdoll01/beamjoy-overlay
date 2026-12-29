@@ -55,11 +55,12 @@ end
 local function context(pid)
     return { senderID = pid, sender = services_players.players[tostring(pid)] }
 end
-local function ready(pid)
+local function ready(pid, withoutFocus)
     if not context(pid).sender then
         services_players.players[tostring(pid)] = { playerID = pid, playerName = tostring(pid),
             vehicles = setmetatable({ [0] = { isAi = false } }, vehicleList) }
-        native[pid], raw[pid] = {}, { [0] = { pos = { 10 + pid, 10, 10 } } }
+        native[pid], raw[pid] = {}, {}
+        if not withoutFocus then raw[pid][0] = { pos = { 10 + pid, 10, 10 } } end
     end
     rx.clientConnection(context(pid))
 end
@@ -638,5 +639,57 @@ do
     clock = clock + 9
     services_ghostTraffic.onSlowUpdate()
     assert(gen() == generation, "the repaired frame prevents host migration")
+end
+do
+    delete(1, 1)
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize, traffic.ghostRealPerPlayer = 2, 2, 2
+    services_ghostTraffic.settingsChanged()
+    ready(4, true)
+    assert(last("ghostTrafficPoolQuota", 4)[4] == 0 and not spawn(4, 1, "BJGPOOL"),
+        "a ready observer without a focus cannot reserve or spawn pool slots")
+    raw[2][0] = at(12, 10)
+    ready(2)
+    assert(last("ghostTrafficPoolQuota", 2)[4] == 2, "the focused player gets the unused quota")
+    for vid = 1, 2 do
+        assert(spawn(2, vid, "BJGPOOL"))
+        register(2, vid)
+    end
+    available(2)
+
+    local row = { 301, 150, 100, 90, 50, 1 }
+    snapshot({ row }, 1)
+    rx.ghostTrafficPromote(context(2), gen(), row[1])
+    local state = last("ghostTrafficRealState", -1)[4]
+    local busyVID = tonumber(state.serverVID:match("%-(%d+)$"))
+    raw[2][busyVID] = at(15, 10)
+    rx.ghostTrafficPromoteAck(context(2), gen(), row[1], state.serverVID, state.lease, 10)
+    available(1)
+
+    raw[2][0], raw[4][0] = nil, at(14, 10)
+    local realStates = count("ghostTrafficRealState")
+    advance(5)
+    available(1)
+    assert(last("ghostTrafficPoolQuota", 2)[4] == 2, "the focus grace period preserves the existing quota")
+    clock = clock + 6
+    snapshot({ row }, clock)
+    services_ghostTraffic.refreshFoci()
+    traffic.ghostMaxRealVehicles = 3
+    services_ghostTraffic.settingsChanged()
+    available(0) -- Publishing with the previous quota must already exclude the unfocused idle slot.
+
+    services_ghostTraffic.onSlowUpdate()
+    assert(last("ghostTrafficPoolQuota", 2)[4] == 0 and last("ghostTrafficPoolQuota", 4)[4] == 0,
+        "an unfocused owner loses spawn quota but their cars still count until deleted")
+    delete(2, 3 - busyVID)
+    assert(last("ghostTrafficPoolQuota", 4)[4] == 1 and spawn(4, 1, "BJGPOOL"))
+    assert(not spawn(4, 2, "BJGPOOL"), "the busy slot still occupies one physical place")
+    assert(ghosts()[row[1]].mode == "REAL" and services_ghostTrafficPool.ownsVehicle(2, busyVID)
+        and count("ghostTrafficRealState") == realStates, "losing focus preserves the busy slot and its lease")
+
+    raw[2][0] = at(12, 10)
+    advance(1)
+    assert(last("ghostTrafficPoolQuota", 2)[4] == 1 and ghosts()[row[1]].mode == "REAL",
+        "returning focus restores quota for the existing busy slot")
 end
 print("ghost traffic pool server regression PASS")
