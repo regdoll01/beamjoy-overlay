@@ -407,6 +407,15 @@ do
     end
     promoteAndAck(111)
     assert(leases[111].serverVID == "2-10", "ordinary promotion takes a matching remote config")
+    local refreshFoci, refreshes = services_ghostTraffic.refreshFoci, 0
+    services_ghostTraffic.refreshFoci = function()
+        refreshes = refreshes + 1
+        refreshFoci()
+    end
+    rx.ghostTrafficPromote(context(1), generation - 1, 112, true)
+    rx.ghostTrafficPromote(context(1), generation, 999, true)
+    rx.ghostTrafficPromote(context(1), generation, 111, true)
+    assert(refreshes == 0, "stale, missing and occupied ghosts do not refresh player foci")
     rx.ghostTrafficPromote(context(1), generation, 112)
     assert(ghosts()[112].mode == "GHOST", "ordinary promotion refuses an idle slot of a different model")
 
@@ -424,7 +433,14 @@ do
     promoteAndAck(113)
     raw[1][10], raw[1][11], raw[2][10] = at(16, 0), at(-14, 0), at(0, 485)
     advance(1)
+    local getPositionRaw, matchingReads = MP.GetPositionRaw, 0
+    MP.GetPositionRaw = function(pid, vid)
+        if pid == 2 and vid == 10 then matchingReads = matchingReads + 1 end
+        return getPositionRaw(pid, vid)
+    end
     promoteAndAck(115, true)
+    MP.GetPositionRaw = getPositionRaw
+    assert(matchingReads == 1, "unsafe matching victim is read only once before falling back")
     assert(leases[115].serverVID == "1-10" and leases[115].pose[6] == 1)
     resume = last("ghostTrafficSimResume")
     assert(resume[4] == 112 and resume[9] == 1 and ghosts()[112].pose[6] == 1,
@@ -433,8 +449,10 @@ do
     raw[1][10] = at(250, 0)
     rx.ghostTrafficDemote(context(1), generation, 115)
     assert(ghosts()[115].mode == "GHOST" and ghosts()[115].pose[6] == 1)
+    refreshes = 0
     rx.ghostTrafficPromote(context(1), generation, 112, true)
-    assert(ghosts()[112].mode == "GHOST", "urgent cooldown blocks immediate re-promotion")
+    assert(ghosts()[112].mode == "GHOST" and refreshes == 0, "urgent cooldown blocks re-promotion before refreshing foci")
+    services_ghostTraffic.refreshFoci = refreshFoci
     advance(1)
     rx.ghostTrafficPromote(context(1), generation, 112, true)
     assert(ghosts()[112].mode == "GHOST", "urgent cooldown still applies after 1 s")
