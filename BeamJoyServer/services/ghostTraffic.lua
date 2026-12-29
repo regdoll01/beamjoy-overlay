@@ -7,6 +7,7 @@ local MAX_GHOSTS = 1000
 local MAX_RELAYS_PER_SEC = 8
 local HOST_TIMEOUT = 10
 local FOCUS_GRACE = 10
+local SPAWN_BUFFER = 20
 local generation, sequence = 0, 0
 local hostPID, lastReceived, incoming
 local snapshot, foci, lastFoci, lastFociAt, ready = {}, {}, {}, {}, {}
@@ -61,6 +62,7 @@ local function ghostSettings(config)
         local value = config[key]
         result[key] = validNumber(value, rule) and value or rule[1]
     end
+    result.ghostMinDist = math.min(result.ghostMinDist, result.ghostSpawnRadius - SPAWN_BUFFER)
     if config.ghostRealPoolSize == nil then
         result.ghostRealPoolSize = math.max(result.ghostMaxRealVehicles, result.ghostRealPoolSize)
     end
@@ -110,7 +112,8 @@ local function validateSettings(values)
             config[key] = value
         end
     end
-    if config.ghostMinDist >= config.ghostSpawnRadius or config.ghostRealPoolSize < config.ghostMaxRealVehicles then
+    if config.ghostMinDist > config.ghostSpawnRadius - SPAWN_BUFFER
+        or config.ghostRealPoolSize < config.ghostMaxRealVehicles then
         return nil, "beamjoy.ghostTraffic.invalidSettings"
     end
     local backend = values.backend or config.backend
@@ -437,16 +440,20 @@ local function onSnapshot(playerID, data)
             nextSnapshot[id] = { mode = previous and previous.mode or "GHOST", pose = locked and previous.pose or row }
         end
     end
+    local previousUnlocked = 0
     for id, ghost in pairs(snapshot) do
-        if ghost.mode ~= "GHOST" and not nextSnapshot[id] then
+        if ghost.mode == "GHOST" then
+            previousUnlocked = previousUnlocked + 1
+        elseif not nextSnapshot[id] then
             total = total + 1
             nextSnapshot[id] = ghost
             services_ghostTrafficPool.reconcileMissingPause(id)
         end
     end
-    -- A lower limit can leave more leased real vehicles than the new ghost budget.
+    -- Keep leased vehicles and relay each step of a manual reduction.
     incoming = nil
-    if total > settings.ghostMaxGhosts and unlocked > 0 then return end
+    if total > settings.ghostMaxGhosts and unlocked > 0
+        and (settings.ghostAutoDistribute or unlocked >= previousUnlocked) then return end
     snapshot, sequence, lastReceived = nextSnapshot, seq, now
     relayed = relayed + 1
     -- A shared row order makes the full ID list a stable key within this sequence.

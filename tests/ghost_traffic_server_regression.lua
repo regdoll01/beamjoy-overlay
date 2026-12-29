@@ -123,6 +123,19 @@ for _, minDist in ipairs({ 200, 300 }) do
     local config, reason = svc.validateSettings({ ghostMinDist = minDist, ghostSpawnRadius = 200 })
     assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
 end
+do
+    local config, reason = svc.validateSettings({ ghostMinDist = 330, ghostSpawnRadius = 340 })
+    assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
+    assert(svc.validateSettings({ ghostMinDist = 320, ghostSpawnRadius = 340 }).ghostMinDist == 320)
+
+    local stored = services_config.data.Traffic
+    stored.ghostMinDist = 330
+    assert(svc.getConfig().ghostMinDist == 320 and stored.ghostMinDist == 330,
+        "old saved settings use the same buffer without changing the stored value")
+    assert(svc.validateSettings({ ghostMaxGhosts = 10 }).ghostMinDist == 320,
+        "old minDist does not block an unrelated settings change")
+    stored.ghostMinDist = nil
+end
 for _, poolSize in ipairs({ 0, 1, 9, 10.5, 51, "16" }) do
     local config, reason = svc.validateSettings({ ghostRealPoolSize = poolSize })
     assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
@@ -468,6 +481,32 @@ do
 end
 do
     svc.onMapChanged()
+    conf.ghostMaxGhosts, conf.ghostAutoDistribute = 4, false
+    svc.settingsChanged()
+    connect(1)
+    local host, assigned = lastAssignment()
+    local generation = assigned.generation
+    local one, two, three, four = { 1, 100, 0, 90, 50, 1 }, { 2, 200, 0, 90, 50, 1 },
+        { 3, 300, 0, 90, 50, 1 }, { 4, 400, 0, 90, 50, 1 }
+    send(host, generation, 1, 1, 1, { one, two, three, four })
+    assert(svc.setGhostMode(1, "REAL"))
+    conf.ghostMaxGhosts = 0
+    svc.settingsChanged()
+    packets = {}
+    send(host, generation, 2, 1, 1, { two, three })
+    local reduced = svc.getSnapshot()
+    assert(#packets > 0 and reduced[1].mode == "REAL" and reduced[2] and reduced[3] and not reduced[4],
+        "a decreasing manual snapshot is relayed while still over the new limit")
+    packets = {}
+    send(host, generation, 3, 1, 1, { two, four })
+    assert(#packets == 0 and svc.getSnapshot() == reduced, "an over-limit snapshot must decrease the ghost count")
+    send(host, generation, 4, 1, 1, {})
+    assert(svc.getSnapshot()[1].mode == "REAL" and not svc.getSnapshot()[2] and not svc.getSnapshot()[3],
+        "the zero limit preserves REAL")
+end
+do
+    svc.onMapChanged()
+    conf.ghostAutoDistribute = true
     conf.ghostMaxGhosts, conf.ghostSpawnRadius = 120, 600
     svc.settingsChanged()
     local secondX = 10

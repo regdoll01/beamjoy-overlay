@@ -3,6 +3,7 @@ local M = {}
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local KEEP, SPAWN_MIN, SPAWN, DESPAWN = 120, 140, 340, 420
 local MIN_DIST, AGGRESSION = 0, 0.30
+local MANUAL_TRIM_PER_FILL = 4
 local CELL, LOOK_AHEAD, MAX_LOOK_AHEAD = 25, 36, 72
 local STOP_GAP_REAL, STOP_GAP_GHOST, MIN_GAP_GHOST = 7.5, 6.5, 6.0
 local A_MAX, B_COMF, T_HEAD = 2.5, 3.0, 1.1
@@ -727,22 +728,23 @@ local function fill(limit, perPlayer, autoDistribute)
         end
     end
     local overQuota = false
-    if automatic then
-        for i, quota in ipairs(quotas) do
-            if (counts[i] or 0) > quota then overQuota = true; break end
-        end
+    for i, quota in ipairs(quotas) do
+        if (counts[i] or 0) > quota then overQuota = true; break end
     end
     if total > limit or overQuota then
         table.sort(unpaused, function(a, b)
             if a.d2 == b.d2 then return a.id > b.id end
             return a.d2 > b.d2
         end)
+        local trimBudget = automatic and math.huge or MANUAL_TRIM_PER_FILL
         for _, entry in ipairs(unpaused) do
             local focus = entry.focus
-            if total > limit or (automatic and counts[focus] > quotas[focus]) then
+            if total > limit or (focus and counts[focus] > quotas[focus]) then
                 ghosts[entry.id] = nil
                 total = total - 1
                 if focus then counts[focus] = counts[focus] - 1 end
+                trimBudget = trimBudget - 1
+                if trimBudget == 0 then break end
             end
         end
     end
