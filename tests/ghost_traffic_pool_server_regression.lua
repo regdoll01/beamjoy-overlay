@@ -232,15 +232,31 @@ do
 
     local realStateCount = count("ghostTrafficRealState")
     local resumeCount = count("ghostTrafficSimResume")
+    local takenVehicle = context(1).sender.vehicles[1]
+    assert(takenVehicle.isAi == true, "owned pool vehicle starts as AI")
     -- Wrong generation or wrong sender must be ignored.
     rx.ghostTrafficPoolForget(context(1), gen() - 1, 1)
+    assert(takenVehicle.isAi == true, "stale forget preserves the vehicle's AI flag")
     rx.ghostTrafficPoolForget(context(2), gen(), 1)
+    assert(takenVehicle.isAi == true, "foreign forget preserves the vehicle's AI flag")
     assert(services_ghostTrafficPool.ownsVehicle(1, 1) and ghosts()[50].mode == "REAL")
+
+    local group = services_groups.data[1]
+    local previousCap = group.vehicleCap
+    group.vehicleCap = 2
+    assert(spawn(1, 3, "ordinary"), "car cap has room before takeover")
+    local unrelatedAi = context(1).sender.vehicles[3]
+    rx.ghostTrafficPoolForget(context(1), gen(), 3)
+    assert(unrelatedAi.isAi == true, "forget without a pool slot preserves the vehicle's AI flag")
 
     -- Owner forgets active slot (player entered it).
     raw[1][1] = at(12, 10)
     rx.ghostTrafficPoolForget(context(1), gen(), 1)
     assert(not services_ghostTrafficPool.ownsVehicle(1, 1), "forget removes slot from pool")
+    assert(takenVehicle.isAi == false, "the owner's forget reclassifies the vehicle as personal")
+    assert(not spawn(1, 4, "ordinary", "pickup"), "the taken vehicle fills the second personal slot")
+    group.vehicleCap = previousCap
+    delete(1, 3)
     assert(ghosts()[50].mode == "GHOST", "forget releases ghost back to GHOST")
     assert(count("ghostTrafficRealState") == realStateCount, "forget must NOT send ghostTrafficRealState(active=false)")
     assert(count("ghostTrafficSimResume") == resumeCount + 1, "forget resumes ghost simulation on host")

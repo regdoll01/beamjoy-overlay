@@ -1013,9 +1013,14 @@ local function releasePlayerVehicle()
     end
     if veh then
         restoreVehicleState(foundEntry, veh)
+        veh.playerUsable, veh.uiState = true, 1
         veh:setMeshAlpha(1, "")
         veh:queueLuaCommand('ai.setMode("disabled")')
     end
+    local registry = beamjoy_vehicles
+    local record = registry and registry.vehicles and registry.vehicles[pid]
+    if record then record.isAi = false end
+    if registry and registry.forcedAiVids then registry.forcedAiVids[pid] = nil end
     parkingVehicles[pid] = nil
     releasedVehicles[pid] = veh
     if foundServerVID then

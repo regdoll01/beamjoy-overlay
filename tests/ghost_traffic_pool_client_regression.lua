@@ -1153,6 +1153,9 @@ do
     tick(0.13)
     sb.execAll(car3.cmds, mark)
     assert(beamjoy_ghostTrafficPool.ownsLocal(302) == true and drivers[302] ~= nil)
+    local takenRecord = { isAi = true }
+    beamjoy_vehicles.vehicles[302] = takenRecord
+    car3.playerUsable, car3.uiState = false, 0
     tx = {}
     be.getPlayerVehicleID = function(_, idx) return idx == 0 and 302 or -1 end
     mark = #car3.cmds + 1
@@ -1163,6 +1166,8 @@ do
     assert(beamjoy_ghostTrafficPool.ownsLocal(302) == false, "pool releases vehicle when player enters it")
     assert(drivers[302] == nil, "traffic driver removed when player takes over")
     assert(car3.alpha == 1 and car3.ai == 'ai.setMode("disabled")', "AI disabled and body visible on takeover")
+    assert(takenRecord.isAi == false and car3.playerUsable == true and car3.uiState == 1,
+        "taken vehicle is personal and usable through the normal UI")
     local forgetMsg = last("ghostTrafficPoolForget")
     assert(forgetMsg and forgetMsg[2] == 8 and forgetMsg[3] == 0,
         "owner sends ghostTrafficPoolForget(gen, vid) to server")
@@ -1171,6 +1176,8 @@ do
     rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
     tick(0.05)
     assert(car3:getActive() == true and car3.pos.z == 10, "server demote does not park player-driven vehicle")
+    assert(count("ghostTrafficPoolForget") == 1 and takenRecord.isAi == false
+        and car3.playerUsable == true and car3.uiState == 1, "repeated takeover update preserves personal status")
 
     -- Observer side: receiving ghostTrafficPoolRemove(..., true) drops active/parked state without setActive(0).
     local remotePlayerCar = makePolishVehicle(405, vec3(55, 20, 10))
@@ -1308,6 +1315,8 @@ do
     assert(pendingForget and pendingForget[2] == 8 and pendingForget[3] == 5,
         "player takeover in pending reads serverVID from MPVehicleGE and sends ghostTrafficPoolForget")
     assert(beamjoy_ghostTrafficPool.ownsLocal(pendingId) == false)
+    assert(beamjoy_vehicles.forcedAiVids[pendingId] == nil,
+        "taking a pending vehicle cancels its unconsumed pool AI override")
     be.getPlayerVehicleID = nil
 
     service.onClientEndMission()
