@@ -205,6 +205,25 @@ do
     sim.restore({ rows[5] })
     for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
     assert(sim.pose(5) == atomicX and atomicX > otherX, "the atomic step still advances immediately by the full dt")
+
+    sim.restore({ rows[1] })
+    local _, _, lane = roads.closest(startX, startY, 1, 0, 10)
+    local resizedSlice = (sharedEdge.id + lane) % 8 + 1
+    assert(resizedSlice > 1)
+    sim.advanceStep(0.1, 1, 4)
+    sim.resume(1, rows[1][2], rows[1][3], rows[1][4], rows[1][5], rows[1][6])
+    local replacementX, movedX = sim.pose(1), nil
+    for slice = 2, 8 do
+        sim.advanceStep(0.1, slice, 8)
+        if slice < resizedSlice then
+            assert(sim.pose(1) == replacementX, "resizing keeps the replacement in its new slice")
+        elseif slice == resizedSlice then
+            movedX = sim.pose(1)
+            assert(movedX > replacementX, "resizing reindexes the replacement between slices")
+        else
+            assert(sim.pose(1) == movedX, "the replacement only moves once after resizing")
+        end
+    end
     sim.reset()
 end
 
@@ -881,6 +900,65 @@ do
     cars = states()
     assert(cars[1] and cars[1][5] == 0 and cars[1][2] <= -80,
         "cdata sd.pos: ghost stops at a red traffic signal")
+
+    nodes = {
+        a = nodes.a,
+        b = nodes.b,
+        c = { pos = vec3(-40, 100, 3), links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(200, 100, 3) },
+    }
+    assert(roads.build())
+    local start = { { 1, -180, 0, 90, 100, 1 }, { 2, -180, 1000, 90, 100, 1 } }
+    for _, action in ipairs({ 2, 3 }) do
+        local list = {
+            { action = action, pos = malformedPos },
+            { action = action, pos = cdataPos(-5, 0, 3) },
+        }
+        local row = setmetatable({}, { __index = { b = list } })
+        local failedLookups = 0
+        local mapSignals = setmetatable({}, { __index = function(_, from)
+            if from == "a" then return row end
+            failedLookups = failedLookups + 1
+            error("fixture: signal lookup unavailable")
+        end })
+        local trajectory = {}
+        sim.setSignals(mapSignals)
+        sim.restore(start)
+        for tick = 1, 75 do
+            sim.advance(0.15)
+            trajectory[tick] = {
+                rows = states(),
+                { sim.pose(1) },
+                { sim.pose(2) },
+            }
+        end
+
+        sim.restore(start)
+        failedLookups = 0
+        local held, released = 0, false
+        for tick, expected in ipairs(trajectory) do
+            local slices = tick % 2 == 0 and 3 or 4
+            for slice = 1, slices do sim.advanceStep(0.15, slice, slices) end
+            local actual = states()
+            for id = 1, #start do
+                for i, value in ipairs({ sim.pose(id) }) do
+                    assert(value == expected[id][i], "atomic and sliced steps keep the same pose over multiple cycles")
+                end
+                assert(actual[id][5] == expected.rows[id][5], "atomic and sliced steps keep the same speed")
+            end
+            local x, speed = actual[1][2], actual[1][5]
+            if speed <= 3 and x <= -80 then held = held + 1 end
+            if held >= 8 and x > -20 and speed > 0 then released = true end
+        end
+        assert(failedLookups > 0 and sim.pose(2) > 50, "a failed signal lookup leaves the other ghost moving")
+        local stopped = states()[1]
+        if action == 2 then
+            assert(stopped[5] == 0 and stopped[2] <= -80, "sliced steps hold the ghost at a red signal")
+        else
+            assert(held >= 8, "sliced steps hold the ghost at a STOP sign")
+            assert(released, "sliced steps release the ghost after a STOP sign")
+        end
+    end
     sim.setSignals(nil)
 end
 sim.restore({ { 1, 399, 0, 90, 0, 0 } })
