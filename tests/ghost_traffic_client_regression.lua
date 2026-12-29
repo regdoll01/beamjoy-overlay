@@ -73,6 +73,51 @@ do
     roads.nearby = nearby
     sim.reset()
 end
+do
+    local nearby, closest, random = roads.nearby, roads.closest, math.random
+    local edge = {
+        a = vec3(-200, -7, 3), b = vec3(-136, -7, 3),
+        length = 64, dx = 1, dy = 0, lanes = { 0 }, speed = 12,
+    }
+    roads.nearby = function() return { edge } end
+    roads.closest = function(x) return edge, x - edge.a.x, 1 end
+
+    local function fillAt(xs, limit, automatic)
+        local attempt = 0
+        math.random = function(maximum)
+            if maximum then return 1 end
+            attempt = attempt + 1
+            local x = xs[attempt] or xs[#xs]
+            return (x - edge.a.x) / edge.length
+        end
+        local spawned = sim.fill(limit, limit, automatic)
+        math.random = random
+        return spawned
+    end
+
+    sim.setFoci({ { 1, 0, 0 } })
+    sim.restore({ { 1, -1810, -50, 90, 120, 1 } })
+    -- The first candidate is in a diagonally adjacent cell. The last is exactly 6 m from the first spawn.
+    local spawned = fillAt({ -179, -175, -174, -169 }, 3)
+    assert(#spawned == 2 and sim.pose(spawned[1]) == -175 and sim.pose(spawned[2]) == -169,
+        "fill rejects points within 6 m of existing and newly spawned cars")
+
+    sim.setFoci({ { 1, 0, 0 }, { 2, -360, 0 } })
+    sim.restore({ { 1, -1790, -70, 90, 120, 1 }, { 2, -1500, -70, 90, 120, 1 },
+        { 3, -1600, -70, 90, 120, 1 } })
+    spawned = fillAt({ -181 }, 3, true)
+    assert(not sim.pose(1) and #spawned == 1 and sim.pose(spawned[1]) == -181,
+        "a car trimmed to rebalance quotas does not block a spawn in the other focus")
+
+    sim.setFoci({ { 1, 0, 0 } })
+    sim.restore({ { 1, -1790, -70, 90, 120, 1 } })
+    sim.pause(1)
+    spawned = fillAt({ -179 }, 2)
+    assert(sim.pose(1) == -179 and #spawned == 1 and sim.pose(spawned[1]) == -179,
+        "a paused car does not block a spawn")
+    roads.nearby, roads.closest = nearby, closest
+    sim.reset()
+end
 math.randomseed(19)
 sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
 for _ = 1, 100 do sim.fill(36) end
