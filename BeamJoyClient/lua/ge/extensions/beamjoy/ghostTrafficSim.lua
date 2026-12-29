@@ -614,7 +614,7 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions)
             break
         end
         ghost.s = ghost.s - ghost.edge.length
-        ghost.prevEdge, ghost.prevLane = ghost.edge, ghost.lane
+        ghost.prevEdge = ghost.edge
         ghost.edge, ghost.lane = edge, math.min(ghost.lane, #edge.lanes)
         ghost.edgeVisit = (ghost.edgeVisit or 0) + 1
         if ghost.signDone and ghost.signDone.visit < ghost.edgeVisit then

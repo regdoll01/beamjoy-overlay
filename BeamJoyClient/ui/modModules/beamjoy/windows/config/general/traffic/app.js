@@ -131,10 +131,10 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             updateDirty();
             this.init = true;
         });
-        const offWatch = $rootScope.$watch(
-            () => [this.useGhost, this.data],
+        const offBackendWatch = $rootScope.$watch(() => this.useGhost, updateBackend);
+        const offDataWatch = $rootScope.$watch(
+            () => this.data,
             () => {
-                updateBackend();
                 if (!this.init) return;
                 updateShowSmartSelection();
                 updateDirty();
@@ -143,7 +143,8 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
         );
         this.$onDestroy = () => {
             if (typeof offSettings === "function") offSettings();
-            if (typeof offWatch === "function") offWatch();
+            if (typeof offBackendWatch === "function") offBackendWatch();
+            if (typeof offDataWatch === "function") offDataWatch();
         };
         this.addModel = (evt) => {
             evt.stopPropagation();
