@@ -151,25 +151,35 @@ local function rejectModeCommand(command, ctxt)
     return false
 end
 
+local function readPosition(playerID, numVid)
+    local ok, raw, err = pcall(MP.GetPositionRaw, playerID, numVid)
+    local pos = ok and type(raw) == "table" and raw.pos
+    if (err == "" or err == nil) and type(pos) == "table" then
+        local x, y = pos[1] or pos.x, pos[2] or pos.y
+        if validPosition(x) and validPosition(y) then return x, y end
+    end
+end
+
 local function position(player)
+    local vehicles = player.vehicles or {}
+    local currentVid = tonumber(player.currentVehicle)
+    local current = currentVid and (vehicles[currentVid] or vehicles[tostring(currentVid)])
+    if current and not current.isAi then
+        local x, y = readPosition(player.playerID, currentVid)
+        if x then return { x, y } end
+    else
+        currentVid = nil
+    end
+
     local x, y, first
-    local hasVehicle = false
-    for vid, vehicle in pairs(player.vehicles or {}) do
+    for vid, vehicle in pairs(vehicles) do
         local numVid = tonumber(vid)
-        if not vehicle.isAi and numVid then
-            hasVehicle = true
-            if not first or numVid < first then
-                local ok, raw, err = pcall(MP.GetPositionRaw, player.playerID, numVid)
-                local pos = ok and type(raw) == "table" and raw.pos
-                if (err == "" or err == nil) and type(pos) == "table" then
-                    local px, py = pos[1] or pos.x, pos[2] or pos.y
-                    if validPosition(px) and validPosition(py) then x, y, first = px, py, numVid end
-                end
-            end
+        if not vehicle.isAi and numVid and numVid ~= currentVid and (not first or numVid < first) then
+            local px, py = readPosition(player.playerID, numVid)
+            if px then x, y, first = px, py, numVid end
         end
     end
-    if first then return { x, y }, true end
-    return nil, hasVehicle
+    if first then return { x, y } end
 end
 
 local function refreshFoci()
@@ -180,10 +190,10 @@ local function refreshFoci()
     for _, player in pairs(services_players.players) do
         local pid = player.playerID
         if ready[pid] then
-            local pos, hasVehicle = position(player)
+            local pos = position(player)
             if pos then
                 foci[pid], lastFoci[pid], lastFociAt[pid] = pos, pos, now
-            elseif lastFoci[pid] and (hasVehicle or (lastFociAt[pid] and now - lastFociAt[pid] <= FOCUS_GRACE)) then
+            elseif lastFoci[pid] and lastFociAt[pid] and now - lastFociAt[pid] <= FOCUS_GRACE then
                 foci[pid] = lastFoci[pid]
             else
                 foci[pid], lastFoci[pid], lastFociAt[pid] = nil, nil, nil
