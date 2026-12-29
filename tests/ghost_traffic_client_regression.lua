@@ -74,6 +74,30 @@ do
     sim.reset()
 end
 do
+    local rows = {}
+    for id = 1, 10 do rows[id] = { id, id * 300, 120, 90, 120, 1 } end
+    for _, limits in ipairs({ { 10, 3 }, { 3, 10 } }) do
+        sim.setFoci({ { 1, 0, 0 } })
+        sim.restore(rows)
+        sim.pause(10)
+        sim.fill(10, 10, false)
+        assert(#sim.snapshot() == 10, "manual limit fixture starts full")
+
+        local limit, perPlayer = unpack(limits)
+        assert(#sim.fill(limit, perPlayer, false) == 0)
+        assert(#sim.snapshot() == 6 and sim.pose(5) and not sim.pose(6) and sim.pose(10),
+            "manual trim removes only the four farthest unpaused ghosts in one fill")
+        assert(#sim.fill(limit, perPlayer, false) == 0)
+        assert(#sim.snapshot() == 3 and sim.pose(1) and sim.pose(2) and sim.pose(10),
+            "manual trim converges while retaining the paused track")
+
+        assert(#sim.fill(0, perPlayer, false) == 0)
+        local remaining = sim.snapshot()
+        assert(#remaining == 1 and remaining[1][1] == 10, "zero global limit only retains the paused track")
+        sim.reset()
+    end
+end
+do
     local nearby, closest, random = roads.nearby, roads.closest, math.random
     local edge = {
         a = vec3(-200, -7, 3), b = vec3(-136, -7, 3),
