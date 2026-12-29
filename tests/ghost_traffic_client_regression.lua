@@ -1466,6 +1466,7 @@ serialize = function() error("serialize must not be used for spawn config") end
 local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
 bake.update(0, nil, true)
 assert(not bake.getStatus(nil, true), "a missing position does not start a bake notice")
+bake.update(0, nil, true)
 bake.update(1, vec3(0, 0, 0), true)
 assert(bake.getStatus(vec3(0, 0, 0), true) == "baking", "bake stays busy during retry cooldown")
 assert(configReads[1] == "/vehicles/simple_traffic/vivace_base.pc", "jsonReadFile uses VFS-rooted path")
@@ -1532,7 +1533,12 @@ local dae, shape
 FS.directoryCreate = function() end
 FS.fileExists = function(_, path) return path == shape or path == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae" end
 writeFile = function(path, data) shape, dae = path, data end
+local function prepareStockBake()
+    bake.update(0, nil, false)
+    bake.update(0, nil, false)
+end
 invalidIndexRange = true
+prepareStockBake()
 local rejected = bake.update(1, vec3(0, 0, 0), true)
 assert(rejected.default == nil and shape == nil and freedMeshes == 1, "invalid GPU range rejects the bake")
 bake.reset()
@@ -1545,11 +1551,16 @@ spawn.spawnVehicle = function()
         delete = function() removedSource = true end,
     }
 end
-assert(bake.update(1, vec3(0, 0, 0), true).default == nil and removedSource,
+prepareStockBake()
+bake.update(1, vec3(0, 0, 0), true)
+assert(bake.update(0, vec3(0, 0, 0), true).default == nil and removedSource,
     "the bake handles a source that fails getID")
 bake.reset()
 spawn.spawnVehicle = spawnValidSource
+prepareStockBake()
 local baked = bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v6%.dae$"))
 local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
 for _, name in ipairs({ "base00", "start01", "nulldetail4" }) do
@@ -1592,10 +1603,13 @@ bake.setCatalog({
     { model = "agenty_traffic_fixture", config = "sub/van" },
 })
 local partial = bake.update(0, nil, false)
+for _ = 1, 3 do bake.update(0, nil, false) end
 assert(partial[2] == cached and partial.default == cached and partial[1] == nil and partial[3] == nil)
 for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
 assert(invalidReads == 5 and partial[1] == nil and partial[3] == nil)
 bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(partial[3] and partial[3]:match("sub~van_v6%.dae$") and partial.default == cached)
 assert(materialsLoaded["/vehicles/agenty_traffic_fixture/main.materials.json"] == 1)
 assert(materialsLoaded["/vehicles/simple_traffic/main.materials.json"] == 1)
@@ -1607,6 +1621,7 @@ bake.reset()
 bake.setCatalog(missingCatalog)
 FS.fileExists = function(_, path) return path == fallbackPath end
 local fallbackShapes = bake.update(0, nil, false)
+bake.update(0, nil, false)
 assert(fallbackShapes.default == fallbackPath and fallbackShapes[1] == nil,
     "cached fallback is default without occupying a host catalog index")
 local fallbackCam = vec3(0, 0, 3)
@@ -1643,9 +1658,12 @@ spawn.spawnVehicle = function(model, config)
         getDirectionVectorUp = function() return vec3(0, 0, 1) end }
 end
 local noFallback = bake.update(0, nil, false)
+bake.update(0, nil, false)
 assert(noFallback.default == nil and noFallback[1] == nil)
 for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
 bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(fallbackBakes > 0 and noFallback.default == fallbackPath and noFallback[1] == nil,
     "fallback is baked after catalog attempts without replacing catalog indices")
 
@@ -1660,8 +1678,11 @@ spawn.spawnVehicle = function()
         getDirectionVectorUp = function() return vec3(0, 0, 1) end }
 end
 local replacing = bake.update(0, nil, false)
+bake.update(0, nil, false)
 assert(replacing.default == fallbackPath and replacing[1] == nil)
-for _ = 1, 2 do bake.update(1, vec3(0, 0, 0), true) end
+bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(replacing[1] == shape and replacing.default == shape,
     "baked catalog default replaces the cached fallback")
 
@@ -2142,6 +2163,10 @@ do
     local function assertStopped()
         assert(#loading == 2 and loading[1] == true and loading[2] == false, "loading starts and stops exactly once")
     end
+    local function prepareClientBake()
+        client.onUpdate(0)
+        client.onUpdate(0)
+    end
     client.onInit()
     start()
     client.onUpdate(0)
@@ -2153,6 +2178,9 @@ do
     client.onUpdate(0.1)
     assert(#loading == 1 and #toasts == 1 and toasts[1] == "translated " .. bakeKey and bakeAttempts == 1)
     client.onUpdate(2)
+    client.onUpdate(0)
+    assert(#loading == 1 and #toasts == 1, "the bake notice remains through capture and write")
+    client.onUpdate(0)
     assert(#loading == 1 and #toasts == 2 and toasts[2] == "translated " .. poolKey and bakeAttempts == 2,
         "bake retry moves directly to the spawn notice")
     for i = 1, 2 do
@@ -2189,6 +2217,7 @@ do
     client.onServerLeave()
 
     start()
+    prepareClientBake()
     client.onUpdate(0.1)
     assert(mp.onVehicleSpawned ~= originalHook and #toasts == 1)
     handlers.ghostTrafficState({ active = false, generation = gen })
@@ -2208,6 +2237,7 @@ do
     gen = gen + 1
 
     start()
+    prepareClientBake()
     client.onUpdate(0.1)
     client.onClientEndMission()
     client.onServerLeave()
@@ -2215,10 +2245,13 @@ do
     assert(mp.onVehicleSpawned == originalHook, "mission end restores the hook during an active bake")
 
     start()
+    prepareClientBake()
     client.onUpdate(0.1)
     local beforeDeletes, beforeHooks = deletes, hookUpdates
     failDelete = true
-    local ok, err = pcall(client.onUpdate, 1)
+    client.onUpdate(1)
+    client.onUpdate(0)
+    local ok, err = pcall(client.onUpdate, 0)
     assert(not ok and err:find("source delete failed", 1, true))
     assertStopped()
     client.onClientEndMission()
@@ -2228,6 +2261,7 @@ do
 
     start()
     failSpawn = true
+    prepareClientBake()
     client.onUpdate(0.1)
     failHook, beforeHooks = true, hookUpdates
     ok, err = pcall(client.onUpdate, 2)
