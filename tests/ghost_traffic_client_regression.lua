@@ -1798,7 +1798,7 @@ assert(replacing[1] == shape and replacing.default == shape,
     "baked catalog default replaces the cached fallback")
 
 local snapHandler, statePublishes = nil, 0
-local malformedPacket, snapshotIds, handlers, meta = nil, {}, {}, {}
+local malformedPacket, snapshotIds, handlers = nil, {}, {}
 local catalogs = {}
 local function noop() end
 local callOrder = {}
@@ -1854,9 +1854,8 @@ be.getObjectCount = function() return 0 end
 beamjoy_communications = {
     addHandler = function(name, callback) handlers[name] = callback; return name end,
     removeHandler = noop,
-    send = function(name, gen, ids)
-        if name == "ghostTrafficMeta" then meta[#meta + 1] = { gen, ids } end
-        if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, ids } end
+    send = function(name, gen, rows)
+        if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, rows } end
     end,
 }
 local files = {
@@ -1962,25 +1961,8 @@ assert(present["van:regional/van"] and modelWeights.agenty_traffic_fixture > mod
 assert(not present["simple_traffic:sedan_parked"] and not present["trailer:base"] and not present["van:missing"])
 handlers.ghostTrafficCatalog(5, firstCatalog)
 beamjoy_ghostTrafficPool.update = origPoolUpdate
-assert(#meta == 0)
-ghostTraffic.onUpdate(1)
-assert(#meta == 1 and meta[1][1] == 5 and #meta[1][2] == 1 and meta[1][2][1] == 42)
-ghostTraffic.onUpdate(6)
-assert(#meta == 2 and meta[2][2][1] == 42, "metadata is retried until the server echoes it")
-handlers.ghostTrafficMeta(5, { 42 }, "simple_traffic", 1)
-snapshotIds = { 42, 43 }
-ghostTraffic.onUpdate(4)
-assert(#meta == 2, "new IDs wait until five seconds elapse since the previous batch")
-ghostTraffic.onUpdate(1)
-assert(#meta == 3 and #meta[3][2] == 1 and meta[3][2][1] == 43)
-snapshotIds = {}
-ghostTraffic.onUpdate(1)
-snapshotIds = { 42 }
-ghostTraffic.onUpdate(4)
-assert(#meta == 4 and meta[4][2][1] == 42, "removed IDs are no longer marked as seen")
 handlers.ghostTrafficHostAssign({ generation = 6, lastSnapshot = {}, foci = {} })
 ghostTraffic.onUpdate(5)
-assert(#meta == 5 and meta[5][1] == 6 and meta[5][2][1] == 42)
 assert(#catalogs == 2 and #catalogs[2][2] == 2, "the host proposes at most once per generation")
 selection.models = { "vehGroup:regional", "agenty_traffic_fixture", "simple_traffic" }
 handlers.ghostTrafficHostAssign({ generation = 7, lastSnapshot = {}, foci = {}, selection = selection })
@@ -2154,7 +2136,6 @@ do
         assert(packet[2] == packets[1][2] and packet[3] == part and packet[4] == 20 and #packet[5] == 50,
             "the client sends at most 1000 rows in order")
     end
-    assert(#meta[#meta][2] == 300, "client keeps the metadata batches capped at 300 IDs")
 
     for count = 1, 20 do
         packets, snapshotIds = {}, {}
