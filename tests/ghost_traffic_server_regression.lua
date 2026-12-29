@@ -466,6 +466,83 @@ do
     assert(nextHost == 3 and nextAssigned.generation > generation,
         "only an accepted frame can extend the ten-second host deadline")
 end
+do
+    svc.onMapChanged()
+    conf.ghostMaxGhosts, conf.ghostSpawnRadius = 120, 600
+    svc.settingsChanged()
+    local secondX = 10
+    MP.GetPositionRaw = function(pid)
+        return { pos = { pid == 2 and secondX or 0, 0, 0 } }, ""
+    end
+    connect(1)
+    connect(2)
+    local host, assigned = lastAssignment()
+    assert(host == 1)
+    local generation = assigned.generation
+
+    local function relay(seq, chunks)
+        packets = {}
+        local calls, originalStringify = 0, utils_json.stringifyRaw
+        utils_json.stringifyRaw = function(value)
+            calls = calls + 1
+            return originalStringify(value)
+        end
+        local ok, err = pcall(function()
+            for part, chunk in ipairs(chunks) do send(host, generation, seq, part, #chunks, chunk) end
+        end)
+        utils_json.stringifyRaw = originalStringify
+        assert(ok, err)
+
+        local received = { [1] = {}, [2] = {} }
+        for _, packet in ipairs(packets) do
+            local parts = received[packet[1]]
+            parts[#parts + 1] = packet[2]
+        end
+        return received, calls
+    end
+
+    local chunks, expected = { {}, {} }, {}
+    for id = 1, 60 do
+        local chunk = chunks[math.ceil(id / 50)]
+        local row = { id, id * 10, 0, 90, 50, 1 }
+        chunk[#chunk + 1], expected[id] = row, row
+    end
+    for seq = 1, 2 do
+        expected[1][3] = seq
+        local received, calls = relay(seq, chunks)
+        assert(#received[1] == #chunks and #received[2] == #chunks)
+        local seen, total = {}, 0
+        for part, data in ipairs(received[1]) do
+            assert(data == received[2][part], "identical AOIs receive identical bytes for every part")
+            local header = encode({ "snapshot", generation, seq, part, #chunks }):sub(1, -2) .. ","
+            assert(data:sub(1, #header) == header, "each part carries the current sequence and part numbers")
+            for row in data:sub(#header + 1):gmatch("%[([^%[%]]+)%]") do
+                local id = tonumber(row:match("^%d+"))
+                assert(expected[id] and not seen[id] and "[" .. row .. "]" == encode(expected[id]))
+                seen[id], total = true, total + 1
+            end
+        end
+        assert(total == #expected, "both players receive the full AOI")
+        assert(calls == #chunks, "identical multi-part AOIs are serialized once per sequence")
+    end
+
+    secondX = 2000
+    svc.refreshFoci()
+    local first = { 1, 8100, 0, 90, 50, 1 }
+    local second = { 2, 11900, 0, 90, 50, 1 }
+    local outside = { 3, 8101, 0, 90, 50, 1 }
+    local received, calls = relay(3, { { first, second, outside } })
+    assert(#received[1] == 1 and received[1][1] == encode({ "snapshot", generation, 3, 1, 1, { first } }))
+    assert(#received[2] == 1 and received[2][1] == encode({ "snapshot", generation, 3, 1, 1, { second } }))
+    assert(calls == 2, "different AOIs of equal size are serialized separately")
+
+    received, calls = relay(4, { { outside } })
+    local empty = encode({ "snapshot", generation, 4, 1, 1, {} })
+    assert(#received[1] == 1 and received[1][1] == empty)
+    assert(#received[2] == 1 and received[2][1] == empty)
+    assert(calls == 1, "both empty AOIs share one empty snapshot part")
+    MP.GetPositionRaw = originalGetPos
+end
 conf.backend = "native"
 svc.settingsChanged()
 assert(not svc.isActive() and not svc.rejectModeEvent("raceStart", ctx))

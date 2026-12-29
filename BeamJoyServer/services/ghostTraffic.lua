@@ -205,21 +205,16 @@ local function state(fullReset)
         reset = fullReset, catalog = catalog, catalogConfirmed = catalogConfirmed }
 end
 
-local function rowsFor(playerID)
-    local rows, focus = {}, playerID and (foci[playerID] or lastFoci[playerID]) or nil
-    local aoi = math.max(300, settings.ghostSpawnRadius + 135) + 75
-    for _, ghost in pairs(snapshot) do
-        local row = ghost.pose
-        if not focus or (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= aoi ^ 2 then
-            rows[#rows + 1] = row
-        end
-    end
+local function rowsFor()
+    local rows = {}
+    for _, ghost in pairs(snapshot) do rows[#rows + 1] = ghost.pose end
     return rows
 end
 
 -- Fixed-size chunks leave room for the header even at the coordinate and ID limits.
 -- A receiver replaces its AOI only after assembling the entire numbered frame.
-local function emit(playerID, kind, rows)
+local function encodeParts(kind, rows)
+    local parts = {}
     local count = math.max(1, math.ceil(#rows / PART_SIZE))
     for part = 1, count do
         local chunk = {}
@@ -227,8 +222,13 @@ local function emit(playerID, kind, rows)
             chunk[#chunk + 1] = rows[i]
         end
         local data = utils_json.stringifyRaw({ kind, generation, sequence, part, count, chunk })
-        if #data <= MAX_BYTES then MP.TriggerClientEvent(playerID, EVENT, data) end
+        if #data <= MAX_BYTES then parts[#parts + 1] = data end
     end
+    return parts
+end
+
+local function emit(playerID, kind, rows)
+    for _, data in ipairs(encodeParts(kind, rows)) do MP.TriggerClientEvent(playerID, EVENT, data) end
 end
 
 local function assignHost(playerID, fullReset)
@@ -439,7 +439,30 @@ local function onSnapshot(playerID, data)
     if total > settings.ghostMaxGhosts and unlocked > 0 then return end
     snapshot, sequence, lastReceived = nextSnapshot, seq, now
     relayed = relayed + 1
-    for pid in pairs(ready) do emit(pid, "snapshot", rowsFor(pid)) end
+    -- A shared row order makes the full ID list a stable key within this sequence.
+    local orderedRows, cache = rowsFor(), {}
+    local aoiSquared = (math.max(300, settings.ghostSpawnRadius + 135) + 75) ^ 2
+    for pid in pairs(ready) do
+        local focus = foci[pid] or lastFoci[pid]
+        local rows, ids = orderedRows, {}
+        if focus then
+            rows = {}
+            for _, row in ipairs(orderedRows) do
+                if (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= aoiSquared then
+                    rows[#rows + 1], ids[#ids + 1] = row, row[1]
+                end
+            end
+        else
+            for i, row in ipairs(orderedRows) do ids[i] = row[1] end
+        end
+        local idKey = table.concat(ids, ",")
+        local parts = cache[idKey]
+        if not parts then
+            parts = encodeParts("snapshot", rows)
+            cache[idKey] = parts
+        end
+        for _, data in ipairs(parts) do MP.TriggerClientEvent(pid, EVENT, data) end
+    end
 end
 
 local function onMeta(ctxt, gen, ids)
