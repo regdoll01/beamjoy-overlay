@@ -26,11 +26,13 @@ See [CHANGELOG.md](CHANGELOG.md) for release changes and [GitHub Issues](https:/
 | ⚽&nbsp;<strong>Football</strong> | Car football: score goals, win matches and climb the leaderboard. |
 | 🚚&nbsp;<strong>Escort</strong> | Team-based cargo escort: protect the cargo or try to stop the opposing team. |
 | 🏔️&nbsp;<strong>Avalanche</strong> | Reach the finish while dodging falling obstacles. |
+| 🚗&nbsp;<strong>Ghost Traffic</strong> | Shared multiplayer traffic: distant cars travel as lightweight ghosts and seamlessly promote to real physics vehicles from a shared pool near players. |
 
 ## Features
 
 - Players create their own lobbies and join game sessions.
 - Custom team and competitive modes built on top of BeamJoy-Revived.
+- Hybrid Ghost Traffic system with configurable density, radius, and separate real-vehicle pool size.
 - Reproducible packaging over a pinned upstream snapshot and safe local install/rollback.
 
 ## Install
