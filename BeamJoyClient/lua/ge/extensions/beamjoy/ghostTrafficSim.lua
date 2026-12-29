@@ -721,7 +721,9 @@ local function fill(limit, perPlayer, autoDistribute)
         else
             if index then counts[index] = (counts[index] or 0) + 1 end
             total = total + 1
-            if not ghost.paused then unpaused[#unpaused + 1] = { id = id, d2 = d2, focus = index } end
+            if not ghost.paused then
+                unpaused[#unpaused + 1] = { id = id, d2 = d2, focus = index, x = x, y = y }
+            end
         end
     end
     local overQuota = false
@@ -753,6 +755,37 @@ local function fill(limit, perPlayer, autoDistribute)
         end
     end
     if not hasFreeQuota then return spawned end
+
+    local spawnSpacing, spawnGrid = 6, {}
+    local function addSpawnPoint(x, y)
+        local ix, iy = math.floor(x / spawnSpacing), math.floor(y / spawnSpacing)
+        local column = spawnGrid[ix] or {}
+        spawnGrid[ix] = column
+        local cell = column[iy] or {}
+        column[iy] = cell
+        cell[#cell + 1] = { x = x, y = y }
+    end
+    local function hasSpawnSpace(x, y)
+        local ix, iy = math.floor(x / spawnSpacing), math.floor(y / spawnSpacing)
+        for cx = ix - 1, ix + 1 do
+            local column = spawnGrid[cx]
+            if column then
+                for cy = iy - 1, iy + 1 do
+                    local cell = column[cy]
+                    if cell then
+                        for _, point in ipairs(cell) do
+                            if (x - point.x) ^ 2 + (y - point.y) ^ 2 < spawnSpacing ^ 2 then return false end
+                        end
+                    end
+                end
+            end
+        end
+        return true
+    end
+    for _, entry in ipairs(unpaused) do
+        if ghosts[entry.id] then addSpawnPoint(entry.x, entry.y) end
+    end
+
     local keepDist = math.max(KEEP, MIN_DIST)
     local spawnMinDist = math.max(SPAWN_MIN, MIN_DIST)
     for i, focus in ipairs(foci) do candidates[i] = roads.nearby(focus[2], focus[3], SPAWN) end
@@ -788,18 +821,11 @@ local function fill(limit, perPlayer, autoDistribute)
                     if (x - obstacle.x) ^ 2 + (y - obstacle.y) ^ 2 < 15 ^ 2 then clear = false; break end
                 end
             end
-            if clear then
-                for _, other in pairs(ghosts) do
-                    if not other.paused then
-                        local ox, oy = ghostPose(other)
-                        if (x - ox) ^ 2 + (y - oy) ^ 2 < 36 then clear = false; break end
-                    end
-                end
-            end
-            if clear then
+            if clear and hasSpawnSpace(x, y) then
                 nextId = nextId + 1
                 candidate.cfgIdx = chooseConfig(nextId)
                 ghosts[nextId] = applyDriverProfile(nextId, candidate)
+                addSpawnPoint(x, y)
                 spawned[#spawned + 1] = nextId
                 total = total + 1
                 counts[closestFocus] = (counts[closestFocus] or 0) + 1
