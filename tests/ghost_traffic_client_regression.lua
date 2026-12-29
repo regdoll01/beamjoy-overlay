@@ -419,9 +419,14 @@ render.setShell(3, 12, 14, 5, 1, 0)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 assert(rays == raysBeforeShell and position.x == 12 and position.y == 14 and position.z == 5, "shell draws directly without raycast")
 render.receive({})
+local transformsBeforeShell = transformed
 render.update(0, vec3(0, 0, 3), "traffic.dae")
-assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survives missing snapshot row until hidden")
+assert(transformed == transformsBeforeShell + 1 and position.x == 12 and position.y == 14 and position.z == 5,
+    "shell draws without a snapshot row")
 render.hideGhost(3)
+render.setShell(3, 12, 14, 5, 1, 0)
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(transformed == transformsBeforeShell + 1, "shell without a track stays hidden")
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
 do
@@ -545,13 +550,23 @@ do
 end
 do
     local createStatic, makeVec3 = createObject, vec3
-    local fields = {}
+    local lamps, enabledWrites = {}, 0
     createObject = function(kind)
         if kind ~= "SpotLight" then return createStatic(kind) end
-        return {
-            setField = function(_, name, _, value) fields[name] = value end,
-            setPosRot = function() end, registerObject = function() end, delete = function() end,
+        local lamp = {
+            fields = {},
+            setField = function(self, name, _, value)
+                self.fields[name] = value
+                if name == "isEnabled" then enabledWrites = enabledWrites + 1 end
+            end,
+            setPosRot = function(self, x, y, z, qx, qy, qz)
+                self.x, self.y, self.z = x, y, z
+                self.qx, self.qy, self.qz = qx, qy, qz
+            end,
+            registerObject = function() end, delete = function() end,
         }
+        lamps[#lamps + 1] = lamp
+        return lamp
     end
     vec3 = function(x, y, z)
         local v = makeVec3(x, y, z)
@@ -559,19 +574,58 @@ do
         return v
     end
     quatFromDir = function(direction) return direction end
-    core_environment = { getLightState = function() return { isNight = true } end }
+    local isNight = true
+    core_environment = { getLightState = function() return { isNight = isNight } end }
+    local camera = vec3(0, 0, 3)
     render.setShell(7, 500, 0, 5, 1, 0)
     render.setShell(8, 115, 0, 5, 1, 0)
     render.setSettings({ ghostSpawnRadius = 340, ghostLampDist = 100, ghostLampScale = 25 })
     local before = allocated
-    render.update(0, vec3(0, 0, 3), "traffic.dae")
-    assert(allocated == before + 1 and not fields.brightness, "the far shell and lights stay outside their radii")
+    render.update(0, camera, "traffic.dae")
+    assert(allocated == before + 1 and #lamps == 0, "the far shell and lights stay outside their radii")
     render.setSettings({ ghostSpawnRadius = 400, ghostLampDist = 120, ghostLampScale = 25 })
-    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    render.update(0, camera, "traffic.dae")
+    local fields = lamps[1].fields
     assert(allocated == before + 2 and tonumber(fields.brightness) == 0.7 and fields.isEnabled == "true")
     render.setSettings({ ghostSpawnRadius = 400, ghostLampDist = 50, ghostLampScale = 50 })
-    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    render.update(0, camera, "traffic.dae")
     assert(tonumber(fields.brightness) == 1.4 and fields.isEnabled == "false", "existing lamps update and turn off")
+
+    render.reset()
+    lamps, enabledWrites = {}, 0
+    render.setSettings({ ghostLampDist = 120, ghostLampScale = 50 })
+    -- The tracked shell is visited before the untracked shell at the same distance.
+    render.receive({ { 1, 800, 0, 0, 0, 1 } })
+    render.setShell(1, 80, 0, 5, 0, -1)
+    render.setShell(2, -80, 0, 5, 0, 1)
+    for i = 1, 7 do render.setShell(i + 2, i * 10, 0, 5, 0, 1) end
+    render.setShell(10, 90, 0, 5, 1, 0)
+    render.setShell(11, 100, 0, 5, 1, 0)
+    render.update(0, camera, "traffic.dae")
+    assert(#lamps == 8 and enabledWrites == 8, "night creates and enables only the closest eight lamps")
+    local selected = {}
+    for _, lamp in ipairs(lamps) do
+        assert(not selected[lamp.x] and lamp.z == 5.65 and tonumber(lamp.fields.brightness) == 1.4,
+            "selected lamps retain their height and configured brightness")
+        local hy = lamp.x == 80 and -1 or 1
+        assert(lamp.y == hy * 2 and lamp.qx == 0 and lamp.qy == hy and lamp.qz == -0.05,
+            "lamp offset and direction follow the selected shell")
+        selected[lamp.x] = true
+    end
+    for i = 1, 8 do assert(selected[i * 10], "closest lamps include the first shell at the cutoff distance") end
+
+    render.update(0.1, camera, "traffic.dae")
+    assert(enabledWrites == 8, "active lamps stay enabled without repeated writes")
+    isNight = false
+    render.update(0.5, camera, "traffic.dae")
+    assert(enabledWrites == 16, "daylight disables each active lamp once")
+    for _, lamp in ipairs(lamps) do assert(lamp.fields.isEnabled == "false") end
+    render.update(0.5, camera, "traffic.dae")
+    render.update(0.1, camera, "traffic.dae")
+    assert(enabledWrites == 16, "daylight frames do not repeat isEnabled writes")
+    isNight = true
+    render.update(0.5, camera, "traffic.dae")
+    assert(#lamps == 8 and enabledWrites == 24, "night re-enables the existing lamps")
     render.reset()
     render.setSettings()
     createObject, vec3, quatFromDir, core_environment = createStatic, makeVec3, nil, nil
