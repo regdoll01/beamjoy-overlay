@@ -1835,4 +1835,37 @@ do
     nodes = savedNodes
     assert(roads.build())
 end
+do
+    local pool, gen, id, serverVID = beamjoy_ghostTrafficPool, 20, 5000, "20-1"
+    local car = makeVehicle(id, vec3(50, 20, 10))
+    publishVehicle(id, serverVID)
+    pool.start(gen, { hideGhost = function() end, showGhost = function() end })
+    local onRealState = pool.handlers().ghostTrafficRealState
+    local function applyState(active, slotSeq, lease)
+        onRealState(gen, { serverVID = serverVID, active = active, slotSeq = slotSeq, lease = lease,
+            ghostId = 120, pose = { 120, 500, 200, 90, 80, 1 } })
+        pool.update(0.01)
+    end
+
+    applyState(false, 51)
+    applyState(true, 51, 2)
+    assert(car:getActive(), "the current lease wakes the vehicle")
+    applyState(false, 51, 1)
+    assert(car:getActive(), "a release with an older lease cannot park an active vehicle")
+    applyState(false, nil, 1)
+    assert(car:getActive(), "a release without slotSeq still checks the lease")
+    applyState(false, 50, 3)
+    assert(car:getActive(), "a release from an older slot cannot park an active vehicle")
+
+    applyState(false, 51, 2)
+    assert(not car:getActive(), "a release with the current lease parks the vehicle")
+    applyState(true, 50, 3)
+    assert(not car:getActive(), "a promotion from an older slot cannot wake a parked vehicle")
+    applyState(true, 51, 1)
+    assert(not car:getActive(), "an older lease cannot wake a parked vehicle after release")
+
+    applyState(true, 52, 1)
+    assert(car:getActive(), "a new slot accepts a lease below the previous slot's lease")
+    pool.clear()
+end
 print("ghost traffic pool client regression PASS")
