@@ -543,6 +543,60 @@ do
     assert(calls == 1, "both empty AOIs share one empty snapshot part")
     MP.GetPositionRaw = originalGetPos
 end
+do
+    svc.onMapChanged()
+    local player = players[1]
+    player.vehicles, player.currentVehicle = { [1] = {}, [2] = {} }, 2
+    local unavailable = {}
+    MP.GetPositionRaw = function(_, vid)
+        if unavailable[vid] then return nil, "unavailable" end
+        return { pos = { vid * 1000, 0, 0 } }, ""
+    end
+    connect(1)
+    local host, assigned = lastAssignment()
+    assert(host == 1)
+    local generation = assigned.generation
+
+    local function expectFocus(suffix)
+        packets = {}
+        svc.onSlowUpdate()
+        assertFocus(suffix)
+    end
+
+    local rows = { { 1, 10000, 0, 0, 0, 1 }, { 2, 20000, 0, 0, 0, 1 } }
+    local function expectAOI(seq, expected)
+        packets = {}
+        send(1, generation, seq, 1, 1, rows)
+        assert(#packets == 1 and packets[1][1] == 1)
+        assert(packets[1][2] == encode({ "snapshot", generation, seq, 1, 1, expected }),
+            "the relayed AOI must use the same focus as the host")
+    end
+
+    expectFocus("[[1,2000,0]]]")
+    expectAOI(1, { rows[2] })
+
+    player.vehicles[2].isAi = true
+    expectFocus("[[1,1000,0]]]")
+    player.vehicles[2].isAi = nil
+    player.currentVehicle = 3
+    expectFocus("[[1,1000,0]]]")
+    player.currentVehicle = 2
+    unavailable[2] = true
+    expectFocus("[[1,1000,0]]]")
+
+    unavailable[1] = true
+    clock = clock + 9
+    expectFocus("[[1,1000,0]]]")
+    expectAOI(2, { rows[1] })
+    clock = clock + 1
+    expectFocus("[[1,1000,0]]]")
+    clock = clock + 1
+    expectFocus("[]]")
+    expectAOI(3, rows)
+
+    player.vehicles, player.currentVehicle = { [0] = {} }, nil
+    MP.GetPositionRaw = originalGetPos
+end
 conf.backend = "native"
 svc.settingsChanged()
 assert(not svc.isActive() and not svc.rejectModeEvent("raceStart", ctx))
