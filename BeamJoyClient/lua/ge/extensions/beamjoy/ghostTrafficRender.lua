@@ -4,6 +4,7 @@ local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local FRAME = 1 / 5
 local VISIBLE, RAY_DISTANCE, NEAR_RAY_DISTANCE = 475, 160, 70
 local LIGHT_DISTANCE, MAX_LIGHTS = 100, 8
+local MAX_IDLE_PER_SHAPE = 4
 local DEFAULT_BRIGHTNESS = 0.7
 local lampBrightness = DEFAULT_BRIGHTNESS
 local tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
@@ -46,6 +47,16 @@ local function release(id)
         slot.object:setHidden(true)
         table.insert(pools[slot.shape], slot.object)
         objects[id] = nil
+    end
+end
+
+local function trimPools()
+    for _, pool in pairs(pools) do
+        if #pool > MAX_IDLE_PER_SHAPE then
+            local object = table.remove(pool)
+            pcall(function() object:delete() end)
+            return
+        end
     end
 end
 
@@ -252,7 +263,7 @@ end
 local function update(dt, camera, shapes)
     frameNo = frameNo + 1
     time = time + dt
-    if not camera or not shapes then return end
+    if not camera or not shapes then return trimPools() end
     if time - lightStateAt >= 0.5 then
         lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
         lightStateAt = time
@@ -387,6 +398,7 @@ local function update(dt, camera, shapes)
         end
     end
     if (nearby and #nearby > 0) or #lights > 0 then updateLights(nearby) end
+    trimPools()
 end
 
 function M.setSettings(settings)

@@ -475,6 +475,71 @@ assert(transformed == transformsBeforeShell + 1, "shell without a track stays hi
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
 do
+    local originalCreate = createObject
+    local deleteAttempts, activeDeletes = 0, 0
+    local failNextDelete = false
+    createObject = function(kind)
+        local object = originalCreate(kind)
+        local setHidden, delete = object.setHidden, object.delete
+        object.setHidden = function(self, hidden)
+            self.hidden = hidden
+            setHidden(self, hidden)
+        end
+        object.delete = function(self)
+            deleteAttempts = deleteAttempts + 1
+            if not self.hidden then activeDeletes = activeDeletes + 1 end
+            if failNextDelete then
+                failNextDelete = false
+                error("TSStatic already deleted")
+            end
+            delete(self)
+        end
+        return object
+    end
+
+    local camera = vec3(0, 0, 3)
+    local shapes = { "traffic.dae", "custom.dae" }
+    local initialAllocated, initialDeleted = allocated, deleted
+    for id = 1, 8 do
+        render.setShell(id, id, 0, 3, 1, 0, 1)
+        render.setShell(id + 8, id, 5, 3, 1, 0, 2)
+    end
+    render.update(0, camera, shapes)
+    assert(allocated == initialAllocated + 16 and deleteAttempts == 0, "active objects do not count toward the idle cap")
+    for id = 2, 8 do
+        render.hideGhost(id)
+        render.hideGhost(id + 8)
+    end
+    assert(deleteAttempts == 0, "releasing objects defers trimming until update")
+
+    failNextDelete = true
+    render.update(0, camera, shapes)
+    assert(deleteAttempts == 1 and deleted == initialDeleted, "update catches a delete error without trimming a second object")
+    render.update(0)
+    assert(deleteAttempts == 2, "update can trim idle objects without drawing")
+    for tick = 3, 6 do
+        render.update(0, camera, shapes)
+        assert(deleteAttempts == tick, "update trims only one idle object across all shapes")
+    end
+    render.update(0, camera, shapes)
+    assert(deleteAttempts == 6 and deleted == initialDeleted + 5 and activeDeletes == 0,
+        "trimming tolerates a delete error and stops at four idle objects per shape")
+
+    local beforeReuse = renderDataUpdates
+    for id = 2, 5 do
+        render.showGhost(id)
+        render.showGhost(id + 8)
+        render.setShell(id, id, 0, 3, 1, 0, 1)
+        render.setShell(id + 8, id, 5, 3, 1, 0, 2)
+    end
+    render.update(0, camera, shapes)
+    assert(allocated == initialAllocated + 16 and renderDataUpdates == beforeReuse + 8,
+        "all four retained objects per shape are reused")
+    render.reset()
+    assert(deleteAttempts == 16, "reset deletes all remaining objects")
+    createObject = originalCreate
+end
+do
     render.receive({
         { 1, 130, 240, 90, 25, 2 },
         { 2, 160, 280, 0, 0, 1 },
