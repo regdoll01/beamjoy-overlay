@@ -1924,10 +1924,15 @@ for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "
     malformedPacket = bad
     assert(pcall(snapHandler, "malformed"), "malformed snapshot fields are ignored")
 end
-handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {}, selection = selection })
-snapshotIds = { 42 }
-callOrder = {}
-ghostTraffic.onUpdate(4, 0.02)
+do
+    local assignment = { generation = 5, lastSnapshot = {}, foci = {}, selection = selection }
+    handlers.ghostTrafficHostAssign(assignment)
+    snapshotIds = { 42 }
+    callOrder = {}
+    ghostTraffic.onUpdate(4, 0.02)
+    assert(#catalogs == 1 and assignment.selection == nil and assignment.lastSnapshot == nil,
+        "the host releases the selection and initial snapshot after use")
+end
 assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
     "onUpdate resets ray budget once before pool and render updates")
 assert(poolPos == ownPos and poolVehicle == ownVehicle and renderPos == cameraPos,
@@ -1975,10 +1980,14 @@ handlers.ghostTrafficHostAssign({ generation = 8, lastSnapshot = {}, foci = {},
     selection = { models = { "simple_traffic" }, smartSelection = true } })
 ghostTraffic.onUpdate(1)
 assert(catalogs[4][2][1].config == "vivace_base" and catalogs[4][2][1].weight > catalogs[4][2][2].weight)
-handlers.ghostTrafficHostAssign({ generation = 9, lastSnapshot = {}, foci = {},
-    catalog = firstCatalog, catalogConfirmed = true })
-ghostTraffic.onUpdate(1)
-assert(#catalogs == 4, "a replacement host keeps the confirmed catalog")
+do
+    local assignment = { generation = 9, lastSnapshot = {}, foci = {},
+        catalog = firstCatalog, catalogConfirmed = true, selection = selection }
+    handlers.ghostTrafficHostAssign(assignment)
+    assert(assignment.selection == nil, "a confirmed host assignment does not retain a selection")
+    ghostTraffic.onUpdate(1)
+    assert(#catalogs == 4, "a replacement host keeps the confirmed catalog")
+end
 handlers.ghostTrafficCatalog(10, firstCatalog)
 handlers.ghostTrafficState({ active = true, generation = 10, catalogConfirmed = false })
 handlers.ghostTrafficHostAssign({ generation = 10, lastSnapshot = {}, foci = {}, selection = selection })
@@ -2116,7 +2125,7 @@ do
     ghostTraffic.onUpdate(0)
     assert(#packets == 12, "clearing and reassigning discards pending chunks")
     ghostTraffic.onUpdate(0.2)
-    assert(#packets == 14 and packets[13][1] == 20)
+    assert(#packets == 14 and packets[13][1] == 20 and packets[13][2] == 1)
     handlers.ghostTrafficState({ active = true, generation = 21 })
     handlers.ghostTrafficHostAssign({ generation = 21, lastSnapshot = {}, foci = {} })
     ghostTraffic.onUpdate(0)
@@ -2160,19 +2169,45 @@ do
     handlers.ghostTrafficState({ active = true, generation = 21 })
     ghostTraffic.onUpdate(0)
     assert(#packets == 7, "disabling traffic immediately discards pending chunks")
+
+    local previousSeq = packets[7][2]
+    snapshotIds = {}
+    handlers.ghostTrafficHostAssign({ generation = 21, lastSnapshot = {}, foci = {} })
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 8 and packets[8][1] == 21 and packets[8][2] == previousSeq + 1,
+        "reassigning the same generation continues the snapshot sequence")
 end
 do
     local hostSim = package.loaded["ge/extensions/beamjoy/ghostTrafficSim"]
+    local hostRoads = package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"]
+    local buildRoads, sendPacket = hostRoads.build, TriggerServerEvent
     local changes = {}
-    hostSim.restore = function() changes[#changes + 1] = { "restore" } end
+    hostSim.restore = function(rows) changes[#changes + 1] = { "restore", rows } end
     hostSim.pause = function(...) changes[#changes + 1] = { "pause", ... } end
     hostSim.resume = function(...) changes[#changes + 1] = { "resume", ... } end
     local row = { 1, 250, 120, 90, 100, 1 }
-    handlers.ghostTrafficHostAssign({ generation = 22, lastSnapshot = { row }, foci = {} })
+    local initialSnapshot = { row }
+    local assignment = { generation = 22, lastSnapshot = initialSnapshot, foci = {} }
+    local sent = 0
+    TriggerServerEvent = function(event, data)
+        sendPacket(event, data)
+        sent = sent + 1
+    end
+    hostRoads.build = function() return false end
+    handlers.ghostTrafficHostAssign(assignment)
     handlers.ghostTrafficSimPause(22, 1, row)
-    assert(#changes == 0, "pause waits for the host to restore its initial snapshot")
+    ghostTraffic.onUpdate(0.2)
+    assert(#changes == 0 and sent == 0 and assignment.lastSnapshot == initialSnapshot,
+        "unready roads preserve the initial snapshot and delay restore, pause and transmission")
+    hostRoads.build = buildRoads
     ghostTraffic.onUpdate(0)
-    assert(#changes == 2 and changes[1][1] == "restore" and changes[2][3] == row)
+    assert(#changes == 2 and changes[1][1] == "restore" and changes[1][2] == initialSnapshot
+        and changes[2][3] == row and assignment.lastSnapshot == nil and sent == 1,
+        "ready roads restore and release the initial snapshot before transmission")
+    hostRoads.build = function() return false end
+    ghostTraffic.onUpdate(0.2)
+    assert(#changes == 2 and sent == 2, "a released snapshot does not block transmission when roads are unready")
+    hostRoads.build, TriggerServerEvent = buildRoads, sendPacket
 
     changes = {}
     handlers.ghostTrafficHostAssign({ generation = 23, lastSnapshot = { row }, foci = {} })

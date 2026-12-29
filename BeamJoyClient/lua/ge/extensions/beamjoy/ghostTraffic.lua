@@ -241,6 +241,7 @@ local function acceptCatalog(gen, entries)
     -- The host has already installed the proposed catalog. Keep its bake queue.
     if not catalogSent then useCatalog(entries) end
     catalogConfirmed = true
+    if assignment then assignment.selection = nil end
 end
 
 local function publishState()
@@ -335,7 +336,9 @@ local function hostAssign(data)
         applySettings(data.settings, data.maxGhosts)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
-    assignment, pendingSimChanges, seq, elapsed = data, {}, 0, 0
+    if data.catalogConfirmed or catalogConfirmed or catalogSent then data.selection = nil end
+    if not assignment then seq = 0 end
+    assignment, pendingSimChanges, elapsed = data, {}, 0
     simSlice, sliceDt = 1, {}
     pendingChunks, nextChunk = {}, 1
     setFoci(data.foci)
@@ -441,6 +444,7 @@ local function update(dt, dtSim)
     local native = beamjoy_traffic
     if assignment and not catalogConfirmed and not catalogSent and native then
         useCatalog(buildCatalog(native, assignment.selection))
+        assignment.selection = nil
         catalogSent = true
         beamjoy_communications.send("ghostTrafficCatalog", generation, catalog)
     end
@@ -454,6 +458,7 @@ local function update(dt, dtSim)
             sim.restore(assignment.lastSnapshot)
             for _, apply in pairs(pendingSimChanges) do apply() end
             pendingSimChanges = nil
+            assignment.lastSnapshot = nil
         end
         if roadReady then
             local stepDt = dtSim or dt
@@ -464,7 +469,7 @@ local function update(dt, dtSim)
             simSlice = simSlice % SIM_SLICES + 1
         end
         elapsed = elapsed + dt
-        if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
+        if elapsed >= INTERVAL and (roadReady or not assignment.lastSnapshot or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
             if roadReady and catalog then
                 sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute)
