@@ -576,6 +576,44 @@ render.update(0.14)
 assert(math.abs(render.getPose(1).x - 5) < 0.001, "a late packet lengthens the smoothed interpolation span")
 render.reset()
 
+do
+    nodes = {
+        a = { pos = vec3(-150, -10, 10), links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(150, -10, 10) },
+        c = { pos = vec3(-150, 10, 10), links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(150, 10, 10) },
+    }
+    assert(roads.build())
+    local candidates = roads.nearby(0, 0, 20)
+    assert(#candidates == 2 and candidates[1].from == "a" and candidates[2].from == "c",
+        "nearby returns each multi-cell edge once, in cell order")
+
+    local first = candidates[1]
+    local start = first.a
+    local reads = 0
+    first.a = setmetatable({}, { __index = function(_, key)
+        if key == "x" then reads = reads + 1 end
+        return start[key]
+    end })
+    local narrow = roads.closest(50, -10, 1, 0, 2)
+    assert(narrow == first and reads > 0, "single-cell lookup evaluates the first edge")
+    local singleCellReads = reads
+    reads = 0
+    local edge, distance, lane = roads.closest(0, 0, 1, 0, 20)
+    first.a = start
+    assert(edge == first and distance == 150 and lane == 1, "closest keeps the first equally scored edge")
+    assert(reads == singleCellReads, "closest evaluates a multi-cell edge only once")
+
+    nodes = { c = nodes.c, d = nodes.d }
+    assert(roads.build())
+    local replacement = roads.closest(0, 0, 1, 0, 20)
+    assert(replacement and replacement.from == "c" and replacement ~= candidates[2],
+        "rebuilding after a graph change discards old candidates")
+    roads.reset()
+    assert(not roads.closest(0, 0, 1, 0, 20) and #roads.nearby(0, 0, 20) == 0, "reset clears the road grid")
+    assert(roads.build() and roads.closest(0, 0, 1, 0, 20), "lookups work after rebuilding the reset graph")
+end
+
 -- Roads width interpolation, reverse-lane minimum offset, roll profile, bridge guard, and ray budget.
 nodes = {
     a = { pos = vec3(0, 0, 10), radius = 2, links = { b = { inNode = "a" } } },
@@ -639,7 +677,7 @@ do
     local limit = 4000
     nodes = {
         a = { pos = vec3(0, 0, 10), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
-        b = { pos = vec3(limit * roads.PSTEP, 0, 10), radius = 4 },
+        b = { pos = vec3(3 * limit * roads.PSTEP, 0, 10), radius = 4 },
     }
     assert(roads.build())
     local edge = roads.closest(0, 0, 1, 0, 10)
@@ -654,8 +692,21 @@ do
     roads.profile(edge, limit * roads.PSTEP, 1)
     roads.profile(edge, limit * roads.PSTEP, 1)
     assert(budgetRays == 3 * (limit + 1), "overflow inserts and retains the latest profile")
+    roads.profile(edge, roads.PSTEP, 1)
+    assert(budgetRays == 3 * (limit + 1), "overflow retains the second-oldest profile")
     roads.profile(edge, 0, 1)
     assert(budgetRays == 3 * (limit + 2), "overflow evicts the earliest profile")
+    roads.profile(edge, roads.PSTEP, 1)
+    assert(budgetRays == 3 * (limit + 3), "the next insertion evicts the second-oldest profile")
+    for i = limit + 1, 3 * limit do
+        roads.beginFrame()
+        roads.profile(edge, i * roads.PSTEP, 1)
+    end
+    assert(budgetRays == 3 * (3 * limit + 3), "insertion continues after the FIFO head wraps")
+    roads.profile(edge, (2 * limit + 1) * roads.PSTEP, 1)
+    assert(budgetRays == 3 * (3 * limit + 3), "the oldest of the last 4000 samples remains cached")
+    roads.profile(edge, 2 * limit * roads.PSTEP, 1)
+    assert(budgetRays == 3 * (3 * limit + 4), "the previous sample has been evicted after wrapping")
 end
 
 -- Render pitch/roll on sloped banked road in near (< 70 m) and mid (70-160 m) zones.
