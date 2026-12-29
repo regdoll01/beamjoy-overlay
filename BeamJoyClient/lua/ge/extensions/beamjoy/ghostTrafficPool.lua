@@ -32,7 +32,7 @@ local availablePromotions, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
 local parkingVehicles, pendingRev = {}, {}
 local releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
-local lastSlotSeq, forgottenSlotSeq = {}, {}
+local lastSlotSeq, lastLease, forgottenSlotSeq = {}, {}, {}
 local render
 
 local function network()
@@ -452,12 +452,19 @@ local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
     if isReleasedServerVID(serverVID, nil, state.slotSeq) then return end
-    if state.slotSeq ~= nil then
-        lastSlotSeq[serverVID] = math.max(lastSlotSeq[serverVID] or 0, state.slotSeq)
+    local slotSeq, lease = state.slotSeq, state.lease
+    local prevSeq, prevLease = lastSlotSeq[serverVID], lastLease[serverVID]
+    if slotSeq ~= nil and prevSeq ~= nil and slotSeq < prevSeq then return end
+    local newSlot = slotSeq ~= nil and (prevSeq == nil or slotSeq > prevSeq)
+    if (not newSlot or prevSeq == nil) and lease ~= nil and prevLease ~= nil and lease < prevLease then return end
+    if newSlot then
+        lastSlotSeq[serverVID], lastLease[serverVID] = slotSeq, lease
+    elseif lease ~= nil then
+        lastLease[serverVID] = math.max(prevLease or lease, lease)
     end
     wakeServerVIDs[serverVID] = nil
     if state.active then
-        if previous and previous.lease == state.lease then return end
+        if not newSlot and previous and previous.lease == lease then return end
         if previous then clearVisual(previous) end
         parkedServerVIDs[serverVID] = nil
         active[serverVID] = state
@@ -506,7 +513,7 @@ local function clear()
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
     parkingVehicles, pendingRev = {}, {}
     releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
-    lastSlotSeq, forgottenSlotSeq = {}, {}
+    lastSlotSeq, lastLease, forgottenSlotSeq = {}, {}, {}
     catalog, heights, configRetry, nextConfig = DEFAULT_CATALOG, {}, {}, 1
 end
 
