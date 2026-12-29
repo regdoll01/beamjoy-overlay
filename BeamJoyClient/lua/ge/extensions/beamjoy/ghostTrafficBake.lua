@@ -294,6 +294,28 @@ local function loadMaterials(model)
     loadedModels[model] = true
 end
 
+local function isValidCache(path, expectedSize)
+    if not FS:fileExists(path) or not io or type(io.open) ~= "function" then return false end
+    local opened, file = pcall(io.open, path, "rb")
+    if not opened or not file then return false end
+
+    local checked, valid = pcall(function()
+        local size = file:seek("end")
+        if not size or size < #"<COLLADA></COLLADA>" or (expectedSize and size ~= expectedSize) then return false end
+        if not file:seek("set", 0) then return false end
+        -- The exporter writes a single line. Read only enough to cover the XML declaration and root tag.
+        local head = file:read(math.min(256, size))
+        if not head or not head:gsub("^%s*<%?xml%s.-%?>", ""):match("^%s*<COLLADA[%s>]") then return false end
+
+        local tailSize = math.min(64, size)
+        if not file:seek("set", size - tailSize) then return false end
+        local tail = file:read(tailSize)
+        return tail and #tail == tailSize and tail:match("</COLLADA>%s*$") ~= nil
+    end)
+    pcall(function() file:close() end)
+    return checked and valid
+end
+
 local function prepareQueue()
     local index = prepareIndex
     local entry = catalog[index]
@@ -303,7 +325,7 @@ local function prepareQueue()
         local safeModel = entry.model:gsub("_", ".")
         local safeConfig = entry.config:gsub("/", "~")
         local path = DIRECTORY .. "/" .. safeModel .. "_" .. safeConfig .. CACHE_SUFFIX
-        if FS:fileExists(path) then
+        if isValidCache(path) then
             readyShape(index, path)
         else
             queue[#queue + 1] = { index = index, entry = entry, path = path }
@@ -313,7 +335,7 @@ local function prepareQueue()
     end
     if not catalogDefaultReady then
         local fallbackPath = DIRECTORY .. "/simple.traffic_vivace_base" .. CACHE_SUFFIX
-        if FS:fileExists(fallbackPath) then
+        if isValidCache(fallbackPath) then
             loadMaterials(DEFAULT_CATALOG[1].model)
             shapes.default = fallbackPath
         end
@@ -364,8 +386,8 @@ local function update(dt, pos, canStart)
             local data = collada(groups)
             if not data then return false end
             FS:directoryCreate(DIRECTORY)
-            writeFile(item.path, data)
-            return FS:fileExists(item.path)
+            if writeFile(item.path, data) == false then return false end
+            return isValidCache(item.path, #data)
         end)
         pendingFinish = ok and written and item.path or false
         return shapes

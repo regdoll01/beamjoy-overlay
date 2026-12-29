@@ -1619,9 +1619,31 @@ spawn.spawnVehicle = function()
     }
 end
 local dae, shape
+local cacheData = {}
+local originalOpen = io.open
+io.open = function(path, mode)
+    if not path:match("^/settings/beamjoy/ghostTraffic/") then return originalOpen(path, mode) end
+    local data = cacheData[path]
+    if not data then return nil end
+    local position = 0
+    return {
+        read = function(_, count)
+            if position >= #data then return nil end
+            local chunk = data:sub(position + 1, position + count)
+            position = position + #chunk
+            return chunk
+        end,
+        seek = function(_, from, offset)
+            assert(from == "set" or from == "end")
+            position = (from == "end" and #data or 0) + (offset or 0)
+            return position
+        end,
+        close = function() end,
+    }
+end
 FS.directoryCreate = function() end
 FS.fileExists = function(_, path) return path == shape or path == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae" end
-writeFile = function(path, data) shape, dae = path, data end
+writeFile = function(path, data) shape, dae, cacheData[path] = path, data, data end
 local function prepareStockBake()
     bake.update(0, nil, false)
     bake.update(0, nil, false)
@@ -2387,4 +2409,5 @@ do
     assertStopped()
     assert(not objects[poolIds[1]], "unload removes the pending pool vehicle")
 end
+io.open = originalOpen
 print("ghost traffic client regression PASS")

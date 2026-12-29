@@ -131,6 +131,24 @@ beamjoy_communications = {
 }
 beamjoy_communications_ui = { addHandler = function() end, send = function() end }
 FS = { fileExists = function() return true end }
+local originalOpen = io.open
+io.open = function(path, mode)
+    if not path:match("^/settings/beamjoy/ghostTraffic/.*_v6%.dae$") then return originalOpen(path, mode) end
+    local data, position = "<COLLADA></COLLADA>", 0
+    return {
+        read = function(_, count)
+            local chunk = data:sub(position + 1, position + count)
+            position = position + #chunk
+            return chunk
+        end,
+        seek = function(_, from, offset)
+            assert(from == "set" or from == "end")
+            position = (from == "end" and #data or 0) + (offset or 0)
+            return position
+        end,
+        close = function() end,
+    }
+end
 local receive
 AddEventHandler = function(_, callback) receive = callback end
 RemoveEventHandler = function() receive = nil end
@@ -1901,4 +1919,5 @@ do
         "zero quota deletes idle owned vehicles and cancels unregistered spawns without a focus")
     pool.clear()
 end
+io.open = originalOpen
 print("ghost traffic pool client regression PASS")
