@@ -10,7 +10,8 @@ local LAT_ACC = 3.0
 local STOP_SIGN_WAIT, STUCK_TIME = 1.2, 45
 local ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
 local configWeights, totalWeight = { 1 }, 1
-local cycleGrid, cyclePositions, cycleOccupancy
+local cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets
+local moveState = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
 
 local function hash01(id, salt)
     return (id * 0.6180339887 + salt * 0.3819660113) % 1
@@ -100,7 +101,7 @@ end
 
 local function restore(rows)
     ghosts, nextId = {}, 0
-    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+    cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     for _, row in ipairs(rows or {}) do
         local id = row[1]
         ghosts[id] = project(id, row[2], row[3], row[4], row[5], row[6], 25)
@@ -315,14 +316,23 @@ local function considerConstraint(state, gap, leaderSpeed, isReal, stopGap, minG
     end
 end
 
+local function readXY(p)
+    return p.x, p.y
+end
+
 -- BeamNG returns signal positions as vec3 userdata (LuaJIT cdata), not as plain tables.
 local function hasXY(p)
     if type(p) == "table" then return type(p.x) == "number" and type(p.y) == "number" end
     if type(p) == "cdata" then
-        local ok, x, y = pcall(function() return p.x, p.y end)
+        local ok, x, y = pcall(readXY, p)
         return ok and type(x) == "number" and type(y) == "number"
     end
     return false
+end
+
+local function getSignalList(from, to)
+    local row = signals[from]
+    return row and row[to]
 end
 
 local function signalStop(ghost, nextEdge, dt)
@@ -341,10 +351,7 @@ local function signalStop(ghost, nextEdge, dt)
         local pe = k == 0 and ghost.edge or ((plan and plan[k]) or nextEdge)
         if not pe or dist > 60 then break end
         local visit = baseVisit + k
-        local ok, list = pcall(function()
-            local row = signals[pe.from]
-            return row and row[pe.to]
-        end)
+        local ok, list = pcall(getSignalList, pe.from, pe.to)
         if ok and type(list) == "table" then
             for _, sd in ipairs(list) do
                 if type(sd) == "table" then
@@ -525,9 +532,11 @@ local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state, cac
 end
 
 local function move(ghost, dt, grid, position, occupancy, cachedPositions)
+    local state = moveState
+    state.gap, state.leaderSpeed, state.isReal = math.huge, 0, false
+    state.stopGap, state.minGap = STOP_GAP_GHOST, MIN_GAP_GHOST
     local v = ghost.speed
     local reach = math.max(LOOK_AHEAD, math.min(MAX_LOOK_AHEAD, 12 + v * 1.8))
-    local state = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
     local baseSpeed = ghost.edge.speed * (ghost.v0mul or 1) * (0.85 + 0.5 * AGGRESSION)
     local desired = trafficLimit(grid, position, baseSpeed, reach, state, cachedPositions)
     local nextEdge = nextEdgeLimit(ghost, occupancy, grid, position, reach, state, cachedPositions)
@@ -641,7 +650,7 @@ local function removeStuck()
 end
 
 local function advance(dt)
-    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+    cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     local grid, positions = indexPositions()
     local occupancy = laneOccupancy()
     for _, lanes in pairs(occupancy) do
@@ -656,29 +665,33 @@ local function advance(dt)
 end
 
 local function advanceStep(dt, slice, slices)
-    if slice == 1 or not cycleGrid then
+    if slice == 1 or not cycleGrid or not cycleBuckets or #cycleBuckets ~= slices then
         cycleGrid, cyclePositions = indexPositions()
         cycleOccupancy = laneOccupancy()
+        cycleBuckets = {}
+        for i = 1, slices do cycleBuckets[i] = {} end
+        for edge, lanes in pairs(cycleOccupancy) do
+            for lane, queue in pairs(lanes) do
+                local bucket = cycleBuckets[(edge.id + lane) % slices + 1]
+                bucket[#bucket + 1] = queue
+            end
+        end
     end
-    for edge, lanes in pairs(cycleOccupancy) do
-        for lane, queue in pairs(lanes) do
-            if (edge.id + lane) % slices + 1 == slice then
-                local leader
-                for i = #queue, 1, -1 do
-                    local ghost = queue[i]
-                    local position = cyclePositions[ghost]
-                    if ghosts[position.id] == ghost and not ghost.paused then
-                        ghost.leader = leader
-                        move(ghost, dt, cycleGrid, position, cycleOccupancy, cyclePositions)
-                        leader = ghost
-                    end
-                end
+    for _, queue in ipairs(cycleBuckets[slice]) do
+        local leader
+        for i = #queue, 1, -1 do
+            local ghost = queue[i]
+            local position = cyclePositions[ghost]
+            if ghosts[position.id] == ghost and not ghost.paused then
+                ghost.leader = leader
+                move(ghost, dt, cycleGrid, position, cycleOccupancy, cyclePositions)
+                leader = ghost
             end
         end
     end
     if slice == slices then
         removeStuck()
-        cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+        cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     end
 end
 
@@ -849,7 +862,7 @@ M.setObstacles = function(list) obstacles = list or {} end
 M.setSignals = function(mapSignals) signals = type(mapSignals) == "table" and mapSignals or nil end
 M.reset = function()
     ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
-    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+    cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     setCatalog()
 end
 return M
