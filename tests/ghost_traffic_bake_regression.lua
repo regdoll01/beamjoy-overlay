@@ -67,6 +67,30 @@ FS = {
 }
 function writeFile(path, data) files[path] = data end
 
+local originalOpen = io.open
+local function openCache(path, mode)
+    assert(mode == "rb")
+    local data = files[path]
+    if data == nil then return nil end
+    local position = 0
+    return {
+        read = function(_, count)
+            assert(type(count) == "number" and count <= 256, "cache reads must be bounded")
+            if position >= #data then return nil end
+            local chunk = data:sub(position + 1, position + count)
+            position = position + #chunk
+            return chunk
+        end,
+        seek = function(_, from, offset)
+            assert(from == "set" or from == "end")
+            position = (from == "end" and #data or 0) + (offset or 0)
+            return position
+        end,
+        close = function() end,
+    }
+end
+io.open = openCache
+
 local function setupBake(heights, parts, entries)
     local mesh, materials = mockMesh(heights, parts)
     local calls = { captured = 0, freed = 0, deleted = 0 }
@@ -143,6 +167,43 @@ dae = runBake(heights, parts, catalog, configPath)
 assert(dae:find('count="9">1.00000 0.00000 0.00000 2.00000 0.00000 0.00001 3.00000 0.00000 0.12654</float_array>', 1, true),
     "positions retain five decimal places and Z uses the unrounded tyre anchor")
 
+local reused, reuseCalls = setupBake(heights, parts, catalog)
+files[configPath] = dae
+for _ = 1, 4 do bake.update(1, playerPosition, true) end
+assert(reused[1] == configPath and reused.default == configPath and reuseCalls.captured == 0)
+
+for _, invalid in ipairs({ "", dae:sub(1, -11), "garbage</COLLADA>" }) do
+    local repaired, repairCalls = setupBake(heights, parts, catalog)
+    files[configPath] = invalid
+    bake.update(0, playerPosition, true)
+    assert(next(repaired) == nil, "invalid cache must not be published")
+    for _ = 1, 8 do bake.update(1, playerPosition, true) end
+    assert(repaired[1] == configPath and files[configPath] == dae and repairCalls.captured == 1)
+    assert(not bake.isBusy(playerPosition, true), "repaired cache must not be baked again")
+end
+
+local unreadable, unreadableCalls = setupBake(heights, parts, catalog)
+files[configPath] = dae
+io.open = nil
+bake.update(0, playerPosition, true)
+io.open = openCache
+assert(next(unreadable) == nil, "an unavailable reader must not publish an unchecked cache")
+for _ = 1, 8 do bake.update(1, playerPosition, true) end
+assert(unreadable[1] == configPath and unreadableCalls.captured == 1)
+
+local failed, failedCalls = setupBake(heights, parts, {})
+files[fallbackPath] = "<COLLADA>"
+local originalWrite = writeFile
+writeFile = function(path) files[path] = "<COLLADA>" end
+for _ = 1, 40 do
+    bake.update(2, playerPosition, true)
+    assert(next(failed) == nil, "invalid fallback or incomplete write must not be published")
+end
+writeFile = originalWrite
+assert(failedCalls.captured == 5 and failedCalls.deleted == 5 and not bake.isBusy(playerPosition, true),
+    "persistent write corruption must exhaust retries and release the source")
+assert(extensions.MPVehicleGE.onVehicleSpawned == originalHook)
+
 dae = runBake({ -0.25, 0.5, 0.75 }, { { "body", "traffic_paint", 1, 2, 3 } }, {}, fallbackPath)
 assertZRange(dae, "traffic_paint", 0, 1)
 bake.setCatalog(catalog)
@@ -189,7 +250,7 @@ loadJsonMaterialsFile = function(path) materialLoads[#materialLoads + 1] = path 
 
 bake.reset()
 local mixed, calls = setupBake(heights, parts, mixedCatalog)
-files[customPath], files[otherPath] = "cached", "cached"
+files[customPath], files[otherPath] = dae, dae
 bake.update(0, playerPosition, true)
 assert(#checkedPaths == 1 and checkedPaths[1] == configPath and #materialLoads == 1 and mixed.default == nil)
 bake.update(0, playerPosition, true)
@@ -222,3 +283,4 @@ for _, cancel in ipairs({ replaceWithEmptyCatalog, bake.reset }) do
     assert(captureCalls.captured == 1 and captureCalls.freed == 1 and captureCalls.deleted == 1)
     assert(extensions.MPVehicleGE.onVehicleSpawned == originalHook and not bake.isBusy(nil, true))
 end
+io.open = originalOpen
