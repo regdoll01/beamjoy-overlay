@@ -213,12 +213,10 @@ for _ = 1, 4 do tick(1) end
 assert(spawns == 2, "steady quota does not spawn repeatedly")
 local parkedPosition = owner.pos
 player, camera = nil, vec3(900, 900, 50)
-rx.ghostTrafficPoolQuota(5, 0)
 render.nearby = function() error("no pool scan without an own vehicle") end
 tick(1)
 assert(spawns == 2 and objects[1] == owner and owner.pos == parkedPosition and objects[2],
-    "no focus leaves existing parked slots in place")
-rx.ghostTrafficPoolQuota(5, 2)
+    "temporary focus loss with the same quota leaves parked slots in place")
 render.nearby, player, camera = savedNearby, vec3(5, 20, 10), nil
 
 -- Verify collectVehicles relies on veh:getActive() and beamjoy_vehicles.vehicles[vid].isAi.
@@ -1866,6 +1864,41 @@ do
 
     applyState(true, 52, 1)
     assert(car:getActive(), "a new slot accepts a lease below the previous slot's lease")
+    pool.clear()
+end
+do
+    local pool, gen = beamjoy_ghostTrafficPool, 21
+    local focus = vec3(5, 20, 10)
+    local spawned = {}
+    spawn.spawnVehicle = function(_, _, pos)
+        local car = makeVehicle(5100 + #spawned, pos)
+        spawned[#spawned + 1] = car
+        return car
+    end
+    pool.start(gen, {})
+    pool.setCatalog(stock)
+    local handlers = pool.handlers()
+    handlers.ghostTrafficPoolQuota(gen, 2)
+    pool.update(1, focus, nil, false, true)
+    local parked = assert(spawned[1])
+    publishVehicle(parked.id, "21-1")
+    pool.update(0.1, nil, nil, false, true)
+    pool.update(0.1, nil, nil, false, true)
+    local registration = last("ghostTrafficPoolRegister")
+    assert(registration and registration[2] == gen and registration[3] == 1 and not parked:getActive(),
+        "a pending vehicle can finish parking and register without a focus")
+    assert(pool.getStatus(nil, true) == nil, "a viewer without a focus has no pool loading spinner")
+    handlers.ghostTrafficRealState(gen, { serverVID = "21-1", active = false, slotSeq = 1 })
+    pool.update(1, nil, nil, false, true)
+    assert(#spawned == 1, "available quota cannot spawn a vehicle without a focus")
+
+    pool.update(1, focus, nil, false, true)
+    local pending = assert(spawned[2])
+    handlers.ghostTrafficPoolQuota(gen, 0)
+    pool.update(1, nil, nil, false, true)
+    assert(parked.deleted and pending.deleted and #spawned == 2
+        and not pool.ownsLocal(parked.id) and not pool.ownsLocal(pending.id),
+        "zero quota deletes idle owned vehicles and cancels unregistered spawns without a focus")
     pool.clear()
 end
 print("ghost traffic pool client regression PASS")

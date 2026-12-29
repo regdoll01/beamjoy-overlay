@@ -55,7 +55,7 @@ end
 
 local function isIdle(slot, counts)
     return slot.generation == generation and slot.registered and not slot.ghostId
-        and counts[slot.pid] <= (quotas[slot.pid] or 0)
+        and foci[slot.pid] ~= nil and counts[slot.pid] <= (quotas[slot.pid] or 0)
 end
 
 local function countOccupied()
@@ -106,7 +106,7 @@ local function rebalance(readyPID)
         end
     end
     for _, pid in ipairs(ordered) do
-        local target = math.max(busy[pid], math.min(targets[pid], perPlayerLimit))
+        local target = foci[pid] and math.max(busy[pid], math.min(targets[pid], perPlayerLimit)) or 0
         totalCurrent = totalCurrent - (targets[pid] - target)
         targets[pid] = target
     end
@@ -121,7 +121,9 @@ local function rebalance(readyPID)
     for _ = physical + 1, poolLimit do
         local least
         for _, pid in ipairs(ordered) do
-            if targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then least = pid end
+            if foci[pid] and targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then
+                least = pid
+            end
         end
         if not least then break end
         targets[least] = targets[least] + 1
@@ -310,11 +312,10 @@ local function findIdle(pid, pose, wantCfg)
     local counts, best, bestRank, bestDistance = slotCounts(), nil, nil, nil
     for _, slot in pairs(vehicles) do
         if (not wantCfg or slot.cfgIdx == wantCfg) and isIdle(slot, counts) then
-            local ownerFocus = foci[slot.pid]
             local rank = slot.pid == pid and 1 or 0
-            local distance = ownerFocus and distanceSquared(ownerFocus, pose)
-            if distance and (not best or rank > bestRank or rank == bestRank and
-                (distance < bestDistance or (distance == bestDistance and slot.serverVID < best.serverVID))) then
+            local distance = distanceSquared(foci[slot.pid], pose)
+            if not best or rank > bestRank or rank == bestRank and
+                (distance < bestDistance or (distance == bestDistance and slot.serverVID < best.serverVID)) then
                 best, bestRank, bestDistance = slot, rank, distance
             end
         end
