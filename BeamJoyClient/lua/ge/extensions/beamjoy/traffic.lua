@@ -949,9 +949,8 @@ local function sendSettingsToUI()
             :map(function(v)
                 return v.label
             end)
-        -- vehGroups appear as extra entries in this same key->label dict, so the existing
-        -- Config UI multi-select (models/modelOptions in windows/config/general/traffic/app.js)
-        -- lists and validates them exactly like raw model names, with no frontend changes needed.
+        -- Local models and vehGroups provide labels and choices for adding a source in the UI.
+        -- The selected sources come from the shared server settings.
         M.vehGroups:forEach(function(group, id)
             models[VEHGROUP_PREFIX .. id] = group.name
         end)
@@ -987,13 +986,6 @@ local function sendSettingsToUI()
             models = models,
             plateDesigns = M.plateDesigns,
         })
-        local newModels = table.filter(table.clone(M.data.models), function(m)
-            return models[m] ~= nil
-        end)
-        if not table.compare(newModels, M.data.models) then
-            if #newModels == 0 then table.insert(newModels, "simple_traffic") end
-            saveAndSend({ models = newModels })
-        end
     end)
 end
 
