@@ -444,6 +444,10 @@ local function forget(ctxt, gen, vid)
     end
     local seq = slot.slotSeq
     vehicles[serverVID] = nil
+    local playerVehicle = ctxt.sender.vehicles and ctxt.sender.vehicles[vid]
+    if playerVehicle and playerVehicle.isAi == true then
+        playerVehicle.isAi = false
+    end
     send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", serverVID, ghostId, pose, true, seq)
     rebalance()
 end
