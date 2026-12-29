@@ -8,7 +8,6 @@ local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
 local INTERVAL = 1 / 5
 local SIM_SLICES = 4
-local META_INTERVAL, META_LIMIT = 5, 300
 local MAX_SNAPSHOT_ROWS, SNAPSHOT_PART_SIZE = 1000, 50
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
@@ -16,10 +15,9 @@ local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
 local simSlice, sliceDt = 1, {}
 local pendingChunks, nextChunk = {}, 1
 local settings, pendingSimChanges = {}, nil
-local frames, received, metadata = {}, {}, {}
+local frames, received = {}, {}
 local foci = {}
 local handlers, listening = {}, false
-local seenMeta, metaElapsed = {}, 0
 local stateRequestHandler
 local catalog, catalogSent, catalogConfirmed
 local pendingCatalog, pendingCatalogGeneration
@@ -243,6 +241,7 @@ local function acceptCatalog(gen, entries)
     -- The host has already installed the proposed catalog. Keep its bake queue.
     if not catalogSent then useCatalog(entries) end
     catalogConfirmed = true
+    if assignment then assignment.selection = nil end
 end
 
 local function publishState()
@@ -295,8 +294,7 @@ local function acceptState(state)
         simSlice, sliceDt = 1, {}
         pendingChunks, nextChunk = {}, 1
         foci = {}
-        frames, received, metadata = {}, {}, {}
-        seenMeta, metaElapsed = {}, 0
+        frames, received = {}, {}
         sim.reset()
         catalog, catalogSent, catalogConfirmed = nil, false, false
         pendingSimChanges = nil
@@ -338,7 +336,9 @@ local function hostAssign(data)
         applySettings(data.settings, data.maxGhosts)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
-    assignment, pendingSimChanges, seq, elapsed = data, {}, 0, 0
+    if data.catalogConfirmed or catalogConfirmed or catalogSent then data.selection = nil end
+    if not assignment then seq = 0 end
+    assignment, pendingSimChanges, elapsed = data, {}, 0
     simSlice, sliceDt = 1, {}
     pendingChunks, nextChunk = {}, 1
     setFoci(data.foci)
@@ -367,9 +367,6 @@ local function onPacket(data)
     received[kind], frames[kind] = sequence, nil
     if kind == "snapshot" then
         render.receive(rows)
-        local relevant = {}
-        for _, row in ipairs(rows) do relevant[row[1]] = metadata[row[1]] end
-        metadata = relevant
     elseif assignment then
         setFoci(rows)
     end
@@ -377,17 +374,7 @@ end
 
 local function sendSnapshot()
     local rows = sim.snapshot()
-    local liveMeta, batch = {}, {}
     local rowCount = math.min(#rows, MAX_SNAPSHOT_ROWS)
-    for i = 1, rowCount do
-        local id = rows[i][1]
-        if seenMeta[id] then
-            liveMeta[id] = true
-        elseif metaElapsed >= META_INTERVAL and #batch < META_LIMIT then
-            batch[#batch + 1] = id
-        end
-    end
-    seenMeta = liveMeta
     local count = math.max(1, math.ceil(rowCount / SNAPSHOT_PART_SIZE))
     seq = seq + 1
     pendingChunks, nextChunk = {}, 1
@@ -397,11 +384,6 @@ local function sendSnapshot()
             chunk[#chunk + 1] = rows[i]
         end
         pendingChunks[part] = { generation, seq, part, count, chunk }
-    end
-    if #batch > 0 then
-        -- Retry from the next snapshot until the server echoes the metadata.
-        beamjoy_communications.send("ghostTrafficMeta", generation, batch)
-        metaElapsed = 0
     end
 end
 
@@ -428,8 +410,8 @@ local function getSignals()
     return nil
 end
 
-local function updateObstacles()
-    local obstacles = beamjoy_ghostTrafficPool.collectVehicles(true)
+local function updateObstacles(poolVehicles)
+    local obstacles = poolVehicles or beamjoy_ghostTrafficPool.collectVehicles(true)
     local covered = {}
     for _, obstacle in ipairs(obstacles) do
         if obstacle.playerId then covered[obstacle.playerId] = true end
@@ -446,7 +428,13 @@ local function updateObstacles()
                     break
                 end
             end
-            if not nearby then obstacles[#obstacles + 1] = { x = x, y = y } end
+            if not nearby then
+                if obstacles == poolVehicles then
+                    obstacles = {}
+                    for i = 1, vehicleCount do obstacles[i] = poolVehicles[i] end
+                end
+                obstacles[#obstacles + 1] = { x = x, y = y }
+            end
         end
     end
     sim.setObstacles(obstacles)
@@ -462,6 +450,7 @@ local function update(dt, dtSim)
     local native = beamjoy_traffic
     if assignment and not catalogConfirmed and not catalogSent and native then
         useCatalog(buildCatalog(native, assignment.selection))
+        assignment.selection = nil
         catalogSent = true
         beamjoy_communications.send("ghostTrafficCatalog", generation, catalog)
     end
@@ -469,24 +458,24 @@ local function update(dt, dtSim)
     local bakePosition = pos or cameraPosition
     local shapes = catalog and bake.update(dt, bakePosition, canBake) or {}
     local canSpawn = canBake and catalogConfirmed and shapes.default ~= nil
-    beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady, canSpawn, playerVehicle)
+    local poolVehicles = beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady, canSpawn, playerVehicle)
     if assignment then
         if roadReady and pendingSimChanges then
             sim.restore(assignment.lastSnapshot)
             for _, apply in pairs(pendingSimChanges) do apply() end
             pendingSimChanges = nil
+            assignment.lastSnapshot = nil
         end
         if roadReady then
             local stepDt = dtSim or dt
             for slice = 1, SIM_SLICES do sliceDt[slice] = math.min(0.15, (sliceDt[slice] or 0) + stepDt) end
-            if simSlice == 1 then updateObstacles() end
+            if simSlice == 1 then updateObstacles(poolVehicles) end
             sim.advanceStep(sliceDt[simSlice], simSlice, SIM_SLICES)
             sliceDt[simSlice] = 0
             simSlice = simSlice % SIM_SLICES + 1
         end
         elapsed = elapsed + dt
-        metaElapsed = metaElapsed + dt
-        if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
+        if elapsed >= INTERVAL and (roadReady or not assignment.lastSnapshot or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
             if roadReady and catalog then
                 sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute)
@@ -518,9 +507,8 @@ local function clear()
     pendingChunks, nextChunk = {}, 1
     catalog, catalogSent, catalogConfirmed = nil, false, false
     pendingCatalog, pendingCatalogGeneration = nil, nil
-    frames, received, metadata = {}, {}, {}
+    frames, received = {}, {}
     foci = {}
-    seenMeta, metaElapsed = {}, 0
     sim.reset()
     beamjoy_ghostTrafficPool.clear()
     applySettings(nil, 120)
@@ -537,15 +525,7 @@ local function onInit()
     end
     handlers[1] = beamjoy_communications.addHandler("ghostTrafficState", acceptState)
     handlers[2] = beamjoy_communications.addHandler("ghostTrafficHostAssign", hostAssign)
-    handlers[3] = beamjoy_communications.addHandler("ghostTrafficMeta", function(gen, ids, model, paint)
-        if gen == generation and type(model) == "string" and type(ids) == "table" then
-            for _, id in ipairs(ids) do
-                metadata[id] = { model = model, paint = paint }
-                if assignment then seenMeta[id] = true end
-            end
-        end
-    end)
-    handlers[4] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
+    handlers[3] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
         uiHelpers.toastError(beamjoy_lang.translate(key))
     end)
     handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficCatalog", acceptCatalog)
@@ -597,6 +577,5 @@ M.onExtensionUnloaded = unload
 M.hideGhost = render.hideGhost
 M.showGhost = render.showGhost
 M.getPose = render.getPose
-M.getMeta = function(id) return metadata[id] end
 M.isActive = function() return active end
 return M

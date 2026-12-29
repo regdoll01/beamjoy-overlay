@@ -85,10 +85,14 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             if (!this.showSmartSelection) this.data.smartSelection = false;
         };
         const updateModelOptions = () => {
+            if (this.data.models.length === 0) this.data.models.push("simple_traffic");
+            this.hideRemoveModel =
+                this.data.models.length === 1 && this.data.models[0] === "simple_traffic";
             this.modelOptions = Object.entries(this.modelLabels)
                 .filter(([k, v]) => !this.data.models.includes(k))
                 .map(([k, v]) => ({ value: k, label: v }))
                 .sort((a, b) => a.label.localeCompare(b.label));
+            this.hideModels = this.hideRemoveModel && this.modelOptions.length === 0;
             if (
                 this.modelOptions[0] &&
                 !this.modelOptions.some((o) => o.value === this.selectedModel)
@@ -104,21 +108,12 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             ) {
                 this.selectedModel = null;
             }
-            if (this.data.models.length === 0) {
-                this.data.models.push("simple_traffic");
-                this.hideRemoveModel = true;
-            } else {
-                this.hideRemoveModel =
-                    this.data.models.length === 1 &&
-                    this.data.models[0] === "simple_traffic";
-            }
         };
         beamjoyStore.send("BJRequestTrafficSettings");
         const offSettings = $rootScope.$on("BJTrafficSettings", (_, payload) => {
             this.default = Object.assign({}, ghostDefaults, payload.data);
             if (!Array.isArray(this.default.models)) this.default.models = [];
             this.modelLabels = payload.models;
-            this.hideModels = Object.values(payload.models).length <= 1;
             this.plateDesignOptions = [{ value: "", label: "Map Default" }].concat(
                 (payload.plateDesigns || []).map((d) => ({
                     value: d.id,
@@ -130,23 +125,16 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
                 this.data = angular.copy(this.default);
                 this.useGhost = this.data.backend === "ghost";
             }
-            if (this.data.models.some((m) => payload.models[m] === undefined)) {
-                // sanitize invalid traffic models
-                this.data.models = this.data.models.filter((m) => {
-                    return payload.models[m] !== undefined;
-                });
-                this.save();
-            }
             updateModelOptions();
             updateWeights();
             updateShowSmartSelection();
             updateDirty();
             this.init = true;
         });
-        const offWatch = $rootScope.$watch(
-            () => [this.useGhost, this.data],
+        const offBackendWatch = $rootScope.$watch(() => this.useGhost, updateBackend);
+        const offDataWatch = $rootScope.$watch(
+            () => this.data,
             () => {
-                updateBackend();
                 if (!this.init) return;
                 updateShowSmartSelection();
                 updateDirty();
@@ -155,7 +143,8 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
         );
         this.$onDestroy = () => {
             if (typeof offSettings === "function") offSettings();
-            if (typeof offWatch === "function") offWatch();
+            if (typeof offBackendWatch === "function") offBackendWatch();
+            if (typeof offDataWatch === "function") offDataWatch();
         };
         this.addModel = (evt) => {
             evt.stopPropagation();
@@ -194,6 +183,9 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
         this.cancel = () => {
             this.data = angular.copy(this.default);
             this.useGhost = this.data.backend === "ghost";
+            updateModelOptions();
+            updateWeights();
+            updateShowSmartSelection();
         };
     },
 });

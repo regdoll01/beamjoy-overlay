@@ -7,12 +7,13 @@ local MAX_GHOSTS = 1000
 local MAX_RELAYS_PER_SEC = 8
 local HOST_TIMEOUT = 10
 local FOCUS_GRACE = 10
+local SPAWN_BUFFER = 20
 local generation, sequence = 0, 0
 local hostPID, lastReceived, incoming
 local snapshot, foci, lastFoci, lastFociAt, ready = {}, {}, {}, {}, {}
 local enabled, settings
 local retryAt = {}
-local relaySecond, relayed, metaSecond = 0, 0, nil
+local relaySecond, relayed = 0, 0
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local catalog, catalogConfirmed = DEFAULT_CATALOG, false
 local modelSettings
@@ -61,6 +62,7 @@ local function ghostSettings(config)
         local value = config[key]
         result[key] = validNumber(value, rule) and value or rule[1]
     end
+    result.ghostMinDist = math.min(result.ghostMinDist, result.ghostSpawnRadius - SPAWN_BUFFER)
     if config.ghostRealPoolSize == nil then
         result.ghostRealPoolSize = math.max(result.ghostMaxRealVehicles, result.ghostRealPoolSize)
     end
@@ -110,7 +112,8 @@ local function validateSettings(values)
             config[key] = value
         end
     end
-    if config.ghostMinDist >= config.ghostSpawnRadius or config.ghostRealPoolSize < config.ghostMaxRealVehicles then
+    if config.ghostMinDist > config.ghostSpawnRadius - SPAWN_BUFFER
+        or config.ghostRealPoolSize < config.ghostMaxRealVehicles then
         return nil, "beamjoy.ghostTraffic.invalidSettings"
     end
     local backend = values.backend or config.backend
@@ -151,25 +154,35 @@ local function rejectModeCommand(command, ctxt)
     return false
 end
 
+local function readPosition(playerID, numVid)
+    local ok, raw, err = pcall(MP.GetPositionRaw, playerID, numVid)
+    local pos = ok and type(raw) == "table" and raw.pos
+    if (err == "" or err == nil) and type(pos) == "table" then
+        local x, y = pos[1] or pos.x, pos[2] or pos.y
+        if validPosition(x) and validPosition(y) then return x, y end
+    end
+end
+
 local function position(player)
+    local vehicles = player.vehicles or {}
+    local currentVid = tonumber(player.currentVehicle)
+    local current = currentVid and (vehicles[currentVid] or vehicles[tostring(currentVid)])
+    if current and not current.isAi then
+        local x, y = readPosition(player.playerID, currentVid)
+        if x then return { x, y } end
+    else
+        currentVid = nil
+    end
+
     local x, y, first
-    local hasVehicle = false
-    for vid, vehicle in pairs(player.vehicles or {}) do
+    for vid, vehicle in pairs(vehicles) do
         local numVid = tonumber(vid)
-        if not vehicle.isAi and numVid then
-            hasVehicle = true
-            if not first or numVid < first then
-                local ok, raw, err = pcall(MP.GetPositionRaw, player.playerID, numVid)
-                local pos = ok and type(raw) == "table" and raw.pos
-                if (err == "" or err == nil) and type(pos) == "table" then
-                    local px, py = pos[1] or pos.x, pos[2] or pos.y
-                    if validPosition(px) and validPosition(py) then x, y, first = px, py, numVid end
-                end
-            end
+        if not vehicle.isAi and numVid and numVid ~= currentVid and (not first or numVid < first) then
+            local px, py = readPosition(player.playerID, numVid)
+            if px then x, y, first = px, py, numVid end
         end
     end
-    if first then return { x, y }, true end
-    return nil, hasVehicle
+    if first then return { x, y } end
 end
 
 local function refreshFoci()
@@ -180,10 +193,10 @@ local function refreshFoci()
     for _, player in pairs(services_players.players) do
         local pid = player.playerID
         if ready[pid] then
-            local pos, hasVehicle = position(player)
+            local pos = position(player)
             if pos then
                 foci[pid], lastFoci[pid], lastFociAt[pid] = pos, pos, now
-            elseif lastFoci[pid] and (hasVehicle or (lastFociAt[pid] and now - lastFociAt[pid] <= FOCUS_GRACE)) then
+            elseif lastFoci[pid] and lastFociAt[pid] and now - lastFociAt[pid] <= FOCUS_GRACE then
                 foci[pid] = lastFoci[pid]
             else
                 foci[pid], lastFoci[pid], lastFociAt[pid] = nil, nil, nil
@@ -205,21 +218,16 @@ local function state(fullReset)
         reset = fullReset, catalog = catalog, catalogConfirmed = catalogConfirmed }
 end
 
-local function rowsFor(playerID)
-    local rows, focus = {}, playerID and (foci[playerID] or lastFoci[playerID]) or nil
-    local aoi = math.max(300, settings.ghostSpawnRadius + 135) + 75
-    for _, ghost in pairs(snapshot) do
-        local row = ghost.pose
-        if not focus or (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= aoi ^ 2 then
-            rows[#rows + 1] = row
-        end
-    end
+local function rowsFor()
+    local rows = {}
+    for _, ghost in pairs(snapshot) do rows[#rows + 1] = ghost.pose end
     return rows
 end
 
 -- Fixed-size chunks leave room for the header even at the coordinate and ID limits.
 -- A receiver replaces its AOI only after assembling the entire numbered frame.
-local function emit(playerID, kind, rows)
+local function encodeParts(kind, rows)
+    local parts = {}
     local count = math.max(1, math.ceil(#rows / PART_SIZE))
     for part = 1, count do
         local chunk = {}
@@ -227,14 +235,19 @@ local function emit(playerID, kind, rows)
             chunk[#chunk + 1] = rows[i]
         end
         local data = utils_json.stringifyRaw({ kind, generation, sequence, part, count, chunk })
-        if #data <= MAX_BYTES then MP.TriggerClientEvent(playerID, EVENT, data) end
+        if #data <= MAX_BYTES then parts[#parts + 1] = data end
     end
+    return parts
+end
+
+local function emit(playerID, kind, rows)
+    for _, data in ipairs(encodeParts(kind, rows)) do MP.TriggerClientEvent(playerID, EVENT, data) end
 end
 
 local function assignHost(playerID, fullReset)
     hostPID, lastReceived, incoming = playerID, GetCurrentTime(), nil
     generation, sequence = generation + 1, 0
-    relayed, metaSecond = 0, nil
+    relayed = 0
     local pool = services_ghostTrafficPool
     pool.reset(generation, hostPID, ready, foci, not fullReset,
         settings.ghostMaxRealVehicles, settings.ghostRealPoolSize, settings.ghostRealPerPlayer, settings.ghostPromoteDist)
@@ -427,38 +440,45 @@ local function onSnapshot(playerID, data)
             nextSnapshot[id] = { mode = previous and previous.mode or "GHOST", pose = locked and previous.pose or row }
         end
     end
+    local previousUnlocked = 0
     for id, ghost in pairs(snapshot) do
-        if ghost.mode ~= "GHOST" and not nextSnapshot[id] then
+        if ghost.mode == "GHOST" then
+            previousUnlocked = previousUnlocked + 1
+        elseif not nextSnapshot[id] then
             total = total + 1
             nextSnapshot[id] = ghost
             services_ghostTrafficPool.reconcileMissingPause(id)
         end
     end
-    -- A lower limit can leave more leased real vehicles than the new ghost budget.
+    -- Keep leased vehicles and relay each step of a manual reduction.
     incoming = nil
-    if total > settings.ghostMaxGhosts and unlocked > 0 then return end
+    if total > settings.ghostMaxGhosts and unlocked > 0
+        and (settings.ghostAutoDistribute or unlocked >= previousUnlocked) then return end
     snapshot, sequence, lastReceived = nextSnapshot, seq, now
     relayed = relayed + 1
-    for pid in pairs(ready) do emit(pid, "snapshot", rowsFor(pid)) end
-end
-
-local function onMeta(ctxt, gen, ids)
-    if not enabled or ctxt.senderID ~= hostPID or generation ~= gen or type(ids) ~= "table" or #ids > MAX_GHOSTS then return end
-    local now = GetCurrentTime()
-    if metaSecond == now then return end
-    metaSecond = now
-    local byModel = {}
-    for _, id in ipairs(ids) do
-        local ghost = integer(id, 1, 2147483647) and snapshot[id]
-        if ghost then
-            local model = (catalog[ghost.pose[6]] or catalog[1]).model
-            local valid = byModel[model] or {}
-            valid[#valid + 1] = id
-            byModel[model] = valid
+    -- A shared row order makes the full ID list a stable key within this sequence.
+    local orderedRows, cache = rowsFor(), {}
+    local aoiSquared = (math.max(300, settings.ghostSpawnRadius + 135) + 75) ^ 2
+    for pid in pairs(ready) do
+        local focus = foci[pid] or lastFoci[pid]
+        local rows, ids = orderedRows, {}
+        if focus then
+            rows = {}
+            for _, row in ipairs(orderedRows) do
+                if (row[2] / 10 - focus[1]) ^ 2 + (row[3] / 10 - focus[2]) ^ 2 <= aoiSquared then
+                    rows[#rows + 1], ids[#ids + 1] = row, row[1]
+                end
+            end
+        else
+            for i, row in ipairs(orderedRows) do ids[i] = row[1] end
         end
-    end
-    for model, valid in pairs(byModel) do
-        communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficMeta", gen, valid, model, 1)
+        local idKey = table.concat(ids, ",")
+        local parts = cache[idKey]
+        if not parts then
+            parts = encodeParts("snapshot", rows)
+            cache[idKey] = parts
+        end
+        for _, data in ipairs(parts) do MP.TriggerClientEvent(pid, EVENT, data) end
     end
 end
 
@@ -473,7 +493,6 @@ local function onInit()
     MP.RegisterEvent(EVENT, "_BJGhostTrafficSnapshot")
     _G._BJGhostTrafficSnapshot = onSnapshot
     communications_rx.addHandler("clientConnection", clientReady)
-    communications_rx.addHandler("ghostTrafficMeta", onMeta)
     communications_rx.addHandler("ghostTrafficCatalog", onCatalog)
 end
 

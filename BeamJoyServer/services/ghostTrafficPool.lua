@@ -55,7 +55,7 @@ end
 
 local function isIdle(slot, counts)
     return slot.generation == generation and slot.registered and not slot.ghostId
-        and counts[slot.pid] <= (quotas[slot.pid] or 0)
+        and foci[slot.pid] ~= nil and counts[slot.pid] <= (quotas[slot.pid] or 0)
 end
 
 local function countOccupied()
@@ -106,7 +106,7 @@ local function rebalance(readyPID)
         end
     end
     for _, pid in ipairs(ordered) do
-        local target = math.max(busy[pid], math.min(targets[pid], perPlayerLimit))
+        local target = foci[pid] and math.max(busy[pid], math.min(targets[pid], perPlayerLimit)) or 0
         totalCurrent = totalCurrent - (targets[pid] - target)
         targets[pid] = target
     end
@@ -121,7 +121,9 @@ local function rebalance(readyPID)
     for _ = physical + 1, poolLimit do
         local least
         for _, pid in ipairs(ordered) do
-            if targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then least = pid end
+            if foci[pid] and targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then
+                least = pid
+            end
         end
         if not least then break end
         targets[least] = targets[least] + 1
@@ -283,7 +285,6 @@ local function findVictim(pid, ghostDist2, wantCfg)
     local margin = ghostDist2 <= PREEMPT_MIN_DIST ^ 2 and 8 or PREEMPT_MARGIN
     for _, slot in pairs(vehicles) do
         if slot.generation == generation and slot.ghostId and not slot.deadline
-            and (not wantCfg or slot.cfgIdx == wantCfg)
             and occupied[slot.ghostId] == slot and time - (slot.promotedAt or 0) >= PREEMPT_MIN_AGE then
             local pose = readPose(slot)
             if pose then
@@ -293,7 +294,8 @@ local function findVictim(pid, ghostDist2, wantCfg)
                     if not minD2 or d2 < minD2 then minD2 = d2 end
                 end
                 if minD2 and minD2 > PREEMPT_MIN_DIST ^ 2 and minD2 > ghostDist2 + margin ^ 2 then
-                    local rank = slot.pid == pid and 1 or 0
+                    -- A matching config outranks ownership, even when the owner has a farther slot.
+                    local rank = (slot.cfgIdx == wantCfg and 2 or 0) + (slot.pid == pid and 1 or 0)
                     if not victim or rank > victimRank
                         or (rank == victimRank and (minD2 > victimD2
                             or (minD2 == victimD2 and slot.serverVID < victim.serverVID))) then
@@ -310,11 +312,10 @@ local function findIdle(pid, pose, wantCfg)
     local counts, best, bestRank, bestDistance = slotCounts(), nil, nil, nil
     for _, slot in pairs(vehicles) do
         if (not wantCfg or slot.cfgIdx == wantCfg) and isIdle(slot, counts) then
-            local ownerFocus = foci[slot.pid]
             local rank = slot.pid == pid and 1 or 0
-            local distance = ownerFocus and distanceSquared(ownerFocus, pose)
-            if distance and (not best or rank > bestRank or rank == bestRank and
-                (distance < bestDistance or (distance == bestDistance and slot.serverVID < best.serverVID))) then
+            local distance = distanceSquared(foci[slot.pid], pose)
+            if not best or rank > bestRank or rank == bestRank and
+                (distance < bestDistance or (distance == bestDistance and slot.serverVID < best.serverVID)) then
                 best, bestRank, bestDistance = slot, rank, distance
             end
         end
@@ -324,15 +325,17 @@ end
 
 local function promote(ctxt, gen, id, urgent)
     urgent = urgent == true
-    if not authorized(ctxt, gen) or (freeSlots == 0 and not urgent) or not finite(id, 2147483647) then return end
+    if not authorized(ctxt, gen) or (freeSlots == 0 and not urgent) or not finite(id, 2147483647)
+        or occupied[id] then return end
     local ghost = services_ghostTraffic.getSnapshot()[id]
     local pid, time = ctxt.senderID, now()
-    services_ghostTraffic.refreshFoci()
-    local focus = foci[pid]
     local cooldownOffset = urgent and COOLDOWN - URGENT_COOLDOWN or 0
-    if not ghost or ghost.mode ~= "GHOST" or time < (cooldowns[id] or 0) - cooldownOffset or not focus then
+    if not ghost or ghost.mode ~= "GHOST" or time < (cooldowns[id] or 0) - cooldownOffset then
         return
     end
+    services_ghostTraffic.refreshFoci()
+    local focus = foci[pid]
+    if not focus then return end
     local ghostDist2 = distanceSquared(focus, ghost.pose)
     local maxDistance = urgent and promoteDist + 15 or promoteDist
     if ghostDist2 >= maxDistance ^ 2 then return end
@@ -344,8 +347,10 @@ local function promote(ctxt, gen, id, urgent)
         if not urgent then return end
         local victimPose
         best, victimPose = findVictim(pid, ghostDist2, wantCfg)
-        if not best and canActivate then best = findIdle(pid, ghost.pose) end
-        if not best then best, victimPose = findVictim(pid, ghostDist2) end
+        if canActivate and (not best or best.cfgIdx ~= wantCfg) then
+            local idle = findIdle(pid, ghost.pose)
+            if idle then best, victimPose = idle, nil end
+        end
         if not best then return end
         if victimPose then release(best, victimPose) end
     end
@@ -439,6 +444,10 @@ local function forget(ctxt, gen, vid)
     end
     local seq = slot.slotSeq
     vehicles[serverVID] = nil
+    local playerVehicle = ctxt.sender.vehicles and ctxt.sender.vehicles[vid]
+    if playerVehicle and playerVehicle.isAi == true then
+        playerVehicle.isAi = false
+    end
     send(communications_tx.ALL_PLAYERS, "ghostTrafficPoolRemove", serverVID, ghostId, pose, true, seq)
     rebalance()
 end

@@ -6,13 +6,10 @@ local MIN_REV_OFFSET = 1.3
 local RAYS_PER_FRAME = 160
 local MAX_HEIGHT_CACHE = 4000
 local graph, grid, edges, heights
-local heightCount = 0
+local heightOrder, heightHead, heightCount
+local visitStamp
 local rayBudget = RAYS_PER_FRAME
 local probe, downDir
-
-local function cell(x, y)
-    return x .. ":" .. y
-end
 
 local function beginFrame()
     rayBudget = RAYS_PER_FRAME
@@ -20,7 +17,8 @@ end
 
 local function reset()
     graph, grid, edges, heights = nil, {}, {}, {}
-    heightCount = 0
+    heightOrder, heightHead, heightCount = {}, 1, 0
+    visitStamp = 0
     rayBudget = RAYS_PER_FRAME
 end
 reset()
@@ -73,11 +71,19 @@ local function build()
         edges[edge.id] = edge
         table.insert(outgoing[from], edge)
         local pad = math.max(rA, rB, MIN_REV_OFFSET)
-        for x = math.floor((math.min(a.x, b.x) - pad) / CELL), math.floor((math.max(a.x, b.x) + pad) / CELL) do
-            for y = math.floor((math.min(a.y, b.y) - pad) / CELL), math.floor((math.max(a.y, b.y) + pad) / CELL) do
-                local key = cell(x, y)
-                grid[key] = grid[key] or {}
-                table.insert(grid[key], edge)
+        for ix = math.floor((math.min(a.x, b.x) - pad) / CELL), math.floor((math.max(a.x, b.x) + pad) / CELL) do
+            local column = grid[ix]
+            if not column then
+                column = {}
+                grid[ix] = column
+            end
+            for iy = math.floor((math.min(a.y, b.y) - pad) / CELL), math.floor((math.max(a.y, b.y) + pad) / CELL) do
+                local bucket = column[iy]
+                if not bucket then
+                    bucket = {}
+                    column[iy] = bucket
+                end
+                bucket[#bucket + 1] = edge
             end
         end
         return edge
@@ -106,13 +112,20 @@ local function build()
 end
 
 local function nearby(x, y, radius)
-    local result, seen = {}, {}
+    local result = {}
+    visitStamp = visitStamp + 1
     for ix = math.floor((x - radius) / CELL), math.floor((x + radius) / CELL) do
-        for iy = math.floor((y - radius) / CELL), math.floor((y + radius) / CELL) do
-            for _, edge in ipairs(grid[cell(ix, iy)] or {}) do
-                if not seen[edge] then
-                    seen[edge] = true
-                    result[#result + 1] = edge
+        local column = grid[ix]
+        if column then
+            for iy = math.floor((y - radius) / CELL), math.floor((y + radius) / CELL) do
+                local bucket = column[iy]
+                if bucket then
+                    for _, edge in ipairs(bucket) do
+                        if edge.visitStamp ~= visitStamp then
+                            edge.visitStamp = visitStamp
+                            result[#result + 1] = edge
+                        end
+                    end
                 end
             end
         end
@@ -149,14 +162,31 @@ end
 
 local function closest(x, y, hx, hy, maxDist)
     local best, bestS, bestLane, bestScore
-    for _, edge in ipairs(nearby(x, y, maxDist)) do
-        local s = math.max(0, math.min(edge.length, (x - edge.a.x) * edge.dx + (y - edge.a.y) * edge.dy))
-        for lane in ipairs(edge.lanes) do
-            local px, py = point(edge, s, lane)
-            local d2 = (x - px) ^ 2 + (y - py) ^ 2
-            local score = d2 + 16 * (1 - edge.dx * hx - edge.dy * hy)
-            if d2 <= maxDist ^ 2 and (not bestScore or score < bestScore) then
-                best, bestS, bestLane, bestScore = edge, s, lane, score
+    local maxDist2 = maxDist ^ 2
+    visitStamp = visitStamp + 1
+    for ix = math.floor((x - maxDist) / CELL), math.floor((x + maxDist) / CELL) do
+        local column = grid[ix]
+        if column then
+            for iy = math.floor((y - maxDist) / CELL), math.floor((y + maxDist) / CELL) do
+                local bucket = column[iy]
+                if bucket then
+                    for _, edge in ipairs(bucket) do
+                        if edge.visitStamp ~= visitStamp then
+                            edge.visitStamp = visitStamp
+                            local s = math.max(0, math.min(edge.length,
+                                (x - edge.a.x) * edge.dx + (y - edge.a.y) * edge.dy))
+                            local headingPenalty = 16 * (1 - edge.dx * hx - edge.dy * hy)
+                            for lane in ipairs(edge.lanes) do
+                                local px, py = point(edge, s, lane)
+                                local d2 = (x - px) ^ 2 + (y - py) ^ 2
+                                local score = d2 + headingPenalty
+                                if d2 <= maxDist2 and (not bestScore or score < bestScore) then
+                                    best, bestS, bestLane, bestScore = edge, s, lane, score
+                                end
+                            end
+                        end
+                    end
+                end
             end
         end
     end
@@ -208,7 +238,7 @@ end
 local function profile(edge, distance, lane)
     local clamped = math.max(0, math.min(edge.length, distance))
     local sample = math.floor(clamped / PSTEP + 0.5)
-    local key = cell(edge.id, lane) .. ":" .. sample
+    local key = edge.id .. ":" .. lane .. ":" .. sample
     local entry = heights[key]
     if not entry then
         if rayBudget < 3 then
@@ -231,10 +261,14 @@ local function profile(edge, distance, lane)
             return z + (zc - zg), roll
         end
         entry = { off = zc - zg, roll = roll }
-        if heightCount >= MAX_HEIGHT_CACHE then
-            heights, heightCount = {}, 0
+        if heightCount == MAX_HEIGHT_CACHE then
+            heights[heightOrder[heightHead]] = nil
+            heightOrder[heightHead] = key
+            heightHead = heightHead % MAX_HEIGHT_CACHE + 1
+        else
+            heightCount = heightCount + 1
+            heightOrder[heightCount] = key
         end
-        heightCount = heightCount + 1
         heights[key] = entry
     end
     local _, _, z = point(edge, distance, lane)

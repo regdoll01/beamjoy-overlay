@@ -77,7 +77,26 @@ vm.runInNewContext(fs.readFileSync(dir + "app.js", "utf8"), {
 const sent = [];
 const controller = {};
 let receiveSettings;
-const watchers = [];
+const watchers = new Set();
+const firstWatch = Symbol("first watch");
+function digest() {
+    for (let pass = 0; pass < 10; pass++) {
+        let changed = false;
+        for (const watch of watchers) {
+            const value = watch.get();
+            if (
+                watch.last === firstWatch ||
+                (watch.deep ? JSON.stringify(value) !== watch.last : value !== watch.last)
+            ) {
+                watch.last = watch.deep ? JSON.stringify(value) : value;
+                watch.changed(value);
+                changed = true;
+            }
+        }
+        if (!changed) return;
+    }
+    assert.fail("Traffic settings digest did not settle");
+}
 registered.controller.call(
     controller,
     {
@@ -86,13 +105,21 @@ registered.controller.call(
             receiveSettings = callback;
             return () => { receiveSettings = undefined; };
         },
-        $watch(get, changed) {
-            watchers.push(() => changed(get()));
-            return () => { watchers.pop(); };
+        $watch(get, changed, deep = false) {
+            const watch = { get, changed, deep, last: firstWatch };
+            watchers.add(watch);
+            return () => { watchers.delete(watch); };
         },
     },
     { send: (...args) => sent.push(structuredClone(args)) }
 );
+assert.equal(watchers.size, 2);
+const [backendWatch, dataWatch] = watchers;
+assert.equal(backendWatch.deep, false);
+assert.equal(backendWatch.get(), controller.useGhost);
+assert.equal(dataWatch.deep, true);
+assert.equal(dataWatch.get(), controller.data);
+digest();
 assert.equal(controller.data.backend, "native");
 assert.equal(controller.data.ghostMaxGhosts, 120);
 assert.equal(controller.data.ghostMaxRealVehicles, 10);
@@ -100,8 +127,9 @@ assert.equal(controller.data.ghostRealPoolSize, 16);
 assert.equal(controller.default.ghostAutoDistribute, false);
 assert.equal(controller.default.ghostAllowServices, true);
 controller.useGhost = true;
-watchers.forEach((watch) => watch());
+digest();
 assert.equal(controller.data.backend, "ghost");
+assert.equal(controller.dirty, false);
 for (const [key, , , , value] of ranges) controller.data[key] = String(value);
 controller.data.ghostAllowServices = 0;
 controller.data.ghostAutoDistribute = 1;
@@ -112,7 +140,7 @@ for (const [key, , , , value] of ranges) assert.equal(sent[1][1][0][key], value,
 assert.equal(sent[1][1][0].ghostAllowServices, false);
 assert.equal(sent[1][1][0].ghostAutoDistribute, true);
 controller.useGhost = false;
-watchers.forEach((watch) => watch());
+digest();
 controller.data.ghostAutoDistribute = 0;
 controller.save();
 assert.equal(sent.at(-1)[1][0].backend, "native");
@@ -128,20 +156,25 @@ const stop = { stopPropagation() {} };
 receiveSettings(null, { models: modelLabels, data: {
     ...controller.data, backend: "ghost", models: ["simple_traffic"], weights: { simple_traffic: 100 },
 } });
+digest();
 assert.equal(controller.useGhost, true);
 assert.equal(controller.dirty, false);
 controller.data.ghostRealPoolSize = 40;
-watchers.forEach((watch) => watch());
+digest();
 assert.equal(controller.dirty, true);
 controller.cancel();
-watchers.forEach((watch) => watch());
+digest();
 assert.equal(controller.data.ghostRealPoolSize, 50);
 assert.equal(controller.dirty, false);
 controller.useGhost = false;
-watchers.forEach((watch) => watch());
+digest();
+assert.equal(controller.data.backend, "native");
+assert.equal(controller.dirty, true);
 controller.cancel();
+digest();
 assert.equal(controller.useGhost, true);
 assert.equal(controller.data.backend, "ghost");
+assert.equal(controller.dirty, false);
 assert.equal(controller.hideModels, false);
 assert.equal(controller.showSmartSelection, true);
 controller.data.smartSelection = true;
@@ -161,6 +194,64 @@ assert.equal(settings.backend, "ghost");
 assert.deepEqual(Array.from(settings.models), Object.keys(modelLabels));
 assert.deepEqual({ ...settings.weights }, { simple_traffic: 100, agenty_traffic_fixture: 50, "vehGroup:regional": 10 });
 assert.equal(settings.smartSelection, false);
+
+const limitedLabels = { simple_traffic: "Stock" };
+const serverData = { ...settings, ghostRealPoolSize: 48 };
+const writesBeforeOpen = sent.length;
+receiveSettings(null, { models: limitedLabels, data: serverData });
+digest();
+assert.equal(sent.length, writesBeforeOpen);
+assert.deepEqual(Array.from(controller.data.models), Object.keys(modelLabels));
+assert.deepEqual(controller.data.models, serverData.models);
+assert.deepEqual(controller.data.weights, serverData.weights);
+assert.equal(controller.hideModels, false);
+assert.equal(controller.modelOptions.length, 0);
+assert.equal(controller.dirty, false);
+
+controller.setRarity("vehGroup:regional", 25);
+digest();
+assert.equal(controller.dirty, true);
+controller.cancel();
+digest();
+assert.deepEqual(controller.data.weights, serverData.weights);
+assert.equal(controller.dirty, false);
+
+controller.removeModel(stop, "agenty_traffic_fixture");
+controller.data.ghostRealPoolSize = "40";
+digest();
+assert.equal(controller.dirty, true);
+const refreshedData = { ...serverData, ghostRealPoolSize: 46 };
+receiveSettings(null, { models: limitedLabels, data: refreshedData });
+assert.equal(sent.length, writesBeforeOpen);
+assert.equal(controller.dirty, true);
+assert.equal(controller.data.ghostRealPoolSize, "40");
+assert.deepEqual(Array.from(controller.data.models), ["simple_traffic", "vehGroup:regional"]);
+controller.cancel();
+digest();
+assert.equal(sent.length, writesBeforeOpen);
+assert.equal(controller.dirty, false);
+assert.equal(controller.data.ghostRealPoolSize, 46);
+assert.deepEqual(controller.data.models, refreshedData.models);
+assert.deepEqual(controller.data.weights, refreshedData.weights);
+
+controller.removeModel(stop, "agenty_traffic_fixture");
+controller.data.ghostRealPoolSize = "40";
+controller.save();
+assert.equal(sent.length, writesBeforeOpen + 1);
+assert.equal(sent.at(-1)[0], "BJTrafficSettings");
+const saved = sent.at(-1)[1][0];
+assert.deepEqual(saved.models, ["simple_traffic", "vehGroup:regional"]);
+assert.deepEqual(saved.weights, { simple_traffic: 100, "vehGroup:regional": 10 });
+assert.equal(saved.ghostRealPoolSize, 40);
+
+receiveSettings(null, { models: limitedLabels, data: { ...saved, models: [], weights: {} } });
+assert.equal(sent.length, writesBeforeOpen + 1);
+assert.deepEqual(Array.from(controller.data.models), ["simple_traffic"]);
+assert.equal(controller.modelOptions.length, 0);
+assert.equal(controller.hideRemoveModel, true);
+controller.cancel();
+assert.deepEqual(Array.from(controller.data.models), ["simple_traffic"]);
+assert.equal(sent.length, writesBeforeOpen + 1);
 controller.$onDestroy();
 assert.equal(receiveSettings, undefined);
-assert.equal(watchers.length, 0);
+assert.equal(watchers.size, 0);

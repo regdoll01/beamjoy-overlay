@@ -4,10 +4,11 @@ local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local FRAME = 1 / 5
 local VISIBLE, RAY_DISTANCE, NEAR_RAY_DISTANCE = 475, 160, 70
 local LIGHT_DISTANCE, MAX_LIGHTS = 100, 8
+local MAX_IDLE_PER_SHAPE = 4
 local DEFAULT_BRIGHTNESS = 0.7
 local lampBrightness = DEFAULT_BRIGHTNESS
 local tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
-local lights = {}
+local lights, lightEnabled = {}, {}
 local lightState, lightStateAt = nil, -1
 local time, snapshotTime = 0, 0
 local frameNo = 0
@@ -27,11 +28,12 @@ local function poseValues(track)
     local start = track.start
     local yaw = start.yaw + ((target.yaw - start.yaw + 180) % 360 - 180) * factor
     local angle = math.rad(yaw)
+    local hx, hy = math.sin(angle), math.cos(angle)
     local over = math.min(0.35, math.max(0, elapsed - span))
     local fade = math.max(0, over - 0.15)
     local extra = (over - fade * fade / 0.4) * target.speed
-    return mix(start.x, target.x, factor) + math.sin(angle) * extra,
-        mix(start.y, target.y, factor) + math.cos(angle) * extra, yaw, target.speed, target.cfgIdx
+    return mix(start.x, target.x, factor) + hx * extra,
+        mix(start.y, target.y, factor) + hy * extra, yaw, target.speed, target.cfgIdx, hx, hy
 end
 
 local function pose(track)
@@ -45,6 +47,16 @@ local function release(id)
         slot.object:setHidden(true)
         table.insert(pools[slot.shape], slot.object)
         objects[id] = nil
+    end
+end
+
+local function trimPools()
+    for _, pool in pairs(pools) do
+        if #pool > MAX_IDLE_PER_SHAPE then
+            local object = table.remove(pool)
+            pcall(function() object:delete() end)
+            return
+        end
     end
 end
 
@@ -173,8 +185,7 @@ local function sampleNearPose(x, y, edgeZ, hx, hy)
 end
 
 local function updateLights(nearby)
-    if nearby then table.sort(nearby, function(a, b) return a.d2 < b.d2 end) end
-    local count = nearby and math.min(#nearby, MAX_LIGHTS) or 0
+    local count = nearby and #nearby or 0
     for i = 1, count do
         local car = nearby[i]
         local light = lights[i]
@@ -194,9 +205,17 @@ local function updateLights(nearby)
         local direction = vec3(car.hx, car.hy, -0.05):normalized()
         local q = quatFromDir(direction, vec3(0, 0, 1))
         light:setPosRot(car.x + car.hx * 2, car.y + car.hy * 2, car.z + 0.65, q.x, q.y, q.z, q.w)
-        light:setField("isEnabled", 0, "true")
+        if not lightEnabled[i] then
+            light:setField("isEnabled", 0, "true")
+            lightEnabled[i] = true
+        end
     end
-    for i = count + 1, #lights do lights[i]:setField("isEnabled", 0, "false") end
+    for i = count + 1, #lights do
+        if lightEnabled[i] then
+            lights[i]:setField("isEnabled", 0, "false")
+            lightEnabled[i] = false
+        end
+    end
 end
 
 local function roadValues(track, id, x, y, hx, hy, near)
@@ -244,12 +263,13 @@ end
 local function update(dt, camera, shapes)
     frameNo = frameNo + 1
     time = time + dt
-    if not camera or not shapes then return end
+    if not camera or not shapes then return trimPools() end
     if time - lightStateAt >= 0.5 then
         lightState = core_environment and core_environment.getLightState and core_environment.getLightState()
         lightStateAt = time
     end
     local nearby = lightState and lightState.isNight and {} or nil
+    local worstSlot, worstD2
     local cfx, cfy
     if getCameraForward then
         local ok, x, y = pcall(cameraForwardXY)
@@ -261,9 +281,7 @@ local function update(dt, camera, shapes)
             end
         end
     end
-    local rendered = {}
     local function drawCar(id, x, y, z, hx, hy, useProfile, cfgIdx, speed)
-        rendered[id] = true
         local dx, dy = x - camera.x, y - camera.y
         local d2 = dx * dx + dy * dy
         local index = cfgIdx and cfgIdx > 0 and cfgIdx or 1
@@ -345,7 +363,22 @@ local function update(dt, camera, shapes)
             slot.hidden = false
         end
         if nearby and d2 <= LIGHT_DISTANCE ^ 2 then
-            nearby[#nearby + 1] = { x = x, y = y, z = z, hx = hx, hy = hy, d2 = d2 }
+            local car
+            if #nearby == MAX_LIGHTS then
+                if d2 >= worstD2 then return end
+                car = table.remove(nearby, worstSlot)
+            else
+                car = {}
+            end
+            car.x, car.y, car.z, car.hx, car.hy, car.d2 = x, y, z, hx, hy, d2
+            nearby[#nearby + 1] = car
+            if #nearby == MAX_LIGHTS then
+                worstSlot, worstD2 = 1, nearby[1].d2
+                -- Evict the latest candidate among ties to keep the first cars visited.
+                for i = 2, MAX_LIGHTS do
+                    if nearby[i].d2 >= worstD2 then worstSlot, worstD2 = i, nearby[i].d2 end
+                end
+            end
         end
     end
     for id, track in pairs(tracks) do
@@ -355,17 +388,17 @@ local function update(dt, camera, shapes)
         elseif hidden[id] or time - snapshotTime > 5 then
             release(id)
         else
-            local x, y, yaw, speed, cfgIdx = poseValues(track)
-            local angle = math.rad(yaw)
-            drawCar(id, x, y, nil, math.sin(angle), math.cos(angle), true, cfgIdx, speed)
+            local x, y, _, speed, cfgIdx, hx, hy = poseValues(track)
+            drawCar(id, x, y, nil, hx, hy, true, cfgIdx, speed)
         end
     end
     for id, shell in pairs(shells) do
-        if not rendered[id] and not hidden[id] then
+        if not tracks[id] and not hidden[id] then
             drawCar(id, shell.x, shell.y, shell.z, shell.hx, shell.hy, false, shell.cfgIdx)
         end
     end
     if (nearby and #nearby > 0) or #lights > 0 then updateLights(nearby) end
+    trimPools()
 end
 
 function M.setSettings(settings)
@@ -385,7 +418,7 @@ local function reset()
     end
     for _, light in ipairs(lights) do light:delete() end
     tracks, objects, pools, hidden, shells = {}, {}, {}, {}, {}
-    lights = {}
+    lights, lightEnabled = {}, {}
     time, snapshotTime = 0, 0
     frameNo = 0
     lightState, lightStateAt = nil, -1

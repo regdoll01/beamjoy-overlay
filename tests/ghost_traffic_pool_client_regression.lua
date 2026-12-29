@@ -131,6 +131,24 @@ beamjoy_communications = {
 }
 beamjoy_communications_ui = { addHandler = function() end, send = function() end }
 FS = { fileExists = function() return true end }
+local originalOpen = io.open
+io.open = function(path, mode)
+    if not path:match("^/settings/beamjoy/ghostTraffic/.*_v6%.dae$") then return originalOpen(path, mode) end
+    local data, position = "<COLLADA></COLLADA>", 0
+    return {
+        read = function(_, count)
+            local chunk = data:sub(position + 1, position + count)
+            position = position + #chunk
+            return chunk
+        end,
+        seek = function(_, from, offset)
+            assert(from == "set" or from == "end")
+            position = (from == "end" and #data or 0) + (offset or 0)
+            return position
+        end,
+        close = function() end,
+    }
+end
 local receive
 AddEventHandler = function(_, callback) receive = callback end
 RemoveEventHandler = function() receive = nil end
@@ -213,12 +231,10 @@ for _ = 1, 4 do tick(1) end
 assert(spawns == 2, "steady quota does not spawn repeatedly")
 local parkedPosition = owner.pos
 player, camera = nil, vec3(900, 900, 50)
-rx.ghostTrafficPoolQuota(5, 0)
 render.nearby = function() error("no pool scan without an own vehicle") end
 tick(1)
 assert(spawns == 2 and objects[1] == owner and owner.pos == parkedPosition and objects[2],
-    "no focus leaves existing parked slots in place")
-rx.ghostTrafficPoolQuota(5, 2)
+    "temporary focus loss with the same quota leaves parked slots in place")
 render.nearby, player, camera = savedNearby, vec3(5, 20, 10), nil
 
 -- Verify collectVehicles relies on veh:getActive() and beamjoy_vehicles.vehicles[vid].isAi.
@@ -666,6 +682,76 @@ assert(late:getActive() == true, "clear drops old parked server IDs")
 service.onExtensionUnloaded()
 assert(not receive and not next(rx), "unload removes pool and simulation handlers")
 
+do
+    local pool, gen = beamjoy_ghostTrafficPool, 6
+    service.onInit()
+    player = vec3(5, 20, 10)
+    rx.ghostTrafficState({ active = true, generation = gen, catalogConfirmed = true, catalog = stock })
+    rx.ghostTrafficPoolQuota(gen, 1)
+    tick(1)
+    local car = assert(objects[spawns])
+    publishVehicle(car.id, "6-0")
+    tick(0.1)
+    tick(0.01)
+    rx.ghostTrafficRealState(gen, { serverVID = "6-0", active = false })
+    rx.ghostTrafficRealState(gen, { serverVID = "6-0", active = true, ghostId = 100, pose = row1, lease = 1 })
+    tick(0.01)
+    tick(0.13)
+    assert(car.alpha == 1 and car:getActive(), "test requires a revealed owned REAL car")
+
+    local blocker = makeVehicle(22, vec3(52, 20, 10))
+    blocker.speed.x = 0
+    car.pos, car.speed.x = vec3(40, 20, 10), 12
+    local positionReads, scans = 0, 0
+    blocker.getPosition = function(self)
+        positionReads = positionReads + 1
+        return self.pos
+    end
+    local nearby = render.nearby
+    render.nearby = function(pos, radius)
+        if pos == player then scans = scans + 1 end
+        return nearby(pos, radius)
+    end
+    local poolUpdate, setObstacles = pool.update, sim.setObstacles
+    local collected, obstacles
+    pool.update = function(...)
+        collected = poolUpdate(...)
+        return collected
+    end
+    sim.setObstacles = function(list)
+        obstacles = list
+        setObstacles(list)
+    end
+    rx.ghostTrafficHostAssign({ generation = gen, lastSnapshot = {}, foci = { { 2, 90, 20 } } })
+    tick(0.25)
+    assert(scans == 1 and car.ai:find('ai.setSpeedMode("limit")', 1, true), "scan and caps both run")
+    assert(positionReads == 1, "caps, scan and the first host slice share one scene collection")
+    assert(collected and obstacles and #obstacles == #collected + 1, "focus without a scene car stays out of the pool list")
+    for index, vehicle in ipairs(collected) do
+        assert(vehicle.vehId and obstacles[index] == vehicle, "simulation retains each measured vehicle")
+    end
+    assert(obstacles[#obstacles].x == 90 and obstacles[#obstacles].y == 20, "simulation still sees the synthetic focus")
+
+    local firstCollection = collected
+    blocker.pos = vec3(54, 20, 10)
+    tick(0.25)
+    assert(positionReads == 2 and collected and collected ~= firstCollection,
+        "the next pool update reads fresh positions even outside the obstacle slice")
+
+    camera, player = player, nil
+    tick(0.25)
+    assert(positionReads == 2 and collected == nil, "frames without caps, scan or an obstacle slice skip collection")
+    rx.ghostTrafficHostAssign({ generation = gen, lastSnapshot = {}, foci = {} })
+    tick(0.25)
+    assert(positionReads == 3 and collected == nil,
+        "the first host slice collects obstacles when the pool has no focus")
+    player, camera = camera, nil
+
+    pool.update, sim.setObstacles, render.nearby = poolUpdate, setObstacles, nearby
+    blocker:delete()
+    service.onExtensionUnloaded()
+end
+
 -- PR A seamless polish regressions: spin/quiet/hold/rev, paint sync, hidden repair, learnPose, player takeover.
 do
     local function makePolishVehicle(id, pos)
@@ -1067,6 +1153,9 @@ do
     tick(0.13)
     sb.execAll(car3.cmds, mark)
     assert(beamjoy_ghostTrafficPool.ownsLocal(302) == true and drivers[302] ~= nil)
+    local takenRecord = { isAi = true }
+    beamjoy_vehicles.vehicles[302] = takenRecord
+    car3.playerUsable, car3.uiState = false, 0
     tx = {}
     be.getPlayerVehicleID = function(_, idx) return idx == 0 and 302 or -1 end
     mark = #car3.cmds + 1
@@ -1077,6 +1166,8 @@ do
     assert(beamjoy_ghostTrafficPool.ownsLocal(302) == false, "pool releases vehicle when player enters it")
     assert(drivers[302] == nil, "traffic driver removed when player takes over")
     assert(car3.alpha == 1 and car3.ai == 'ai.setMode("disabled")', "AI disabled and body visible on takeover")
+    assert(takenRecord.isAi == false and car3.playerUsable == true and car3.uiState == 1,
+        "taken vehicle is personal and usable through the normal UI")
     local forgetMsg = last("ghostTrafficPoolForget")
     assert(forgetMsg and forgetMsg[2] == 8 and forgetMsg[3] == 0,
         "owner sends ghostTrafficPoolForget(gen, vid) to server")
@@ -1085,6 +1176,8 @@ do
     rx.ghostTrafficRealState(8, { ghostId = 105, serverVID = "8-0", active = false, pose = fastRow })
     tick(0.05)
     assert(car3:getActive() == true and car3.pos.z == 10, "server demote does not park player-driven vehicle")
+    assert(count("ghostTrafficPoolForget") == 1 and takenRecord.isAi == false
+        and car3.playerUsable == true and car3.uiState == 1, "repeated takeover update preserves personal status")
 
     -- Observer side: receiving ghostTrafficPoolRemove(..., true) drops active/parked state without setActive(0).
     local remotePlayerCar = makePolishVehicle(405, vec3(55, 20, 10))
@@ -1222,6 +1315,8 @@ do
     assert(pendingForget and pendingForget[2] == 8 and pendingForget[3] == 5,
         "player takeover in pending reads serverVID from MPVehicleGE and sends ghostTrafficPoolForget")
     assert(beamjoy_ghostTrafficPool.ownsLocal(pendingId) == false)
+    assert(beamjoy_vehicles.forcedAiVids[pendingId] == nil,
+        "taking a pending vehicle cancels its unconsumed pool AI override")
     be.getPlayerVehicleID = nil
 
     service.onClientEndMission()
@@ -1835,4 +1930,73 @@ do
     nodes = savedNodes
     assert(roads.build())
 end
+do
+    local pool, gen, id, serverVID = beamjoy_ghostTrafficPool, 20, 5000, "20-1"
+    local car = makeVehicle(id, vec3(50, 20, 10))
+    publishVehicle(id, serverVID)
+    pool.start(gen, { hideGhost = function() end, showGhost = function() end })
+    local onRealState = pool.handlers().ghostTrafficRealState
+    local function applyState(active, slotSeq, lease)
+        onRealState(gen, { serverVID = serverVID, active = active, slotSeq = slotSeq, lease = lease,
+            ghostId = 120, pose = { 120, 500, 200, 90, 80, 1 } })
+        pool.update(0.01)
+    end
+
+    applyState(false, 51)
+    applyState(true, 51, 2)
+    assert(car:getActive(), "the current lease wakes the vehicle")
+    applyState(false, 51, 1)
+    assert(car:getActive(), "a release with an older lease cannot park an active vehicle")
+    applyState(false, nil, 1)
+    assert(car:getActive(), "a release without slotSeq still checks the lease")
+    applyState(false, 50, 3)
+    assert(car:getActive(), "a release from an older slot cannot park an active vehicle")
+
+    applyState(false, 51, 2)
+    assert(not car:getActive(), "a release with the current lease parks the vehicle")
+    applyState(true, 50, 3)
+    assert(not car:getActive(), "a promotion from an older slot cannot wake a parked vehicle")
+    applyState(true, 51, 1)
+    assert(not car:getActive(), "an older lease cannot wake a parked vehicle after release")
+
+    applyState(true, 52, 1)
+    assert(car:getActive(), "a new slot accepts a lease below the previous slot's lease")
+    pool.clear()
+end
+do
+    local pool, gen = beamjoy_ghostTrafficPool, 21
+    local focus = vec3(5, 20, 10)
+    local spawned = {}
+    spawn.spawnVehicle = function(_, _, pos)
+        local car = makeVehicle(5100 + #spawned, pos)
+        spawned[#spawned + 1] = car
+        return car
+    end
+    pool.start(gen, {})
+    pool.setCatalog(stock)
+    local handlers = pool.handlers()
+    handlers.ghostTrafficPoolQuota(gen, 2)
+    pool.update(1, focus, nil, false, true)
+    local parked = assert(spawned[1])
+    publishVehicle(parked.id, "21-1")
+    pool.update(0.1, nil, nil, false, true)
+    pool.update(0.1, nil, nil, false, true)
+    local registration = last("ghostTrafficPoolRegister")
+    assert(registration and registration[2] == gen and registration[3] == 1 and not parked:getActive(),
+        "a pending vehicle can finish parking and register without a focus")
+    assert(pool.getStatus(nil, true) == nil, "a viewer without a focus has no pool loading spinner")
+    handlers.ghostTrafficRealState(gen, { serverVID = "21-1", active = false, slotSeq = 1 })
+    pool.update(1, nil, nil, false, true)
+    assert(#spawned == 1, "available quota cannot spawn a vehicle without a focus")
+
+    pool.update(1, focus, nil, false, true)
+    local pending = assert(spawned[2])
+    handlers.ghostTrafficPoolQuota(gen, 0)
+    pool.update(1, nil, nil, false, true)
+    assert(parked.deleted and pending.deleted and #spawned == 2
+        and not pool.ownsLocal(parked.id) and not pool.ownsLocal(pending.id),
+        "zero quota deletes idle owned vehicles and cancels unregistered spawns without a focus")
+    pool.clear()
+end
+io.open = originalOpen
 print("ghost traffic pool client regression PASS")

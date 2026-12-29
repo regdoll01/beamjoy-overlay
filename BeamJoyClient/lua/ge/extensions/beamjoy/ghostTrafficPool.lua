@@ -32,7 +32,7 @@ local availablePromotions, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
 local owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
 local parkingVehicles, pendingRev = {}, {}
 local releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
-local lastSlotSeq, forgottenSlotSeq = {}, {}
+local lastSlotSeq, lastLease, forgottenSlotSeq = {}, {}, {}
 local render
 
 local function network()
@@ -452,12 +452,19 @@ local function onRealState(gen, state)
     if gen ~= generation then return end
     local serverVID, previous = state.serverVID, active[state.serverVID]
     if isReleasedServerVID(serverVID, nil, state.slotSeq) then return end
-    if state.slotSeq ~= nil then
-        lastSlotSeq[serverVID] = math.max(lastSlotSeq[serverVID] or 0, state.slotSeq)
+    local slotSeq, lease = state.slotSeq, state.lease
+    local prevSeq, prevLease = lastSlotSeq[serverVID], lastLease[serverVID]
+    if slotSeq ~= nil and prevSeq ~= nil and slotSeq < prevSeq then return end
+    local newSlot = slotSeq ~= nil and (prevSeq == nil or slotSeq > prevSeq)
+    if (not newSlot or prevSeq == nil) and lease ~= nil and prevLease ~= nil and lease < prevLease then return end
+    if newSlot then
+        lastSlotSeq[serverVID], lastLease[serverVID] = slotSeq, lease
+    elseif lease ~= nil then
+        lastLease[serverVID] = math.max(prevLease or lease, lease)
     end
     wakeServerVIDs[serverVID] = nil
     if state.active then
-        if previous and previous.lease == state.lease then return end
+        if not newSlot and previous and previous.lease == lease then return end
         if previous then clearVisual(previous) end
         parkedServerVIDs[serverVID] = nil
         active[serverVID] = state
@@ -506,7 +513,7 @@ local function clear()
     owned, active, parkedServerVIDs, requested = {}, {}, {}, {}
     parkingVehicles, pendingRev = {}, {}
     releasedVehicles, releasedServerVIDs, wakeServerVIDs = {}, {}, {}
-    lastSlotSeq, forgottenSlotSeq = {}, {}
+    lastSlotSeq, lastLease, forgottenSlotSeq = {}, {}, {}
     catalog, heights, configRetry, nextConfig = DEFAULT_CATALOG, {}, {}, 1
 end
 
@@ -1006,9 +1013,14 @@ local function releasePlayerVehicle()
     end
     if veh then
         restoreVehicleState(foundEntry, veh)
+        veh.playerUsable, veh.uiState = true, 1
         veh:setMeshAlpha(1, "")
         veh:queueLuaCommand('ai.setMode("disabled")')
     end
+    local registry = beamjoy_vehicles
+    local record = registry and registry.vehicles and registry.vehicles[pid]
+    if record then record.isAi = false end
+    if registry and registry.forcedAiVids then registry.forcedAiVids[pid] = nil end
     parkingVehicles[pid] = nil
     releasedVehicles[pid] = veh
     if foundServerVID then
@@ -1184,7 +1196,7 @@ local function capReal(veh, state, p, direction, vehicles)
     end
 end
 
-local function updateCaps()
+local function updateCaps(getFrameVehicles)
     local targets
     for serverVID, state in pairs(active) do
         if owned[serverVID] and state.shown and state.vehicle and isVehicleActive(state.vehicle) then
@@ -1193,7 +1205,7 @@ local function updateCaps()
         end
     end
     if not targets then return end
-    local vehicles = collectVehicles(true)
+    local vehicles = getFrameVehicles()
     for _, state in ipairs(targets) do
         local veh = state.vehicle
         capReal(veh, state, veh:getPosition(), veh:getDirectionVector(), vehicles)
@@ -1271,14 +1283,14 @@ local function playerFocus(pos, ownVehicle)
     return focus
 end
 
-local function scan(pos, ownVehicle)
+local function scan(pos, ownVehicle, getFrameVehicles)
     for id, retry in pairs(requested) do
         if retry.normal <= time then requested[id] = nil end
     end
     local allowUrgent = time >= nextUrgentPromote
     local allowNormal = time >= nextPromote and availablePromotions > 0
     if allowUrgent or allowNormal then
-        local vehicles = collectVehicles(true)
+        local vehicles = getFrameVehicles()
         local focus = playerFocus(pos, ownVehicle)
         local best, bestScore, bestUrgent, bestAtBumper
         for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
@@ -1367,15 +1379,21 @@ function M.update(dt, pos, _, roadReady, canSpawn, ownVehicle)
             parkingVehicles[id] = nil
         end
     end
-    if pos then updateInventory(pos, canSpawn) end
+    updateInventory(pos, canSpawn)
+    local frameVehicles
+    local function getFrameVehicles()
+        if not frameVehicles then frameVehicles = collectVehicles(true) end
+        return frameVehicles
+    end
     if roadReady and pos and time >= nextCap then
         nextCap = time + CAP_INTERVAL
-        updateCaps()
+        updateCaps(getFrameVehicles)
     end
     if roadReady and pos and time >= nextScan then
         nextScan = time + 0.15
-        scan(pos, ownVehicle)
+        scan(pos, ownVehicle, getFrameVehicles)
     end
+    return frameVehicles
 end
 
 function M.getStatus(pos, canSpawn)

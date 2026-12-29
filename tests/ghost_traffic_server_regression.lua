@@ -123,6 +123,19 @@ for _, minDist in ipairs({ 200, 300 }) do
     local config, reason = svc.validateSettings({ ghostMinDist = minDist, ghostSpawnRadius = 200 })
     assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
 end
+do
+    local config, reason = svc.validateSettings({ ghostMinDist = 330, ghostSpawnRadius = 340 })
+    assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
+    assert(svc.validateSettings({ ghostMinDist = 320, ghostSpawnRadius = 340 }).ghostMinDist == 320)
+
+    local stored = services_config.data.Traffic
+    stored.ghostMinDist = 330
+    assert(svc.getConfig().ghostMinDist == 320 and stored.ghostMinDist == 330,
+        "old saved settings use the same buffer without changing the stored value")
+    assert(svc.validateSettings({ ghostMaxGhosts = 10 }).ghostMinDist == 320,
+        "old minDist does not block an unrelated settings change")
+    stored.ghostMinDist = nil
+end
 for _, poolSize in ipairs({ 0, 1, 9, 10.5, 51, "16" }) do
     local config, reason = svc.validateSettings({ ghostRealPoolSize = poolSize })
     assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
@@ -430,15 +443,6 @@ do
     for part, chunk in ipairs(chunks) do send(1, largeGen, 2, part, 21, chunk) end
     send(1, largeGen, 2, 21, 21, { { 1, -9000000, -9000000, 0, 0, 1 } })
     assert(svc.getSnapshot() == complete and #packets == 20, "a 21-part frame cannot replace the snapshot")
-    local host = { senderID = 1, sender = players[1] }
-    ids[1001] = 1
-    local messageCount = #messages
-    callbacks.ghostTrafficMeta(host, largeGen, ids)
-    assert(#messages == messageCount, "metadata rejects more than 1000 IDs")
-    ids[1001] = nil
-    callbacks.ghostTrafficMeta(host, largeGen, ids)
-    assert(#messages == messageCount + 1 and messages[#messages][2] == "ghostTrafficMeta"
-        and #messages[#messages][4] == 1000, "metadata accepts 1000 IDs")
 end
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))
@@ -465,6 +469,163 @@ do
     local nextHost, nextAssigned = lastAssignment()
     assert(nextHost == 3 and nextAssigned.generation > generation,
         "only an accepted frame can extend the ten-second host deadline")
+end
+do
+    svc.onMapChanged()
+    conf.ghostMaxGhosts, conf.ghostAutoDistribute = 4, false
+    svc.settingsChanged()
+    connect(1)
+    local host, assigned = lastAssignment()
+    local generation = assigned.generation
+    local one, two, three, four = { 1, 100, 0, 90, 50, 1 }, { 2, 200, 0, 90, 50, 1 },
+        { 3, 300, 0, 90, 50, 1 }, { 4, 400, 0, 90, 50, 1 }
+    send(host, generation, 1, 1, 1, { one, two, three, four })
+    assert(svc.setGhostMode(1, "REAL"))
+    conf.ghostMaxGhosts = 0
+    svc.settingsChanged()
+    packets = {}
+    send(host, generation, 2, 1, 1, { two, three })
+    local reduced = svc.getSnapshot()
+    assert(#packets > 0 and reduced[1].mode == "REAL" and reduced[2] and reduced[3] and not reduced[4],
+        "a decreasing manual snapshot is relayed while still over the new limit")
+    packets = {}
+    send(host, generation, 3, 1, 1, { two, four })
+    assert(#packets == 0 and svc.getSnapshot() == reduced, "an over-limit snapshot must decrease the ghost count")
+    send(host, generation, 4, 1, 1, {})
+    assert(svc.getSnapshot()[1].mode == "REAL" and not svc.getSnapshot()[2] and not svc.getSnapshot()[3],
+        "the zero limit preserves REAL")
+end
+do
+    svc.onMapChanged()
+    conf.ghostAutoDistribute = true
+    conf.ghostMaxGhosts, conf.ghostSpawnRadius = 120, 600
+    svc.settingsChanged()
+    local secondX = 10
+    MP.GetPositionRaw = function(pid)
+        return { pos = { pid == 2 and secondX or 0, 0, 0 } }, ""
+    end
+    connect(1)
+    connect(2)
+    local host, assigned = lastAssignment()
+    assert(host == 1)
+    local generation = assigned.generation
+
+    local function relay(seq, chunks)
+        packets = {}
+        local calls, originalStringify = 0, utils_json.stringifyRaw
+        utils_json.stringifyRaw = function(value)
+            calls = calls + 1
+            return originalStringify(value)
+        end
+        local ok, err = pcall(function()
+            for part, chunk in ipairs(chunks) do send(host, generation, seq, part, #chunks, chunk) end
+        end)
+        utils_json.stringifyRaw = originalStringify
+        assert(ok, err)
+
+        local received = { [1] = {}, [2] = {} }
+        for _, packet in ipairs(packets) do
+            local parts = received[packet[1]]
+            parts[#parts + 1] = packet[2]
+        end
+        return received, calls
+    end
+
+    local chunks, expected = { {}, {} }, {}
+    for id = 1, 60 do
+        local chunk = chunks[math.ceil(id / 50)]
+        local row = { id, id * 10, 0, 90, 50, 1 }
+        chunk[#chunk + 1], expected[id] = row, row
+    end
+    for seq = 1, 2 do
+        expected[1][3] = seq
+        local received, calls = relay(seq, chunks)
+        assert(#received[1] == #chunks and #received[2] == #chunks)
+        local seen, total = {}, 0
+        for part, data in ipairs(received[1]) do
+            assert(data == received[2][part], "identical AOIs receive identical bytes for every part")
+            local header = encode({ "snapshot", generation, seq, part, #chunks }):sub(1, -2) .. ","
+            assert(data:sub(1, #header) == header, "each part carries the current sequence and part numbers")
+            for row in data:sub(#header + 1):gmatch("%[([^%[%]]+)%]") do
+                local id = tonumber(row:match("^%d+"))
+                assert(expected[id] and not seen[id] and "[" .. row .. "]" == encode(expected[id]))
+                seen[id], total = true, total + 1
+            end
+        end
+        assert(total == #expected, "both players receive the full AOI")
+        assert(calls == #chunks, "identical multi-part AOIs are serialized once per sequence")
+    end
+
+    secondX = 2000
+    svc.refreshFoci()
+    local first = { 1, 8100, 0, 90, 50, 1 }
+    local second = { 2, 11900, 0, 90, 50, 1 }
+    local outside = { 3, 8101, 0, 90, 50, 1 }
+    local received, calls = relay(3, { { first, second, outside } })
+    assert(#received[1] == 1 and received[1][1] == encode({ "snapshot", generation, 3, 1, 1, { first } }))
+    assert(#received[2] == 1 and received[2][1] == encode({ "snapshot", generation, 3, 1, 1, { second } }))
+    assert(calls == 2, "different AOIs of equal size are serialized separately")
+
+    received, calls = relay(4, { { outside } })
+    local empty = encode({ "snapshot", generation, 4, 1, 1, {} })
+    assert(#received[1] == 1 and received[1][1] == empty)
+    assert(#received[2] == 1 and received[2][1] == empty)
+    assert(calls == 1, "both empty AOIs share one empty snapshot part")
+    MP.GetPositionRaw = originalGetPos
+end
+do
+    svc.onMapChanged()
+    local player = players[1]
+    player.vehicles, player.currentVehicle = { [1] = {}, [2] = {} }, 2
+    local unavailable = {}
+    MP.GetPositionRaw = function(_, vid)
+        if unavailable[vid] then return nil, "unavailable" end
+        return { pos = { vid * 1000, 0, 0 } }, ""
+    end
+    connect(1)
+    local host, assigned = lastAssignment()
+    assert(host == 1)
+    local generation = assigned.generation
+
+    local function expectFocus(suffix)
+        packets = {}
+        svc.onSlowUpdate()
+        assertFocus(suffix)
+    end
+
+    local rows = { { 1, 10000, 0, 0, 0, 1 }, { 2, 20000, 0, 0, 0, 1 } }
+    local function expectAOI(seq, expected)
+        packets = {}
+        send(1, generation, seq, 1, 1, rows)
+        assert(#packets == 1 and packets[1][1] == 1)
+        assert(packets[1][2] == encode({ "snapshot", generation, seq, 1, 1, expected }),
+            "the relayed AOI must use the same focus as the host")
+    end
+
+    expectFocus("[[1,2000,0]]]")
+    expectAOI(1, { rows[2] })
+
+    player.vehicles[2].isAi = true
+    expectFocus("[[1,1000,0]]]")
+    player.vehicles[2].isAi = nil
+    player.currentVehicle = 3
+    expectFocus("[[1,1000,0]]]")
+    player.currentVehicle = 2
+    unavailable[2] = true
+    expectFocus("[[1,1000,0]]]")
+
+    unavailable[1] = true
+    clock = clock + 9
+    expectFocus("[[1,1000,0]]]")
+    expectAOI(2, { rows[1] })
+    clock = clock + 1
+    expectFocus("[[1,1000,0]]]")
+    clock = clock + 1
+    expectFocus("[]]")
+    expectAOI(3, rows)
+
+    player.vehicles, player.currentVehicle = { [0] = {} }, nil
+    MP.GetPositionRaw = originalGetPos
 end
 conf.backend = "native"
 svc.settingsChanged()

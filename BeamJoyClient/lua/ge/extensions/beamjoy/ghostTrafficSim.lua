@@ -3,6 +3,7 @@ local M = {}
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local KEEP, SPAWN_MIN, SPAWN, DESPAWN = 120, 140, 340, 420
 local MIN_DIST, AGGRESSION = 0, 0.30
+local MANUAL_TRIM_PER_FILL = 4
 local CELL, LOOK_AHEAD, MAX_LOOK_AHEAD = 25, 36, 72
 local STOP_GAP_REAL, STOP_GAP_GHOST, MIN_GAP_GHOST = 7.5, 6.5, 6.0
 local A_MAX, B_COMF, T_HEAD = 2.5, 3.0, 1.1
@@ -10,7 +11,8 @@ local LAT_ACC = 3.0
 local STOP_SIGN_WAIT, STUCK_TIME = 1.2, 45
 local ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
 local configWeights, totalWeight = { 1 }, 1
-local cycleGrid, cyclePositions, cycleOccupancy
+local cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets
+local moveState = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
 
 local function hash01(id, salt)
     return (id * 0.6180339887 + salt * 0.3819660113) % 1
@@ -100,7 +102,7 @@ end
 
 local function restore(rows)
     ghosts, nextId = {}, 0
-    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+    cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     for _, row in ipairs(rows or {}) do
         local id = row[1]
         ghosts[id] = project(id, row[2], row[3], row[4], row[5], row[6], 25)
@@ -315,14 +317,23 @@ local function considerConstraint(state, gap, leaderSpeed, isReal, stopGap, minG
     end
 end
 
+local function readXY(p)
+    return p.x, p.y
+end
+
 -- BeamNG returns signal positions as vec3 userdata (LuaJIT cdata), not as plain tables.
 local function hasXY(p)
     if type(p) == "table" then return type(p.x) == "number" and type(p.y) == "number" end
     if type(p) == "cdata" then
-        local ok, x, y = pcall(function() return p.x, p.y end)
+        local ok, x, y = pcall(readXY, p)
         return ok and type(x) == "number" and type(y) == "number"
     end
     return false
+end
+
+local function getSignalList(from, to)
+    local row = signals[from]
+    return row and row[to]
 end
 
 local function signalStop(ghost, nextEdge, dt)
@@ -341,10 +352,7 @@ local function signalStop(ghost, nextEdge, dt)
         local pe = k == 0 and ghost.edge or ((plan and plan[k]) or nextEdge)
         if not pe or dist > 60 then break end
         local visit = baseVisit + k
-        local ok, list = pcall(function()
-            local row = signals[pe.from]
-            return row and row[pe.to]
-        end)
+        local ok, list = pcall(getSignalList, pe.from, pe.to)
         if ok and type(list) == "table" then
             for _, sd in ipairs(list) do
                 if type(sd) == "table" then
@@ -525,9 +533,11 @@ local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state, cac
 end
 
 local function move(ghost, dt, grid, position, occupancy, cachedPositions)
+    local state = moveState
+    state.gap, state.leaderSpeed, state.isReal = math.huge, 0, false
+    state.stopGap, state.minGap = STOP_GAP_GHOST, MIN_GAP_GHOST
     local v = ghost.speed
     local reach = math.max(LOOK_AHEAD, math.min(MAX_LOOK_AHEAD, 12 + v * 1.8))
-    local state = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
     local baseSpeed = ghost.edge.speed * (ghost.v0mul or 1) * (0.85 + 0.5 * AGGRESSION)
     local desired = trafficLimit(grid, position, baseSpeed, reach, state, cachedPositions)
     local nextEdge = nextEdgeLimit(ghost, occupancy, grid, position, reach, state, cachedPositions)
@@ -605,7 +615,7 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions)
             break
         end
         ghost.s = ghost.s - ghost.edge.length
-        ghost.prevEdge, ghost.prevLane = ghost.edge, ghost.lane
+        ghost.prevEdge = ghost.edge
         ghost.edge, ghost.lane = edge, math.min(ghost.lane, #edge.lanes)
         ghost.edgeVisit = (ghost.edgeVisit or 0) + 1
         if ghost.signDone and ghost.signDone.visit < ghost.edgeVisit then
@@ -641,7 +651,7 @@ local function removeStuck()
 end
 
 local function advance(dt)
-    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+    cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     local grid, positions = indexPositions()
     local occupancy = laneOccupancy()
     for _, lanes in pairs(occupancy) do
@@ -656,29 +666,33 @@ local function advance(dt)
 end
 
 local function advanceStep(dt, slice, slices)
-    if slice == 1 or not cycleGrid then
+    if slice == 1 or not cycleGrid or not cycleBuckets or #cycleBuckets ~= slices then
         cycleGrid, cyclePositions = indexPositions()
         cycleOccupancy = laneOccupancy()
+        cycleBuckets = {}
+        for i = 1, slices do cycleBuckets[i] = {} end
+        for edge, lanes in pairs(cycleOccupancy) do
+            for lane, queue in pairs(lanes) do
+                local bucket = cycleBuckets[(edge.id + lane) % slices + 1]
+                bucket[#bucket + 1] = queue
+            end
+        end
     end
-    for edge, lanes in pairs(cycleOccupancy) do
-        for lane, queue in pairs(lanes) do
-            if (edge.id + lane) % slices + 1 == slice then
-                local leader
-                for i = #queue, 1, -1 do
-                    local ghost = queue[i]
-                    local position = cyclePositions[ghost]
-                    if ghosts[position.id] == ghost and not ghost.paused then
-                        ghost.leader = leader
-                        move(ghost, dt, cycleGrid, position, cycleOccupancy, cyclePositions)
-                        leader = ghost
-                    end
-                end
+    for _, queue in ipairs(cycleBuckets[slice]) do
+        local leader
+        for i = #queue, 1, -1 do
+            local ghost = queue[i]
+            local position = cyclePositions[ghost]
+            if ghosts[position.id] == ghost and not ghost.paused then
+                ghost.leader = leader
+                move(ghost, dt, cycleGrid, position, cycleOccupancy, cyclePositions)
+                leader = ghost
             end
         end
     end
     if slice == slices then
         removeStuck()
-        cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+        cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     end
 end
 
@@ -708,26 +722,29 @@ local function fill(limit, perPlayer, autoDistribute)
         else
             if index then counts[index] = (counts[index] or 0) + 1 end
             total = total + 1
-            if not ghost.paused then unpaused[#unpaused + 1] = { id = id, d2 = d2, focus = index } end
+            if not ghost.paused then
+                unpaused[#unpaused + 1] = { id = id, d2 = d2, focus = index, x = x, y = y }
+            end
         end
     end
     local overQuota = false
-    if automatic then
-        for i, quota in ipairs(quotas) do
-            if (counts[i] or 0) > quota then overQuota = true; break end
-        end
+    for i, quota in ipairs(quotas) do
+        if (counts[i] or 0) > quota then overQuota = true; break end
     end
     if total > limit or overQuota then
         table.sort(unpaused, function(a, b)
             if a.d2 == b.d2 then return a.id > b.id end
             return a.d2 > b.d2
         end)
+        local trimBudget = automatic and math.huge or MANUAL_TRIM_PER_FILL
         for _, entry in ipairs(unpaused) do
             local focus = entry.focus
-            if total > limit or (automatic and counts[focus] > quotas[focus]) then
+            if total > limit or (focus and counts[focus] > quotas[focus]) then
                 ghosts[entry.id] = nil
                 total = total - 1
                 if focus then counts[focus] = counts[focus] - 1 end
+                trimBudget = trimBudget - 1
+                if trimBudget == 0 then break end
             end
         end
     end
@@ -740,6 +757,37 @@ local function fill(limit, perPlayer, autoDistribute)
         end
     end
     if not hasFreeQuota then return spawned end
+
+    local spawnSpacing, spawnGrid = 6, {}
+    local function addSpawnPoint(x, y)
+        local ix, iy = math.floor(x / spawnSpacing), math.floor(y / spawnSpacing)
+        local column = spawnGrid[ix] or {}
+        spawnGrid[ix] = column
+        local cell = column[iy] or {}
+        column[iy] = cell
+        cell[#cell + 1] = { x = x, y = y }
+    end
+    local function hasSpawnSpace(x, y)
+        local ix, iy = math.floor(x / spawnSpacing), math.floor(y / spawnSpacing)
+        for cx = ix - 1, ix + 1 do
+            local column = spawnGrid[cx]
+            if column then
+                for cy = iy - 1, iy + 1 do
+                    local cell = column[cy]
+                    if cell then
+                        for _, point in ipairs(cell) do
+                            if (x - point.x) ^ 2 + (y - point.y) ^ 2 < spawnSpacing ^ 2 then return false end
+                        end
+                    end
+                end
+            end
+        end
+        return true
+    end
+    for _, entry in ipairs(unpaused) do
+        if ghosts[entry.id] then addSpawnPoint(entry.x, entry.y) end
+    end
+
     local keepDist = math.max(KEEP, MIN_DIST)
     local spawnMinDist = math.max(SPAWN_MIN, MIN_DIST)
     for i, focus in ipairs(foci) do candidates[i] = roads.nearby(focus[2], focus[3], SPAWN) end
@@ -775,18 +823,11 @@ local function fill(limit, perPlayer, autoDistribute)
                     if (x - obstacle.x) ^ 2 + (y - obstacle.y) ^ 2 < 15 ^ 2 then clear = false; break end
                 end
             end
-            if clear then
-                for _, other in pairs(ghosts) do
-                    if not other.paused then
-                        local ox, oy = ghostPose(other)
-                        if (x - ox) ^ 2 + (y - oy) ^ 2 < 36 then clear = false; break end
-                    end
-                end
-            end
-            if clear then
+            if clear and hasSpawnSpace(x, y) then
                 nextId = nextId + 1
                 candidate.cfgIdx = chooseConfig(nextId)
                 ghosts[nextId] = applyDriverProfile(nextId, candidate)
+                addSpawnPoint(x, y)
                 spawned[#spawned + 1] = nextId
                 total = total + 1
                 counts[closestFocus] = (counts[closestFocus] or 0) + 1
@@ -849,7 +890,7 @@ M.setObstacles = function(list) obstacles = list or {} end
 M.setSignals = function(mapSignals) signals = type(mapSignals) == "table" and mapSignals or nil end
 M.reset = function()
     ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
-    cycleGrid, cyclePositions, cycleOccupancy = nil, nil, nil
+    cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets = nil, nil, nil, nil
     setCatalog()
 end
 return M

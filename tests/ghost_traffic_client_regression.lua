@@ -73,6 +73,75 @@ do
     roads.nearby = nearby
     sim.reset()
 end
+do
+    local rows = {}
+    for id = 1, 10 do rows[id] = { id, id * 300, 120, 90, 120, 1 } end
+    for _, limits in ipairs({ { 10, 3 }, { 3, 10 } }) do
+        sim.setFoci({ { 1, 0, 0 } })
+        sim.restore(rows)
+        sim.pause(10)
+        sim.fill(10, 10, false)
+        assert(#sim.snapshot() == 10, "manual limit fixture starts full")
+
+        local limit, perPlayer = unpack(limits)
+        assert(#sim.fill(limit, perPlayer, false) == 0)
+        assert(#sim.snapshot() == 6 and sim.pose(5) and not sim.pose(6) and sim.pose(10),
+            "manual trim removes only the four farthest unpaused ghosts in one fill")
+        assert(#sim.fill(limit, perPlayer, false) == 0)
+        assert(#sim.snapshot() == 3 and sim.pose(1) and sim.pose(2) and sim.pose(10),
+            "manual trim converges while retaining the paused track")
+
+        assert(#sim.fill(0, perPlayer, false) == 0)
+        local remaining = sim.snapshot()
+        assert(#remaining == 1 and remaining[1][1] == 10, "zero global limit only retains the paused track")
+        sim.reset()
+    end
+end
+do
+    local nearby, closest, random = roads.nearby, roads.closest, math.random
+    local edge = {
+        a = vec3(-200, -7, 3), b = vec3(-136, -7, 3),
+        length = 64, dx = 1, dy = 0, lanes = { 0 }, speed = 12,
+    }
+    roads.nearby = function() return { edge } end
+    roads.closest = function(x) return edge, x - edge.a.x, 1 end
+
+    local function fillAt(xs, limit, automatic)
+        local attempt = 0
+        math.random = function(maximum)
+            if maximum then return 1 end
+            attempt = attempt + 1
+            local x = xs[attempt] or xs[#xs]
+            return (x - edge.a.x) / edge.length
+        end
+        local spawned = sim.fill(limit, limit, automatic)
+        math.random = random
+        return spawned
+    end
+
+    sim.setFoci({ { 1, 0, 0 } })
+    sim.restore({ { 1, -1810, -50, 90, 120, 1 } })
+    -- The first candidate is in a diagonally adjacent cell. The last is exactly 6 m from the first spawn.
+    local spawned = fillAt({ -179, -175, -174, -169 }, 3)
+    assert(#spawned == 2 and sim.pose(spawned[1]) == -175 and sim.pose(spawned[2]) == -169,
+        "fill rejects points within 6 m of existing and newly spawned cars")
+
+    sim.setFoci({ { 1, 0, 0 }, { 2, -360, 0 } })
+    sim.restore({ { 1, -1790, -70, 90, 120, 1 }, { 2, -1500, -70, 90, 120, 1 },
+        { 3, -1600, -70, 90, 120, 1 } })
+    spawned = fillAt({ -181 }, 3, true)
+    assert(not sim.pose(1) and #spawned == 1 and sim.pose(spawned[1]) == -181,
+        "a car trimmed to rebalance quotas does not block a spawn in the other focus")
+
+    sim.setFoci({ { 1, 0, 0 } })
+    sim.restore({ { 1, -1790, -70, 90, 120, 1 } })
+    sim.pause(1)
+    spawned = fillAt({ -179 }, 2)
+    assert(sim.pose(1) == -179 and #spawned == 1 and sim.pose(spawned[1]) == -179,
+        "a paused car does not block a spawn")
+    roads.nearby, roads.closest = nearby, closest
+    sim.reset()
+end
 math.randomseed(19)
 sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
 for _ = 1, 100 do sim.fill(36) end
@@ -205,6 +274,25 @@ do
     sim.restore({ rows[5] })
     for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
     assert(sim.pose(5) == atomicX and atomicX > otherX, "the atomic step still advances immediately by the full dt")
+
+    sim.restore({ rows[1] })
+    local _, _, lane = roads.closest(startX, startY, 1, 0, 10)
+    local resizedSlice = (sharedEdge.id + lane) % 8 + 1
+    assert(resizedSlice > 1)
+    sim.advanceStep(0.1, 1, 4)
+    sim.resume(1, rows[1][2], rows[1][3], rows[1][4], rows[1][5], rows[1][6])
+    local replacementX, movedX = sim.pose(1), nil
+    for slice = 2, 8 do
+        sim.advanceStep(0.1, slice, 8)
+        if slice < resizedSlice then
+            assert(sim.pose(1) == replacementX, "resizing keeps the replacement in its new slice")
+        elseif slice == resizedSlice then
+            movedX = sim.pose(1)
+            assert(movedX > replacementX, "resizing reindexes the replacement between slices")
+        else
+            assert(sim.pose(1) == movedX, "the replacement only moves once after resizing")
+        end
+    end
     sim.reset()
 end
 
@@ -400,11 +488,81 @@ render.setShell(3, 12, 14, 5, 1, 0)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 assert(rays == raysBeforeShell and position.x == 12 and position.y == 14 and position.z == 5, "shell draws directly without raycast")
 render.receive({})
+local transformsBeforeShell = transformed
 render.update(0, vec3(0, 0, 3), "traffic.dae")
-assert(position.x == 12 and position.y == 14 and position.z == 5, "shell survives missing snapshot row until hidden")
+assert(transformed == transformsBeforeShell + 1 and position.x == 12 and position.y == 14 and position.z == 5,
+    "shell draws without a snapshot row")
 render.hideGhost(3)
+render.setShell(3, 12, 14, 5, 1, 0)
+render.update(0, vec3(0, 0, 3), "traffic.dae")
+assert(transformed == transformsBeforeShell + 1, "shell without a track stays hidden")
 render.reset()
 assert(deleted == allocated, "teardown also deletes pooled TSStatic objects")
+do
+    local originalCreate = createObject
+    local deleteAttempts, activeDeletes = 0, 0
+    local failNextDelete = false
+    createObject = function(kind)
+        local object = originalCreate(kind)
+        local setHidden, delete = object.setHidden, object.delete
+        object.setHidden = function(self, hidden)
+            self.hidden = hidden
+            setHidden(self, hidden)
+        end
+        object.delete = function(self)
+            deleteAttempts = deleteAttempts + 1
+            if not self.hidden then activeDeletes = activeDeletes + 1 end
+            if failNextDelete then
+                failNextDelete = false
+                error("TSStatic already deleted")
+            end
+            delete(self)
+        end
+        return object
+    end
+
+    local camera = vec3(0, 0, 3)
+    local shapes = { "traffic.dae", "custom.dae" }
+    local initialAllocated, initialDeleted = allocated, deleted
+    for id = 1, 8 do
+        render.setShell(id, id, 0, 3, 1, 0, 1)
+        render.setShell(id + 8, id, 5, 3, 1, 0, 2)
+    end
+    render.update(0, camera, shapes)
+    assert(allocated == initialAllocated + 16 and deleteAttempts == 0, "active objects do not count toward the idle cap")
+    for id = 2, 8 do
+        render.hideGhost(id)
+        render.hideGhost(id + 8)
+    end
+    assert(deleteAttempts == 0, "releasing objects defers trimming until update")
+
+    failNextDelete = true
+    render.update(0, camera, shapes)
+    assert(deleteAttempts == 1 and deleted == initialDeleted, "update catches a delete error without trimming a second object")
+    render.update(0)
+    assert(deleteAttempts == 2, "update can trim idle objects without drawing")
+    for tick = 3, 6 do
+        render.update(0, camera, shapes)
+        assert(deleteAttempts == tick, "update trims only one idle object across all shapes")
+    end
+    render.update(0, camera, shapes)
+    assert(deleteAttempts == 6 and deleted == initialDeleted + 5 and activeDeletes == 0,
+        "trimming tolerates a delete error and stops at four idle objects per shape")
+
+    local beforeReuse = renderDataUpdates
+    for id = 2, 5 do
+        render.showGhost(id)
+        render.showGhost(id + 8)
+        render.setShell(id, id, 0, 3, 1, 0, 1)
+        render.setShell(id + 8, id, 5, 3, 1, 0, 2)
+    end
+    render.update(0, camera, shapes)
+    assert(allocated == initialAllocated + 16 and renderDataUpdates == beforeReuse + 8,
+        "all four retained objects per shape are reused")
+    render.reset()
+    assert(deleteAttempts == 16, "reset deletes all remaining objects")
+    createObject = originalCreate
+end
 do
     render.receive({
         { 1, 130, 240, 90, 25, 2 },
@@ -526,13 +684,23 @@ do
 end
 do
     local createStatic, makeVec3 = createObject, vec3
-    local fields = {}
+    local lamps, enabledWrites = {}, 0
     createObject = function(kind)
         if kind ~= "SpotLight" then return createStatic(kind) end
-        return {
-            setField = function(_, name, _, value) fields[name] = value end,
-            setPosRot = function() end, registerObject = function() end, delete = function() end,
+        local lamp = {
+            fields = {},
+            setField = function(self, name, _, value)
+                self.fields[name] = value
+                if name == "isEnabled" then enabledWrites = enabledWrites + 1 end
+            end,
+            setPosRot = function(self, x, y, z, qx, qy, qz)
+                self.x, self.y, self.z = x, y, z
+                self.qx, self.qy, self.qz = qx, qy, qz
+            end,
+            registerObject = function() end, delete = function() end,
         }
+        lamps[#lamps + 1] = lamp
+        return lamp
     end
     vec3 = function(x, y, z)
         local v = makeVec3(x, y, z)
@@ -540,19 +708,58 @@ do
         return v
     end
     quatFromDir = function(direction) return direction end
-    core_environment = { getLightState = function() return { isNight = true } end }
+    local isNight = true
+    core_environment = { getLightState = function() return { isNight = isNight } end }
+    local camera = vec3(0, 0, 3)
     render.setShell(7, 500, 0, 5, 1, 0)
     render.setShell(8, 115, 0, 5, 1, 0)
     render.setSettings({ ghostSpawnRadius = 340, ghostLampDist = 100, ghostLampScale = 25 })
     local before = allocated
-    render.update(0, vec3(0, 0, 3), "traffic.dae")
-    assert(allocated == before + 1 and not fields.brightness, "the far shell and lights stay outside their radii")
+    render.update(0, camera, "traffic.dae")
+    assert(allocated == before + 1 and #lamps == 0, "the far shell and lights stay outside their radii")
     render.setSettings({ ghostSpawnRadius = 400, ghostLampDist = 120, ghostLampScale = 25 })
-    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    render.update(0, camera, "traffic.dae")
+    local fields = lamps[1].fields
     assert(allocated == before + 2 and tonumber(fields.brightness) == 0.7 and fields.isEnabled == "true")
     render.setSettings({ ghostSpawnRadius = 400, ghostLampDist = 50, ghostLampScale = 50 })
-    render.update(0, vec3(0, 0, 3), "traffic.dae")
+    render.update(0, camera, "traffic.dae")
     assert(tonumber(fields.brightness) == 1.4 and fields.isEnabled == "false", "existing lamps update and turn off")
+
+    render.reset()
+    lamps, enabledWrites = {}, 0
+    render.setSettings({ ghostLampDist = 120, ghostLampScale = 50 })
+    -- The tracked shell is visited before the untracked shell at the same distance.
+    render.receive({ { 1, 800, 0, 0, 0, 1 } })
+    render.setShell(1, 80, 0, 5, 0, -1)
+    render.setShell(2, -80, 0, 5, 0, 1)
+    for i = 1, 7 do render.setShell(i + 2, i * 10, 0, 5, 0, 1) end
+    render.setShell(10, 90, 0, 5, 1, 0)
+    render.setShell(11, 100, 0, 5, 1, 0)
+    render.update(0, camera, "traffic.dae")
+    assert(#lamps == 8 and enabledWrites == 8, "night creates and enables only the closest eight lamps")
+    local selected = {}
+    for _, lamp in ipairs(lamps) do
+        assert(not selected[lamp.x] and lamp.z == 5.65 and tonumber(lamp.fields.brightness) == 1.4,
+            "selected lamps retain their height and configured brightness")
+        local hy = lamp.x == 80 and -1 or 1
+        assert(lamp.y == hy * 2 and lamp.qx == 0 and lamp.qy == hy and lamp.qz == -0.05,
+            "lamp offset and direction follow the selected shell")
+        selected[lamp.x] = true
+    end
+    for i = 1, 8 do assert(selected[i * 10], "closest lamps include the first shell at the cutoff distance") end
+
+    render.update(0.1, camera, "traffic.dae")
+    assert(enabledWrites == 8, "active lamps stay enabled without repeated writes")
+    isNight = false
+    render.update(0.5, camera, "traffic.dae")
+    assert(enabledWrites == 16, "daylight disables each active lamp once")
+    for _, lamp in ipairs(lamps) do assert(lamp.fields.isEnabled == "false") end
+    render.update(0.5, camera, "traffic.dae")
+    render.update(0.1, camera, "traffic.dae")
+    assert(enabledWrites == 16, "daylight frames do not repeat isEnabled writes")
+    isNight = true
+    render.update(0.5, camera, "traffic.dae")
+    assert(#lamps == 8 and enabledWrites == 24, "night re-enables the existing lamps")
     render.reset()
     render.setSettings()
     createObject, vec3, quatFromDir, core_environment = createStatic, makeVec3, nil, nil
@@ -575,6 +782,44 @@ render.receive({ { 1, 100, 0, 90, 0, 0 } })
 render.update(0.14)
 assert(math.abs(render.getPose(1).x - 5) < 0.001, "a late packet lengthens the smoothed interpolation span")
 render.reset()
+
+do
+    nodes = {
+        a = { pos = vec3(-150, -10, 10), links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(150, -10, 10) },
+        c = { pos = vec3(-150, 10, 10), links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(150, 10, 10) },
+    }
+    assert(roads.build())
+    local candidates = roads.nearby(0, 0, 20)
+    assert(#candidates == 2 and candidates[1].from == "a" and candidates[2].from == "c",
+        "nearby returns each multi-cell edge once, in cell order")
+
+    local first = candidates[1]
+    local start = first.a
+    local reads = 0
+    first.a = setmetatable({}, { __index = function(_, key)
+        if key == "x" then reads = reads + 1 end
+        return start[key]
+    end })
+    local narrow = roads.closest(50, -10, 1, 0, 2)
+    assert(narrow == first and reads > 0, "single-cell lookup evaluates the first edge")
+    local singleCellReads = reads
+    reads = 0
+    local edge, distance, lane = roads.closest(0, 0, 1, 0, 20)
+    first.a = start
+    assert(edge == first and distance == 150 and lane == 1, "closest keeps the first equally scored edge")
+    assert(reads == singleCellReads, "closest evaluates a multi-cell edge only once")
+
+    nodes = { c = nodes.c, d = nodes.d }
+    assert(roads.build())
+    local replacement = roads.closest(0, 0, 1, 0, 20)
+    assert(replacement and replacement.from == "c" and replacement ~= candidates[2],
+        "rebuilding after a graph change discards old candidates")
+    roads.reset()
+    assert(not roads.closest(0, 0, 1, 0, 20) and #roads.nearby(0, 0, 20) == 0, "reset clears the road grid")
+    assert(roads.build() and roads.closest(0, 0, 1, 0, 20), "lookups work after rebuilding the reset graph")
+end
 
 -- Roads width interpolation, reverse-lane minimum offset, roll profile, bridge guard, and ray budget.
 nodes = {
@@ -639,7 +884,7 @@ do
     local limit = 4000
     nodes = {
         a = { pos = vec3(0, 0, 10), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
-        b = { pos = vec3(limit * roads.PSTEP, 0, 10), radius = 4 },
+        b = { pos = vec3(3 * limit * roads.PSTEP, 0, 10), radius = 4 },
     }
     assert(roads.build())
     local edge = roads.closest(0, 0, 1, 0, 10)
@@ -654,8 +899,21 @@ do
     roads.profile(edge, limit * roads.PSTEP, 1)
     roads.profile(edge, limit * roads.PSTEP, 1)
     assert(budgetRays == 3 * (limit + 1), "overflow inserts and retains the latest profile")
+    roads.profile(edge, roads.PSTEP, 1)
+    assert(budgetRays == 3 * (limit + 1), "overflow retains the second-oldest profile")
     roads.profile(edge, 0, 1)
     assert(budgetRays == 3 * (limit + 2), "overflow evicts the earliest profile")
+    roads.profile(edge, roads.PSTEP, 1)
+    assert(budgetRays == 3 * (limit + 3), "the next insertion evicts the second-oldest profile")
+    for i = limit + 1, 3 * limit do
+        roads.beginFrame()
+        roads.profile(edge, i * roads.PSTEP, 1)
+    end
+    assert(budgetRays == 3 * (3 * limit + 3), "insertion continues after the FIFO head wraps")
+    roads.profile(edge, (2 * limit + 1) * roads.PSTEP, 1)
+    assert(budgetRays == 3 * (3 * limit + 3), "the oldest of the last 4000 samples remains cached")
+    roads.profile(edge, 2 * limit * roads.PSTEP, 1)
+    assert(budgetRays == 3 * (3 * limit + 4), "the previous sample has been evicted after wrapping")
 end
 
 -- Render pitch/roll on sloped banked road in near (< 70 m) and mid (70-160 m) zones.
@@ -881,6 +1139,65 @@ do
     cars = states()
     assert(cars[1] and cars[1][5] == 0 and cars[1][2] <= -80,
         "cdata sd.pos: ghost stops at a red traffic signal")
+
+    nodes = {
+        a = nodes.a,
+        b = nodes.b,
+        c = { pos = vec3(-40, 100, 3), links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(200, 100, 3) },
+    }
+    assert(roads.build())
+    local start = { { 1, -180, 0, 90, 100, 1 }, { 2, -180, 1000, 90, 100, 1 } }
+    for _, action in ipairs({ 2, 3 }) do
+        local list = {
+            { action = action, pos = malformedPos },
+            { action = action, pos = cdataPos(-5, 0, 3) },
+        }
+        local row = setmetatable({}, { __index = { b = list } })
+        local failedLookups = 0
+        local mapSignals = setmetatable({}, { __index = function(_, from)
+            if from == "a" then return row end
+            failedLookups = failedLookups + 1
+            error("fixture: signal lookup unavailable")
+        end })
+        local trajectory = {}
+        sim.setSignals(mapSignals)
+        sim.restore(start)
+        for tick = 1, 75 do
+            sim.advance(0.15)
+            trajectory[tick] = {
+                rows = states(),
+                { sim.pose(1) },
+                { sim.pose(2) },
+            }
+        end
+
+        sim.restore(start)
+        failedLookups = 0
+        local held, released = 0, false
+        for tick, expected in ipairs(trajectory) do
+            local slices = tick % 2 == 0 and 3 or 4
+            for slice = 1, slices do sim.advanceStep(0.15, slice, slices) end
+            local actual = states()
+            for id = 1, #start do
+                for i, value in ipairs({ sim.pose(id) }) do
+                    assert(value == expected[id][i], "atomic and sliced steps keep the same pose over multiple cycles")
+                end
+                assert(actual[id][5] == expected.rows[id][5], "atomic and sliced steps keep the same speed")
+            end
+            local x, speed = actual[1][2], actual[1][5]
+            if speed <= 3 and x <= -80 then held = held + 1 end
+            if held >= 8 and x > -20 and speed > 0 then released = true end
+        end
+        assert(failedLookups > 0 and sim.pose(2) > 50, "a failed signal lookup leaves the other ghost moving")
+        local stopped = states()[1]
+        if action == 2 then
+            assert(stopped[5] == 0 and stopped[2] <= -80, "sliced steps hold the ghost at a red signal")
+        else
+            assert(held >= 8, "sliced steps hold the ghost at a STOP sign")
+            assert(released, "sliced steps release the ghost after a STOP sign")
+        end
+    end
     sim.setSignals(nil)
 end
 sim.restore({ { 1, 399, 0, 90, 0, 0 } })
@@ -1238,6 +1555,7 @@ serialize = function() error("serialize must not be used for spawn config") end
 local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
 bake.update(0, nil, true)
 assert(not bake.getStatus(nil, true), "a missing position does not start a bake notice")
+bake.update(0, nil, true)
 bake.update(1, vec3(0, 0, 0), true)
 assert(bake.getStatus(vec3(0, 0, 0), true) == "baking", "bake stays busy during retry cooldown")
 assert(configReads[1] == "/vehicles/simple_traffic/vivace_base.pc", "jsonReadFile uses VFS-rooted path")
@@ -1301,10 +1619,37 @@ spawn.spawnVehicle = function()
     }
 end
 local dae, shape
+local cacheData = {}
+local originalOpen = io.open
+io.open = function(path, mode)
+    if not path:match("^/settings/beamjoy/ghostTraffic/") then return originalOpen(path, mode) end
+    local data = cacheData[path]
+    if not data then return nil end
+    local position = 0
+    return {
+        read = function(_, count)
+            if position >= #data then return nil end
+            local chunk = data:sub(position + 1, position + count)
+            position = position + #chunk
+            return chunk
+        end,
+        seek = function(_, from, offset)
+            assert(from == "set" or from == "end")
+            position = (from == "end" and #data or 0) + (offset or 0)
+            return position
+        end,
+        close = function() end,
+    }
+end
 FS.directoryCreate = function() end
 FS.fileExists = function(_, path) return path == shape or path == "/settings/beamjoy/ghostTraffic/vivace_base_v2.dae" end
-writeFile = function(path, data) shape, dae = path, data end
+writeFile = function(path, data) shape, dae, cacheData[path] = path, data, data end
+local function prepareStockBake()
+    bake.update(0, nil, false)
+    bake.update(0, nil, false)
+end
 invalidIndexRange = true
+prepareStockBake()
 local rejected = bake.update(1, vec3(0, 0, 0), true)
 assert(rejected.default == nil and shape == nil and freedMeshes == 1, "invalid GPU range rejects the bake")
 bake.reset()
@@ -1317,11 +1662,16 @@ spawn.spawnVehicle = function()
         delete = function() removedSource = true end,
     }
 end
-assert(bake.update(1, vec3(0, 0, 0), true).default == nil and removedSource,
+prepareStockBake()
+bake.update(1, vec3(0, 0, 0), true)
+assert(bake.update(0, vec3(0, 0, 0), true).default == nil and removedSource,
     "the bake handles a source that fails getID")
 bake.reset()
 spawn.spawnVehicle = spawnValidSource
+prepareStockBake()
 local baked = bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v6%.dae$"))
 local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
 for _, name in ipairs({ "base00", "start01", "nulldetail4" }) do
@@ -1364,10 +1714,13 @@ bake.setCatalog({
     { model = "agenty_traffic_fixture", config = "sub/van" },
 })
 local partial = bake.update(0, nil, false)
+for _ = 1, 3 do bake.update(0, nil, false) end
 assert(partial[2] == cached and partial.default == cached and partial[1] == nil and partial[3] == nil)
 for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
 assert(invalidReads == 5 and partial[1] == nil and partial[3] == nil)
 bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(partial[3] and partial[3]:match("sub~van_v6%.dae$") and partial.default == cached)
 assert(materialsLoaded["/vehicles/agenty_traffic_fixture/main.materials.json"] == 1)
 assert(materialsLoaded["/vehicles/simple_traffic/main.materials.json"] == 1)
@@ -1379,6 +1732,7 @@ bake.reset()
 bake.setCatalog(missingCatalog)
 FS.fileExists = function(_, path) return path == fallbackPath end
 local fallbackShapes = bake.update(0, nil, false)
+bake.update(0, nil, false)
 assert(fallbackShapes.default == fallbackPath and fallbackShapes[1] == nil,
     "cached fallback is default without occupying a host catalog index")
 local fallbackCam = vec3(0, 0, 3)
@@ -1415,9 +1769,12 @@ spawn.spawnVehicle = function(model, config)
         getDirectionVectorUp = function() return vec3(0, 0, 1) end }
 end
 local noFallback = bake.update(0, nil, false)
+bake.update(0, nil, false)
 assert(noFallback.default == nil and noFallback[1] == nil)
 for _ = 1, 5 do bake.update(2, vec3(0, 0, 0), true) end
 bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(fallbackBakes > 0 and noFallback.default == fallbackPath and noFallback[1] == nil,
     "fallback is baked after catalog attempts without replacing catalog indices")
 
@@ -1432,13 +1789,16 @@ spawn.spawnVehicle = function()
         getDirectionVectorUp = function() return vec3(0, 0, 1) end }
 end
 local replacing = bake.update(0, nil, false)
+bake.update(0, nil, false)
 assert(replacing.default == fallbackPath and replacing[1] == nil)
-for _ = 1, 2 do bake.update(1, vec3(0, 0, 0), true) end
+bake.update(1, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
+bake.update(0, vec3(0, 0, 0), true)
 assert(replacing[1] == shape and replacing.default == shape,
     "baked catalog default replaces the cached fallback")
 
 local snapHandler, statePublishes = nil, 0
-local malformedPacket, snapshotIds, handlers, meta = nil, {}, {}, {}
+local malformedPacket, snapshotIds, handlers = nil, {}, {}
 local catalogs = {}
 local function noop() end
 local callOrder = {}
@@ -1494,9 +1854,8 @@ be.getObjectCount = function() return 0 end
 beamjoy_communications = {
     addHandler = function(name, callback) handlers[name] = callback; return name end,
     removeHandler = noop,
-    send = function(name, gen, ids)
-        if name == "ghostTrafficMeta" then meta[#meta + 1] = { gen, ids } end
-        if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, ids } end
+    send = function(name, gen, rows)
+        if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, rows } end
     end,
 }
 local files = {
@@ -1565,10 +1924,15 @@ for _, bad in ipairs({ { "snapshot", 5, "bad", 1, 1, {} }, { "snapshot", 5, 1, "
     malformedPacket = bad
     assert(pcall(snapHandler, "malformed"), "malformed snapshot fields are ignored")
 end
-handlers.ghostTrafficHostAssign({ generation = 5, lastSnapshot = {}, foci = {}, selection = selection })
-snapshotIds = { 42 }
-callOrder = {}
-ghostTraffic.onUpdate(4, 0.02)
+do
+    local assignment = { generation = 5, lastSnapshot = {}, foci = {}, selection = selection }
+    handlers.ghostTrafficHostAssign(assignment)
+    snapshotIds = { 42 }
+    callOrder = {}
+    ghostTraffic.onUpdate(4, 0.02)
+    assert(#catalogs == 1 and assignment.selection == nil and assignment.lastSnapshot == nil,
+        "the host releases the selection and initial snapshot after use")
+end
 assert(callOrder[1] == "beginFrame" and callOrder[2] == "pool" and callOrder[3] == "render",
     "onUpdate resets ray budget once before pool and render updates")
 assert(poolPos == ownPos and poolVehicle == ownVehicle and renderPos == cameraPos,
@@ -1602,25 +1966,8 @@ assert(present["van:regional/van"] and modelWeights.agenty_traffic_fixture > mod
 assert(not present["simple_traffic:sedan_parked"] and not present["trailer:base"] and not present["van:missing"])
 handlers.ghostTrafficCatalog(5, firstCatalog)
 beamjoy_ghostTrafficPool.update = origPoolUpdate
-assert(#meta == 0)
-ghostTraffic.onUpdate(1)
-assert(#meta == 1 and meta[1][1] == 5 and #meta[1][2] == 1 and meta[1][2][1] == 42)
-ghostTraffic.onUpdate(6)
-assert(#meta == 2 and meta[2][2][1] == 42, "metadata is retried until the server echoes it")
-handlers.ghostTrafficMeta(5, { 42 }, "simple_traffic", 1)
-snapshotIds = { 42, 43 }
-ghostTraffic.onUpdate(4)
-assert(#meta == 2, "new IDs wait until five seconds elapse since the previous batch")
-ghostTraffic.onUpdate(1)
-assert(#meta == 3 and #meta[3][2] == 1 and meta[3][2][1] == 43)
-snapshotIds = {}
-ghostTraffic.onUpdate(1)
-snapshotIds = { 42 }
-ghostTraffic.onUpdate(4)
-assert(#meta == 4 and meta[4][2][1] == 42, "removed IDs are no longer marked as seen")
 handlers.ghostTrafficHostAssign({ generation = 6, lastSnapshot = {}, foci = {} })
 ghostTraffic.onUpdate(5)
-assert(#meta == 5 and meta[5][1] == 6 and meta[5][2][1] == 42)
 assert(#catalogs == 2 and #catalogs[2][2] == 2, "the host proposes at most once per generation")
 selection.models = { "vehGroup:regional", "agenty_traffic_fixture", "simple_traffic" }
 handlers.ghostTrafficHostAssign({ generation = 7, lastSnapshot = {}, foci = {}, selection = selection })
@@ -1633,10 +1980,14 @@ handlers.ghostTrafficHostAssign({ generation = 8, lastSnapshot = {}, foci = {},
     selection = { models = { "simple_traffic" }, smartSelection = true } })
 ghostTraffic.onUpdate(1)
 assert(catalogs[4][2][1].config == "vivace_base" and catalogs[4][2][1].weight > catalogs[4][2][2].weight)
-handlers.ghostTrafficHostAssign({ generation = 9, lastSnapshot = {}, foci = {},
-    catalog = firstCatalog, catalogConfirmed = true })
-ghostTraffic.onUpdate(1)
-assert(#catalogs == 4, "a replacement host keeps the confirmed catalog")
+do
+    local assignment = { generation = 9, lastSnapshot = {}, foci = {},
+        catalog = firstCatalog, catalogConfirmed = true, selection = selection }
+    handlers.ghostTrafficHostAssign(assignment)
+    assert(assignment.selection == nil, "a confirmed host assignment does not retain a selection")
+    ghostTraffic.onUpdate(1)
+    assert(#catalogs == 4, "a replacement host keeps the confirmed catalog")
+end
 handlers.ghostTrafficCatalog(10, firstCatalog)
 handlers.ghostTrafficState({ active = true, generation = 10, catalogConfirmed = false })
 handlers.ghostTrafficHostAssign({ generation = 10, lastSnapshot = {}, foci = {}, selection = selection })
@@ -1774,7 +2125,7 @@ do
     ghostTraffic.onUpdate(0)
     assert(#packets == 12, "clearing and reassigning discards pending chunks")
     ghostTraffic.onUpdate(0.2)
-    assert(#packets == 14 and packets[13][1] == 20)
+    assert(#packets == 14 and packets[13][1] == 20 and packets[13][2] == 1)
     handlers.ghostTrafficState({ active = true, generation = 21 })
     handlers.ghostTrafficHostAssign({ generation = 21, lastSnapshot = {}, foci = {} })
     ghostTraffic.onUpdate(0)
@@ -1794,7 +2145,6 @@ do
         assert(packet[2] == packets[1][2] and packet[3] == part and packet[4] == 20 and #packet[5] == 50,
             "the client sends at most 1000 rows in order")
     end
-    assert(#meta[#meta][2] == 300, "client keeps the metadata batches capped at 300 IDs")
 
     for count = 1, 20 do
         packets, snapshotIds = {}, {}
@@ -1819,19 +2169,45 @@ do
     handlers.ghostTrafficState({ active = true, generation = 21 })
     ghostTraffic.onUpdate(0)
     assert(#packets == 7, "disabling traffic immediately discards pending chunks")
+
+    local previousSeq = packets[7][2]
+    snapshotIds = {}
+    handlers.ghostTrafficHostAssign({ generation = 21, lastSnapshot = {}, foci = {} })
+    ghostTraffic.onUpdate(0.2)
+    assert(#packets == 8 and packets[8][1] == 21 and packets[8][2] == previousSeq + 1,
+        "reassigning the same generation continues the snapshot sequence")
 end
 do
     local hostSim = package.loaded["ge/extensions/beamjoy/ghostTrafficSim"]
+    local hostRoads = package.loaded["ge/extensions/beamjoy/ghostTrafficRoads"]
+    local buildRoads, sendPacket = hostRoads.build, TriggerServerEvent
     local changes = {}
-    hostSim.restore = function() changes[#changes + 1] = { "restore" } end
+    hostSim.restore = function(rows) changes[#changes + 1] = { "restore", rows } end
     hostSim.pause = function(...) changes[#changes + 1] = { "pause", ... } end
     hostSim.resume = function(...) changes[#changes + 1] = { "resume", ... } end
     local row = { 1, 250, 120, 90, 100, 1 }
-    handlers.ghostTrafficHostAssign({ generation = 22, lastSnapshot = { row }, foci = {} })
+    local initialSnapshot = { row }
+    local assignment = { generation = 22, lastSnapshot = initialSnapshot, foci = {} }
+    local sent = 0
+    TriggerServerEvent = function(event, data)
+        sendPacket(event, data)
+        sent = sent + 1
+    end
+    hostRoads.build = function() return false end
+    handlers.ghostTrafficHostAssign(assignment)
     handlers.ghostTrafficSimPause(22, 1, row)
-    assert(#changes == 0, "pause waits for the host to restore its initial snapshot")
+    ghostTraffic.onUpdate(0.2)
+    assert(#changes == 0 and sent == 0 and assignment.lastSnapshot == initialSnapshot,
+        "unready roads preserve the initial snapshot and delay restore, pause and transmission")
+    hostRoads.build = buildRoads
     ghostTraffic.onUpdate(0)
-    assert(#changes == 2 and changes[1][1] == "restore" and changes[2][3] == row)
+    assert(#changes == 2 and changes[1][1] == "restore" and changes[1][2] == initialSnapshot
+        and changes[2][3] == row and assignment.lastSnapshot == nil and sent == 1,
+        "ready roads restore and release the initial snapshot before transmission")
+    hostRoads.build = function() return false end
+    ghostTraffic.onUpdate(0.2)
+    assert(#changes == 2 and sent == 2, "a released snapshot does not block transmission when roads are unready")
+    hostRoads.build, TriggerServerEvent = buildRoads, sendPacket
 
     changes = {}
     handlers.ghostTrafficHostAssign({ generation = 23, lastSnapshot = { row }, foci = {} })
@@ -1914,6 +2290,10 @@ do
     local function assertStopped()
         assert(#loading == 2 and loading[1] == true and loading[2] == false, "loading starts and stops exactly once")
     end
+    local function prepareClientBake()
+        client.onUpdate(0)
+        client.onUpdate(0)
+    end
     client.onInit()
     start()
     client.onUpdate(0)
@@ -1925,6 +2305,9 @@ do
     client.onUpdate(0.1)
     assert(#loading == 1 and #toasts == 1 and toasts[1] == "translated " .. bakeKey and bakeAttempts == 1)
     client.onUpdate(2)
+    client.onUpdate(0)
+    assert(#loading == 1 and #toasts == 1, "the bake notice remains through capture and write")
+    client.onUpdate(0)
     assert(#loading == 1 and #toasts == 2 and toasts[2] == "translated " .. poolKey and bakeAttempts == 2,
         "bake retry moves directly to the spawn notice")
     for i = 1, 2 do
@@ -1961,6 +2344,7 @@ do
     client.onServerLeave()
 
     start()
+    prepareClientBake()
     client.onUpdate(0.1)
     assert(mp.onVehicleSpawned ~= originalHook and #toasts == 1)
     handlers.ghostTrafficState({ active = false, generation = gen })
@@ -1980,6 +2364,7 @@ do
     gen = gen + 1
 
     start()
+    prepareClientBake()
     client.onUpdate(0.1)
     client.onClientEndMission()
     client.onServerLeave()
@@ -1987,10 +2372,13 @@ do
     assert(mp.onVehicleSpawned == originalHook, "mission end restores the hook during an active bake")
 
     start()
+    prepareClientBake()
     client.onUpdate(0.1)
     local beforeDeletes, beforeHooks = deletes, hookUpdates
     failDelete = true
-    local ok, err = pcall(client.onUpdate, 1)
+    client.onUpdate(1)
+    client.onUpdate(0)
+    local ok, err = pcall(client.onUpdate, 0)
     assert(not ok and err:find("source delete failed", 1, true))
     assertStopped()
     client.onClientEndMission()
@@ -2000,6 +2388,7 @@ do
 
     start()
     failSpawn = true
+    prepareClientBake()
     client.onUpdate(0.1)
     failHook, beforeHooks = true, hookUpdates
     ok, err = pcall(client.onUpdate, 2)
@@ -2036,4 +2425,5 @@ do
     assertStopped()
     assert(not objects[poolIds[1]], "unload removes the pending pool vehicle")
 end
+io.open = originalOpen
 print("ghost traffic client regression PASS")

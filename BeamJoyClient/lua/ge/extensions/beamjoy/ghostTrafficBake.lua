@@ -20,6 +20,7 @@ local NOT_WHEEL_MESH = { "spare" }
 local WHEEL_MAT = { "tire", "tyre", "wheel" }
 local vehicle, elapsed, catalog
 local shapes, queue, loadedModels = {}, nil, {}
+local prepareIndex, pendingWrite, pendingFinish
 local retryAt, retryClock, attempts, cursor = 0, 0, 0, 1
 local catalogDefaultReady, fallbackQueued = false, false
 local MAX_ATTEMPTS, RETRY_COOLDOWN = 5, 2
@@ -176,7 +177,8 @@ local function capture(mesh, veh)
                             local z = p:dot(up)
                             bottom = math.min(bottom, z)
                             if isTyre and z < tyreBottom then tyreBottom = z end
-                            append(output.positions, p:dot(right), p:dot(forward), z)
+                            append(output.positions, p:dot(right), p:dot(forward))
+                            output.positions[#output.positions + 1] = z
                             append(output.normals, n:dot(right), n:dot(forward), n:dot(up))
                             append(output.uvs, uvs[2 * vid], 1 - uvs[2 * vid + 1])
                         end
@@ -204,16 +206,17 @@ local function capture(mesh, veh)
     for _, meshes in pairs(groups) do
         for _, output in pairs(meshes) do
             for i = 3, #output.positions, 3 do
-                output.positions[i] = string.format("%.5f", tonumber(output.positions[i]) - anchor)
+                output.positions[i] = string.format("%.5f", output.positions[i] - anchor)
             end
         end
     end
-    return collada(groups)
+    return groups
 end
 
 local function removeSource()
     local source, restore = vehicle, restoreSpawnHook
     vehicle, restoreSpawnHook = nil, nil
+    pendingWrite, pendingFinish = nil, nil
     local restored, restoreError = true, nil
     if restore then
         restored, restoreError = pcall(restore)
@@ -276,50 +279,73 @@ end
 
 local function setCatalog(entries)
     removeSource()
-    catalog, shapes, queue = entries, {}, nil
+    catalog, shapes, queue, prepareIndex = entries, {}, {}, 1
     cursor, attempts, retryAt = 1, 0, 0
     catalogDefaultReady, fallbackQueued = false, false
     return shapes
 end
 
+local function loadMaterials(model)
+    if loadedModels[model] or not loadJsonMaterialsFile then return end
+    for _, path in ipairs(FS:findFiles("/vehicles/" .. model .. "/", "*.materials.json", -1, false, false) or {}) do
+        local ok, err = pcall(loadJsonMaterialsFile, path)
+        if not ok and log then log("W", "BeamJoy Ghost Traffic", tostring(err)) end
+    end
+    loadedModels[model] = true
+end
+
+local function isValidCache(path, expectedSize)
+    if not FS:fileExists(path) or not io or type(io.open) ~= "function" then return false end
+    local opened, file = pcall(io.open, path, "rb")
+    if not opened or not file then return false end
+
+    local checked, valid = pcall(function()
+        local size = file:seek("end")
+        if not size or size < #"<COLLADA></COLLADA>" or (expectedSize and size ~= expectedSize) then return false end
+        if not file:seek("set", 0) then return false end
+        -- The exporter writes a single line. Read only enough to cover the XML declaration and root tag.
+        local head = file:read(math.min(256, size))
+        if not head or not head:gsub("^%s*<%?xml%s.-%?>", ""):match("^%s*<COLLADA[%s>]") then return false end
+
+        local tailSize = math.min(64, size)
+        if not file:seek("set", size - tailSize) then return false end
+        local tail = file:read(tailSize)
+        return tail and #tail == tailSize and tail:match("</COLLADA>%s*$") ~= nil
+    end)
+    pcall(function() file:close() end)
+    return checked and valid
+end
+
 local function prepareQueue()
-    queue = {}
-    for index, entry in ipairs(catalog) do
-        if not loadedModels[entry.model] and loadJsonMaterialsFile then
-            for _, path in ipairs(FS:findFiles("/vehicles/" .. entry.model .. "/", "*.materials.json", -1, false, false) or {}) do
-                local ok, err = pcall(loadJsonMaterialsFile, path)
-                if not ok and log then log("W", "BeamJoy Ghost Traffic", tostring(err)) end
-            end
-            loadedModels[entry.model] = true
-        end
+    local index = prepareIndex
+    local entry = catalog[index]
+    if entry then
+        loadMaterials(entry.model)
         -- Escape the separator inside the model and encode subdirectories in a flat cache.
         local safeModel = entry.model:gsub("_", ".")
         local safeConfig = entry.config:gsub("/", "~")
         local path = DIRECTORY .. "/" .. safeModel .. "_" .. safeConfig .. CACHE_SUFFIX
-        if FS:fileExists(path) then
+        if isValidCache(path) then
             readyShape(index, path)
         else
             queue[#queue + 1] = { index = index, entry = entry, path = path }
         end
+        prepareIndex = index + 1
+        return
     end
     if not catalogDefaultReady then
-        local fallback = DEFAULT_CATALOG[1]
         local fallbackPath = DIRECTORY .. "/simple.traffic_vivace_base" .. CACHE_SUFFIX
-        if FS:fileExists(fallbackPath) then
-            if not loadedModels[fallback.model] and loadJsonMaterialsFile then
-                for _, path in ipairs(FS:findFiles("/vehicles/" .. fallback.model .. "/", "*.materials.json", -1, false, false) or {}) do
-                    pcall(loadJsonMaterialsFile, path)
-                end
-                loadedModels[fallback.model] = true
-            end
+        if isValidCache(fallbackPath) then
+            loadMaterials(DEFAULT_CATALOG[1].model)
             shapes.default = fallbackPath
         end
     end
+    prepareIndex = nil
 end
 
 local function finishAttempt(item, path)
     local cleaned, err = removeSource()
-    if path then readyShape(item.fallback and nil or item.index, path) end
+    if path then readyShape(item.index, path) end
     if path or attempts >= MAX_ATTEMPTS then
         cursor, attempts, retryAt = cursor + 1, 0, retryClock
     else
@@ -332,18 +358,39 @@ end
 local function update(dt, pos, canStart)
     retryClock = retryClock + dt
     if not catalog then setCatalog(DEFAULT_CATALOG) end
-    if not queue then prepareQueue() end
+    if prepareIndex then
+        prepareQueue()
+        return shapes
+    end
     local item = queue[cursor]
     if not item then
         if shapes.default == nil and not fallbackQueued then
             fallbackQueued = true
-            queue[#queue + 1] = { fallback = true, model = DEFAULT_CATALOG[1].model,
-                config = DEFAULT_CATALOG[1].config,
+            queue[#queue + 1] = { entry = DEFAULT_CATALOG[1],
                 path = DIRECTORY .. "/simple.traffic_vivace_base" .. CACHE_SUFFIX }
             item = queue[cursor]
         else
             return shapes
         end
+    end
+    if pendingFinish ~= nil then
+        if not pendingFinish and log then
+            log("W", "BeamJoy Ghost Traffic", "Could not bake " .. item.entry.model .. "/" .. item.entry.config)
+        end
+        return finishAttempt(item, pendingFinish)
+    end
+    if pendingWrite then
+        local groups = pendingWrite
+        pendingWrite = nil
+        local ok, written = pcall(function()
+            local data = collada(groups)
+            if not data then return false end
+            FS:directoryCreate(DIRECTORY)
+            if writeFile(item.path, data) == false then return false end
+            return isValidCache(item.path, #data)
+        end)
+        pendingFinish = ok and written and item.path or false
+        return shapes
     end
     if not vehicle then
         if not canStart or not pos or retryClock < retryAt or not GPUMesh or not GPUMesh.bng_getGPUMesh then
@@ -351,38 +398,36 @@ local function update(dt, pos, canStart)
         end
         ffi = require("ffi")
         attempts = attempts + 1
-        vehicle, elapsed = spawnSource(item.fallback and { model = item.model, config = item.config } or item.entry, pos), 0
+        vehicle, elapsed = spawnSource(item.entry, pos), 0
         if not vehicle then return finishAttempt(item) end
     end
     elapsed = elapsed + dt
     if elapsed < 0.75 then return shapes end
-    local okMesh, mesh = pcall(function() return GPUMesh.bng_getGPUMesh(vehicle:getID()) end)
-    if not okMesh or not mesh or mesh.verticesCount == 0 then
-        if okMesh and mesh then mesh:free() end
-        if not okMesh or elapsed > 5 then return finishAttempt(item) end
+    local mesh
+    local ok, groups = pcall(function()
+        mesh = GPUMesh.bng_getGPUMesh(vehicle:getID())
+        if mesh and mesh.verticesCount ~= 0 then return capture(mesh, vehicle) end
+    end)
+    if mesh then mesh:free() end
+    if not ok then
+        pendingFinish = false
         return shapes
     end
-    local ok, data = pcall(capture, mesh, vehicle)
-    mesh:free()
-    if ok and data then
-        ok, data = pcall(function()
-            FS:directoryCreate(DIRECTORY)
-            writeFile(item.path, data)
-            return FS:fileExists(item.path)
-        end)
-        if ok and data then
-            return finishAttempt(item, item.path)
-        end
+    if not groups then
+        if elapsed > 5 then return finishAttempt(item) end
+        return shapes
     end
-    local failedEntry = item.fallback and item or item.entry
-    if log then log("W", "BeamJoy Ghost Traffic", "Could not bake " .. failedEntry.model .. "/" .. failedEntry.config) end
-    return finishAttempt(item)
+    -- Only Lua tables survive the capture frame. The GPU mesh is already freed.
+    pendingWrite = groups
+    return shapes
+end
+
+function M.isBusy(pos, canStart)
+    return not not (canStart and (vehicle or (pos and GPUMesh and GPUMesh.bng_getGPUMesh and queue and queue[cursor])))
 end
 
 function M.getStatus(pos, canStart)
-    if canStart and (vehicle or (pos and GPUMesh and GPUMesh.bng_getGPUMesh and queue and queue[cursor])) then
-        return "baking"
-    end
+    if M.isBusy(pos, canStart) then return "baking" end
 end
 
 function M.update(dt, pos, canStart)
