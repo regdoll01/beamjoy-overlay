@@ -13,7 +13,7 @@ local hostPID, lastReceived, incoming
 local snapshot, foci, lastFoci, lastFociAt, ready = {}, {}, {}, {}, {}
 local enabled, settings
 local retryAt = {}
-local relaySecond, relayed, metaSecond = 0, 0, nil
+local relaySecond, relayed = 0, 0
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local catalog, catalogConfirmed = DEFAULT_CATALOG, false
 local modelSettings
@@ -247,7 +247,7 @@ end
 local function assignHost(playerID, fullReset)
     hostPID, lastReceived, incoming = playerID, GetCurrentTime(), nil
     generation, sequence = generation + 1, 0
-    relayed, metaSecond = 0, nil
+    relayed = 0
     local pool = services_ghostTrafficPool
     pool.reset(generation, hostPID, ready, foci, not fullReset,
         settings.ghostMaxRealVehicles, settings.ghostRealPoolSize, settings.ghostRealPerPlayer, settings.ghostPromoteDist)
@@ -482,26 +482,6 @@ local function onSnapshot(playerID, data)
     end
 end
 
-local function onMeta(ctxt, gen, ids)
-    if not enabled or ctxt.senderID ~= hostPID or generation ~= gen or type(ids) ~= "table" or #ids > MAX_GHOSTS then return end
-    local now = GetCurrentTime()
-    if metaSecond == now then return end
-    metaSecond = now
-    local byModel = {}
-    for _, id in ipairs(ids) do
-        local ghost = integer(id, 1, 2147483647) and snapshot[id]
-        if ghost then
-            local model = (catalog[ghost.pose[6]] or catalog[1]).model
-            local valid = byModel[model] or {}
-            valid[#valid + 1] = id
-            byModel[model] = valid
-        end
-    end
-    for model, valid in pairs(byModel) do
-        communications_tx.sendToPlayer(communications_tx.ALL_PLAYERS, "ghostTrafficMeta", gen, valid, model, 1)
-    end
-end
-
 local function setGhostMode(id, mode)
     local ghost = snapshot[id]
     if not ghost or (mode ~= "GHOST" and mode ~= "PROMOTING" and mode ~= "REAL") then return false end
@@ -513,7 +493,6 @@ local function onInit()
     MP.RegisterEvent(EVENT, "_BJGhostTrafficSnapshot")
     _G._BJGhostTrafficSnapshot = onSnapshot
     communications_rx.addHandler("clientConnection", clientReady)
-    communications_rx.addHandler("ghostTrafficMeta", onMeta)
     communications_rx.addHandler("ghostTrafficCatalog", onCatalog)
 end
 

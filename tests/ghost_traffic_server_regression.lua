@@ -443,15 +443,6 @@ do
     for part, chunk in ipairs(chunks) do send(1, largeGen, 2, part, 21, chunk) end
     send(1, largeGen, 2, 21, 21, { { 1, -9000000, -9000000, 0, 0, 1 } })
     assert(svc.getSnapshot() == complete and #packets == 20, "a 21-part frame cannot replace the snapshot")
-    local host = { senderID = 1, sender = players[1] }
-    ids[1001] = 1
-    local messageCount = #messages
-    callbacks.ghostTrafficMeta(host, largeGen, ids)
-    assert(#messages == messageCount, "metadata rejects more than 1000 IDs")
-    ids[1001] = nil
-    callbacks.ghostTrafficMeta(host, largeGen, ids)
-    assert(#messages == messageCount + 1 and messages[#messages][2] == "ghostTrafficMeta"
-        and #messages[#messages][4] == 1000, "metadata accepts 1000 IDs")
 end
 svc.onPlayerDisconnect(1)
 assert(not next(svc.getSnapshot()))

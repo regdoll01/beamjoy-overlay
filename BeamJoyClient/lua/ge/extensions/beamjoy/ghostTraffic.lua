@@ -8,7 +8,6 @@ local bake = require(base .. "Bake")
 local EVENT, HANDLER = "BJGhostTrafficSnap", "beamjoy_ghostTraffic"
 local INTERVAL = 1 / 5
 local SIM_SLICES = 4
-local META_INTERVAL, META_LIMIT = 5, 300
 local MAX_SNAPSHOT_ROWS, SNAPSHOT_PART_SIZE = 1000, 50
 local MAX_CATALOG = 8
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
@@ -16,10 +15,9 @@ local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
 local simSlice, sliceDt = 1, {}
 local pendingChunks, nextChunk = {}, 1
 local settings, pendingSimChanges = {}, nil
-local frames, received, metadata = {}, {}, {}
+local frames, received = {}, {}
 local foci = {}
 local handlers, listening = {}, false
-local seenMeta, metaElapsed = {}, 0
 local stateRequestHandler
 local catalog, catalogSent, catalogConfirmed
 local pendingCatalog, pendingCatalogGeneration
@@ -295,8 +293,7 @@ local function acceptState(state)
         simSlice, sliceDt = 1, {}
         pendingChunks, nextChunk = {}, 1
         foci = {}
-        frames, received, metadata = {}, {}, {}
-        seenMeta, metaElapsed = {}, 0
+        frames, received = {}, {}
         sim.reset()
         catalog, catalogSent, catalogConfirmed = nil, false, false
         pendingSimChanges = nil
@@ -367,9 +364,6 @@ local function onPacket(data)
     received[kind], frames[kind] = sequence, nil
     if kind == "snapshot" then
         render.receive(rows)
-        local relevant = {}
-        for _, row in ipairs(rows) do relevant[row[1]] = metadata[row[1]] end
-        metadata = relevant
     elseif assignment then
         setFoci(rows)
     end
@@ -377,17 +371,7 @@ end
 
 local function sendSnapshot()
     local rows = sim.snapshot()
-    local liveMeta, batch = {}, {}
     local rowCount = math.min(#rows, MAX_SNAPSHOT_ROWS)
-    for i = 1, rowCount do
-        local id = rows[i][1]
-        if seenMeta[id] then
-            liveMeta[id] = true
-        elseif metaElapsed >= META_INTERVAL and #batch < META_LIMIT then
-            batch[#batch + 1] = id
-        end
-    end
-    seenMeta = liveMeta
     local count = math.max(1, math.ceil(rowCount / SNAPSHOT_PART_SIZE))
     seq = seq + 1
     pendingChunks, nextChunk = {}, 1
@@ -397,11 +381,6 @@ local function sendSnapshot()
             chunk[#chunk + 1] = rows[i]
         end
         pendingChunks[part] = { generation, seq, part, count, chunk }
-    end
-    if #batch > 0 then
-        -- Retry from the next snapshot until the server echoes the metadata.
-        beamjoy_communications.send("ghostTrafficMeta", generation, batch)
-        metaElapsed = 0
     end
 end
 
@@ -485,7 +464,6 @@ local function update(dt, dtSim)
             simSlice = simSlice % SIM_SLICES + 1
         end
         elapsed = elapsed + dt
-        metaElapsed = metaElapsed + dt
         if elapsed >= INTERVAL and (roadReady or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
             if roadReady and catalog then
@@ -518,9 +496,8 @@ local function clear()
     pendingChunks, nextChunk = {}, 1
     catalog, catalogSent, catalogConfirmed = nil, false, false
     pendingCatalog, pendingCatalogGeneration = nil, nil
-    frames, received, metadata = {}, {}, {}
+    frames, received = {}, {}
     foci = {}
-    seenMeta, metaElapsed = {}, 0
     sim.reset()
     beamjoy_ghostTrafficPool.clear()
     applySettings(nil, 120)
@@ -537,15 +514,7 @@ local function onInit()
     end
     handlers[1] = beamjoy_communications.addHandler("ghostTrafficState", acceptState)
     handlers[2] = beamjoy_communications.addHandler("ghostTrafficHostAssign", hostAssign)
-    handlers[3] = beamjoy_communications.addHandler("ghostTrafficMeta", function(gen, ids, model, paint)
-        if gen == generation and type(model) == "string" and type(ids) == "table" then
-            for _, id in ipairs(ids) do
-                metadata[id] = { model = model, paint = paint }
-                if assignment then seenMeta[id] = true end
-            end
-        end
-    end)
-    handlers[4] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
+    handlers[3] = beamjoy_communications.addHandler("ghostTrafficRefused", function(key)
         uiHelpers.toastError(beamjoy_lang.translate(key))
     end)
     handlers[#handlers + 1] = beamjoy_communications.addHandler("ghostTrafficCatalog", acceptCatalog)
@@ -597,6 +566,5 @@ M.onExtensionUnloaded = unload
 M.hideGhost = render.hideGhost
 M.showGhost = render.showGhost
 M.getPose = render.getPose
-M.getMeta = function(id) return metadata[id] end
 M.isActive = function() return active end
 return M
