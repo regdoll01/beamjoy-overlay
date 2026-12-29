@@ -682,6 +682,76 @@ assert(late:getActive() == true, "clear drops old parked server IDs")
 service.onExtensionUnloaded()
 assert(not receive and not next(rx), "unload removes pool and simulation handlers")
 
+do
+    local pool, gen = beamjoy_ghostTrafficPool, 6
+    service.onInit()
+    player = vec3(5, 20, 10)
+    rx.ghostTrafficState({ active = true, generation = gen, catalogConfirmed = true, catalog = stock })
+    rx.ghostTrafficPoolQuota(gen, 1)
+    tick(1)
+    local car = assert(objects[spawns])
+    publishVehicle(car.id, "6-0")
+    tick(0.1)
+    tick(0.01)
+    rx.ghostTrafficRealState(gen, { serverVID = "6-0", active = false })
+    rx.ghostTrafficRealState(gen, { serverVID = "6-0", active = true, ghostId = 100, pose = row1, lease = 1 })
+    tick(0.01)
+    tick(0.13)
+    assert(car.alpha == 1 and car:getActive(), "test requires a revealed owned REAL car")
+
+    local blocker = makeVehicle(22, vec3(52, 20, 10))
+    blocker.speed.x = 0
+    car.pos, car.speed.x = vec3(40, 20, 10), 12
+    local positionReads, scans = 0, 0
+    blocker.getPosition = function(self)
+        positionReads = positionReads + 1
+        return self.pos
+    end
+    local nearby = render.nearby
+    render.nearby = function(pos, radius)
+        if pos == player then scans = scans + 1 end
+        return nearby(pos, radius)
+    end
+    local poolUpdate, setObstacles = pool.update, sim.setObstacles
+    local collected, obstacles
+    pool.update = function(...)
+        collected = poolUpdate(...)
+        return collected
+    end
+    sim.setObstacles = function(list)
+        obstacles = list
+        setObstacles(list)
+    end
+    rx.ghostTrafficHostAssign({ generation = gen, lastSnapshot = {}, foci = { { 2, 90, 20 } } })
+    tick(0.25)
+    assert(scans == 1 and car.ai:find('ai.setSpeedMode("limit")', 1, true), "scan and caps both run")
+    assert(positionReads == 1, "caps, scan and the first host slice share one scene collection")
+    assert(collected and obstacles and #obstacles == #collected + 1, "focus without a scene car stays out of the pool list")
+    for index, vehicle in ipairs(collected) do
+        assert(vehicle.vehId and obstacles[index] == vehicle, "simulation retains each measured vehicle")
+    end
+    assert(obstacles[#obstacles].x == 90 and obstacles[#obstacles].y == 20, "simulation still sees the synthetic focus")
+
+    local firstCollection = collected
+    blocker.pos = vec3(54, 20, 10)
+    tick(0.25)
+    assert(positionReads == 2 and collected and collected ~= firstCollection,
+        "the next pool update reads fresh positions even outside the obstacle slice")
+
+    camera, player = player, nil
+    tick(0.25)
+    assert(positionReads == 2 and collected == nil, "frames without caps, scan or an obstacle slice skip collection")
+    rx.ghostTrafficHostAssign({ generation = gen, lastSnapshot = {}, foci = {} })
+    tick(0.25)
+    assert(positionReads == 3 and collected == nil,
+        "the first host slice collects obstacles when the pool has no focus")
+    player, camera = camera, nil
+
+    pool.update, sim.setObstacles, render.nearby = poolUpdate, setObstacles, nearby
+    blocker:delete()
+    service.onExtensionUnloaded()
+end
+
 -- PR A seamless polish regressions: spin/quiet/hold/rev, paint sync, hidden repair, learnPose, player takeover.
 do
     local function makePolishVehicle(id, pos)

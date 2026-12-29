@@ -410,8 +410,8 @@ local function getSignals()
     return nil
 end
 
-local function updateObstacles()
-    local obstacles = beamjoy_ghostTrafficPool.collectVehicles(true)
+local function updateObstacles(poolVehicles)
+    local obstacles = poolVehicles or beamjoy_ghostTrafficPool.collectVehicles(true)
     local covered = {}
     for _, obstacle in ipairs(obstacles) do
         if obstacle.playerId then covered[obstacle.playerId] = true end
@@ -428,7 +428,13 @@ local function updateObstacles()
                     break
                 end
             end
-            if not nearby then obstacles[#obstacles + 1] = { x = x, y = y } end
+            if not nearby then
+                if obstacles == poolVehicles then
+                    obstacles = {}
+                    for i = 1, vehicleCount do obstacles[i] = poolVehicles[i] end
+                end
+                obstacles[#obstacles + 1] = { x = x, y = y }
+            end
         end
     end
     sim.setObstacles(obstacles)
@@ -452,7 +458,7 @@ local function update(dt, dtSim)
     local bakePosition = pos or cameraPosition
     local shapes = catalog and bake.update(dt, bakePosition, canBake) or {}
     local canSpawn = canBake and catalogConfirmed and shapes.default ~= nil
-    beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady, canSpawn, playerVehicle)
+    local poolVehicles = beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady, canSpawn, playerVehicle)
     if assignment then
         if roadReady and pendingSimChanges then
             sim.restore(assignment.lastSnapshot)
@@ -463,7 +469,7 @@ local function update(dt, dtSim)
         if roadReady then
             local stepDt = dtSim or dt
             for slice = 1, SIM_SLICES do sliceDt[slice] = math.min(0.15, (sliceDt[slice] or 0) + stepDt) end
-            if simSlice == 1 then updateObstacles() end
+            if simSlice == 1 then updateObstacles(poolVehicles) end
             sim.advanceStep(sliceDt[simSlice], simSlice, SIM_SLICES)
             sliceDt[simSlice] = 0
             simSlice = simSlice % SIM_SLICES + 1

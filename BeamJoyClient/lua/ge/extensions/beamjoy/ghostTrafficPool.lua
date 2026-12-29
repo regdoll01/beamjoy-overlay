@@ -1191,7 +1191,7 @@ local function capReal(veh, state, p, direction, vehicles)
     end
 end
 
-local function updateCaps()
+local function updateCaps(getFrameVehicles)
     local targets
     for serverVID, state in pairs(active) do
         if owned[serverVID] and state.shown and state.vehicle and isVehicleActive(state.vehicle) then
@@ -1200,7 +1200,7 @@ local function updateCaps()
         end
     end
     if not targets then return end
-    local vehicles = collectVehicles(true)
+    local vehicles = getFrameVehicles()
     for _, state in ipairs(targets) do
         local veh = state.vehicle
         capReal(veh, state, veh:getPosition(), veh:getDirectionVector(), vehicles)
@@ -1278,14 +1278,14 @@ local function playerFocus(pos, ownVehicle)
     return focus
 end
 
-local function scan(pos, ownVehicle)
+local function scan(pos, ownVehicle, getFrameVehicles)
     for id, retry in pairs(requested) do
         if retry.normal <= time then requested[id] = nil end
     end
     local allowUrgent = time >= nextUrgentPromote
     local allowNormal = time >= nextPromote and availablePromotions > 0
     if allowUrgent or allowNormal then
-        local vehicles = collectVehicles(true)
+        local vehicles = getFrameVehicles()
         local focus = playerFocus(pos, ownVehicle)
         local best, bestScore, bestUrgent, bestAtBumper
         for _, ghost in ipairs(render.nearby(pos, PROMOTE_DIST)) do
@@ -1375,14 +1375,20 @@ function M.update(dt, pos, _, roadReady, canSpawn, ownVehicle)
         end
     end
     updateInventory(pos, canSpawn)
+    local frameVehicles
+    local function getFrameVehicles()
+        if not frameVehicles then frameVehicles = collectVehicles(true) end
+        return frameVehicles
+    end
     if roadReady and pos and time >= nextCap then
         nextCap = time + CAP_INTERVAL
-        updateCaps()
+        updateCaps(getFrameVehicles)
     end
     if roadReady and pos and time >= nextScan then
         nextScan = time + 0.15
-        scan(pos, ownVehicle)
+        scan(pos, ownVehicle, getFrameVehicles)
     end
+    return frameVehicles
 end
 
 function M.getStatus(pos, canSpawn)
