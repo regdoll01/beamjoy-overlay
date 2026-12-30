@@ -308,6 +308,225 @@ do
     sim.reset()
 end
 
+do
+    for _, automatic in ipairs({ false, true }) do
+        sim.reset()
+        sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
+        sim.restore({ { 1, 2000, 120, 90, 120, 1 } })
+        sim.pause(1)
+        sim.pause(2, { 2, 2010, 120, 90, 120, 1 })
+        local function populations()
+            local first, second = 0, 0
+            for _, row in ipairs(sim.snapshot()) do
+                if row[2] < 12500 then first = first + 1 else second = second + 1 end
+            end
+            return first, second
+        end
+        local function fillDensity(scale)
+            for _ = 1, 30 do sim.fill(20, 10, automatic, scale) end
+            return populations()
+        end
+        math.randomseed(19)
+        local first, second = fillDensity(2)
+        assert(first == 10 and second == 10, "daytime density keeps the original budget")
+        sim.fill(20, 10, automatic, 0.4)
+        assert(#sim.snapshot() == 16, "a night density drop trims at most four moving ghosts")
+        first, second = fillDensity(0.4)
+        assert(first == (automatic and 7 or 5) and second == (automatic and 4 or 5),
+            "night density clamps at half and automatic mode shares the remaining moving budget")
+        assert(sim.pose(1), "night trim keeps the paused projected ghost")
+        local found
+        for _, row in ipairs(sim.snapshot()) do if row[1] == 2 then found = row end end
+        assert(found and found[2] == 2010, "night trim keeps the REAL reservation")
+        first, second = fillDensity(1)
+        assert(first == 10 and second == 10, "daytime density restores both focus quotas")
+    end
+    sim.reset()
+end
+
+do
+    local previousNodes = nodes
+    local function road(layout, following, turn)
+        local h = #layout * 2
+        nodes = {
+            a = { pos = vec3(0, 0, 3), radius = h,
+                links = { b = { inNode = "a", oneWay = not layout:find("-"), lanes = layout, speedLimit = 24 } } },
+            b = { pos = vec3(950, 0, 3), radius = h,
+                links = { c = { inNode = "b", oneWay = true, lanes = following or layout, speedLimit = 24 } } },
+            c = { pos = vec3(turn and 950 or 1200, turn or 0, 3), radius = h },
+        }
+        assert(roads.build())
+    end
+    local function row(id, x, y, speed)
+        return { id, x * 10, y * 10, 90, speed * 10, 1 }
+    end
+    local function snapshotRow(id, flags)
+        for _, r in ipairs(sim.snapshot(flags)) do if r[1] == id then return r end end
+    end
+    local function flag(id, value)
+        return math.floor((snapshotRow(id, true)[7] or 0) / value) % 2 == 1
+    end
+    local function pair()
+        sim.restore({ row(1, 136, -2, 14), row(2, 100, -2, 22) })
+    end
+    road("++")
+    sim.setSettings({ ghostOvertake = 1 })
+    pair()
+    local outbound, settled, returning, returned
+    local previousY = -2
+    for i = 1, 190 do
+        for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
+        local x, y = sim.pose(2)
+        assert(math.abs(y - previousY) <= 0.181, "lateral movement is limited in every slice cycle")
+        previousY = y
+        if not outbound and flag(2, 2) then outbound = i end
+        if outbound and not settled and not flag(2, 2) then
+            assert(y > 1.7, "left lane change settles smoothly in the target lane")
+            settled = i
+        end
+        if not returning and flag(2, 4) then
+            assert(settled and i - settled >= 50 and x > sim.pose(1), "return waits five seconds and clears the slower car")
+            returning = i
+        end
+        if returning and not flag(2, 4) then
+            assert(y < -1.7, "right lane change returns to the original lane")
+            returned = i
+            break
+        end
+        assert(#snapshotRow(2) == 6 and #snapshotRow(2, false) == 6, "default rows always retain six fields")
+    end
+    assert(outbound and returned, "a clear lane allows the driver to pass and return")
+
+    pair()
+    sim.advance(0.1)
+    assert(flag(2, 2), "fixture begins an overtake immediately")
+    sim.setObstacles({ { x = 102, y = 2 } })
+    sim.advance(0.1)
+    assert(not flag(2, 2) and flag(2, 1), "a suddenly blocked target lane aborts and brakes")
+    sim.setObstacles()
+
+    pair()
+    sim.advance(0.1)
+    sim.restore(sim.snapshot(true))
+    assert(not flag(2, 2) and #snapshotRow(2, true) == 6, "restore drops pending changes and light flags")
+    sim.advance(0.1)
+    assert(flag(2, 2), "restore allows the lane to be reserved again")
+    sim.pause(2)
+    assert(not flag(2, 2), "a paused car does not signal a lane change")
+    sim.resume(2, 1000, -20, 90, 220, 1)
+    assert(not flag(2, 2) and #snapshotRow(2, true) == 6, "resume drops pending changes and light flags")
+
+    local function blocked(extra, message)
+        sim.restore({ row(1, 136, -2, 14), row(2, 100, -2, 22), extra })
+        sim.advance(0.1)
+        assert(not flag(2, 2), message)
+    end
+    blocked(row(3, 76, 2, 34), "a fast rear neighbor makes the target slot unsafe")
+    blocked(row(3, 151, -2, 14), "a tightly spaced second leader rules out a single-car pass")
+    sim.setObstacles({ { x = 76, y = 2, hx = 1, hy = 0, speed = 34 } })
+    blocked(nil, "a fast real rear neighbor also makes the target slot unsafe")
+    sim.setObstacles()
+    sim.setSettings({ ghostOvertake = 0 })
+    blocked(nil, "zero disables overtaking on an otherwise clear road")
+    sim.setSettings({ ghostOvertake = 1 })
+    for _, action in ipairs({ 2, 3 }) do
+        sim.setSignals({ a = { b = { { pos = vec3(166, 0, 3), action = action } } } })
+        blocked(nil, action == 2 and "red rules out an overtake" or "a stop sign rules out an overtake")
+    end
+    sim.setSignals(nil)
+    road("++", "+")
+    blocked(nil, "the next edge narrows to one lane")
+    road("+-+", "++")
+    sim.restore({ row(1, 136, -4, 14), row(2, 100, -4, 22) })
+    sim.advance(0.1)
+    assert(not flag(2, 2), "the change cannot cross an oncoming lane")
+
+    road("+++")
+    local competitors = { row(1, 136, -4, 14), row(2, 100, -4, 22),
+        row(6, 136, 4, 14), row(7, 100, 4, 22) }
+    sim.restore(competitors)
+    local moves, before = {}, { [2] = 100, [7] = 100 }
+    for slice = 1, 4 do
+        sim.advanceStep(0.1, slice, 4)
+        for _, id in ipairs({ 2, 7 }) do
+            local x = sim.pose(id)
+            if x ~= before[id] then
+                assert(not moves[id], "a reservation never adds a second move to the same cycle")
+                moves[id], before[id] = true, x
+            end
+        end
+    end
+    assert(moves[2] and moves[7] and flag(2, 2) ~= flag(7, 4), "only one car reserves the shared middle slot")
+    sim.restore(competitors)
+    local replaced
+    for slice = 1, 4 do
+        sim.advanceStep(0.1, slice, 4)
+        if not replaced and (flag(2, 2) or flag(7, 4)) then
+            replaced = flag(2, 2) and 2 or 7
+            sim.resume(replaced, 999990, 999990, 90, 220, 1)
+        end
+    end
+    assert(replaced and not sim.pose(replaced) and (replaced == 2 and flag(7, 4) or replaced == 7 and flag(2, 2)),
+        "resume invalidates the old reservation before the remaining slices")
+
+    road("++")
+    local crossing = { playerId = 1, x = 132, y = 11, hx = 0, hy = -1, speed = 10 }
+    local function reaction(enabled, obstacle)
+        sim.setSettings({ ghostOvertake = 0, ghostPlayerReaction = enabled })
+        sim.restore({ row(2, 100, -2, 25) })
+        sim.setObstacles({ obstacle })
+        sim.advance(0.2)
+        return snapshotRow(2)[5]
+    end
+    assert(reaction(true, crossing) < reaction(false, crossing), "the player crossing the actual corridor reduces speed")
+    local oncoming = { playerId = 1, x = 132, y = 2, hx = -1, hy = 0, speed = 25 }
+    assert(reaction(true, oncoming) == reaction(false, oncoming), "normal oncoming traffic causes no extra reaction")
+    local movingAway = { playerId = 1, x = 132, y = 11, hx = 0, hy = 1, speed = 10 }
+    assert(reaction(true, movingAway) == reaction(false, movingAway), "a player leaving the corridor causes no extra reaction")
+    local later = { playerId = 1, x = 132, y = 22, hx = 0, hy = -1, speed = 6 }
+    assert(reaction(true, later) == reaction(false, later), "a crossing after the ghost has passed causes no extra reaction")
+    local ai = { x = crossing.x, y = crossing.y, hx = crossing.hx, hy = crossing.hy, speed = crossing.speed }
+    assert(reaction(true, ai) == reaction(false, ai), "real traffic without a player ID causes no extra reaction")
+    local focus = { x = 132, y = 11 }
+    assert(reaction(true, focus) == reaction(false, focus), "a positional focus causes no extra reaction")
+    local reactedSpeed = reaction(true, crossing)
+    sim.setObstacles()
+    sim.advance(0.1)
+    assert(snapshotRow(2)[5] < reactedSpeed, "reaction briefly remains after the obstacle clears")
+    for _ = 1, 7 do sim.advance(0.1) end
+    local recoveringSpeed = snapshotRow(2)[5]
+    for _ = 1, 10 do sim.advance(0.1) end
+    assert(snapshotRow(2)[5] > recoveringSpeed, "reaction decays and the ghost accelerates again")
+
+    sim.setSettings()
+    sim.setObstacles({ { x = 121, y = -2 } })
+    sim.restore({ row(2, 100, -2, 22) })
+    assert(#snapshotRow(2, true) == 6, "zero flags are omitted")
+    sim.advance(0.1)
+    assert(snapshotRow(2, true)[7] == 1 and #snapshotRow(2) == 6, "braking appends only bit 1")
+    sim.setObstacles()
+    sim.advance(0.3)
+    assert(snapshotRow(2, true)[7] == 1, "the brake bit holds after deceleration ends")
+    sim.advance(0.11)
+    assert(#snapshotRow(2, true) == 6, "the brake bit expires after the minimum hold")
+    sim.restore({ row(2, 100, -2, 0) })
+    sim.setSignals({ a = { b = { { pos = vec3(103.5, -2, 3), action = 2 } } } })
+    for _ = 1, 10 do sim.advance(0.1) end
+    assert(snapshotRow(2, true)[5] == 0 and snapshotRow(2, true)[7] == 1, "held red-light waits keep the brake bit")
+    sim.setSignals(nil)
+    for _, turn in ipairs({ 100, -100 }) do
+        road("++", "++", turn)
+        sim.restore({ row(2, 940, -2, 4) })
+        sim.advance(0.1)
+        assert(snapshotRow(2, true)[7] == (turn > 0 and 2 or 4), "planned turns set the matching blinker bit")
+        for _ = 1, 30 do sim.advance(0.1) end
+        assert(not flag(2, 2) and not flag(2, 4), "turn blinkers clear after entering the new edge")
+    end
+    sim.reset()
+    nodes = previousNodes
+    assert(roads.build())
+end
+
 nodes = {
     a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
     b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
