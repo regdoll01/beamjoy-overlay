@@ -12,7 +12,7 @@ const ranges = [
     ["ghostMaxGhosts", 0, 1000, 1, 1000],
     ["ghostGhostsPerPlayer", 0, 1000, 1, 38],
     ["ghostMaxRealVehicles", 1, 50, 1, 50],
-    ["ghostRealPoolSize", 1, 50, 1, 50],
+    ["ghostRealPoolSize", 1, 100, 1, 100],
     ["ghostRealPerPlayer", 1, 50, 1, 7],
     ["ghostSpawnRadius", 200, 600, 1, 580],
     ["ghostPromoteDist", 45, 180, 1, 145],
@@ -211,7 +211,7 @@ digest();
 assert.equal(controller.dirty, true);
 controller.cancel();
 digest();
-assert.equal(controller.data.ghostRealPoolSize, 50);
+assert.equal(controller.data.ghostRealPoolSize, 100);
 assert.equal(controller.dirty, false);
 controller.useGhost = false;
 digest();

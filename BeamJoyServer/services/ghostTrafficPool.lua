@@ -65,6 +65,14 @@ local function countOccupied()
     return count
 end
 
+local function countActive(pid)
+    local count = 0
+    for _, slot in pairs(occupied) do
+        if slot.activePID == pid then count = count + 1 end
+    end
+    return count
+end
+
 local function publishAvailability(pid)
     local count = 0
     local capacity = activeLimit - countOccupied()
@@ -107,7 +115,7 @@ local function rebalance(readyPID)
         end
     end
     for _, pid in ipairs(ordered) do
-        local target = foci[pid] and math.max(busy[pid], math.min(targets[pid], perPlayerLimit)) or 0
+        local target = foci[pid] and targets[pid] or 0
         totalCurrent = totalCurrent - (targets[pid] - target)
         targets[pid] = target
     end
@@ -122,7 +130,7 @@ local function rebalance(readyPID)
     for _ = physical + 1, poolLimit do
         local least
         for _, pid in ipairs(ordered) do
-            if foci[pid] and targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then
+            if foci[pid] and (not least or targets[pid] < targets[least]) then
                 least = pid
             end
         end
@@ -145,7 +153,7 @@ local function configure(maxReal, poolSize, perPlayer, distance)
 end
 
 local function setSettings(maxReal, poolSize, perPlayer, distance)
-    local quotasChanged = poolLimit ~= poolSize or perPlayerLimit ~= perPlayer
+    local quotasChanged = poolLimit ~= poolSize
     local activeChanged = activeLimit ~= maxReal
     configure(maxReal, poolSize, perPlayer, distance)
     if quotasChanged then
@@ -191,7 +199,7 @@ local function release(slot, pose, silent)
     occupied[id], cooldowns[id] = nil, now() + COOLDOWN
     if not silent then realState(slot, false, nil, pose) end
     if host then send(host, "ghostTrafficSimResume", id, pose[2], pose[3], pose[4], pose[5], pose[6]) end
-    slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
+    slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ, slot.activePID = nil, nil, nil, nil, nil, nil
     return pose
 end
 
@@ -212,7 +220,7 @@ local function reset(gen, hostPID, readyPlayers, positions, preservePoses, maxRe
     -- Keep native admissions across generation changes until deletion is confirmed.
     -- They cannot register or be picked for a new promotion.
     for _, slot in pairs(vehicles) do
-        slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
+        slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ, slot.activePID = nil, nil, nil, nil, nil, nil
     end
 end
 
@@ -312,11 +320,12 @@ end
 local PREEMPT_MIN_AGE, PREEMPT_MIN_DIST, PREEMPT_MARGIN = 1, 15, 15
 
 --- Picks the REAL slot to give back to the ghost sim for an urgent promotion, or nil.
-local function findVictim(pid, ghostDist2, wantCfg)
+local function findVictim(pid, ghostDist2, wantCfg, ownOnly)
     local time, victim, victimPose, victimRank, victimD2 = now(), nil, nil, nil, nil
     local margin = ghostDist2 <= PREEMPT_MIN_DIST ^ 2 and 8 or PREEMPT_MARGIN
     for _, slot in pairs(vehicles) do
         if slot.generation == generation and slot.ghostId and not slot.deadline
+            and (not ownOnly or slot.activePID == pid)
             and occupied[slot.ghostId] == slot and time - (slot.promotedAt or 0) >= PREEMPT_MIN_AGE then
             local pose = readPose(slot)
             if pose then
@@ -373,12 +382,13 @@ local function promote(ctxt, gen, id, urgent)
     if ghostDist2 >= maxDistance ^ 2 then return end
 
     local wantCfg = (ghost.pose[6] and ghost.pose[6] >= 1) and ghost.pose[6] or 1
-    local canActivate = countOccupied() < activeLimit
+    local playerFull = countActive(pid) >= perPlayerLimit
+    local canActivate = countOccupied() < activeLimit and not playerFull
     local best = canActivate and findIdle(pid, ghost.pose, wantCfg)
     if not best then
         if not urgent then return end
         local victimPose
-        best, victimPose = findVictim(pid, ghostDist2, wantCfg)
+        best, victimPose = findVictim(pid, ghostDist2, wantCfg, playerFull)
         if canActivate and (not best or best.cfgIdx ~= wantCfg) then
             local idle = findIdle(pid, ghost.pose)
             if idle then best, victimPose = idle, nil end
@@ -392,7 +402,7 @@ local function promote(ctxt, gen, id, urgent)
     end
     lease = lease + 1
     best.ghostId, best.deadline, best.pose, best.lease = id, time + ACK_TIMEOUT, pose, lease
-    best.promotedAt = time
+    best.promotedAt, best.activePID = time, pid
     occupied[id], ghost.mode = best, "PROMOTING"
     pauseSimulation(best, time)
     realState(best, true, nil, best.pose)
