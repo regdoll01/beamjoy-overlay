@@ -283,7 +283,10 @@ local function paintCar(entry, veh, ghostId)
     if entry and ok then
         entry.paintIdx, entry.paintedVeh = idx, veh
     end
+    return ok
 end
+
+local observerPainted = setmetatable({}, { __mode = "k" })
 
 local function isWorn(entry, veh)
     if entry and entry.worn then return true end
@@ -470,12 +473,36 @@ local function onRealState(gen, state)
         active[serverVID] = state
     else
         if previous then clearVisual(previous) end
+        local entry = owned[serverVID]
         if state.ghostId then
-            render.showGhost(state.ghostId, state.pose and poseFromRow(state.pose))
+            local pose = state.pose and poseFromRow(state.pose)
+            local veh = entry and not entry.parked and be:getObjectByID(entry.id)
+            local live, dir
+            if isVehicleActive(veh) and not parkingVehicles[entry.id]
+                and not (previous and previous.launch and not previous.shown) then
+                live, dir = veh:getPosition(), veh:getDirectionVector()
+            end
+            if pose and not (pose.speed >= 0 and pose.speed < math.huge) then pose.speed = 0 end
+            if live and dir and live.z > -200 then
+                local vel = veh:getVelocity()
+                local speed = vel and vel:length()
+                pose = { x = live.x, y = live.y, yaw = math.deg(math.atan2(dir.x, dir.y)) % 360,
+                    speed = speed and speed < math.huge and speed or (pose and pose.speed or 0),
+                    cfgIdx = pose and pose.cfgIdx or entry.cfgIdx }
+            elseif pose then
+                local record = mpRecord(serverVID)
+                local owner = record and record.getOwner and record:getOwner()
+                local ping = owner and owner.ping -- BeamMP's remote player ping is in milliseconds.
+                if type(ping) == "number" and ping > 0 and ping < math.huge then
+                    local lead = pose.speed * math.min(0.3, ping / 1000)
+                    local angle = math.rad(pose.yaw)
+                    pose.x, pose.y = pose.x + math.sin(angle) * lead, pose.y + math.cos(angle) * lead
+                end
+            end
+            render.showGhost(state.ghostId, pose, true)
             deferPromotion(state.ghostId, 5)
         end
         active[serverVID] = nil
-        local entry = owned[serverVID]
         if entry then
             if not entry.registered then spawnBackoff = 0 end
             entry.registered = true
@@ -760,8 +787,13 @@ local function revealReal(state, veh)
 end
 
 local function wakeObserver(state, veh, dt)
+    if type(state.ghostId) ~= "number" then return end
     local p, z, hx, hy, slope, visibleZ = handoffPose(state, dt, math.huge)
     if not p then return end
+    local paintIdx = state.ghostId % #PAINTS + 1
+    if observerPainted[veh] ~= paintIdx and paintCar(nil, veh, state.ghostId) then
+        observerPainted[veh] = paintIdx
+    end
     local current = veh:getPosition()
     local handoff = {
         x = p.x, y = p.y, z = visibleZ or z, hx = hx, hy = hy, speed = p.speed, slope = slope,
@@ -908,11 +940,34 @@ local function roadPosition(veh)
     if z and math.abs(p.z - z) < 50 then return p end
 end
 
+local function nearObserverShell(p, z, x, y, shellZ)
+    local dx, dy = p.x - x, p.y - y
+    return dx * dx + dy * dy <= 1 and math.abs(z - shellZ) <= 0.3
+end
+
 local function updateObserver(state, veh, dt)
     local p = isVehicleActive(veh) and roadPosition(veh)
+    local realZ = p and p.z - restHeight(nil, veh)
     local handoff = state.handoff
     if not handoff then
         if p then revealReal(state, veh) end
+        return
+    end
+    if time >= handoff.at then
+        local x, y, z = handoff.lastX, handoff.lastY, handoff.lastZ
+        if not p then
+            clearVisual(state)
+            state.handoff = nil
+        elseif time >= handoff.at + OBSERVER_HANDOFF_LIMIT or nearObserverShell(p, realZ, x, y, z) then
+            revealReal(state, veh)
+        else
+            -- The ghost track can be frozen at promotion. Follow BeamMP with the shell for a short grace period.
+            local dx, dy = p.x - x, p.y - y
+            local distance = math.sqrt(dx * dx + dy * dy)
+            local fraction = math.min(1, math.min(1, 8 * dt) / math.max(0.001, distance))
+            local climb = math.min(0.15, 3 * dt)
+            setShell(state, x + dx * fraction, y + dy * fraction, z + math.max(-climb, math.min(climb, realZ - z)))
+        end
         return
     end
     local elapsed = math.min(time - handoff.start, OBSERVER_HANDOFF_LIMIT)
@@ -921,7 +976,6 @@ local function updateObserver(state, veh, dt)
     local x, y, z = handoff.x + distance * hx, handoff.y + distance * hy, handoff.z + distance * handoff.slope
     if p then
         local v = veh:getVelocity()
-        local realZ = p.z - restHeight(nil, veh)
         local moving = v and v.x * hx + v.y * hy >= 1
         local dx, dy = p.x - x, p.y - y
         local forward = (p.x - handoff.lastX) * hx + (p.y - handoff.lastY) * hy
@@ -942,15 +996,6 @@ local function updateObserver(state, veh, dt)
             handoff.x, handoff.y = x - distance * hx, y - distance * hy
             handoff.z = handoff.z + heightShift
         end
-    end
-    if time >= handoff.at then
-        if p then
-            revealReal(state, veh)
-        else
-            clearVisual(state)
-            state.handoff = nil
-        end
-        return
     end
     setShell(state, x, y, z)
 end
