@@ -21,6 +21,14 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
             ghostLampScale: 25,
             ghostLampDist: 100,
             ghostAllowServices: true,
+            ghostGreenWave: true,
+            ghostLaneOffset: true,
+            ghostMainRoadPriority: true,
+            ghostEmissiveLights: false,
+            ghostBodyMotion: false,
+            ghostPlayerReaction: false,
+            ghostNightDensityPct: 100,
+            ghostCatalogCap: 8,
         };
         this.data = {
             ...ghostDefaults,
@@ -167,17 +175,24 @@ angular.module("beamjoy").component("bjConfigGeneralTraffic", {
         this.save = () => {
             this.dirty = false;
             updateBackend();
+            const toFinite = (val, fallback) => {
+                if (val === "" || val === null || val === undefined) return fallback;
+                const n = Number(val);
+                return Number.isFinite(n) ? n : fallback;
+            };
             Object.keys(ghostDefaults).forEach((key) => {
-                if (typeof ghostDefaults[key] === "number") this.data[key] = Number(this.data[key]);
+                if (typeof ghostDefaults[key] === "number") {
+                    this.data[key] = toFinite(this.data[key], this.default[key] ?? ghostDefaults[key]);
+                } else if (typeof ghostDefaults[key] === "boolean") {
+                    this.data[key] = Boolean(this.data[key]);
+                }
             });
-            this.data.ghostAllowServices = Boolean(this.data.ghostAllowServices);
-            this.data.ghostAutoDistribute = Boolean(this.data.ghostAutoDistribute);
             this.data.enabled = Boolean(this.data.enabled);
             this.data.smartSelection = Boolean(this.data.smartSelection);
-            this.data.amount = Number(this.data.amount);
-            this.data.maxPerPlayer = Number(this.data.maxPerPlayer);
-            this.data.parkedAmount = Number(this.data.parkedAmount);
-            this.data.parkedMaxPerPlayer = Number(this.data.parkedMaxPerPlayer);
+            this.data.amount = toFinite(this.data.amount, this.default.amount);
+            this.data.maxPerPlayer = toFinite(this.data.maxPerPlayer, this.default.maxPerPlayer);
+            this.data.parkedAmount = toFinite(this.data.parkedAmount, this.default.parkedAmount);
+            this.data.parkedMaxPerPlayer = toFinite(this.data.parkedMaxPerPlayer, this.default.parkedMaxPerPlayer);
             beamjoyStore.send("BJTrafficSettings", [this.data]);
         };
         this.cancel = () => {

@@ -10,11 +10,14 @@ local INTERVAL = 1 / 5
 local SIM_SLICES = 4
 local MAX_SNAPSHOT_ROWS, SNAPSHOT_PART_SIZE = 1000, 50
 local MAX_CATALOG = 8
+local DENSITY_RAMP_SECONDS = 10
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base", weight = 100 } }
 local active, generation, assignment, seq, elapsed = false, -1, nil, 0, 0
 local simSlice, sliceDt = 1, {}
 local pendingChunks, nextChunk = {}, 1
 local settings, pendingSimChanges = {}, nil
+local ghostSnapshotFlags = false
+local densityScale, densityTarget, envPollAt = 1.0, 1.0, -1
 local frames, received = {}, {}
 local foci = {}
 local handlers, listening = {}, false
@@ -165,7 +168,8 @@ local function buildCatalog(native, selection)
     end
     table.sort(sources, function(a, b) return a.key < b.key end)
     local chosen, seen, representedModels = {}, {}, {}
-    while #chosen < MAX_CATALOG do
+    local cap = math.max(8, math.min(12, math.floor(settings.ghostCatalogCap or MAX_CATALOG)))
+    while #chosen < cap do
         local best, bestScore
         for _, source in ipairs(sources) do
             local entry = source.candidates[source.next]
@@ -306,6 +310,7 @@ local function acceptState(state)
         if state.active then beamjoy_ghostTrafficPool.start(generation, render) end
     end
     active = state.active
+    if state.ghostSnapshotFlags ~= nil then ghostSnapshotFlags = state.ghostSnapshotFlags == true end
     if active and state.catalogConfirmed then acceptCatalog(state.generation, state.catalog) end
     if pendingCatalogGeneration and pendingCatalogGeneration <= generation then
         acceptCatalog(pendingCatalogGeneration, pendingCatalog)
@@ -331,8 +336,10 @@ local function hostAssign(data)
     if data.generation < generation then return end
     if data.generation > generation then
         acceptState({ active = true, generation = data.generation, maxGhosts = data.maxGhosts, reset = data.reset,
-            settings = data.settings, catalog = data.catalog, catalogConfirmed = data.catalogConfirmed })
+            settings = data.settings, ghostSnapshotFlags = data.ghostSnapshotFlags,
+            catalog = data.catalog, catalogConfirmed = data.catalogConfirmed })
     else
+        if data.ghostSnapshotFlags ~= nil then ghostSnapshotFlags = data.ghostSnapshotFlags == true end
         applySettings(data.settings, data.maxGhosts)
     end
     if data.catalogConfirmed then acceptCatalog(data.generation, data.catalog) end
@@ -373,7 +380,8 @@ local function onPacket(data)
 end
 
 local function sendSnapshot()
-    local rows = sim.snapshot()
+    local includeFlags = ghostSnapshotFlags == true and settings.ghostEmissiveLights == true
+    local rows = sim.snapshot(includeFlags)
     local rowCount = math.min(#rows, MAX_SNAPSHOT_ROWS)
     local count = math.max(1, math.ceil(rowCount / SNAPSHOT_PART_SIZE))
     seq = seq + 1
@@ -441,6 +449,43 @@ local function updateObstacles(poolVehicles)
     if sim.setSignals then sim.setSignals(getSignals()) end
 end
 
+local function updateDensity(dt)
+    local pct = settings.ghostNightDensityPct or 100
+    if pct >= 100 then
+        densityTarget, envPollAt = 1.0, -1
+    else
+        envPollAt = envPollAt - dt
+        if envPollAt <= 0 then
+            envPollAt = 1.0
+            local factor = 0
+            local env = core_environment
+            local light = env and env.getLightState and env.getLightState()
+            local tod = env and env.getTimeOfDay and env.getTimeOfDay()
+            local hour
+            if type(tod) == "table" and type(tod.time) == "number" and tod.time == tod.time and math.abs(tod.time) < math.huge then
+                hour = tod.time <= 1 and ((tod.time * 24 + 12) % 24) or (tod.time % 24)
+            end
+            if hour then
+                if hour >= 20 or hour < 5 then
+                    factor = 1.0
+                elseif (hour >= 5 and hour < 7) or (hour >= 18 and hour < 20) then
+                    factor = 0.5
+                end
+            elseif type(light) == "table" and light.isNight == true then
+                factor = 1.0
+            end
+            pct = math.max(50, math.min(100, pct))
+            densityTarget = 1.0 - (1.0 - pct / 100) * factor
+        end
+    end
+    local step = 0.5 / DENSITY_RAMP_SECONDS * math.max(0, dt)
+    if densityScale < densityTarget then
+        densityScale = math.min(densityTarget, densityScale + step)
+    elseif densityScale > densityTarget then
+        densityScale = math.max(densityTarget, densityScale - step)
+    end
+end
+
 local function update(dt, dtSim)
     local cameraPosition = getCameraPosition()
     local playerVehicle = beamjoy_ghostTrafficPool.getOwnPlayerVehicle()
@@ -460,6 +505,7 @@ local function update(dt, dtSim)
     local canSpawn = canBake and catalogConfirmed and shapes.default ~= nil
     local poolVehicles = beamjoy_ghostTrafficPool.update(dt, pos, nil, roadReady, canSpawn, playerVehicle)
     if assignment then
+        updateDensity(dt)
         if roadReady and pendingSimChanges then
             sim.restore(assignment.lastSnapshot)
             for _, apply in pairs(pendingSimChanges) do apply() end
@@ -478,7 +524,7 @@ local function update(dt, dtSim)
         if elapsed >= INTERVAL and (roadReady or not assignment.lastSnapshot or #assignment.lastSnapshot == 0) then
             elapsed = elapsed % INTERVAL
             if roadReady and catalog then
-                sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute)
+                sim.fill(settings.ghostMaxGhosts or 120, settings.ghostGhostsPerPlayer, settings.ghostAutoDistribute, densityScale)
             end
             if nextChunk > #pendingChunks then sendSnapshot() end
         end
@@ -503,6 +549,8 @@ local function clear()
     resetLoading()
     active, generation, assignment = false, -1, nil
     pendingSimChanges = nil
+    ghostSnapshotFlags = false
+    densityScale, densityTarget, envPollAt = 1.0, 1.0, -1
     simSlice, sliceDt = 1, {}
     pendingChunks, nextChunk = {}, 1
     catalog, catalogSent, catalogConfirmed = nil, false, false

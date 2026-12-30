@@ -112,6 +112,14 @@ local M = {
             ghostLampScale = 25,
             ghostLampDist = 100,
             ghostAllowServices = true,
+            ghostGreenWave = true,
+            ghostLaneOffset = true,
+            ghostMainRoadPriority = true,
+            ghostEmissiveLights = false,
+            ghostBodyMotion = false,
+            ghostPlayerReaction = false,
+            ghostNightDensityPct = 100,
+            ghostCatalogCap = 8,
             enabled = false,
             amount = 15,
             maxPerPlayer = 1,
@@ -276,6 +284,57 @@ local function onInit()
     if type(stored.Traffic) == "table" and stored.Traffic.ghostRealPoolSize == nil then
         -- Let Ghost Traffic derive the pool size from the saved active limit.
         M.data.Traffic.ghostRealPoolSize = nil
+    end
+    if type(M.data.Traffic) == "table" then
+        local t = M.data.Traffic
+        local ghostBools = {
+            ghostAutoDistribute = false,
+            ghostAllowServices = true,
+            ghostGreenWave = true,
+            ghostLaneOffset = true,
+            ghostMainRoadPriority = true,
+            ghostEmissiveLights = false,
+            ghostBodyMotion = false,
+            ghostPlayerReaction = false,
+        }
+        for k, default in pairs(ghostBools) do
+            if type(t[k]) ~= "boolean" then t[k] = default end
+        end
+        local ghostInts = {
+            ghostMaxGhosts = { 120, 0, 1000 },
+            ghostGhostsPerPlayer = { 120, 0, 1000 },
+            ghostMaxRealVehicles = { 10, 1, 50 },
+            ghostRealPerPlayer = { 10, 1, 50 },
+            ghostSpawnRadius = { 340, 200, 600 },
+            ghostPromoteDist = { 95, 45, 180 },
+            ghostMinDist = { 0, 0, 500 },
+            ghostLampScale = { 25, 10, 300 },
+            ghostLampDist = { 100, 50, 500 },
+            ghostNightDensityPct = { 100, 50, 100 },
+            ghostCatalogCap = { 8, 8, 12 },
+        }
+        for k, r in pairs(ghostInts) do
+            local v = t[k]
+            if type(v) ~= "number" or v ~= v or math.abs(v) == math.huge or v < r[2] or v > r[3] or v % 1 ~= 0 then
+                t[k] = r[1]
+            end
+        end
+        if t.ghostRealPoolSize ~= nil then
+            local v = t.ghostRealPoolSize
+            if type(v) ~= "number" or v ~= v or math.abs(v) == math.huge or v < 1 or v > 50 or v % 1 ~= 0 then
+                t.ghostRealPoolSize = math.max(t.ghostMaxRealVehicles, 16)
+            end
+        end
+        local ghostFloats = {
+            ghostAggression = { 0.30, 0.10, 1.00 },
+            ghostOvertake = { 0.30, 0.00, 1.00 },
+        }
+        for k, r in pairs(ghostFloats) do
+            local v = t[k]
+            if type(v) ~= "number" or v ~= v or math.abs(v) == math.huge or v < r[2] or v > r[3] then
+                t[k] = r[1]
+            end
+        end
     end
     sanitizeOnStart()
 
@@ -496,6 +555,73 @@ local function sanitizeConfigValue(key, value)
             end) then
             return nil, "Timeout must be a positive number"
         end
+    elseif key == "Traffic" then
+        if type(value) ~= "table" then return nil, "Value must be a table" end
+        local cur = M.data.Traffic
+        local out = table.clone(cur)
+        local function isFinite(v)
+            return type(v) == "number" and v == v and math.abs(v) < math.huge
+        end
+        local ghostBools = {
+            "ghostAutoDistribute", "ghostAllowServices",
+            "ghostGreenWave", "ghostLaneOffset", "ghostMainRoadPriority",
+            "ghostEmissiveLights", "ghostBodyMotion", "ghostPlayerReaction",
+        }
+        for _, k in ipairs(ghostBools) do
+            if value[k] ~= nil then
+                if type(value[k]) ~= "boolean" then
+                    return nil, k .. " must be a boolean"
+                end
+                out[k] = value[k]
+            end
+        end
+        local ghostInts = {
+            ghostMaxGhosts = { 0, 1000 },
+            ghostGhostsPerPlayer = { 0, 1000 },
+            ghostMaxRealVehicles = { 1, 50 },
+            ghostRealPoolSize = { 1, 50 },
+            ghostRealPerPlayer = { 1, 50 },
+            ghostSpawnRadius = { 200, 600 },
+            ghostPromoteDist = { 45, 180 },
+            ghostMinDist = { 0, 500 },
+            ghostLampScale = { 10, 300 },
+            ghostLampDist = { 50, 500 },
+            ghostNightDensityPct = { 50, 100 },
+            ghostCatalogCap = { 8, 12 },
+        }
+        for k, r in pairs(ghostInts) do
+            if value[k] ~= nil then
+                local v = value[k]
+                if not isFinite(v) or v < r[1] or v > r[2] or v % 1 ~= 0 then
+                    return nil, k .. " must be an integer in range"
+                end
+                out[k] = v
+            end
+        end
+        local ghostFloats = {
+            ghostAggression = { 0.10, 1.00 },
+            ghostOvertake = { 0.00, 1.00 },
+        }
+        for k, r in pairs(ghostFloats) do
+            if value[k] ~= nil then
+                local v = value[k]
+                if not isFinite(v) or v < r[1] or v > r[2] then
+                    return nil, k .. " must be a finite number in range"
+                end
+                out[k] = v
+            end
+        end
+        if value.backend ~= nil then
+            if value.backend ~= "native" and value.backend ~= "ghost" then
+                return nil, "Invalid Traffic backend"
+            end
+            out.backend = value.backend
+        end
+        if value.enabled ~= nil then
+            if type(value.enabled) ~= "boolean" then return nil, "enabled must be a boolean" end
+            out.enabled = value.enabled
+        end
+        value = out
     elseif key == "Whitelist" then
         if type(value) ~= "table" then
             return nil, "Value must be a table"

@@ -35,6 +35,17 @@ local function integer(value, min, max)
     return type(value) == "number" and value >= min and value <= max and value % 1 == 0
 end
 
+local booleanSettings = {
+    ghostAllowServices = true,
+    ghostAutoDistribute = false,
+    ghostGreenWave = true,
+    ghostLaneOffset = true,
+    ghostMainRoadPriority = true,
+    ghostEmissiveLights = false,
+    ghostBodyMotion = false,
+    ghostPlayerReaction = false,
+}
+
 local numericSettings = {
     ghostMaxGhosts = { 120, 0, MAX_GHOSTS },
     ghostGhostsPerPlayer = { 120, 0, MAX_GHOSTS },
@@ -48,16 +59,25 @@ local numericSettings = {
     ghostOvertake = { 0.30, 0.00, 1.00, true },
     ghostLampScale = { 25, 10, 300 },
     ghostLampDist = { 100, 50, 500 },
+    ghostNightDensityPct = { 100, 50, 100 },
+    ghostCatalogCap = { 8, 8, 12 },
 }
 
 local function validNumber(value, rule)
     if not rule[4] then return integer(value, rule[2], rule[3]) end
-    return type(value) == "number" and value >= rule[2] and value <= rule[3]
+    return type(value) == "number" and value == value and math.abs(value) < math.huge and value >= rule[2] and value <= rule[3]
 end
 
 local function ghostSettings(config)
-    local result = { ghostAllowServices = config.ghostAllowServices ~= false,
-        ghostAutoDistribute = config.ghostAutoDistribute == true }
+    local result = {}
+    for key, default in pairs(booleanSettings) do
+        local value = config[key]
+        if type(value) == "boolean" then
+            result[key] = value
+        else
+            result[key] = default
+        end
+    end
     for key, rule in pairs(numericSettings) do
         local value = config[key]
         result[key] = validNumber(value, rule) and value or rule[1]
@@ -100,10 +120,13 @@ end
 
 local function validateSettings(values)
     local config = getConfig()
-    if values.backend ~= nil and values.backend ~= "native" and values.backend ~= "ghost"
-        or values.ghostAllowServices ~= nil and type(values.ghostAllowServices) ~= "boolean"
-        or values.ghostAutoDistribute ~= nil and type(values.ghostAutoDistribute) ~= "boolean" then
+    if values.backend ~= nil and values.backend ~= "native" and values.backend ~= "ghost" then
         return nil, "beamjoy.ghostTraffic.invalidSettings"
+    end
+    for key in pairs(booleanSettings) do
+        if values[key] ~= nil and type(values[key]) ~= "boolean" then
+            return nil, "beamjoy.ghostTraffic.invalidSettings"
+        end
     end
     for key, rule in pairs(numericSettings) do
         local value = values[key]
@@ -122,8 +145,9 @@ local function validateSettings(values)
         return nil, "beamjoy.ghostTraffic.modeActive"
     end
     config.backend = backend
-    if values.ghostAllowServices ~= nil then config.ghostAllowServices = values.ghostAllowServices end
-    if values.ghostAutoDistribute ~= nil then config.ghostAutoDistribute = values.ghostAutoDistribute end
+    for key in pairs(booleanSettings) do
+        if values[key] ~= nil then config[key] = values[key] end
+    end
     return config
 end
 
@@ -215,6 +239,7 @@ end
 local function state(fullReset)
     return { active = enabled == true, generation = generation, hostPID = hostPID,
         maxGhosts = settings.ghostMaxGhosts, settings = settings,
+        ghostSnapshotFlags = true,
         reset = fullReset, catalog = catalog, catalogConfirmed = catalogConfirmed }
 end
 
@@ -258,6 +283,7 @@ local function assignHost(playerID, fullReset)
         communications_tx.sendToPlayer(hostPID, "ghostTrafficHostAssign",
             { generation = generation, lastSnapshot = rowsFor(), foci = listFoci(),
                 maxGhosts = settings.ghostMaxGhosts, settings = settings,
+                ghostSnapshotFlags = true,
                 selection = modelSettings, catalog = catalog, catalogConfirmed = catalogConfirmed })
         pool.rebalance()
     end
@@ -324,7 +350,8 @@ local function settingsChanged()
         or modelSettings.smartSelection ~= selection.smartSelection
     modelSettings = selection
     local resetNeeded = enabled ~= active or (active and (selectionChanged
-        or settings.ghostAllowServices ~= config.ghostAllowServices))
+        or settings.ghostAllowServices ~= config.ghostAllowServices
+        or settings.ghostCatalogCap ~= config.ghostCatalogCap))
     local publishReset = resetNeeded and (active or enabled)
     local changed = not settings or not sameValues(settings, config)
     enabled, settings = active, config
@@ -374,15 +401,20 @@ local function onPlayerDisconnect(playerID)
 end
 
 local function validRow(row)
-    if type(row) ~= "table" or #row ~= 6 or not integer(row[1], 1, 2147483647) or
+    if type(row) ~= "table" or (#row ~= 6 and #row ~= 7) or not integer(row[1], 1, 2147483647) or
         not integer(row[2], -10000000, 10000000) or not integer(row[3], -10000000, 10000000) or
         not integer(row[4], 0, 359) or not integer(row[5], 0, 1000) or not integer(row[6], 0, 255) then return nil end
-    return { row[1], row[2], row[3], row[4], row[5], row[6] }
+    local clean = { row[1], row[2], row[3], row[4], row[5], row[6] }
+    if row[7] ~= nil and integer(row[7], 1, 7) then
+        clean[7] = row[7]
+    end
+    return clean
 end
 
 local function onCatalog(ctxt, gen, entries)
+    local cap = settings and settings.ghostCatalogCap or 8
     if not enabled or not ctxt.sender or ctxt.senderID ~= hostPID or gen ~= generation or catalogConfirmed
-        or type(entries) ~= "table" or #entries < 1 or #entries > 12 then return end
+        or type(entries) ~= "table" or #entries < 1 or #entries > cap then return end
     local clean, seen = {}, {}
     for index, entry in pairs(entries) do
         if not integer(index, 1, #entries) or type(entry) ~= "table" then return end
