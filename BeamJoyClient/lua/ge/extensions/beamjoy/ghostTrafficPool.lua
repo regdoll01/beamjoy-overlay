@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: GPL-3.0-only
-local M = { dependencies = { "beamjoy_vehicles" } }
+local M = { dependencies = { "beamjoy_vehicles", "beamjoy_traffic" } }
 local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
-local PLATE = "BJGPOOL"
+local pickPaint = require("ge/extensions/beamjoy/ghostTrafficRender").pickPaint
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local catalog, heights, configRetry, nextConfig = DEFAULT_CATALOG, {}, {}, 1
 local CONFIG_RETRY = 15
@@ -11,7 +11,6 @@ local PROMOTE_DELAY, PROMOTE_INTERVAL, GHOST_COOLDOWN = 0.12, 1, 4
 local OBSERVER_HANDOFF_LIMIT = 0.25
 local URGENT_PROMOTE_INTERVAL, URGENT_GHOST_COOLDOWN = 0.25, 1.5
 local DEMOTE_COOLDOWN, CAP_INTERVAL = 4.5, 0.12
-local PAINTS = { { 0.72, 0.74, 0.76 }, { 0.28, 0.38, 0.55 }, { 0.64, 0.26, 0.20 }, { 0.30, 0.32, 0.33 } }
 local PAINT_FINISH = { metallic = 0.4, roughness = 0.6, clearcoat = 1, clearcoatRoughness = 0.05 }
 local QUIET_T, REV_AT = 1.2, { 0.1, 0.5, 1.2 }
 local WORN_DAMAGE = 30
@@ -24,7 +23,8 @@ local SPIN_CMD = ' do local V = %.2f local L = obj:getDirectionVectorUp():cross(
 local REV_CMD = 'do local e, g = powertrain and powertrain.getDevice and powertrain.getDevice("mainEngine"), powertrain and powertrain.getDevice and powertrain.getDevice("gearbox") if e and g and e.outputAV1 and e.maxAV and e.idleAV and type(g.outputAV1) == "number" and g.gearRatios and (g.gearIndex or 0) >= 1 then local out, best = math.abs(g.outputAV1), nil for i = g.maxGearIndex or #g.gearRatios, 1, -1 do local r = g.gearRatios[i] if r and r > 0 and out * r >= e.idleAV * 1.7 then best = i break end end if best and best > g.gearIndex and g.setGearIndex then g:setGearIndex(best) end local w = math.min(out * math.abs(g.gearRatios[g.gearIndex] or 0), e.maxAV * 0.8) if w > e.outputAV1 then e.outputAV1 = w end end end'
 local HOLD_OFF_CMD = ' for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" and m.gearboxHandling.arcadeAutoBrakeAVThreshold then local h = m.gearboxHandling if rawget(_G, "__bjGtHoldV") == nil then rawset(_G, "__bjGtHoldV", h.arcadeAutoBrakeAVThreshold) end h.arcadeAutoBrakeAVThreshold = 0 end end'
 local HOLD_ON_CMD = ' local holdV = rawget(_G, "__bjGtHoldV") if holdV ~= nil then for k, m in pairs(package.loaded) do if type(k) == "string" and k:find("shiftLogic", 1, true) and type(m) == "table" and type(m.gearboxHandling) == "table" then m.gearboxHandling.arcadeAutoBrakeAVThreshold = holdV end end rawset(_G, "__bjGtHoldV", nil) end'
-local generation, pending
+local generation, pending, spawnRequest
+local spawnRequestSeq = 0
 local spawnQuota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
 local spawnBackoff = 0
 -- Server availability is capped by the active limit even when more cars are parked.
@@ -243,9 +243,8 @@ end
 
 local function paintCar(entry, veh, ghostId)
     if not (veh and type(ghostId) == "number") then return end
-    local idx = ghostId % #PAINTS + 1
+    local rgb, idx = pickPaint(ghostId)
     if entry and entry.paintIdx == idx and entry.paintedVeh == veh then return end
-    local rgb = PAINTS[idx]
     local ok = true
     if ColorF then
         local cOk, color = pcall(function()
@@ -533,7 +532,7 @@ local function clear()
         local veh = be:getObjectByID(pending.id)
         if veh then veh:delete() end
     end
-    generation, pending = nil, nil
+    generation, pending, spawnRequest = nil, nil, nil
     spawnQuota, time, nextSpawn, nextScan, nextCap = 0, 0, 0, 0, 0
     spawnBackoff = 0
     availablePromotions, nextPromote, nextUrgentPromote, frame = 0, 0, 0, 0
@@ -558,15 +557,25 @@ local function selectConfig()
     return best
 end
 
-local function spawnOne(pos, cfgIdx)
+local function spawnOne(pos, cfgIdx, token)
     local entry = catalog[cfgIdx]
     local path = "/vehicles/" .. entry.model .. "/" .. entry.config .. ".pc"
     local read, config = pcall(jsonReadFile, path)
     if not read or type(config) ~= "table" then return nil end
-    config.licenseName = PLATE
+    if type(config.parts) == "table" then
+        local settings = beamjoy_traffic.data
+        beamjoy_traffic.preparePlateParts(config.parts, {
+            shape = settings.plateShape,
+            frontUsage = settings.plateFrontUsage,
+            designId = settings.plateDesign,
+        })
+    end
+    -- BeamMP sends the config separately from the actual plate text.
+    config.beamjoyGhostTrafficSpawn = token
+    config.licenseName = nil
     local p = vec3(pos.x, pos.y, pos.z - PARK_DEPTH)
     local ok, veh = pcall(spawn.spawnVehicle, entry.model, config, p, quat(0, 0, 0, 1), {
-        licenseText = PLATE, autoEnterVehicle = false, cling = false,
+        autoEnterVehicle = false, cling = false,
         centeredPosition = false, removeWhenNoPositionFound = false,
     })
     if not ok or not veh then return nil end
@@ -634,13 +643,25 @@ local function updateInventory(pos, canSpawn)
         end
         return
     end
-    if count < spawnQuota and pos and canSpawn and network() and time >= nextSpawn then
-        nextSpawn = time + 1
+    if count >= spawnQuota or not pos or not canSpawn or not network() then
+        spawnRequest = nil
+        return
+    end
+    if spawnRequest and time >= spawnRequest.deadline then spawnRequest = nil end
+    if not spawnRequest and time >= nextSpawn then
         local cfgIdx = selectConfig()
         if not cfgIdx then return end
-        pending = spawnOne(pos, cfgIdx)
+        nextSpawn = time + 1
+        spawnRequestSeq = spawnRequestSeq + 1
+        spawnRequest = { id = spawnRequestSeq, cfgIdx = cfgIdx, deadline = time + 5 }
+        beamjoy_communications.send("ghostTrafficPoolRequestSpawn", generation, spawnRequestSeq, cfgIdx)
+    end
+    if spawnRequest and spawnRequest.token then
+        local request = spawnRequest
+        spawnRequest = nil
+        pending = spawnOne(pos, request.cfgIdx, request.token)
         if not pending then
-            configRetry[cfgIdx] = time + CONFIG_RETRY
+            configRetry[request.cfgIdx] = time + CONFIG_RETRY
             if log then log("W", "BeamJoy Ghost Traffic", "Could not spawn a pool vehicle") end
         end
     end
@@ -790,7 +811,7 @@ local function wakeObserver(state, veh, dt)
     if type(state.ghostId) ~= "number" then return end
     local p, z, hx, hy, slope, visibleZ = handoffPose(state, dt, math.huge)
     if not p then return end
-    local paintIdx = state.ghostId % #PAINTS + 1
+    local _, paintIdx = pickPaint(state.ghostId)
     if observerPainted[veh] ~= paintIdx and paintCar(nil, veh, state.ghostId) then
         observerPainted[veh] = paintIdx
     end
@@ -1386,6 +1407,7 @@ end
 
 function M.setCatalog(entries)
     catalog, heights, configRetry, nextConfig = entries, {}, {}, 1
+    spawnRequest = nil
 end
 
 local function updateDeferredWakes()
@@ -1456,8 +1478,14 @@ end
 function M.handlers()
     return {
         ghostTrafficPoolQuota = function(gen, count) if gen == generation then spawnQuota = count end end,
+        ghostTrafficPoolSpawnPermit = function(gen, requestId, token)
+            if gen == generation and spawnRequest and spawnRequest.id == requestId and type(token) == "string" then
+                spawnRequest.token = token
+            end
+        end,
         ghostTrafficPoolDenied = function(gen)
             if gen ~= generation then return end
+            spawnRequest = nil
             backOffSpawn()
             if pending and not pending.serverVID then pending.denied = true end
         end,

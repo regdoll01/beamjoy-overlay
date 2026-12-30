@@ -13,11 +13,48 @@ local lightState, lightStateAt = nil, -1
 local time, snapshotTime = 0, 0
 local frameNo = 0
 local transform, right, forward, up, position
-local paints = { {0.72, 0.74, 0.76}, {0.28, 0.38, 0.55}, {0.64, 0.26, 0.20}, {0.30, 0.32, 0.33} }
+local paints = {
+    { 0.80, 0.79, 0.76, 20 }, -- white
+    { 0.55, 0.57, 0.60, 15 }, -- silver
+    { 0.24, 0.25, 0.27, 13 }, -- dark gray
+    { 0.065, 0.069, 0.074, 12 }, -- black
+    { 0.15, 0.16, 0.17, 10 }, -- charcoal
+    { 0.12, 0.19, 0.32, 5 }, -- navy
+    { 0.32, 0.12, 0.15, 4 }, -- burgundy
+    { 0.57, 0.51, 0.40, 4 }, -- champagne
+    { 0.18, 0.27, 0.21, 3 }, -- dark green
+    { 0.29, 0.40, 0.50, 3 }, -- muted blue
+    { 0.58, 0.15, 0.13, 3 }, -- red
+    { 0.33, 0.23, 0.18, 2 }, -- brown
+    { 0.69, 0.66, 0.57, 2 }, -- ivory
+    { 0.22, 0.37, 0.38, 2 }, -- slate teal
+    { 0.62, 0.30, 0.15, 1 }, -- burnt orange
+    { 0.43, 0.45, 0.44, 1 }, -- stone gray
+}
 local AX, HW, PITCH_MAX, BANK_MAX = 1.35, 0.78, 0.6, 4
+
+local function pickPaint(id)
+    local roll = (id * 25173 % 65521) % 100
+    for idx, paint in ipairs(paints) do
+        if roll < paint[4] then return paint, idx end
+        roll = roll - paint[4]
+    end
+end
 
 local function mix(a, b, t)
     return a + (b - a) * t
+end
+
+local function tangent(p, span, ux, uy, length)
+    local angle = math.rad(p.yaw)
+    local hx, hy = math.sin(angle), math.cos(angle)
+    local alignment = hx * ux + hy * uy
+    if alignment <= 0 then return 0, 0 end
+    local travel = math.min(math.max(0, p.speed) * span, 1.5 * length)
+    local along = alignment * travel
+    local lateral = math.max(-0.35 * length, math.min(0.35 * length, (hx * uy - hy * ux) * travel))
+    -- The capped forward components keep the cubic monotone along the chord.
+    return ux * along + uy * lateral, uy * along - ux * lateral
 end
 
 local function poseValues(track)
@@ -32,8 +69,15 @@ local function poseValues(track)
     local over = math.min(0.35, math.max(0, elapsed - span))
     local fade = math.max(0, over - 0.15)
     local extra = (over - fade * fade / 0.4) * target.speed
-    return mix(start.x, target.x, factor) + hx * extra,
-        mix(start.y, target.y, factor) + hy * extra, yaw, target.speed, target.cfgIdx, hx, hy
+    local x, y = target.x, target.y
+    if factor < 1 and track.startTX then
+        local smooth = factor * factor * (3 - 2 * factor)
+        local startWeight = factor * (1 - factor) ^ 2
+        local targetWeight = -factor * factor * (1 - factor)
+        x = mix(start.x, x, smooth) + startWeight * track.startTX + targetWeight * track.targetTX
+        y = mix(start.y, y, smooth) + startWeight * track.startTY + targetWeight * track.targetTY
+    end
+    return x + hx * extra, y + hy * extra, yaw, target.speed, target.cfgIdx, hx, hy
 end
 
 local function pose(track)
@@ -73,16 +117,25 @@ local function receive(rows)
         local span = (previous and previous.span or FRAME) * 0.6 + measured * 0.4
         local track, start = previous, target
         if previous then
-            local x, y, yaw = poseValues(previous)
+            local x, y, yaw, speed = poseValues(previous)
             local dx, dy = target.x - x, target.y - y
             if dx * dx + dy * dy <= 25 * 25 then
-                start = { x = x, y = y, yaw = yaw }
+                start = { x = x, y = y, yaw = yaw, speed = speed }
             else
                 track = {}
             end
         end
         track = track or {}
         track.start, track.target, track.at, track.span = start, target, time, span
+        local dx, dy = target.x - start.x, target.y - start.y
+        local length = math.sqrt(dx * dx + dy * dy)
+        if length > 0 then
+            local ux, uy = dx / length, dy / length
+            track.startTX, track.startTY = tangent(start, span, ux, uy, length)
+            track.targetTX, track.targetTY = tangent(target, span, ux, uy, length)
+        else
+            track.startTX = nil
+        end
         nextTracks[id] = track
     end
     for id in pairs(tracks) do
@@ -111,7 +164,7 @@ local function acquire(id, shape)
         if group then group:addObject(object) end
     end
     if ColorF then
-        local rgb = paints[id % #paints + 1]
+        local rgb = pickPaint(id)
         local color = ColorF(rgb[1], rgb[2], rgb[3], 1):asLinear4F()
         object.instanceColor, object.instanceColor1, object.instanceColor2 = color, color, color
         if not isNew and object.updateInstanceRenderData then
@@ -444,6 +497,7 @@ local function reset()
 end
 
 M.update = update
+M.pickPaint = pickPaint
 M.receive = receive
 M.reset = reset
 M.hideGhost = function(id) hidden[id] = true; shells[id] = nil; release(id) end

@@ -1300,6 +1300,7 @@ local function onBJBusLinesChanged()
 end
 
 M.onInit = onInit
+M.preparePlateParts = preparePlateParts
 M.getMapRegion = getMapRegion
 M.getSmartSelectionWeight = getSmartSelectionWeight
 M.isNativeIdle = function()
