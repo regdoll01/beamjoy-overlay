@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset>
+    <unit name="meter" meter="1"/>
+    <up_axis>Z_UP</up_axis>
+  </asset>
+  <library_effects>
+    <effect id="marker-effect"><profile_COMMON><technique sid="common"><lambert/></technique></profile_COMMON></effect>
+  </library_effects>
+  <library_materials>
+    <material id="beamjoyGhostTrafficMarker" name="beamjoyGhostTrafficMarker">
+      <instance_effect url="#marker-effect"/>
+    </material>
+  </library_materials>
+  <library_geometries>
+    <geometry id="marker-geometry">
+      <mesh>
+        <source id="marker-positions">
+          <float_array id="marker-positions-array" count="24">
+            -.095 -.0175 -.035   .095 -.0175 -.035   .095 .0175 -.035   -.095 .0175 -.035
+            -.095 -.0175  .035   .095 -.0175  .035   .095 .0175  .035   -.095 .0175  .035
+          </float_array>
+          <technique_common>
+            <accessor source="#marker-positions-array" count="8" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <source id="marker-normals">
+          <float_array id="marker-normals-array" count="18">0 0 -1  0 0 1  0 -1 0  0 1 0  -1 0 0  1 0 0</float_array>
+          <technique_common>
+            <accessor source="#marker-normals-array" count="6" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="marker-vertices"><input semantic="POSITION" source="#marker-positions"/></vertices>
+        <triangles count="12" material="beamjoyGhostTrafficMarker">
+          <input semantic="VERTEX" source="#marker-vertices" offset="0"/>
+          <input semantic="NORMAL" source="#marker-normals" offset="1"/>
+          <p>
+            0 0 3 0 2 0  0 0 2 0 1 0
+            4 1 5 1 6 1  4 1 6 1 7 1
+            0 2 1 2 5 2  0 2 5 2 4 2
+            3 3 7 3 6 3  3 3 6 3 2 3
+            0 4 4 4 7 4  0 4 7 4 3 4
+            1 5 2 5 6 5  1 5 6 5 5 5
+          </p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="base00" name="base00" type="NODE">
+        <node id="start01" name="start01" type="NODE">
+          <node id="marker0" name="marker0" type="NODE">
+            <instance_geometry url="#marker-geometry">
+              <bind_material><technique_common>
+                <instance_material symbol="beamjoyGhostTrafficMarker" target="#beamjoyGhostTrafficMarker"/>
+              </technique_common></bind_material>
+            </instance_geometry>
+          </node>
+        </node>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>
