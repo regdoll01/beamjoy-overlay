@@ -126,6 +126,18 @@ do
     assert(#spawned == 2 and sim.pose(spawned[1]) == -175 and sim.pose(spawned[2]) == -169,
         "fill rejects points within 6 m of existing and newly spawned cars")
 
+    sim.setCatalog({ {}, { length = 14.6, weight = 0.01 } })
+    sim.restore({ { 1, -1810, -70, 90, 120, 2 } })
+    spawned = fillAt({ -172, -169 }, 2)
+    assert(#spawned == 1 and sim.pose(spawned[1]) == -169,
+        "a standard car needs 11 m to a 14.6 m car when spawning")
+    sim.setCatalog({ { length = 14.6 } })
+    sim.restore({})
+    spawned = fillAt({ -181, -169, -164 }, 2)
+    assert(#spawned == 2 and sim.pose(spawned[1]) == -181 and sim.pose(spawned[2]) == -164,
+        "two long spawns need 16 m between them, including within one fill")
+    sim.setCatalog()
+
     sim.setFoci({ { 1, 0, 0 }, { 2, -360, 0 } })
     sim.restore({ { 1, -1790, -70, 90, 120, 1 }, { 2, -1500, -70, 90, 120, 1 },
         { 3, -1600, -70, 90, 120, 1 } })
@@ -431,6 +443,57 @@ for _ = 1, 50 do sim.advance(0.15) end
 cars = states()
 assert(cars[1][5] == 0 and cars[1][2] <= -80, "stop at a red traffic signal")
 sim.setSignals(nil)
+
+do
+    local function queueGap(length, sliced)
+        sim.reset()
+        sim.setCatalog({ {}, { length = length } })
+        sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
+        sim.restore({ { 1, -85, 0, 90, 0, 2 }, { 2, -350, 0, 90, 100, 1 } })
+        for _ = 1, 120 do
+            if sliced then
+                for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
+            else
+                sim.advance(0.1)
+            end
+        end
+        local front, rear = sim.pose(1), sim.pose(2)
+        assert(states()[1][5] == 0 and states()[2][5] == 0, "the two ghosts settle into a stopped queue")
+        return front - rear
+    end
+    for _, sliced in ipairs({ false, true }) do
+        local stock = queueGap(nil, sliced)
+        local long = queueGap(14.6, sliced)
+        assert(stock >= 6 - 1e-6 and math.abs(long - stock - 5) < 0.25,
+            "a long leader adds half of its extra length to the stopped queue gap")
+    end
+    sim.reset()
+end
+
+do
+    local function launchTicks(frontId, rearId)
+        local light = { action = 2, pos = vec3(-5, 0, 3) }
+        sim.restore({ { frontId, -85, 0, 90, 0, 1 }, { rearId, -145, 0, 90, 0, 1 } })
+        sim.setSignals({ a = { b = { light } } })
+        for _ = 1, 10 do sim.advance(0.05) end
+        assert(states()[1][5] == 0 and states()[2][5] == 0, "both cars wait at red")
+        light.action = 0
+        local front, rear
+        for tick = 1, 40 do
+            sim.advance(0.05)
+            local current = states()
+            if not front and current[frontId][5] > 0 then front = tick end
+            if not rear and current[rearId][5] > 0 then rear = tick end
+        end
+        assert(front >= 5 and front <= 16 and rear > front, "the red queue launches in a delayed wave")
+        return front, rear
+    end
+    local front, rear = launchTicks(2, 1)
+    local sameFront, sameRear = launchTicks(2, 1)
+    assert(front == sameFront and rear == sameRear, "reaction timing is repeatable for the same ghost IDs")
+    assert(launchTicks(1, 2) > front, "changing the ID of the first driver changes the reaction time")
+    sim.reset()
+end
 
 do
     local signal = { action = 1, pos = vec3(-5, 0, 3) }
@@ -1176,6 +1239,67 @@ assert(speedWithAggression(0.30) == speedWithAggression(nil))
 assert(speedWithAggression(1) > speedWithAggression(0.30))
 sim.setSettings()
 
+do
+    local slow, fast = math.huge, 0
+    for id = 1, 20 do
+        sim.restore({ { id, 0, 0, 90, 200, 1 } })
+        for _ = 1, 75 do sim.advance(0.1) end
+        local speed = states()[id][5] / 10
+        slow, fast = math.min(slow, speed), math.max(fast, speed)
+    end
+    assert(slow >= 16 and slow < 17 and fast > 23 and fast <= 24,
+        ("drivers on a 20 m/s road reach both ends of the wider speed profile (%.1f, %.1f)"):format(slow, fast))
+end
+
+do
+    nodes = {
+        a = { pos = vec3(0, 0, 3), radius = 2.6, links = { b = { inNode = "a" } } },
+        b = { pos = vec3(200, 0, 3), radius = 2.6 },
+        c = { pos = vec3(0, 20, 3), radius = 0.10, links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(200, 20, 3), radius = 0.10 },
+    }
+    assert(roads.build())
+    local function lateral(id, y)
+        sim.restore({ { id, 0, y * 10, 90, 100, 1 } })
+        for _ = 1, 55 do sim.advance(0.1) end
+        local _, py = sim.pose(id)
+        return y - py
+    end
+    local outward, inward = lateral(8, -1.3), lateral(2, -1.3)
+    assert(outward > 0.1 and outward <= 0.18 and outward == lateral(8, -1.3),
+        "an ID has a repeatable offset within 18 cm")
+    assert(inward == 0, "an inward offset cannot enter the oncoming margin")
+    local narrow = lateral(8, 20)
+    assert(narrow > 0.08 and narrow <= 0.100001, "the offset fits a very narrow lane")
+end
+
+do
+    nodes = {
+        a = { pos = vec3(-40, 0, 3), links = { j = { inNode = "a", speedLimit = 22 } } },
+        j = { pos = vec3(0, 0, 3), links = {
+            b = { inNode = "j", oneWay = true, speedLimit = 22 },
+            c = { inNode = "j", oneWay = true, speedLimit = 6 },
+        } },
+        b = { pos = vec3(300, 0, 3) },
+        c = { pos = vec3(300, 80, 3) },
+    }
+    assert(roads.build())
+    math.randomseed(222)
+    local arterial = 0
+    for _ = 1, 100 do
+        sim.restore({ { 1, -150, -18, 90, 160, 1 } })
+        for _ = 1, 75 do sim.advance(0.1) end
+        local x, y = sim.pose(1)
+        assert(x > 25, "the route leaves the junction without taking the reverse edge")
+        if y < 2 then arterial = arterial + 1 end
+    end
+    assert(arterial >= 70 and arterial < 100, "traffic favors the arterial but sometimes takes the side road")
+    sim.restore({ { 1, -250, 18, 270, 100, 1 } })
+    for _ = 1, 45 do sim.advance(0.1) end
+    assert(sim.pose(1) < -39 and states()[1][4] == 270 and states()[1][5] == 0,
+        "the reverse edge is excluded even when it is the only exit")
+end
+
 -- STOP sign (action = 3) pauses briefly then releases; stuck ghosts auto-remove after 45 s outside red light.
 nodes = {
     a = { pos = vec3(-40, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
@@ -1574,15 +1698,17 @@ for _ = 1, 600 do
 end
 assert(passStops[1] >= 10 and passStops[2] >= 10, "STOP sign re-arms and stops the ghost on repeated passes")
 
--- Short 20 m two-way loop where the same STOP sign stays inside the lookahead horizon.
+-- Short loop where the same STOP sign stays inside the lookahead horizon.
 nodes = {
-    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", lanes = "-+" } } },
-    b = { pos = vec3(20, 0, 3), radius = 4 },
+    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(20, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(20, 7, 3), radius = 4, links = { d = { inNode = "c", oneWay = true } } },
+    d = { pos = vec3(0, 7, 3), radius = 4, links = { a = { inNode = "d", oneWay = true } } },
 }
 assert(roads.build())
 sim.reset()
 sim.setSignals({ a = { b = { { action = 3, pos = vec3(11, 0, 3) } } } })
-sim.restore({ { 1, 10, -20, 90, 80, 0 } })
+sim.restore({ { 1, 10, 0, 90, 80, 0 } })
 local shortStops = { 0, 0, 0 }
 local shortPass, inForward = 1, true
 for _ = 1, 600 do
@@ -1605,7 +1731,7 @@ for _ = 1, 600 do
     if shortPass >= 3 and not forwardLeg then break end
 end
 assert(shortStops[1] >= 10 and shortStops[2] >= 10 and shortStops[3] >= 10,
-    "STOP sign on 20 m two-way loop stops on passes 1, 2, and 3")
+    "STOP sign on the short loop stops on passes 1, 2, and 3")
 
 -- Shared 160 rays/frame budget across pre-render profile calls and render.update() (saturates budget!).
 nodes = {
