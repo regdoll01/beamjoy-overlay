@@ -78,7 +78,7 @@ local function receive(rows)
             if dx * dx + dy * dy <= 25 * 25 then
                 start = { x = x, y = y, yaw = yaw }
             else
-                track = { z = previous.z, pitch = previous.pitch, roll = previous.roll }
+                track = {}
             end
         end
         track = track or {}
@@ -290,9 +290,23 @@ local function update(dt, camera, shapes)
             release(id)
             return
         end
-        if cfx and d2 > 30 * 30 and dx * cfx + dy * cfy < -0.25 * math.sqrt(d2) then return end
+        local behind = cfx and d2 > 30 * 30 and dx * cfx + dy * cfy < -0.25 * math.sqrt(d2)
         local pt, rt = 0, 0
         local track = tracks[id]
+        local slot = objects[id]
+        local skipTransform
+        if behind then
+            if d2 > 80 * 80 or (z == nil and (not track or track.z == nil)) then
+                release(id)
+                return
+            end
+            skipTransform = slot and slot.shape == shape and (frameNo + id) % 2 == 1
+            if z == nil then
+                local advance = (x - track.zX) * track.zHx + (y - track.zY) * track.zHy
+                z = track.z + track.pitch * advance
+                pt, rt = track.pitch, track.roll
+            end
+        end
         if z == nil then
             local near = d2 < NEAR_RAY_DISTANCE ^ 2
             local edge, s, lane, edgeZ, slope, offset = roadValues(track, id, x, y, hx, hy, near)
@@ -344,20 +358,24 @@ local function update(dt, camera, shapes)
                 pt = track.pitch and mix(track.pitch, pt, math.min(1, dt * 10)) or pt
                 rt = track.roll and mix(track.roll, rt, math.min(1, dt * 10)) or rt
                 track.z, track.pitch, track.roll = z, pt, rt
+                track.zX, track.zY, track.zHx, track.zHy = x, y, hx, hy
             end
         elseif not useProfile and track then
             if track.pitch and math.abs(track.pitch) < math.huge then pt = track.pitch end
             if track.roll and math.abs(track.roll) < math.huge then rt = track.roll end
         end
-        local slot = objects[id]
         if slot and slot.shape ~= shape then
             release(id)
             slot = nil
         end
         slot = slot or acquire(id, shape)
-        place(slot.object, x, y, z, hx, hy, pt, rt)
-        slot.x, slot.y, slot.z, slot.hx, slot.hy = x, y, z, hx, hy
-        slot.speed, slot.frame = speed, frameNo
+        if skipTransform then
+            x, y, z, hx, hy = slot.x, slot.y, slot.z, slot.hx, slot.hy
+        else
+            place(slot.object, x, y, z, hx, hy, pt, rt)
+            slot.x, slot.y, slot.z, slot.hx, slot.hy = x, y, z, hx, hy
+            slot.speed, slot.frame = speed, frameNo
+        end
         if slot.hidden ~= false then
             slot.object:setHidden(false)
             slot.hidden = false
@@ -428,10 +446,13 @@ M.update = update
 M.receive = receive
 M.reset = reset
 M.hideGhost = function(id) hidden[id] = true; shells[id] = nil; release(id) end
-M.showGhost = function(id, p)
+M.showGhost = function(id, p, immediateExtrapolate)
     hidden[id] = nil
     shells[id] = nil
-    if p then tracks[id] = { start = p, target = p, at = time } end
+    if p then
+        local span = immediateExtrapolate and FRAME or nil
+        tracks[id] = { start = p, target = p, at = time - (span or 0), span = span }
+    end
 end
 M.setShell = function(id, x, y, z, hx, hy, cfgIdx)
     if x == nil then

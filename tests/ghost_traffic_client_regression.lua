@@ -616,17 +616,17 @@ do
     local previousTransforms = transformed
     render.receive({ { 1, 3, 120, 90, 0, 1 }, { 2, 20, 120, 90, 0, 1 } })
     render.update(0.1, camera, "traffic.dae")
-    assert(searches == 1 and transformed == previousTransforms and allocated == initialAllocated + 1,
-        "behind-camera ghosts skip road lookups, transforms and new object acquisition")
+    assert(searches == 1 and profiles == 1 and transformed == previousTransforms and allocated == initialAllocated + 1
+        and not render.getHandoffPose(1), "ghosts over 80 m behind the camera are hidden without road work or allocation")
     heading = 2
     render.update(0.25, camera, "traffic.dae")
-    assert(searches == 2 and transformed == previousTransforms + 2 and shown == initialShown + 2
+    assert(searches == 2 and transformed == previousTransforms + 2 and shown == initialShown + 3
         and allocated == initialAllocated + 2 and polls == 2 and cameraReads == 5,
-        "the existing slot stays visible and a new slot is acquired on return to view")
+        "the pooled slot and a new slot are shown on return to view")
     render.hideGhost(1)
     render.showGhost(1)
     render.update(0, camera, "traffic.dae")
-    assert(shown == initialShown + 3 and allocated == initialAllocated + 2, "a pooled slot is shown once again")
+    assert(shown == initialShown + 4 and allocated == initialAllocated + 2, "a pooled slot is shown once again")
     previousTransforms = transformed
     getCameraForward = function() return { x = "invalid", y = 1 } end
     render.update(0, camera, "traffic.dae")
@@ -775,6 +775,20 @@ assert(extra > 0 and extra < 0.35 * delayedPose.speed, "late snapshots damp extr
 render.receive({ { 1, 400, 0, 90, 0, 0 } })
 assert(render.getPose(1).x == 40, "teleports skip interpolation")
 render.reset()
+
+do
+    local p = { x = 10, y = 12, yaw = 90, speed = 20, cfgIdx = 1 }
+    render.showGhost(1, p, true)
+    render.showGhost(2, p)
+    render.update(0.05)
+    local moving = render.getPose(1)
+    assert(math.abs(moving.x - 11) < 1e-6 and moving.speed == p.speed and moving.cfgIdx == 1,
+        "demotion extrapolates from the first frame with the original speed and configuration")
+    assert(render.getPose(2).x == 10, "ordinary recovery still waits for the interpolation span")
+    render.update(1)
+    assert(math.abs(render.getPose(1).x - 15) < 1e-6, "demotion extrapolation fades and stops within its bound")
+    render.reset()
+end
 
 render.receive({ { 1, 0, 0, 90, 0, 0 } })
 render.update(0.4)
@@ -998,6 +1012,35 @@ do
     local fallbackProbes = probes
     draw()
     assert(probes == fallbackProbes + 4, "budget fallback leaves the near sample empty for the next frame")
+    render.reset()
+
+    local heading = 1
+    getCameraForward = function() return vec3(heading, 0, 0) end
+    camera = vec3(-50, 0, 5)
+    snapshot(0, 90)
+    draw()
+    local cachedZ, cachedPitch = position.z, lastTransform[1].z
+    local cachedProbes, before = probes, transformed
+    heading = -1
+    render.receive({ { 2, 0, 0, 90, 100, 0 } })
+    draw(0.25)
+    local behindX = position.x
+    assert(transformed == before + 1 and behindX > 0 and probes == cachedProbes
+        and math.abs(position.z - cachedZ - behindX * 0.1) < 1e-6
+        and lastTransform[1].z == cachedPitch, "behind-camera motion uses cached height, grade and pitch without rays")
+    draw(0.05)
+    assert(transformed == before + 1 and probes == cachedProbes, "behind-camera transform skips the staggered frame")
+    draw(0.05)
+    assert(transformed == before + 2 and probes == cachedProbes and position.x > behindX,
+        "behind-camera motion resumes on the next frame without rays")
+
+    getCameraForward = nil
+    be.getSurfaceHeightBelow = function() return 9 end
+    camera = vec3(40, 10, 9)
+    snapshot(40, 90)
+    draw(0.01)
+    assert(position.x == 40 and position.z == 9 and math.abs(lastTransform[1].z) < 1e-6
+        and math.abs(lastTransform[0].z) < 1e-6, "a teleport clears the previous surface height, pitch and roll")
     render.reset()
     be = previousBe
 end
