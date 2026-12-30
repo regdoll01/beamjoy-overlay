@@ -48,7 +48,7 @@
     "beamjoy.ghostTraffic.maxRealVehicles": "Активные машины рядом",
     "beamjoy.ghostTraffic.realVehiclesWarning": "Сколько настоящих машин одновременно работает рядом с игроками. Больше активных машин — выше нагрузка на процессор, FPS и сеть.",
     "beamjoy.ghostTraffic.realPoolSize": "Всего машин в запасе",
-    "beamjoy.ghostTraffic.realPoolSizeHint": "Общий запас настоящих машин: активные рядом с игроками и спящие, готовые к быстрой замене. Больший запас занимает больше RAM и VRAM и расходует больше слотов BeamMP.",
+    "beamjoy.ghostTraffic.realPoolSizeHint": "Общий запас настоящих машин: активные рядом с игроками и спящие, готовые к быстрой замене. Больший запас занимает больше оперативной и видеопамяти, а также больше слотов BeamMP.",
     "beamjoy.ghostTraffic.modesDisabled": "Игровые режимы недоступны, пока включён Ghost Traffic.",
     "beamjoy.ghostTraffic.modeActive": "Завершите активные режимы перед включением Ghost Traffic.",
     "beamjoy.ghostTraffic.invalidSettings": "Проверьте настройки Ghost Traffic. Лимиты призраков составляют 0–1000, лимиты машин — 1–50. Размер пула должен быть не меньше лимита активных машин.",
