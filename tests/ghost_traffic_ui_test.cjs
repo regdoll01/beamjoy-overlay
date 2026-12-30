@@ -12,7 +12,7 @@ const ranges = [
     ["ghostMaxGhosts", 0, 1000, 1, 1000],
     ["ghostGhostsPerPlayer", 0, 1000, 1, 38],
     ["ghostMaxRealVehicles", 1, 50, 1, 50],
-    ["ghostRealPoolSize", 1, 50, 1, 50],
+    ["ghostRealPoolSize", 1, 100, 1, 100],
     ["ghostRealPerPlayer", 1, 50, 1, 7],
     ["ghostSpawnRadius", 200, 600, 1, 580],
     ["ghostPromoteDist", 45, 180, 1, 145],
@@ -21,6 +21,8 @@ const ranges = [
     ["ghostOvertake", 0, 1, 0.05, 0],
     ["ghostLampScale", 10, 300, 1, 80],
     ["ghostLampDist", 50, 500, 1, 275],
+    ["ghostNightDensityPct", 50, 100, 5, 75],
+    ["ghostCatalogCap", 8, 12, 1, 10],
 ];
 for (const [key, min, max, step] of ranges) {
     const slider = ghostSection.match(new RegExp('<bj-slider ng-model="\\$ctrl\\.data\\.' + key + '"[^>]*>'))[0];
@@ -30,6 +32,14 @@ for (const [key, min, max, step] of ranges) {
 }
 assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostAllowServices">/);
 assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostAutoDistribute">/);
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostGreenWave">/);
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostLaneOffset">/);
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostMainRoadPriority">/);
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostEmissiveLights">/);
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostBodyMotion">/);
+assert.match(ghostSection, /<bj-toggle ng-model="\$ctrl\.data\.ghostPlayerReaction">/);
+assert.doesNotMatch(markup, /ghostUseCustomPlates/);
+assert.doesNotMatch(markup, /ghostUseExtendedPalette/);
 assert.match(ghostSection, /<tr ng-hide="\$ctrl\.data\.ghostAutoDistribute">(?:(?!<\/tr>)[\s\S])*ghostGhostsPerPlayer/);
 const hints = {
     toggle: "toggleHint",
@@ -47,6 +57,14 @@ const hints = {
     lampScale: "lampScaleHint",
     lampDist: "lampDistHint",
     allowServices: "allowServicesHint",
+    greenWave: "greenWaveHint",
+    laneOffset: "laneOffsetHint",
+    mainRoadPriority: "mainRoadPriorityHint",
+    emissiveLights: "emissiveLightsHint",
+    bodyMotion: "bodyMotionHint",
+    playerReaction: "playerReactionHint",
+    nightDensityPct: "nightDensityPctHint",
+    catalogCap: "catalogCapHint",
 };
 for (const [label, hint] of Object.entries(hints)) {
     const cell = markup.match(new RegExp(`<td[^>]*>\\{\\{"beamjoy\\.ghostTraffic\\.${label}"\\|translate\\}\\}</td>`))[0];
@@ -126,6 +144,17 @@ assert.equal(controller.data.ghostMaxRealVehicles, 10);
 assert.equal(controller.data.ghostRealPoolSize, 16);
 assert.equal(controller.default.ghostAutoDistribute, false);
 assert.equal(controller.default.ghostAllowServices, true);
+assert.equal(controller.default.ghostGreenWave, true);
+assert.equal(controller.default.ghostLaneOffset, true);
+assert.equal(controller.default.ghostMainRoadPriority, true);
+assert.equal(controller.default.ghostOvertake, 0.30);
+assert.equal(controller.default.ghostPlayerReaction, false);
+assert.equal(controller.default.ghostNightDensityPct, 100);
+assert.equal(controller.default.ghostEmissiveLights, false);
+assert.equal(controller.default.ghostBodyMotion, false);
+assert.equal(controller.default.ghostCatalogCap, 8);
+assert.equal(controller.default.ghostUseCustomPlates, undefined);
+assert.equal(controller.default.ghostUseExtendedPalette, undefined);
 controller.useGhost = true;
 digest();
 assert.equal(controller.data.backend, "ghost");
@@ -133,12 +162,30 @@ assert.equal(controller.dirty, false);
 for (const [key, , , , value] of ranges) controller.data[key] = String(value);
 controller.data.ghostAllowServices = 0;
 controller.data.ghostAutoDistribute = 1;
+controller.data.ghostGreenWave = 0;
+controller.data.ghostLaneOffset = 0;
+controller.data.ghostMainRoadPriority = 0;
+controller.data.ghostEmissiveLights = 1;
+controller.data.ghostBodyMotion = 1;
+controller.data.ghostPlayerReaction = 1;
 controller.save();
 assert.equal(sent[1][0], "BJTrafficSettings");
 assert.equal(sent[1][1][0].backend, "ghost");
 for (const [key, , , , value] of ranges) assert.equal(sent[1][1][0][key], value, key);
 assert.equal(sent[1][1][0].ghostAllowServices, false);
 assert.equal(sent[1][1][0].ghostAutoDistribute, true);
+assert.equal(sent[1][1][0].ghostGreenWave, false);
+assert.equal(sent[1][1][0].ghostLaneOffset, false);
+assert.equal(sent[1][1][0].ghostMainRoadPriority, false);
+assert.equal(sent[1][1][0].ghostEmissiveLights, true);
+assert.equal(sent[1][1][0].ghostBodyMotion, true);
+assert.equal(sent[1][1][0].ghostPlayerReaction, true);
+// Empty numeric field must not silently coerce to 0
+controller.data.ghostCatalogCap = "";
+controller.data.ghostNightDensityPct = "";
+controller.save();
+assert.equal(sent.at(-1)[1][0].ghostCatalogCap, 8);
+assert.equal(sent.at(-1)[1][0].ghostNightDensityPct, 100);
 controller.useGhost = false;
 digest();
 controller.data.ghostAutoDistribute = 0;
@@ -164,7 +211,7 @@ digest();
 assert.equal(controller.dirty, true);
 controller.cancel();
 digest();
-assert.equal(controller.data.ghostRealPoolSize, 50);
+assert.equal(controller.data.ghostRealPoolSize, 100);
 assert.equal(controller.dirty, false);
 controller.useGhost = false;
 digest();

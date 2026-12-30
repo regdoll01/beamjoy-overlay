@@ -64,12 +64,23 @@ local function ready(pid, withoutFocus)
     end
     rx.clientConnection(context(pid))
 end
-local function spawn(pid, vid, marker, model)
+local function nativeSpawn(pid, vid, plate, model, token)
     input["{}"] = { vid = 100 + vid, pid = pid, jbm = model or "simple_traffic",
-        vcf = { parts = {}, licenseName = marker } }
+        vcf = { parts = {}, licenseName = plate, beamjoyGhostTrafficSpawn = token } }
     local accepted = services_vehicles.onVehicleSpawn(pid, vid, "{}") ~= 1
     if accepted then native[pid][vid] = "{}" end
     return accepted
+end
+local requestId = 0
+local function requestSpawn(pid, cfgIdx, generation)
+    requestId = requestId + 1
+    rx.ghostTrafficPoolRequestSpawn(context(pid), generation or gen(), requestId, cfgIdx)
+    local reply = last("ghostTrafficPoolSpawnPermit", pid)
+    if reply and reply[4] == requestId then return reply[5] end
+end
+local function spawnPool(pid, vid, model, cfgIdx)
+    local token = requestSpawn(pid, cfgIdx or 1)
+    return token ~= nil and nativeSpawn(pid, vid, "5KX 924", model, token)
 end
 local function delete(pid, vid)
     native[pid][vid] = nil
@@ -96,9 +107,19 @@ services_ghostTraffic.onSlowUpdate()
 ready(1)
 assert(last("ghostTrafficPoolQuota", 1)[4] == 3)
 available(0)
-assert(not spawn(1, 1, "ordinary"), "ordinary spawn is still subject to vehicleCap")
-assert(spawn(1, 1, "BJGPOOL") and spawn(1, 2, "BJGPOOL") and spawn(1, 3, "BJGPOOL"))
-assert(context(1).sender.vehicles[1].isAi and not spawn(1, 4, "BJGPOOL"))
+assert(not requestSpawn(1, 1, gen() - 1) and not requestSpawn(1, 2))
+local expiredPermit = assert(requestSpawn(1, 1))
+clock = clock + 20
+assert(not nativeSpawn(1, 1, "5KX 924", nil, expiredPermit), "an unused permit expires")
+local firstPermit = assert(requestSpawn(1, 1))
+assert(not nativeSpawn(1, 1, nil), "ordinary spawn with an empty plate is still subject to vehicleCap")
+assert(not nativeSpawn(1, 1, "BJGPOOL"), "the old plate text no longer exempts a spawn from the cap")
+assert(not nativeSpawn(1, 1, "5KX 924"), "even the same model and plate cannot claim a pending permit")
+assert(not nativeSpawn(1, 1, "5KX 924", "pickup", firstPermit), "permit is restricted to the catalog model")
+assert(nativeSpawn(1, 1, "5KX 924", nil, firstPermit))
+assert(not nativeSpawn(1, 2, "5KX 924", nil, firstPermit), "a consumed permit cannot admit another native spawn")
+assert(spawnPool(1, 2) and spawnPool(1, 3))
+assert(context(1).sender.vehicles[1].isAi and not spawnPool(1, 4))
 local parked = count("ghostTrafficRealState")
 native[1][1] = nil
 register(1, 1)
@@ -114,11 +135,14 @@ assert(count("ghostTrafficPoolAvailability") == availabilityUpdates, "re-registe
 ready(2)
 assert(last("ghostTrafficPoolQuota", 1)[4] == 3 and last("ghostTrafficPoolQuota", 2)[4] == 0)
 available(3, 2)
-assert(not spawn(2, 1, "BJGPOOL"), "the new player uses the existing shared pool")
+assert(not spawnPool(2, 1), "the new player uses the existing shared pool")
 delete(1, 3)
-assert(last("ghostTrafficPoolQuota", 2)[4] == 1 and spawn(2, 1, "BJGPOOL"))
+assert(last("ghostTrafficPoolQuota", 2)[4] == 1)
+local secondPermit = assert(requestSpawn(2, 1))
+assert(not nativeSpawn(1, 3, "5KX 924", nil, secondPermit), "a permit is scoped to the player who requested it")
+assert(nativeSpawn(2, 1, nil, nil, secondPermit), "a permitted spawn does not need a plate in the native packet")
 register(2, 1)
-assert(not spawn(2, 2, "BJGPOOL"))
+assert(not spawnPool(2, 2))
 available(3)
 ready(2)
 available(3, 2)
@@ -205,8 +229,8 @@ for limit = 1, 25 do
         local q = last("ghostTrafficPoolQuota", pid)
         assert(q[3] == gen())
         sum = sum + q[4]
-        for vid = 1, q[4] do assert(spawn(pid, vid, "BJGPOOL")) end
-        assert(not spawn(pid, q[4] + 1, "BJGPOOL"))
+        for vid = 1, q[4] do assert(spawnPool(pid, vid)) end
+        assert(not spawnPool(pid, q[4] + 1))
     end
     assert(sum == limit)
     for pid = 1, 3 do for vid in pairs(native[pid]) do delete(pid, vid) end end
@@ -218,7 +242,7 @@ do
     services_ghostTraffic.settingsChanged()
     ready(1)
     assert(last("ghostTrafficPoolQuota", 1)[4] == 1)
-    assert(spawn(1, 1, "BJGPOOL"))
+    assert(spawnPool(1, 1))
     register(1, 1)
     available(1)
     snapshot({ { 50, 100, 100, 0, 50, 0 }, { 51, 150, 100, 0, 50, 0 } }, clock)
@@ -228,7 +252,7 @@ do
     assert(ghosts()[50].mode == "PROMOTING" and activeSlot.serverVID == "1-1")
     rx.ghostTrafficPromoteAck(context(1), gen(), 50, activeSlot.serverVID, activeSlot.lease, 10)
     assert(ghosts()[50].mode == "REAL")
-    assert(not spawn(1, 2, "BJGPOOL"), "limit 1 denies replacement while slot is owned")
+    assert(not spawnPool(1, 2), "limit 1 denies replacement while slot is owned")
 
     local realStateCount = count("ghostTrafficRealState")
     local resumeCount = count("ghostTrafficSimResume")
@@ -244,7 +268,7 @@ do
     local group = services_groups.data[1]
     local previousCap = group.vehicleCap
     group.vehicleCap = 2
-    assert(spawn(1, 3, "ordinary"), "car cap has room before takeover")
+    assert(nativeSpawn(1, 3, "ordinary"), "car cap has room before takeover")
     local unrelatedAi = context(1).sender.vehicles[3]
     rx.ghostTrafficPoolForget(context(1), gen(), 3)
     assert(unrelatedAi.isAi == true, "forget without a pool slot preserves the vehicle's AI flag")
@@ -254,7 +278,7 @@ do
     rx.ghostTrafficPoolForget(context(1), gen(), 1)
     assert(not services_ghostTrafficPool.ownsVehicle(1, 1), "forget removes slot from pool")
     assert(takenVehicle.isAi == false, "the owner's forget reclassifies the vehicle as personal")
-    assert(not spawn(1, 4, "ordinary", "pickup"), "the taken vehicle fills the second personal slot")
+    assert(not nativeSpawn(1, 4, "ordinary", "pickup"), "the taken vehicle fills the second personal slot")
     group.vehicleCap = previousCap
     delete(1, 3)
     assert(ghosts()[50].mode == "GHOST", "forget releases ghost back to GHOST")
@@ -265,7 +289,7 @@ do
         "forget broadcasts ghostTrafficPoolRemove with forgotten=true and slotSeq")
     assert(type(activeSlot.slotSeq) == "number" and activeSlot.slotSeq > 0, "realState carries positive slotSeq")
     available(0)
-    assert(spawn(1, 2, "BJGPOOL"), "replacement spawn allowed immediately after forget under limit=1")
+    assert(spawnPool(1, 2), "replacement spawn allowed immediately after forget under limit=1")
     register(1, 2)
     local secondReg = last("ghostTrafficRealState", -1)[4]
     assert(type(secondReg.slotSeq) == "number" and secondReg.slotSeq > activeSlot.slotSeq,
@@ -289,16 +313,16 @@ do
     assert(rem and rem[4] == "1-2" and rem[5] == nil and rem[7] == true and rem[8] == secondReg.slotSeq)
 
     -- Forget on an unregistered (pending) slot immediately frees capacity and re-admit gets higher slotSeq.
-    assert(spawn(1, 1, "BJGPOOL"))
+    assert(spawnPool(1, 1))
     assert(services_ghostTrafficPool.ownsVehicle(1, 1))
-    assert(not spawn(1, 2, "BJGPOOL"), "limit 1 blocks second spawn while pending slot exists")
+    assert(not spawnPool(1, 2), "limit 1 blocks second spawn while pending slot exists")
     rx.ghostTrafficPoolForget(context(1), gen(), 1)
     local pendingForget = last("ghostTrafficPoolRemove", -1)
     assert(pendingForget and pendingForget[4] == "1-1" and pendingForget[7] == true
         and type(pendingForget[8]) == "number" and pendingForget[8] > secondReg.slotSeq,
         "forgetting pending slot includes strictly increasing slotSeq")
     assert(not services_ghostTrafficPool.ownsVehicle(1, 1))
-    assert(spawn(1, 1, "BJGPOOL"), "reused vid=1 spawns immediately after forgetting pending slot")
+    assert(spawnPool(1, 1), "reused vid=1 spawns immediately after forgetting pending slot")
     register(1, 1)
     local readmitState = last("ghostTrafficRealState", -1)[4]
     assert(readmitState and readmitState.slotSeq > pendingForget[8],
@@ -315,7 +339,7 @@ do
     ready(1)
     ready(2)
     assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 1)
-    assert(spawn(1, 1, "BJGPOOL") and spawn(1, 2, "BJGPOOL") and spawn(2, 1, "BJGPOOL"))
+    assert(spawnPool(1, 1) and spawnPool(1, 2) and spawnPool(2, 1))
     register(1, 1); register(1, 2); register(2, 1)
     available(3)
     clock = clock + 100
@@ -398,11 +422,11 @@ do
     }
     local host = last("ghostTrafficHostAssign")[1]
     rx.ghostTrafficCatalog(context(host), generation, catalog)
-    local invalid = { vcf = { licenseName = "BJGPOOL" } }
+    local invalid = { vcf = { beamjoyGhostTrafficSpawn = "invalid" } }
     assert(services_ghostTrafficPool.denySpawn(context(1).sender, "outside_catalog", invalid))
     assert(not services_ghostTrafficPool.admitSpawn(context(1).sender, "outside_catalog", invalid, 10))
-    assert(not spawn(1, 10, "BJGPOOL", "outside_catalog") and not spawn(1, 10, "ordinary", "custom_fleet"))
-    assert(spawn(1, 10, "BJGPOOL") and spawn(1, 11, "BJGPOOL") and spawn(2, 10, "BJGPOOL", "custom_fleet"))
+    assert(not spawnPool(1, 10, "outside_catalog") and not nativeSpawn(1, 10, "ordinary", "custom_fleet"))
+    assert(spawnPool(1, 10) and spawnPool(1, 11) and spawnPool(2, 10, "custom_fleet", 2))
     assert(context(2).sender.vehicles[10].isAi, "arbitrary catalog models are AI even without traffic in the key")
     register(1, 10); register(1, 11)
     local parkedBefore = count("ghostTrafficRealState")
@@ -486,7 +510,7 @@ do
 
     traffic.ghostRealPoolSize = 4
     services_ghostTraffic.settingsChanged()
-    assert(gen() == generation and spawn(2, 11, "BJGPOOL", "custom_fleet"))
+    assert(gen() == generation and spawnPool(2, 11, "custom_fleet", 2))
     register(2, 11, generation, 2)
     available(0)
     rx.ghostTrafficPromote(context(1), generation, 117)
@@ -508,7 +532,7 @@ do
     ready(1)
     local generation = gen()
     for vid = 1, 4 do
-        assert(spawn(1, vid, "BJGPOOL"))
+        assert(spawnPool(1, vid))
         register(1, vid)
     end
 
@@ -520,7 +544,7 @@ do
     available(4, 2)
     assert(count("ghostTrafficPoolRemove") == removals)
     for vid = 1, 4 do assert(services_ghostTrafficPool.ownsVehicle(1, vid)) end
-    assert(not spawn(2, 1, "BJGPOOL"))
+    assert(not spawnPool(2, 1))
     local quotaMessage = last("ghostTrafficPoolQuota", 2)
     local denied = last("ghostTrafficPoolDenied", 2)
     assert(count("ghostTrafficPoolQuota") == quotas + 2 and quotaMessage[3] == generation and quotaMessage[4] == 0)
@@ -558,7 +582,7 @@ do
     services_ghostTraffic.settingsChanged()
     available(0)
     assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 2)
-    assert(last("ghostTrafficPoolQuota", 2)[4] == 0 and not spawn(2, 1, "BJGPOOL"))
+    assert(last("ghostTrafficPoolQuota", 2)[4] == 0 and not spawnPool(2, 1))
     for vid = 1, 4 do
         if not busy[vid] then delete(1, vid) end
     end
@@ -571,7 +595,7 @@ do
     services_ghostTraffic.settingsChanged()
     ready(2)
     assert(last("ghostTrafficPoolQuota", 1)[4] == 2 and last("ghostTrafficPoolQuota", 2)[4] == 2)
-    assert(spawn(2, 1, "BJGPOOL") and spawn(2, 2, "BJGPOOL") and not spawn(2, 3, "BJGPOOL"))
+    assert(spawnPool(2, 1) and spawnPool(2, 2) and not spawnPool(2, 3))
 end
 do
     for pid = 1, 2 do
@@ -585,12 +609,12 @@ do
     services_ghostTraffic.settingsChanged()
     ready(1)
     local generation = gen()
-    assert(last("ghostTrafficPoolQuota", 1)[4] == 3, "a sole owner cannot use spare slots above their quota")
-    for vid = 1, 3 do
-        assert(spawn(1, vid, "BJGPOOL"))
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 5, "a sole focused owner fills the sleeping pool reserve up to poolLimit")
+    for vid = 1, 5 do
+        assert(spawnPool(1, vid))
         register(1, vid)
     end
-    assert(not spawn(1, 4, "BJGPOOL"))
+    assert(not spawnPool(1, 6))
 
     raw[1][0] = at(0, 0)
     clock = clock + 100
@@ -608,11 +632,12 @@ do
 
     traffic.ghostMaxGhosts, traffic.ghostRealPerPlayer = 0, 1
     services_ghostTraffic.settingsChanged()
-    assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 1)
+    assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 5,
+        "changing per-player active limit does not shrink the sleeping reserve quota")
     snapshot({}, clock + 1)
     assert(ghosts()[201].mode == "REAL", "the lease survives even when the new ghost budget is zero")
-    for vid = 1, 3 do if vid ~= busyVID then delete(1, vid) end end
-    assert(services_ghostTrafficPool.ownsVehicle(1, busyVID) and not spawn(1, 4, "BJGPOOL"))
+    for vid = 1, 5 do if vid ~= busyVID then delete(1, vid) end end
+    assert(services_ghostTrafficPool.ownsVehicle(1, busyVID))
     available(0)
     raw[1][busyVID] = at(86, 0)
     services_ghostTrafficPool.slowUpdate({ [1] = { 0, 0 } })
@@ -628,7 +653,7 @@ do
     ready(1)
     ready(2)
     local generation = gen()
-    assert(spawn(1, 1, "BJGPOOL"))
+    assert(spawnPool(1, 1))
     register(1, 1)
     raw[1][0], raw[1][1] = at(0, 0), at(15, 0)
     local real, near, far = { 1, 150, 0, 90, 50, 1 }, { 2, 2000, 0, 90, 50, 1 }, { 3, 3000, 0, 90, 50, 1 }
@@ -680,13 +705,13 @@ do
     traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize, traffic.ghostRealPerPlayer = 2, 2, 2
     services_ghostTraffic.settingsChanged()
     ready(4, true)
-    assert(last("ghostTrafficPoolQuota", 4)[4] == 0 and not spawn(4, 1, "BJGPOOL"),
+    assert(last("ghostTrafficPoolQuota", 4)[4] == 0 and not spawnPool(4, 1),
         "a ready observer without a focus cannot reserve or spawn pool slots")
     raw[2][0] = at(12, 10)
     ready(2)
     assert(last("ghostTrafficPoolQuota", 2)[4] == 2, "the focused player gets the unused quota")
     for vid = 1, 2 do
-        assert(spawn(2, vid, "BJGPOOL"))
+        assert(spawnPool(2, vid))
         register(2, vid)
     end
     available(2)
@@ -716,8 +741,8 @@ do
     assert(last("ghostTrafficPoolQuota", 2)[4] == 0 and last("ghostTrafficPoolQuota", 4)[4] == 0,
         "an unfocused owner loses spawn quota but their cars still count until deleted")
     delete(2, 3 - busyVID)
-    assert(last("ghostTrafficPoolQuota", 4)[4] == 1 and spawn(4, 1, "BJGPOOL"))
-    assert(not spawn(4, 2, "BJGPOOL"), "the busy slot still occupies one physical place")
+    assert(last("ghostTrafficPoolQuota", 4)[4] == 1 and spawnPool(4, 1))
+    assert(not spawnPool(4, 2), "the busy slot still occupies one physical place")
     assert(ghosts()[row[1]].mode == "REAL" and services_ghostTrafficPool.ownsVehicle(2, busyVID)
         and count("ghostTrafficRealState") == realStates, "losing focus preserves the busy slot and its lease")
 
@@ -725,5 +750,82 @@ do
     advance(1)
     assert(last("ghostTrafficPoolQuota", 2)[4] == 1 and ghosts()[row[1]].mode == "REAL",
         "returning focus restores quota for the existing busy slot")
+    delete(2, busyVID)
+    delete(4, 1)
+end
+do
+    -- Issue #233: sleeping pool reserve can grow past ghostRealPerPlayer up to ghostRealPoolSize
+    -- while ghostRealPerPlayer caps only active promoted vehicles near each player.
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxGhosts = 100
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize, traffic.ghostRealPerPlayer = 10, 24, 10
+    traffic.ghostPromoteDist = 95
+    services_ghostTraffic.settingsChanged()
+    raw[4][0] = nil
+    ready(4, true)
+    raw[1][0] = at(0, 0)
+    ready(1)
+    local generation = gen()
+    assert(last("ghostTrafficPoolQuota", 4)[4] == 0 and not spawnPool(4, 1),
+        "observer without focus still gets zero reserve quota")
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 24,
+        "a single focused player gets the full 24-slot sleeping reserve quota")
+    for vid = 1, 24 do
+        assert(spawnPool(1, vid))
+        register(1, vid)
+    end
+    assert(not spawnPool(1, 25))
+
+    local rows = {}
+    for i = 1, 12 do
+        rows[i] = { 400 + i, 100 + i * 10, 0, 90, 50, 1 }
+    end
+    clock = clock + 100
+    snapshot(rows, clock)
+    for i = 1, 10 do
+        rx.ghostTrafficPromote(context(1), generation, 400 + i)
+        assert(ghosts()[400 + i].mode == "PROMOTING")
+    end
+    rx.ghostTrafficPromote(context(1), generation, 411)
+    assert(ghosts()[411].mode == "GHOST", "11th active promotion is blocked by maxReal/perPlayer = 10")
+
+    -- Test perPlayer < activeLimit: player 1 cannot exceed perPlayer even when global activeLimit allows more.
+    for vid = 1, 24 do delete(1, vid) end
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize, traffic.ghostRealPerPlayer = 4, 12, 2
+    services_ghostTraffic.settingsChanged()
+    raw[1][0] = at(0, 0)
+    raw[2][0] = nil
+    ready(1)
+    generation = gen()
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 12)
+    for vid = 1, 12 do
+        assert(spawnPool(1, vid))
+        register(1, vid)
+    end
+    clock = clock + 100
+    local fourRows = {
+        { 501, 100, 0, 90, 50, 1 },
+        { 502, 120, 0, 90, 50, 1 },
+        { 503, 140, 0, 90, 50, 1 },
+        { 504, 160, 0, 90, 50, 1 },
+    }
+    snapshot(fourRows, clock)
+    rx.ghostTrafficPromote(context(1), generation, 501)
+    rx.ghostTrafficPromote(context(1), generation, 502)
+    assert(ghosts()[501].mode == "PROMOTING" and ghosts()[502].mode == "PROMOTING")
+    rx.ghostTrafficPromote(context(1), generation, 503)
+    assert(ghosts()[503].mode == "GHOST", "player 1 is capped at ghostRealPerPlayer = 2 active cars")
+
+    -- Player 2 can borrow player 1's idle reserve slots up to their own perPlayerLimit (and global activeLimit = 4).
+    raw[2][0] = at(10, 0)
+    ready(2)
+    rx.ghostTrafficPromote(context(2), generation, 503)
+    rx.ghostTrafficPromote(context(2), generation, 504)
+    assert(ghosts()[503].mode == "PROMOTING" and ghosts()[504].mode == "PROMOTING")
+
+    -- Pool size validation bounds: 100 accepted, 101 rejected.
+    assert(services_ghostTraffic.validateSettings({ ghostRealPoolSize = 100 }).ghostRealPoolSize == 100)
+    assert(services_ghostTraffic.validateSettings({ ghostRealPoolSize = 101 }) == nil)
 end
 print("ghost traffic pool server regression PASS")

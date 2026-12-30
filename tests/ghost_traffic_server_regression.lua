@@ -89,7 +89,7 @@ end
 assert(svc.validateSettings({ backend = "ghost", ghostMaxGhosts = 0, ghostMaxRealVehicles = 1 }))
 assert(svc.validateSettings({ ghostMaxRealVehicles = 1, ghostRealPoolSize = 1 }).ghostRealPoolSize == 1)
 local maxSettings = { ghostMaxGhosts = 1000, ghostGhostsPerPlayer = 1000, ghostMaxRealVehicles = 50,
-    ghostRealPoolSize = 50, ghostRealPerPlayer = 50, ghostAutoDistribute = true }
+    ghostRealPoolSize = 100, ghostRealPerPlayer = 50, ghostAutoDistribute = true }
 local validatedMax = svc.validateSettings(maxSettings)
 for key, value in pairs(maxSettings) do assert(validatedMax[key] == value, key) end
 local ranges = {
@@ -102,6 +102,8 @@ local ranges = {
     ghostOvertake = { 0.00, 1.00, 0.30, 0.42 },
     ghostLampScale = { 10, 300, 25 },
     ghostLampDist = { 50, 500, 100 },
+    ghostNightDensityPct = { 50, 100, 100 },
+    ghostCatalogCap = { 8, 12, 8 },
 }
 for key, range in pairs(ranges) do
     local min, max, default, fraction = unpack(range)
@@ -136,7 +138,7 @@ do
         "old minDist does not block an unrelated settings change")
     stored.ghostMinDist = nil
 end
-for _, poolSize in ipairs({ 0, 1, 9, 10.5, 51, "16" }) do
+for _, poolSize in ipairs({ 0, 1, 9, 10.5, 101, "16" }) do
     local config, reason = svc.validateSettings({ ghostRealPoolSize = poolSize })
     assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
 end
@@ -148,6 +150,20 @@ assert(not svc.validateSettings({ ghostAllowServices = "false" }))
 assert(svc.getConfig().ghostAutoDistribute == false)
 assert(svc.validateSettings({ ghostAutoDistribute = false }).ghostAutoDistribute == false)
 assert(not svc.validateSettings({ ghostAutoDistribute = "true" }))
+for key, default in pairs({
+    ghostGreenWave = true,
+    ghostLaneOffset = true,
+    ghostMainRoadPriority = true,
+    ghostEmissiveLights = false,
+    ghostBodyMotion = false,
+    ghostPlayerReaction = false,
+}) do
+    assert(svc.getConfig()[key] == default, key)
+    assert(svc.validateSettings({ [key] = not default })[key] == not default, key)
+    assert(not svc.validateSettings({ [key] = "invalid" }), key)
+end
+assert(svc.getConfig().ghostUseCustomPlates == nil)
+assert(svc.getConfig().ghostUseExtendedPalette == nil)
 for _, invalid in ipairs({ { backend = "other" }, { ghostMaxGhosts = 1001 }, { ghostMaxGhosts = -1 },
     { ghostGhostsPerPlayer = 1001 }, { ghostRealPerPlayer = 51 },
     { ghostMaxGhosts = 5.5 }, { ghostMaxRealVehicles = 0 }, { ghostMaxRealVehicles = 51 },
@@ -626,6 +642,70 @@ do
 
     player.vehicles, player.currentVehicle = { [0] = {} }, nil
     MP.GetPositionRaw = originalGetPos
+end
+
+-- Issue #222: ghostSnapshotFlags, mixed 6/7-element rows, and catalog cap reset behavior.
+do
+    local pid, assign = lastAssignment()
+    assert(pid and assign and assign.ghostSnapshotFlags == true, "HostAssign must advertise ghostSnapshotFlags = true")
+    local lastState
+    for i = #messages, 1, -1 do
+        if messages[i][2] == "ghostTrafficState" then lastState = messages[i][3]; break end
+    end
+    assert(lastState and lastState.ghostSnapshotFlags == true, "ghostTrafficState must advertise ghostSnapshotFlags = true")
+
+    local gen = assign.generation
+    packets = {}
+    send(pid, gen, 100, 1, 1, {
+        { 501, 1000, 0, 0, 10, 1 },
+        { 502, 1010, 0, 0, 10, 1, 5 },
+        { 503, 1020, 0, 0, 10, 1, 0 },
+        { 504, 1030, 0, 0, 10, 1, 8 },
+    })
+    local snap = svc.getSnapshot()
+    assert(snap[501] and snap[501].pose[7] == nil, "6-element legacy row accepted")
+    assert(snap[502] and snap[502].pose[7] == 5, "7-element row with valid flags 1..7 kept")
+    assert(snap[503] and snap[503].pose[7] == nil, "flags 0 dropped safely")
+    assert(snap[504] and snap[504].pose[7] == nil, "invalid flags >7 dropped safely")
+
+    -- 8-element row must be rejected completely
+    send(pid, gen, 101, 1, 1, {
+        { 505, 1040, 0, 0, 10, 1, 3, 1 },
+    })
+    assert(svc.getSnapshot()[505] == nil, "8-element row rejected")
+
+    -- Locked REAL pose must not be overwritten by new flags
+    assert(svc.setGhostMode(502, "REAL"))
+    send(pid, gen, 102, 1, 1, {
+        { 502, 9999, 0, 0, 99, 1, 2 },
+    })
+    assert(svc.getSnapshot()[502].pose[2] == 1010 and svc.getSnapshot()[502].pose[7] == 5)
+
+    -- Live toggles do NOT reset generation
+    local beforeGen = assign.generation
+    conf.ghostGreenWave = false
+    conf.ghostLaneOffset = false
+    conf.ghostMainRoadPriority = false
+    conf.ghostOvertake = 0.5
+    conf.ghostEmissiveLights = true
+    conf.ghostBodyMotion = true
+    conf.ghostPlayerReaction = true
+    conf.ghostNightDensityPct = 70
+    svc.settingsChanged()
+    local _, afterLive = lastAssignment()
+    assert(afterLive.generation == beforeGen, "live toggles must not reset generation")
+
+    -- Changing ghostCatalogCap resets generation once (reset() bumps gen, onSlowUpdate assigns new host)
+    conf.ghostCatalogCap = 10
+    svc.settingsChanged()
+    local _, afterCap = lastAssignment()
+    assert(afterCap.generation > beforeGen, "changing ghostCatalogCap must reset generation")
+    assert(afterCap.catalogConfirmed == false, "catalog must be unconfirmed after cap reset")
+    assert(afterCap.settings.ghostCatalogCap == 10)
+    -- Re-running settingsChanged with unchanged cap does not reset again
+    svc.settingsChanged()
+    local _, afterSameCap = lastAssignment()
+    assert(afterSameCap.generation == afterCap.generation, "unchanged ghostCatalogCap must not reset again")
 end
 conf.backend = "native"
 svc.settingsChanged()

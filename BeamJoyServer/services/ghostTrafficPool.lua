@@ -1,13 +1,14 @@
 -- SPDX-License-Identifier: GPL-3.0-only
 local M = {}
-local PLATE = "BJGPOOL"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
-local catalog, allowedModels = DEFAULT_CATALOG, { simple_traffic = true }
+local catalog = DEFAULT_CATALOG
 local ACK_TIMEOUT, COOLDOWN, URGENT_COOLDOWN = 3, 5, 1.5
+local SPAWN_TIMEOUT = 20
 local PAUSE_RETRY_INTERVAL = 1
 local generation, host, ready, foci, clock
 local activeLimit, poolLimit, perPlayerLimit, promoteDist, demoteDist
 local vehicles, quotas, occupied, cooldowns = {}, {}, {}, {}
+local spawnPermits, permitSeq = {}, 0
 local lease, freeSlots, slotSeq = 0, nil, 0
 
 local function now()
@@ -64,6 +65,14 @@ local function countOccupied()
     return count
 end
 
+local function countActive(pid)
+    local count = 0
+    for _, slot in pairs(occupied) do
+        if slot.activePID == pid then count = count + 1 end
+    end
+    return count
+end
+
 local function publishAvailability(pid)
     local count = 0
     local capacity = activeLimit - countOccupied()
@@ -106,7 +115,7 @@ local function rebalance(readyPID)
         end
     end
     for _, pid in ipairs(ordered) do
-        local target = foci[pid] and math.max(busy[pid], math.min(targets[pid], perPlayerLimit)) or 0
+        local target = foci[pid] and targets[pid] or 0
         totalCurrent = totalCurrent - (targets[pid] - target)
         targets[pid] = target
     end
@@ -121,7 +130,7 @@ local function rebalance(readyPID)
     for _ = physical + 1, poolLimit do
         local least
         for _, pid in ipairs(ordered) do
-            if foci[pid] and targets[pid] < perPlayerLimit and (not least or targets[pid] < targets[least]) then
+            if foci[pid] and (not least or targets[pid] < targets[least]) then
                 least = pid
             end
         end
@@ -144,7 +153,7 @@ local function configure(maxReal, poolSize, perPlayer, distance)
 end
 
 local function setSettings(maxReal, poolSize, perPlayer, distance)
-    local quotasChanged = poolLimit ~= poolSize or perPlayerLimit ~= perPlayer
+    local quotasChanged = poolLimit ~= poolSize
     local activeChanged = activeLimit ~= maxReal
     configure(maxReal, poolSize, perPlayer, distance)
     if quotasChanged then
@@ -190,7 +199,7 @@ local function release(slot, pose, silent)
     occupied[id], cooldowns[id] = nil, now() + COOLDOWN
     if not silent then realState(slot, false, nil, pose) end
     if host then send(host, "ghostTrafficSimResume", id, pose[2], pose[3], pose[4], pose[5], pose[6]) end
-    slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
+    slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ, slot.activePID = nil, nil, nil, nil, nil, nil
     return pose
 end
 
@@ -206,58 +215,89 @@ local function reset(gen, hostPID, readyPlayers, positions, preservePoses, maxRe
     end
     generation, host, ready, foci = gen, hostPID, readyPlayers, positions
     configure(maxReal, poolSize, perPlayer, distance)
-    quotas, occupied, cooldowns = {}, {}, {}
+    quotas, occupied, cooldowns, spawnPermits = {}, {}, {}, {}
     freeSlots = nil
     -- Keep native admissions across generation changes until deletion is confirmed.
     -- They cannot register or be picked for a new promotion.
     for _, slot in pairs(vehicles) do
-        slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ = nil, nil, nil, nil, nil
+        slot.ghostId, slot.deadline, slot.pose, slot.lastPose, slot.roadZ, slot.activePID = nil, nil, nil, nil, nil, nil
     end
 end
 
 local function setCatalog(gen, entries)
     if gen ~= generation then return end
-    catalog, allowedModels = entries, {}
-    for _, entry in ipairs(catalog) do allowedModels[entry.model] = true end
+    catalog = entries
 end
 
-local function hasPoolPlate(data)
-    return type(data) == "table" and type(data.vcf) == "table" and data.vcf.licenseName == PLATE
+local function authorized(ctxt, gen)
+    return host and gen == generation and ctxt.sender and ready[ctxt.senderID]
 end
 
-local function isPoolSpawn(jbeam, data)
-    return allowedModels[jbeam] == true and hasPoolPlate(data)
-end
-
-local function denySpawn(player, jbeam, data)
-    if not hasPoolPlate(data) then return false end
-    local pid = player.playerID
+local function hasCapacity(pid)
+    if not (host and ready[pid] and foci[pid]) then return false end
     local owned, total = 0, 0
     for _, slot in pairs(vehicles) do
         total = total + 1
         if slot.pid == pid and slot.generation == generation then owned = owned + 1 end
     end
-    local quota = quotas[pid] or 0
-    local denied = not host or owned >= quota or total >= poolLimit or not allowedModels[jbeam]
-    if denied and host and ready[pid] then
-        send(pid, "ghostTrafficPoolQuota", quota)
-        send(pid, "ghostTrafficPoolDenied")
-    end
-    return denied
+    return owned < (quotas[pid] or 0) and total < poolLimit
 end
 
-local function admitSpawn(player, jbeam, data, vid)
-    if not isPoolSpawn(jbeam, data) then return false end
+local function requestSpawn(ctxt, gen, requestId, cfgIdx)
+    if not authorized(ctxt, gen) or not finite(requestId, 2147483647) or requestId < 1 or requestId % 1 ~= 0
+        or not finite(cfgIdx, #catalog) or not catalog[cfgIdx] then return end
+    local pid = ctxt.senderID
+    if not hasCapacity(pid) then
+        send(pid, "ghostTrafficPoolQuota", quotas[pid] or 0)
+        send(pid, "ghostTrafficPoolDenied")
+        return
+    end
+    local entry = catalog[cfgIdx]
+    permitSeq = permitSeq + 1
+    local permit = { token = generation .. ":" .. permitSeq, deadline = now() + SPAWN_TIMEOUT,
+        cfgIdx = cfgIdx, model = entry.model, config = entry.config }
+    spawnPermits[pid] = permit
+    send(pid, "ghostTrafficPoolSpawnPermit", requestId, permit.token)
+end
+
+local function spawnToken(data)
+    if type(data) == "table" and type(data.vcf) == "table" then
+        return data.vcf.beamjoyGhostTrafficSpawn
+    end
+end
+
+local function spawnPermit(pid, jbeam, token)
+    local permit = spawnPermits[pid]
+    if not permit or token ~= permit.token or jbeam ~= permit.model or now() >= permit.deadline
+        or not hasCapacity(pid) then return end
+    local entry = catalog[permit.cfgIdx]
+    if entry and entry.model == permit.model and entry.config == permit.config then return permit end
+end
+
+local function denySpawn(player, jbeam, data, vid)
+    local token = spawnToken(data)
+    if token == nil then return false end
     local pid = player.playerID
-    local serverVID = pid .. "-" .. vid
-    slotSeq = slotSeq + 1
-    vehicles[serverVID] = { generation = generation, serverVID = serverVID, pid = pid, vid = vid,
-        admittedAt = now(), slotSeq = slotSeq, model = jbeam }
+    if finite(vid, 2147483647) and not vehicles[pid .. "-" .. vid] and spawnPermit(pid, jbeam, token) then return false end
+    if host and ready[pid] then
+        send(pid, "ghostTrafficPoolQuota", quotas[pid] or 0)
+        send(pid, "ghostTrafficPoolDenied")
+    end
     return true
 end
 
-local function authorized(ctxt, gen)
-    return host and gen == generation and ctxt.sender and ready[ctxt.senderID]
+local function admitSpawn(player, jbeam, data, vid)
+    if not finite(vid, 2147483647) then return false end
+    local pid = player.playerID
+    local serverVID = pid .. "-" .. vid
+    local token = spawnToken(data)
+    local permit = token and spawnPermit(pid, jbeam, token)
+    if not permit or vehicles[serverVID] then return false end
+    spawnPermits[pid] = nil
+    slotSeq = slotSeq + 1
+    vehicles[serverVID] = { generation = generation, serverVID = serverVID, pid = pid, vid = vid,
+        admittedAt = now(), slotSeq = slotSeq, cfgIdx = permit.cfgIdx, model = permit.model, config = permit.config }
+    return true
 end
 
 local function register(ctxt, gen, vid, cfgIdx)
@@ -267,9 +307,9 @@ local function register(ctxt, gen, vid, cfgIdx)
     if slot.registered then return realState(slot, false, slot.pid) end
     local own = MP.GetPlayerVehicles(ctxt.senderID)
     if type(own) ~= "table" or not (own[vid] or own[tostring(vid)]) then return end
-    cfgIdx = (finite(cfgIdx, #catalog) and cfgIdx >= 1 and cfgIdx % 1 == 0) and cfgIdx or 1
-    if catalog[cfgIdx].model ~= slot.model then return end
-    slot.cfgIdx = cfgIdx
+    cfgIdx = cfgIdx or 1
+    local entry = catalog[slot.cfgIdx]
+    if cfgIdx ~= slot.cfgIdx or not entry or entry.model ~= slot.model or entry.config ~= slot.config then return end
     slot.registered = true
     realState(slot, false)
     publishAvailability()
@@ -280,11 +320,12 @@ end
 local PREEMPT_MIN_AGE, PREEMPT_MIN_DIST, PREEMPT_MARGIN = 1, 15, 15
 
 --- Picks the REAL slot to give back to the ghost sim for an urgent promotion, or nil.
-local function findVictim(pid, ghostDist2, wantCfg)
+local function findVictim(pid, ghostDist2, wantCfg, ownOnly)
     local time, victim, victimPose, victimRank, victimD2 = now(), nil, nil, nil, nil
     local margin = ghostDist2 <= PREEMPT_MIN_DIST ^ 2 and 8 or PREEMPT_MARGIN
     for _, slot in pairs(vehicles) do
         if slot.generation == generation and slot.ghostId and not slot.deadline
+            and (not ownOnly or slot.activePID == pid)
             and occupied[slot.ghostId] == slot and time - (slot.promotedAt or 0) >= PREEMPT_MIN_AGE then
             local pose = readPose(slot)
             if pose then
@@ -341,12 +382,13 @@ local function promote(ctxt, gen, id, urgent)
     if ghostDist2 >= maxDistance ^ 2 then return end
 
     local wantCfg = (ghost.pose[6] and ghost.pose[6] >= 1) and ghost.pose[6] or 1
-    local canActivate = countOccupied() < activeLimit
+    local playerFull = countActive(pid) >= perPlayerLimit
+    local canActivate = countOccupied() < activeLimit and not playerFull
     local best = canActivate and findIdle(pid, ghost.pose, wantCfg)
     if not best then
         if not urgent then return end
         local victimPose
-        best, victimPose = findVictim(pid, ghostDist2, wantCfg)
+        best, victimPose = findVictim(pid, ghostDist2, wantCfg, playerFull)
         if canActivate and (not best or best.cfgIdx ~= wantCfg) then
             local idle = findIdle(pid, ghost.pose)
             if idle then best, victimPose = idle, nil end
@@ -360,7 +402,7 @@ local function promote(ctxt, gen, id, urgent)
     end
     lease = lease + 1
     best.ghostId, best.deadline, best.pose, best.lease = id, time + ACK_TIMEOUT, pose, lease
-    best.promotedAt = time
+    best.promotedAt, best.activePID = time, pid
     occupied[id], ghost.mode = best, "PROMOTING"
     pauseSimulation(best, time)
     realState(best, true, nil, best.pose)
@@ -458,7 +500,7 @@ local function onVehicleDeleted(pid, vid)
 end
 
 local function disconnect(pid)
-    quotas[pid] = nil
+    quotas[pid], spawnPermits[pid] = nil, nil
     for _, slot in pairs(vehicles) do
         if slot.pid == pid then remove(slot) end
     end
@@ -477,6 +519,7 @@ end
 
 function M.onInit()
     clock = MP.CreateTimer()
+    communications_rx.addHandler("ghostTrafficPoolRequestSpawn", requestSpawn)
     communications_rx.addHandler("ghostTrafficPoolRegister", register)
     communications_rx.addHandler("ghostTrafficPromote", promote)
     communications_rx.addHandler("ghostTrafficPromoteAck", acknowledge)

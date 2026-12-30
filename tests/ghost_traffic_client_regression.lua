@@ -126,6 +126,18 @@ do
     assert(#spawned == 2 and sim.pose(spawned[1]) == -175 and sim.pose(spawned[2]) == -169,
         "fill rejects points within 6 m of existing and newly spawned cars")
 
+    sim.setCatalog({ {}, { length = 14.6, weight = 0.01 } })
+    sim.restore({ { 1, -1810, -70, 90, 120, 2 } })
+    spawned = fillAt({ -172, -169 }, 2)
+    assert(#spawned == 1 and sim.pose(spawned[1]) == -169,
+        "a standard car needs 11 m to a 14.6 m car when spawning")
+    sim.setCatalog({ { length = 14.6 } })
+    sim.restore({})
+    spawned = fillAt({ -181, -169, -164 }, 2)
+    assert(#spawned == 2 and sim.pose(spawned[1]) == -181 and sim.pose(spawned[2]) == -164,
+        "two long spawns need 16 m between them, including within one fill")
+    sim.setCatalog()
+
     sim.setFoci({ { 1, 0, 0 }, { 2, -360, 0 } })
     sim.restore({ { 1, -1790, -70, 90, 120, 1 }, { 2, -1500, -70, 90, 120, 1 },
         { 3, -1600, -70, 90, 120, 1 } })
@@ -296,6 +308,225 @@ do
     sim.reset()
 end
 
+do
+    for _, automatic in ipairs({ false, true }) do
+        sim.reset()
+        sim.setFoci({ { 1, 0, 0 }, { 2, 2500, 0 } })
+        sim.restore({ { 1, 2000, 120, 90, 120, 1 } })
+        sim.pause(1)
+        sim.pause(2, { 2, 2010, 120, 90, 120, 1 })
+        local function populations()
+            local first, second = 0, 0
+            for _, row in ipairs(sim.snapshot()) do
+                if row[2] < 12500 then first = first + 1 else second = second + 1 end
+            end
+            return first, second
+        end
+        local function fillDensity(scale)
+            for _ = 1, 30 do sim.fill(20, 10, automatic, scale) end
+            return populations()
+        end
+        math.randomseed(19)
+        local first, second = fillDensity(2)
+        assert(first == 10 and second == 10, "daytime density keeps the original budget")
+        sim.fill(20, 10, automatic, 0.4)
+        assert(#sim.snapshot() == 16, "a night density drop trims at most four moving ghosts")
+        first, second = fillDensity(0.4)
+        assert(first == (automatic and 7 or 5) and second == (automatic and 4 or 5),
+            "night density clamps at half and automatic mode shares the remaining moving budget")
+        assert(sim.pose(1), "night trim keeps the paused projected ghost")
+        local found
+        for _, row in ipairs(sim.snapshot()) do if row[1] == 2 then found = row end end
+        assert(found and found[2] == 2010, "night trim keeps the REAL reservation")
+        first, second = fillDensity(1)
+        assert(first == 10 and second == 10, "daytime density restores both focus quotas")
+    end
+    sim.reset()
+end
+
+do
+    local previousNodes = nodes
+    local function road(layout, following, turn)
+        local h = #layout * 2
+        nodes = {
+            a = { pos = vec3(0, 0, 3), radius = h,
+                links = { b = { inNode = "a", oneWay = not layout:find("-"), lanes = layout, speedLimit = 24 } } },
+            b = { pos = vec3(950, 0, 3), radius = h,
+                links = { c = { inNode = "b", oneWay = true, lanes = following or layout, speedLimit = 24 } } },
+            c = { pos = vec3(turn and 950 or 1200, turn or 0, 3), radius = h },
+        }
+        assert(roads.build())
+    end
+    local function row(id, x, y, speed)
+        return { id, x * 10, y * 10, 90, speed * 10, 1 }
+    end
+    local function snapshotRow(id, flags)
+        for _, r in ipairs(sim.snapshot(flags)) do if r[1] == id then return r end end
+    end
+    local function flag(id, value)
+        return math.floor((snapshotRow(id, true)[7] or 0) / value) % 2 == 1
+    end
+    local function pair()
+        sim.restore({ row(1, 136, -2, 14), row(2, 100, -2, 22) })
+    end
+    road("++")
+    sim.setSettings({ ghostOvertake = 1 })
+    pair()
+    local outbound, settled, returning, returned
+    local previousY = -2
+    for i = 1, 190 do
+        for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
+        local x, y = sim.pose(2)
+        assert(math.abs(y - previousY) <= 0.181, "lateral movement is limited in every slice cycle")
+        previousY = y
+        if not outbound and flag(2, 2) then outbound = i end
+        if outbound and not settled and not flag(2, 2) then
+            assert(y > 1.7, "left lane change settles smoothly in the target lane")
+            settled = i
+        end
+        if not returning and flag(2, 4) then
+            assert(settled and i - settled >= 50 and x > sim.pose(1), "return waits five seconds and clears the slower car")
+            returning = i
+        end
+        if returning and not flag(2, 4) then
+            assert(y < -1.7, "right lane change returns to the original lane")
+            returned = i
+            break
+        end
+        assert(#snapshotRow(2) == 6 and #snapshotRow(2, false) == 6, "default rows always retain six fields")
+    end
+    assert(outbound and returned, "a clear lane allows the driver to pass and return")
+
+    pair()
+    sim.advance(0.1)
+    assert(flag(2, 2), "fixture begins an overtake immediately")
+    sim.setObstacles({ { x = 102, y = 2 } })
+    sim.advance(0.1)
+    assert(not flag(2, 2) and flag(2, 1), "a suddenly blocked target lane aborts and brakes")
+    sim.setObstacles()
+
+    pair()
+    sim.advance(0.1)
+    sim.restore(sim.snapshot(true))
+    assert(not flag(2, 2) and #snapshotRow(2, true) == 6, "restore drops pending changes and light flags")
+    sim.advance(0.1)
+    assert(flag(2, 2), "restore allows the lane to be reserved again")
+    sim.pause(2)
+    assert(not flag(2, 2), "a paused car does not signal a lane change")
+    sim.resume(2, 1000, -20, 90, 220, 1)
+    assert(not flag(2, 2) and #snapshotRow(2, true) == 6, "resume drops pending changes and light flags")
+
+    local function blocked(extra, message)
+        sim.restore({ row(1, 136, -2, 14), row(2, 100, -2, 22), extra })
+        sim.advance(0.1)
+        assert(not flag(2, 2), message)
+    end
+    blocked(row(3, 76, 2, 34), "a fast rear neighbor makes the target slot unsafe")
+    blocked(row(3, 151, -2, 14), "a tightly spaced second leader rules out a single-car pass")
+    sim.setObstacles({ { x = 76, y = 2, hx = 1, hy = 0, speed = 34 } })
+    blocked(nil, "a fast real rear neighbor also makes the target slot unsafe")
+    sim.setObstacles()
+    sim.setSettings({ ghostOvertake = 0 })
+    blocked(nil, "zero disables overtaking on an otherwise clear road")
+    sim.setSettings({ ghostOvertake = 1 })
+    for _, action in ipairs({ 2, 3 }) do
+        sim.setSignals({ a = { b = { { pos = vec3(166, 0, 3), action = action } } } })
+        blocked(nil, action == 2 and "red rules out an overtake" or "a stop sign rules out an overtake")
+    end
+    sim.setSignals(nil)
+    road("++", "+")
+    blocked(nil, "the next edge narrows to one lane")
+    road("+-+", "++")
+    sim.restore({ row(1, 136, -4, 14), row(2, 100, -4, 22) })
+    sim.advance(0.1)
+    assert(not flag(2, 2), "the change cannot cross an oncoming lane")
+
+    road("+++")
+    local competitors = { row(1, 136, -4, 14), row(2, 100, -4, 22),
+        row(6, 136, 4, 14), row(7, 100, 4, 22) }
+    sim.restore(competitors)
+    local moves, before = {}, { [2] = 100, [7] = 100 }
+    for slice = 1, 4 do
+        sim.advanceStep(0.1, slice, 4)
+        for _, id in ipairs({ 2, 7 }) do
+            local x = sim.pose(id)
+            if x ~= before[id] then
+                assert(not moves[id], "a reservation never adds a second move to the same cycle")
+                moves[id], before[id] = true, x
+            end
+        end
+    end
+    assert(moves[2] and moves[7] and flag(2, 2) ~= flag(7, 4), "only one car reserves the shared middle slot")
+    sim.restore(competitors)
+    local replaced
+    for slice = 1, 4 do
+        sim.advanceStep(0.1, slice, 4)
+        if not replaced and (flag(2, 2) or flag(7, 4)) then
+            replaced = flag(2, 2) and 2 or 7
+            sim.resume(replaced, 999990, 999990, 90, 220, 1)
+        end
+    end
+    assert(replaced and not sim.pose(replaced) and (replaced == 2 and flag(7, 4) or replaced == 7 and flag(2, 2)),
+        "resume invalidates the old reservation before the remaining slices")
+
+    road("++")
+    local crossing = { playerId = 1, x = 132, y = 11, hx = 0, hy = -1, speed = 10 }
+    local function reaction(enabled, obstacle)
+        sim.setSettings({ ghostOvertake = 0, ghostPlayerReaction = enabled })
+        sim.restore({ row(2, 100, -2, 25) })
+        sim.setObstacles({ obstacle })
+        sim.advance(0.2)
+        return snapshotRow(2)[5]
+    end
+    assert(reaction(true, crossing) < reaction(false, crossing), "the player crossing the actual corridor reduces speed")
+    local oncoming = { playerId = 1, x = 132, y = 2, hx = -1, hy = 0, speed = 25 }
+    assert(reaction(true, oncoming) == reaction(false, oncoming), "normal oncoming traffic causes no extra reaction")
+    local movingAway = { playerId = 1, x = 132, y = 11, hx = 0, hy = 1, speed = 10 }
+    assert(reaction(true, movingAway) == reaction(false, movingAway), "a player leaving the corridor causes no extra reaction")
+    local later = { playerId = 1, x = 132, y = 22, hx = 0, hy = -1, speed = 6 }
+    assert(reaction(true, later) == reaction(false, later), "a crossing after the ghost has passed causes no extra reaction")
+    local ai = { x = crossing.x, y = crossing.y, hx = crossing.hx, hy = crossing.hy, speed = crossing.speed }
+    assert(reaction(true, ai) == reaction(false, ai), "real traffic without a player ID causes no extra reaction")
+    local focus = { x = 132, y = 11 }
+    assert(reaction(true, focus) == reaction(false, focus), "a positional focus causes no extra reaction")
+    local reactedSpeed = reaction(true, crossing)
+    sim.setObstacles()
+    sim.advance(0.1)
+    assert(snapshotRow(2)[5] < reactedSpeed, "reaction briefly remains after the obstacle clears")
+    for _ = 1, 7 do sim.advance(0.1) end
+    local recoveringSpeed = snapshotRow(2)[5]
+    for _ = 1, 10 do sim.advance(0.1) end
+    assert(snapshotRow(2)[5] > recoveringSpeed, "reaction decays and the ghost accelerates again")
+
+    sim.setSettings()
+    sim.setObstacles({ { x = 121, y = -2 } })
+    sim.restore({ row(2, 100, -2, 22) })
+    assert(#snapshotRow(2, true) == 6, "zero flags are omitted")
+    sim.advance(0.1)
+    assert(snapshotRow(2, true)[7] == 1 and #snapshotRow(2) == 6, "braking appends only bit 1")
+    sim.setObstacles()
+    sim.advance(0.3)
+    assert(snapshotRow(2, true)[7] == 1, "the brake bit holds after deceleration ends")
+    sim.advance(0.11)
+    assert(#snapshotRow(2, true) == 6, "the brake bit expires after the minimum hold")
+    sim.restore({ row(2, 100, -2, 0) })
+    sim.setSignals({ a = { b = { { pos = vec3(103.5, -2, 3), action = 2 } } } })
+    for _ = 1, 10 do sim.advance(0.1) end
+    assert(snapshotRow(2, true)[5] == 0 and snapshotRow(2, true)[7] == 1, "held red-light waits keep the brake bit")
+    sim.setSignals(nil)
+    for _, turn in ipairs({ 100, -100 }) do
+        road("++", "++", turn)
+        sim.restore({ row(2, 940, -2, 4) })
+        sim.advance(0.1)
+        assert(snapshotRow(2, true)[7] == (turn > 0 and 2 or 4), "planned turns set the matching blinker bit")
+        for _ = 1, 30 do sim.advance(0.1) end
+        assert(not flag(2, 2) and not flag(2, 4), "turn blinkers clear after entering the new edge")
+    end
+    sim.reset()
+    nodes = previousNodes
+    assert(roads.build())
+end
+
 nodes = {
     a = { pos = vec3(-50, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
     b = { pos = vec3(0, 0, 3), links = { c = { inNode = "b", oneWay = true } } },
@@ -340,6 +571,16 @@ sim.restore({ { 1, -200, 0, 90, 360, 0 }, { 2, -120, 0, 90, 0, 0 } })
 sim.advance(0.15)
 cars = states()
 assert(cars[2][2] - cars[1][2] >= 60, "a fast follower cannot close the same-edge gap below six metres")
+
+sim.restore({ { 1, -160, 0, 90, 100, 0 }, { 2, -120, 0, 90, 0, 0 } })
+sim.advance(0.15)
+assert(states()[1][2] == -160 and states()[1][5] == 0, "an overlapping follower stops without rolling back")
+
+-- A crossing beyond 20 m still limits a fast approach without immediately braking at 1 g.
+sim.restore({ { 1, -310, 0, 90, 140, 0 }, { 2, 0, -40, 0, 0, 0 } })
+sim.advance(0.15)
+local crossingSpeed = states()[1][5]
+assert(crossingSpeed > 125 and crossingSpeed < 140, "a fast ghost yields smoothly at braking distance")
 
 nodes = {
     a = { pos = vec3(240, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
@@ -391,12 +632,28 @@ nodes = {
 }
 assert(roads.build())
 sim.reset()
-sim.setObstacles({ { x = 3, y = 6, hx = 1, hy = 0, speed = 0 } })
+sim.setObstacles({ { x = 3, y = 3.5, hx = 1, hy = 0, speed = 0 } })
 sim.restore({ { 1, -200, 0, 90, 100, 0 } })
 for _ = 1, 50 do sim.advance(0.15) end
 cars = states()
 assert(cars[1][5] == 0 and cars[1][2] <= -60, "yield before entering an occupied junction")
 sim.setObstacles({})
+
+do
+    local function runApproach(obstacle)
+        sim.restore({ { 1, -200, 0, 90, 100, 0 } })
+        sim.setObstacles({ obstacle })
+        for _ = 1, 50 do sim.advance(0.15) end
+        return states()[1]
+    end
+    for _, vy in ipairs({ 0, -3, 1.6 }) do
+        local row = runApproach({ x = 0, y = -8, hx = 0, hy = vy < 0 and -1 or 1, vx = 0, vy = vy })
+        assert(row[2] > 0 or row[3] > 0, "side-road traffic outside the core cannot block without an imminent crossing")
+    end
+    local row = runApproach({ x = 0, y = -8, hx = 0, hy = 1, vx = 0, vy = 3 })
+    assert(row[5] == 0 and row[2] <= -60, "a real vehicle approaching the conflict in four seconds still gets priority")
+    sim.setObstacles({})
+end
 
 -- Traffic signal red light stops the ghost before the stop line.
 sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
@@ -405,6 +662,85 @@ for _ = 1, 50 do sim.advance(0.15) end
 cars = states()
 assert(cars[1][5] == 0 and cars[1][2] <= -80, "stop at a red traffic signal")
 sim.setSignals(nil)
+
+do
+    local function queueGap(length, sliced)
+        sim.reset()
+        sim.setCatalog({ {}, { length = length } })
+        sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
+        sim.restore({ { 1, -85, 0, 90, 0, 2 }, { 2, -350, 0, 90, 100, 1 } })
+        for _ = 1, 120 do
+            if sliced then
+                for slice = 1, 4 do sim.advanceStep(0.1, slice, 4) end
+            else
+                sim.advance(0.1)
+            end
+        end
+        local front, rear = sim.pose(1), sim.pose(2)
+        assert(states()[1][5] == 0 and states()[2][5] == 0, "the two ghosts settle into a stopped queue")
+        return front - rear
+    end
+    for _, sliced in ipairs({ false, true }) do
+        local stock = queueGap(nil, sliced)
+        local long = queueGap(14.6, sliced)
+        assert(stock >= 6 - 1e-6 and math.abs(long - stock - 5) < 0.25,
+            "a long leader adds half of its extra length to the stopped queue gap")
+    end
+    sim.reset()
+end
+
+do
+    local function launchTicks(frontId, rearId)
+        local light = { action = 2, pos = vec3(-5, 0, 3) }
+        sim.restore({ { frontId, -85, 0, 90, 0, 1 }, { rearId, -145, 0, 90, 0, 1 } })
+        sim.setSignals({ a = { b = { light } } })
+        for _ = 1, 10 do sim.advance(0.05) end
+        assert(states()[1][5] == 0 and states()[2][5] == 0, "both cars wait at red")
+        light.action = 0
+        local front, rear
+        for tick = 1, 40 do
+            sim.advance(0.05)
+            local current = states()
+            if not front and current[frontId][5] > 0 then front = tick end
+            if not rear and current[rearId][5] > 0 then rear = tick end
+        end
+        assert(front >= 5 and front <= 16 and rear > front, "the red queue launches in a delayed wave")
+        return front, rear
+    end
+    local front, rear = launchTicks(2, 1)
+    local sameFront, sameRear = launchTicks(2, 1)
+    assert(front == sameFront and rear == sameRear, "reaction timing is repeatable for the same ghost IDs")
+    assert(launchTicks(1, 2) > front, "changing the ID of the first driver changes the reaction time")
+    sim.reset()
+end
+
+do
+    local signal = { action = 1, pos = vec3(-5, 0, 3) }
+    local mapSignals = { a = { b = { signal } } }
+    sim.setSignals(mapSignals)
+    -- 20 m is within the comfortable yellow commit distance but outside the red dilemma zone.
+    sim.restore({ { 1, -285, 0, 90, 140, 0 } })
+    sim.advance(0.15)
+    signal.action = 2
+    local startX = states()[1][2]
+    for _ = 1, 12 do sim.advance(0.15) end
+    assert(startX < -85 and states()[1][2] > -85 and states()[1][5] > 0, "red honors a committed yellow")
+
+    -- A newly red light at the stop line cannot slam a moving ghost to zero.
+    sim.restore({ { 1, -85, 0, 90, 140, 0 } })
+    sim.advance(0.15)
+    assert(states()[1][2] > -85 and states()[1][5] > 125, "red too close to brake safely allows the ghost to continue")
+
+    signal.action = 1
+    sim.restore({ { 1, -285, 0, 90, 140, 0 } })
+    sim.advance(0.15)
+    sim.setSignals(nil)
+    signal.action = 2
+    sim.setSignals(mapSignals)
+    for _ = 1, 50 do sim.advance(0.15) end
+    assert(states()[1][5] == 0 and states()[1][2] <= -85, "clearing the signals drops the earlier yellow commitment")
+    sim.setSignals(nil)
+end
 
 -- Spawn ring keeps new ghosts in [140, 340] m and despawns past 420 m.
 nodes = {
@@ -477,7 +813,7 @@ render.update(0.2)
 render.receive({ { 3, 80, 100, 1, 100, 0 } })
 render.update(0.1, vec3(0, 0, 3), "traffic.dae")
 local pose = render.getPose(3)
-assert(math.abs(pose.x - 4) < 0.001 and math.abs(pose.yaw - 360) < 0.001, "halfway through a 5 Hz frame")
+assert(math.abs(pose.x - 4) < 0.01 and math.abs(pose.yaw - 360) < 0.001, "halfway through a 5 Hz frame")
 render.hideGhost(3)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 render.showGhost(3)
@@ -616,17 +952,17 @@ do
     local previousTransforms = transformed
     render.receive({ { 1, 3, 120, 90, 0, 1 }, { 2, 20, 120, 90, 0, 1 } })
     render.update(0.1, camera, "traffic.dae")
-    assert(searches == 1 and transformed == previousTransforms and allocated == initialAllocated + 1,
-        "behind-camera ghosts skip road lookups, transforms and new object acquisition")
+    assert(searches == 1 and profiles == 1 and transformed == previousTransforms and allocated == initialAllocated + 1
+        and not render.getHandoffPose(1), "ghosts over 80 m behind the camera are hidden without road work or allocation")
     heading = 2
     render.update(0.25, camera, "traffic.dae")
-    assert(searches == 2 and transformed == previousTransforms + 2 and shown == initialShown + 2
+    assert(searches == 2 and transformed == previousTransforms + 2 and shown == initialShown + 3
         and allocated == initialAllocated + 2 and polls == 2 and cameraReads == 5,
-        "the existing slot stays visible and a new slot is acquired on return to view")
+        "the pooled slot and a new slot are shown on return to view")
     render.hideGhost(1)
     render.showGhost(1)
     render.update(0, camera, "traffic.dae")
-    assert(shown == initialShown + 3 and allocated == initialAllocated + 2, "a pooled slot is shown once again")
+    assert(shown == initialShown + 4 and allocated == initialAllocated + 2, "a pooled slot is shown once again")
     previousTransforms = transformed
     getCameraForward = function() return { x = "invalid", y = 1 } end
     render.update(0, camera, "traffic.dae")
@@ -775,6 +1111,55 @@ assert(extra > 0 and extra < 0.35 * delayedPose.speed, "late snapshots damp extr
 render.receive({ { 1, 400, 0, 90, 0, 0 } })
 assert(render.getPose(1).x == 40, "teleports skip interpolation")
 render.reset()
+
+do
+    local colors, neutral = {}, 0
+    for id = 1, 10000 do
+        local paint, idx = render.pickPaint(id)
+        assert(paint == render.pickPaint(id), "palette depends only on ghost ID")
+        colors[idx] = paint
+        if idx <= 5 then neutral = neutral + 1 end
+    end
+    assert(#colors == 16 and neutral > 6800 and neutral < 7200, "all colors occur with neutral colors in the majority")
+
+    render.receive({ { 1, 0, 0, 90, 100, 1 } })
+    render.update(0.2)
+    render.receive({ { 1, 20, 20, 0, 100, 1 } })
+    render.update(0.1)
+    local turn = render.getPose(1)
+    assert(turn.x > 1.1 and turn.y < 0.9 and math.abs(turn.yaw - 45) < 1e-6,
+        "heading tangents bend the path through the turn")
+    render.update(0.1)
+    local endpoint = render.getPose(1)
+    assert(math.abs(endpoint.x - 2) < 1e-6 and math.abs(endpoint.y - 2) < 1e-6)
+
+    render.receive({ { 1, 20, 21, 180, 0, 1 } })
+    local lastY = endpoint.y
+    for _ = 1, 20 do
+        render.update(0.01)
+        local stop = render.getPose(1)
+        assert(math.abs(stop.x - 2) < 1e-6 and stop.y >= lastY and stop.y <= 2.1,
+            "a short segment ending in a sharp turn and stop never reverses or overshoots")
+        lastY = stop.y
+    end
+    render.update(0.5)
+    assert(render.getPose(1).y == 2.1, "stopped ghost stays at the snapshot position")
+    render.reset()
+end
+
+do
+    local p = { x = 10, y = 12, yaw = 90, speed = 20, cfgIdx = 1 }
+    render.showGhost(1, p, true)
+    render.showGhost(2, p)
+    render.update(0.05)
+    local moving = render.getPose(1)
+    assert(math.abs(moving.x - 11) < 1e-6 and moving.speed == p.speed and moving.cfgIdx == 1,
+        "demotion extrapolates from the first frame with the original speed and configuration")
+    assert(render.getPose(2).x == 10, "ordinary recovery still waits for the interpolation span")
+    render.update(1)
+    assert(math.abs(render.getPose(1).x - 15) < 1e-6, "demotion extrapolation fades and stops within its bound")
+    render.reset()
+end
 
 render.receive({ { 1, 0, 0, 90, 0, 0 } })
 render.update(0.4)
@@ -999,6 +1384,37 @@ do
     draw()
     assert(probes == fallbackProbes + 4, "budget fallback leaves the near sample empty for the next frame")
     render.reset()
+
+    local heading = 1
+    getCameraForward = function() return vec3(heading, 0, 0) end
+    camera = vec3(-50, 0, 5)
+    snapshot(0, 90)
+    draw()
+    local cachedZ, cachedPitch = position.z, lastTransform[1].z
+    local cachedProbes, before = probes, transformed
+    heading = -1
+    render.receive({ { 2, 0, 0, 90, 100, 0 } })
+    draw(0.25)
+    local behindX = position.x
+    assert(transformed == before + 1 and behindX > 0 and probes == cachedProbes
+        and math.abs(position.z - cachedZ - behindX * 0.1) < 1e-6
+        and lastTransform[1].z == cachedPitch, "behind-camera motion uses cached height, grade and pitch without rays")
+    draw(0.05)
+    local handoffX = render.getHandoffPose(2)
+    assert(transformed == before + 1 and probes == cachedProbes and handoffX == behindX,
+        "the staggered frame keeps the visible pose available for handoff without raycasts")
+    draw(0.05)
+    assert(transformed == before + 2 and probes == cachedProbes and position.x > behindX,
+        "behind-camera motion resumes on the next frame without rays")
+
+    getCameraForward = nil
+    be.getSurfaceHeightBelow = function() return 9 end
+    camera = vec3(40, 10, 9)
+    snapshot(40, 90)
+    draw(0.01)
+    assert(position.x == 40 and position.z == 9 and math.abs(lastTransform[1].z) < 1e-6
+        and math.abs(lastTransform[0].z) < 1e-6, "a teleport clears the previous surface height, pitch and roll")
+    render.reset()
     be = previousBe
 end
 
@@ -1077,6 +1493,67 @@ assert(speedWithAggression(0.30) == speedWithAggression(nil))
 assert(speedWithAggression(1) > speedWithAggression(0.30))
 sim.setSettings()
 
+do
+    local slow, fast = math.huge, 0
+    for id = 1, 20 do
+        sim.restore({ { id, 0, 0, 90, 200, 1 } })
+        for _ = 1, 75 do sim.advance(0.1) end
+        local speed = states()[id][5] / 10
+        slow, fast = math.min(slow, speed), math.max(fast, speed)
+    end
+    assert(slow >= 16 and slow < 17 and fast > 23 and fast <= 24,
+        ("drivers on a 20 m/s road reach both ends of the wider speed profile (%.1f, %.1f)"):format(slow, fast))
+end
+
+do
+    nodes = {
+        a = { pos = vec3(0, 0, 3), radius = 2.6, links = { b = { inNode = "a" } } },
+        b = { pos = vec3(200, 0, 3), radius = 2.6 },
+        c = { pos = vec3(0, 20, 3), radius = 0.10, links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(200, 20, 3), radius = 0.10 },
+    }
+    assert(roads.build())
+    local function lateral(id, y)
+        sim.restore({ { id, 0, y * 10, 90, 100, 1 } })
+        for _ = 1, 55 do sim.advance(0.1) end
+        local _, py = sim.pose(id)
+        return y - py
+    end
+    local outward, inward = lateral(8, -1.3), lateral(2, -1.3)
+    assert(outward > 0.1 and outward <= 0.18 and outward == lateral(8, -1.3),
+        "an ID has a repeatable offset within 18 cm")
+    assert(inward == 0, "an inward offset cannot enter the oncoming margin")
+    local narrow = lateral(8, 20)
+    assert(narrow > 0.08 and narrow <= 0.100001, "the offset fits a very narrow lane")
+end
+
+do
+    nodes = {
+        a = { pos = vec3(-40, 0, 3), links = { j = { inNode = "a", speedLimit = 22 } } },
+        j = { pos = vec3(0, 0, 3), links = {
+            b = { inNode = "j", oneWay = true, speedLimit = 22 },
+            c = { inNode = "j", oneWay = true, speedLimit = 6 },
+        } },
+        b = { pos = vec3(300, 0, 3) },
+        c = { pos = vec3(300, 80, 3) },
+    }
+    assert(roads.build())
+    math.randomseed(222)
+    local arterial = 0
+    for _ = 1, 100 do
+        sim.restore({ { 1, -150, -18, 90, 160, 1 } })
+        for _ = 1, 75 do sim.advance(0.1) end
+        local x, y = sim.pose(1)
+        assert(x > 25, "the route leaves the junction without taking the reverse edge")
+        if y < 2 then arterial = arterial + 1 end
+    end
+    assert(arterial >= 70 and arterial < 100, "traffic favors the arterial but sometimes takes the side road")
+    sim.restore({ { 1, -250, 18, 270, 100, 1 } })
+    for _ = 1, 45 do sim.advance(0.1) end
+    assert(sim.pose(1) < -39 and states()[1][4] == 270 and states()[1][5] == 0,
+        "the reverse edge is excluded even when it is the only exit")
+end
+
 -- STOP sign (action = 3) pauses briefly then releases; stuck ghosts auto-remove after 45 s outside red light.
 nodes = {
     a = { pos = vec3(-40, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
@@ -1097,13 +1574,44 @@ for _ = 1, 30 do sim.advance(0.15) end
 cars = states()
 assert(cars[1] and cars[1][2] > -20 and cars[1][5] > 0, "ghost proceeds past STOP sign after wait")
 
+do
+    local sign = { action = 3, pos = vec3(-5, 0, 3) }
+    sim.setSignals({ a = { b = { sign } } })
+    sim.restore({ { 1, -165, 0, 90, 0, 0 } })
+    sim.setObstacles({ { x = -9, y = 0 } })
+    for _ = 1, 20 do sim.advance(0.15) end
+    -- Move the stop line to the stationary ghost after it has spent time eight metres back.
+    sign.pos = vec3(-13, 0, 3)
+    sim.setObstacles({})
+    for _ = 1, 6 do sim.advance(0.15) end
+    assert(states()[1][2] == -165, "time spent in a queue eight metres back does not count at the stop line")
+
+    sign.pos = vec3(-5, 0, 3)
+    sim.setObstacles({ { x = -9, y = 0 } })
+    sim.advance(0.15)
+    assert(states()[1][2] == -165, "the car stays still while the stop line is out of range")
+    sign.pos = vec3(-13, 0, 3)
+    sim.setObstacles({})
+    for _ = 1, 8 do sim.advance(0.15) end
+    assert(states()[1][2] == -165, "an interrupted hold must restart the full STOP wait")
+    for _ = 1, 5 do sim.advance(0.15) end
+    assert(states()[1][2] > -165, "the car releases after the continuous STOP wait")
+end
+
 -- Red light does not trigger stuck auto-removal; dead-end/stuck outside red light removes after > 45 s.
 sim.reset()
 sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
-sim.restore({ { 1, -150, 0, 90, 0, 0 } })
+sim.setFoci({ { 1, 200, 0 } })
+local queue = { { 1, -85, 0, 90, 0, 0 }, { 2, -150, 0, 90, 0, 0 }, { 3, -215, 0, 90, 0, 0 } }
+sim.restore(queue)
 for _ = 1, 320 do sim.advance(0.15) end
-assert(states()[1] ~= nil, "ghost waiting at red signal is not removed as stuck")
+assert(#sim.snapshot() == 3 and states()[3][5] == 0, "a red-light queue survives a long stop outside KEEP")
 sim.setSignals(nil)
+sim.setObstacles({ { x = -1, y = 0 } })
+sim.restore(queue)
+for _ = 1, 320 do sim.advance(0.15) end
+assert(#sim.snapshot() == 3 and states()[3][5] == 0, "a queue behind a real car survives a long stop outside KEEP")
+sim.setObstacles({})
 
 -- BeamNG's core_trafficSignals returns sd.pos as a vec3 (LuaJIT cdata), not a table.
 do
@@ -1201,8 +1709,45 @@ do
     sim.setSignals(nil)
 end
 sim.restore({ { 1, 399, 0, 90, 0, 0 } })
+sim.setFoci({ { 1, 40, 0 } })
 for _ = 1, 320 do sim.advance(0.15) end
-assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")
+assert(states()[1] ~= nil, "a stuck ghost stays visible near a focus")
+sim.setFoci({ { 1, 200, 0 } })
+sim.advance(0.15)
+assert(states()[1] == nil, "after 45 s a stuck ghost outside KEEP is removed")
+sim.setFoci({})
+
+do
+    nodes = {
+        a = { pos = vec3(-50, -2, 3), links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(50, -2, 3) },
+        c = { pos = vec3(2, -50, 3), links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(2, 50, 3) },
+        e = { pos = vec3(50, 2, 3), links = { f = { inNode = "e", oneWay = true } } },
+        f = { pos = vec3(-50, 2, 3) },
+        g = { pos = vec3(-2, 50, 3), links = { h = { inNode = "g", oneWay = true } } },
+        h = { pos = vec3(-2, -50, 3) },
+    }
+    assert(roads.build())
+    sim.restore({ { 1, -40, -20, 90, 0, 0 }, { 2, 20, -40, 0, 0, 0 },
+        { 3, 40, 20, 270, 0, 0 }, { 4, -20, 40, 180, 0, 0 } })
+    for _ = 1, 65 do sim.advance(0.15) end
+    for _, row in ipairs(sim.snapshot()) do assert(row[5] == 0, "the four ghosts mutually yield before the timeout") end
+    local released = 0
+    for _ = 1, 13 do
+        sim.advance(0.15)
+        released = 0
+        for _, row in ipairs(sim.snapshot()) do
+            if row[5] > 0 then released = released + 1 end
+        end
+        if released > 0 then break end
+    end
+    assert(released == 1, "the yield timeout releases only one ghost from a four-car deadlock")
+    for _ = 1, 70 do sim.advance(0.15) end
+    cars = states()
+    assert(cars[1][2] > 40 and cars[2][3] > 40 and cars[3][2] < -40 and cars[4][3] < -40,
+        "all four ghosts eventually clear after the temporary release")
+end
 
 -- Exact centerline C1 derivative |dB_center/ds| == 1 on ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
 local function yawDelta(a, b)
@@ -1407,15 +1952,17 @@ for _ = 1, 600 do
 end
 assert(passStops[1] >= 10 and passStops[2] >= 10, "STOP sign re-arms and stops the ghost on repeated passes")
 
--- Short 20 m two-way loop where the same STOP sign stays inside the lookahead horizon.
+-- Short loop where the same STOP sign stays inside the lookahead horizon.
 nodes = {
-    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", lanes = "-+" } } },
-    b = { pos = vec3(20, 0, 3), radius = 4 },
+    a = { pos = vec3(0, 0, 3), radius = 4, links = { b = { inNode = "a", oneWay = true } } },
+    b = { pos = vec3(20, 0, 3), radius = 4, links = { c = { inNode = "b", oneWay = true } } },
+    c = { pos = vec3(20, 7, 3), radius = 4, links = { d = { inNode = "c", oneWay = true } } },
+    d = { pos = vec3(0, 7, 3), radius = 4, links = { a = { inNode = "d", oneWay = true } } },
 }
 assert(roads.build())
 sim.reset()
 sim.setSignals({ a = { b = { { action = 3, pos = vec3(11, 0, 3) } } } })
-sim.restore({ { 1, 10, -20, 90, 80, 0 } })
+sim.restore({ { 1, 10, 0, 90, 80, 0 } })
 local shortStops = { 0, 0, 0 }
 local shortPass, inForward = 1, true
 for _ = 1, 600 do
@@ -1438,7 +1985,7 @@ for _ = 1, 600 do
     if shortPass >= 3 and not forwardLeg then break end
 end
 assert(shortStops[1] >= 10 and shortStops[2] >= 10 and shortStops[3] >= 10,
-    "STOP sign on 20 m two-way loop stops on passes 1, 2, and 3")
+    "STOP sign on the short loop stops on passes 1, 2, and 3")
 
 -- Shared 160 rays/frame budget across pre-render profile calls and render.update() (saturates budget!).
 nodes = {
@@ -1672,7 +2219,7 @@ prepareStockBake()
 local baked = bake.update(1, vec3(0, 0, 0), true)
 bake.update(0, vec3(0, 0, 0), true)
 bake.update(0, vec3(0, 0, 0), true)
-assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v6%.dae$"))
+assert(baked[1] == shape and baked.default == shape and shape:match("/simple%.traffic_vivace_base_v7%.dae$"))
 local matrix = '<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>'
 for _, name in ipairs({ "base00", "start01", "nulldetail4" }) do
     assert(dae:find('id="' .. name .. '" name="' .. name .. '" type="NODE">' .. matrix, 1, true))
@@ -1721,12 +2268,12 @@ assert(invalidReads == 5 and partial[1] == nil and partial[3] == nil)
 bake.update(1, vec3(0, 0, 0), true)
 bake.update(0, vec3(0, 0, 0), true)
 bake.update(0, vec3(0, 0, 0), true)
-assert(partial[3] and partial[3]:match("sub~van_v6%.dae$") and partial.default == cached)
+assert(partial[3] and partial[3]:match("sub~van_v7%.dae$") and partial.default == cached)
 assert(materialsLoaded["/vehicles/agenty_traffic_fixture/main.materials.json"] == 1)
 assert(materialsLoaded["/vehicles/simple_traffic/main.materials.json"] == 1)
 
 -- A cached stock shell keeps traffic visible when the host's third-party catalog is unavailable.
-local fallbackPath = "/settings/beamjoy/ghostTraffic/simple.traffic_vivace_base_v6.dae"
+local fallbackPath = "/settings/beamjoy/ghostTraffic/simple.traffic_vivace_base_v7.dae"
 local missingCatalog = { { model = "agenty_traffic_fixture", config = "missing" } }
 bake.reset()
 bake.setCatalog(missingCatalog)
@@ -1856,6 +2403,7 @@ beamjoy_communications = {
     removeHandler = noop,
     send = function(name, gen, rows)
         if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, rows } end
+        if name == "ghostTrafficPoolRequestSpawn" then handlers.ghostTrafficPoolSpawnPermit(gen, rows, "permit:" .. rows) end
     end,
 }
 local files = {
@@ -1877,6 +2425,7 @@ FS = {
 beamjoy_vehicles = { modelTypeCache = { trailer = "Trailer" } }
 beamjoy_traffic = {
     data = { backend = "ghost", models = { "simple_traffic" } },
+    preparePlateParts = noop,
     isNativeIdle = function() return true end,
     vehGroups = {
         regional = { entries = {

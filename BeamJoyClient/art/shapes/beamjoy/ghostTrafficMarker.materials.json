@@ -1,0 +1,22 @@
+{
+  "beamjoyGhostTrafficMarker": {
+    "name": "beamjoyGhostTrafficMarker",
+    "mapTo": "beamjoyGhostTrafficMarker",
+    "class": "Material",
+    "version": 1.5,
+    "castShadows": false,
+    "translucent": false,
+    "Stages": [
+      {
+        "baseColorFactor": [1, 1, 1, 1],
+        "instanceDiffuse": true,
+        "roughnessFactor": 0.75,
+        "emissiveFactor": [1, 1, 1],
+        "emissiveIntensityNits": 800
+      },
+      {},
+      {},
+      {}
+    ]
+  }
+}

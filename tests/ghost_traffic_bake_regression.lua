@@ -27,14 +27,17 @@ local function mockMesh(heights, parts)
         positions[offset + 1], positions[offset + 2], positions[offset + 3] = i, z, 0
     end
     for i, part in ipairs(parts) do
-        local name, material, a, b, c = unpack(part)
+        local name, material, a, b, c = unpack(part, 1, 5)
         local start = #indices
-        indices[start + 1], indices[start + 2], indices[start + 3] = a - 1, b - 1, c - 1
+        local indexCount = part[6] == 0 and 0 or 3
+        if indexCount > 0 then
+            indices[start + 1], indices[start + 2], indices[start + 3] = a - 1, b - 1, c - 1
+        end
         materials[i] = material
         submeshes[i] = { meshName = name, primitivesCount = 1, primitivesGet = function(_, primitives)
             primitives[0].materialId = i - 1
             primitives[0].startIndex = start
-            primitives[0].indexCount = 3
+            primitives[0].indexCount = indexCount
         end }
     end
     return {
@@ -48,10 +51,36 @@ end
 
 local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
 local directory = "/settings/beamjoy/ghostTraffic/"
-local configPath = directory .. "simple.traffic_etkc_eu_kc4_v6.dae"
-local fallbackPath = directory .. "simple.traffic_vivace_base_v6.dae"
+local configPath = directory .. "simple.traffic_etkc_eu_kc4_v7.dae"
+local fallbackPath = directory .. "simple.traffic_vivace_base_v7.dae"
 local catalog = { { model = "simple_traffic", config = "etkc_eu_kc4" } }
 local files, checkedPaths
+local materialObjects, cloneCreates, cloneDeletes = {}, 0, 0
+local beforeRegister, rejectRegistration
+scenetree = { findObject = function(name) return materialObjects[name] end }
+function createObject(class)
+    assert(class == "Material")
+    cloneCreates = cloneCreates + 1
+    local object = { fields = {} }
+    function object:getField(name) return self.fields[name] end
+    function object:setField(name, _, value)
+        assert(not self.registered, "clone fields must be set before registration")
+        self.fields[name] = value
+    end
+    function object:registerObject(name)
+        assert(not materialObjects[name], "duplicate material object")
+        if beforeRegister then beforeRegister(name) end
+        if rejectRegistration then return false end
+        self.registered = true
+        materialObjects[name] = self
+        return true
+    end
+    function object:delete()
+        assert(not self.registered, "a live clone must not be deleted by the exporter")
+        cloneDeletes = cloneDeletes + 1
+    end
+    return object
+end
 local originalHook = function() end
 local playerPosition = vec3(0, 0, 0)
 extensions = { MPVehicleGE = { onVehicleSpawned = originalHook } }
@@ -59,7 +88,7 @@ function quat() return {} end
 function jsonReadFile() return { parts = {} } end
 FS = {
     fileExists = function(_, path)
-        assert(path:match("_v6%.dae$"), "unexpected cache lookup: " .. path)
+        assert(path:match("_v7%.dae$"), "unexpected cache lookup: " .. path)
         checkedPaths[#checkedPaths + 1] = path
         return files[path] ~= nil
     end,
@@ -67,7 +96,7 @@ FS = {
 }
 function writeFile(path, data) files[path] = data end
 
-local originalOpen = io.open
+local originalOpen, cacheReadBytes = io.open, 0
 local function openCache(path, mode)
     assert(mode == "rb")
     local data = files[path]
@@ -78,6 +107,7 @@ local function openCache(path, mode)
             assert(type(count) == "number" and count <= 256, "cache reads must be bounded")
             if position >= #data then return nil end
             local chunk = data:sub(position + 1, position + count)
+            cacheReadBytes = cacheReadBytes + #chunk
             position = position + #chunk
             return chunk
         end,
@@ -209,9 +239,9 @@ assertZRange(dae, "traffic_paint", 0, 1)
 bake.setCatalog(catalog)
 bake.update(0, nil, false)
 local cached = bake.update(0, nil, false)
-assert(cached.default == fallbackPath and cached[1] == nil, "v6 fallback cache is reused")
+assert(cached.default == fallbackPath and cached[1] == nil, "v7 fallback cache is reused")
 
-local customPath = directory .. "agent.traffic_eu2_am5panda_base_v6.dae"
+local customPath = directory .. "agent.traffic_eu2_am5panda_base_v7.dae"
 local customCatalog = { { model = "agent_traffic", config = "eu2_am5panda_base" } }
 dae = runBake({ 0, 0.35, 1.2 }, {
     { "body", "am5eunew1", 1, 2, 3 },
@@ -242,8 +272,165 @@ for _, material in ipairs({
 end
 assert(levels.traffic_main == " 110 45", "traffic_main expected L110/L45, got " .. tostring(levels.traffic_main))
 
+local paintName, glossName = "am5eunew1", "am5eunew1_bjgt_gloss"
+local paint = { version = "1.5", instanceDiffuse = "1", roughnessFactor = "1", clearCoatFactor = "1",
+    clearCoatRoughnessFactor = "1", metallicFactor = "1", dynamicCubemap = "1", mapTo = paintName,
+    baseColorFactor = "0.8 0.7 0.6 1", baseColorMap = "/test/paint.color.png", normalMapStrength = "0.7",
+    colorPaletteMap = "/test/palette.color.png", colorPaletteMapUseUV = "1", opacityMap = "/test/mask.data.png" }
+local function mockPaint(name, fields)
+    materialObjects[name] = {
+        getField = function(_, key) return fields[key] end,
+        setField = function() error("must not edit shared paint") end,
+    }
+end
+mockPaint(paintName, paint)
+local paintParts = {
+    { "body", paintName, 1, 2, 3 },
+    { "mirror", paintName, 1, 2, 3 },
+}
+local excludedPaints = {
+    { "legacy_paint", { version = 1 } },
+    { "layered_paint", { activeLayers = "2" } },
+    { "traffic_paint", { clearCoatRoughnessFactor = "0.062", instanceDiffuse = "true" } },
+    { "traffic_paint_smooth", { clearCoatRoughnessFactor = "0" } },
+    { "satin_paint", { clearCoatRoughnessFactor = "0.3" } },
+    { "uncoated_gloss", { roughnessFactor = "0.3", clearCoatFactor = "0" } },
+    { "roughness_map", { roughnessMap = "/test/finish.data.png" } },
+    { "metallic_map", { metallicMap = "/test/finish.data.png" } },
+    { "coat_map", { clearCoatMap = "/test/finish.data.png" } },
+    { "coat_roughness_map", { clearCoatRoughnessMap = "/test/finish.data.png" } },
+    { "light", { emissiveMap = "/test/light.color.png" } },
+    { "glass", { translucent = "1" } },
+    { "cutout", { alphaTest = "true" } },
+    { "matte_trim", { instanceDiffuse = "0" } },
+}
+for _, entry in ipairs(excludedPaints) do
+    local name, fields = unpack(entry)
+    mockPaint(name, setmetatable(fields, { __index = paint }))
+    paintParts[#paintParts + 1] = { "body", name, 1, 2, 3 }
+end
+mockPaint("empty_paint", paint)
+paintParts[#paintParts + 1] = { "body", "empty_paint", nil, nil, nil, 0 }
+local glossDae = runBake(heights, paintParts, customCatalog, customPath)
+local clone = assert(materialObjects[glossName])
+local overrides = { clearCoatFactor = "1", clearCoatRoughnessFactor = "0.05", metallicFactor = "0.4",
+    roughnessFactor = "0.35", dynamicCubemap = "0", mapTo = glossName }
+for key, value in pairs(paint) do assert(clone.fields[key] == (overrides[key] or value), key) end
+assert(cloneCreates == 1, "only untextured matte paint with instance color should be cloned")
+for _, entry in ipairs(excludedPaints) do
+    assert(glossDae:find('<triangles material="' .. entry[1] .. '"', 1, true), entry[1])
+    assert(not materialObjects[entry[1] .. "_bjgt_gloss"], entry[1])
+end
+assert(not glossDae:find("empty_paint", 1, true), "empty meshes must not declare materials or create clones")
+assert(paint.roughnessFactor == "1" and paint.clearCoatRoughnessFactor == "1"
+    and paint.metallicFactor == "1" and paint.dynamicCubemap == "1" and paint.mapTo == paintName)
+assert(glossDae:sub(1, 256):match("^<%?xml.-%?><COLLADA[%s>]"))
+assert(glossDae:sub(-64):match("</COLLADA>$") and not glossDae:find("[\r\n]"))
+assert(select(2, glossDae:gsub('<material id="' .. glossName .. '"', "")) == 1)
+local geometryMaterials, glossLevels = {}, {}
+for geometry in glossDae:gmatch("<geometry .-</geometry>") do
+    geometryMaterials[geometry:match('<geometry id="([^"]+)"')] = geometry:match('<triangles material="([^"]+)"')
+end
+for node in glossDae:gmatch('<node id="ghost%d+_L%d+"[^>]+>.-</node>') do
+    local lod = node:match('<node id="ghost%d+_L(%d+)"')
+    local geometry = node:match('<instance_geometry url="#([^"]+)"')
+    local symbol, target = node:match('<instance_material symbol="([^"]+)" target="#([^"]+)"')
+    assert(symbol == target and geometryMaterials[geometry] == target, "triangle and node bindings must agree")
+    if target == paintName or target == glossName then
+        local expected = lod == "18" and paintName or glossName
+        assert(target == expected, "wrong finish at L" .. lod)
+        glossLevels[lod] = geometry
+    end
+end
+assert(glossLevels["110"] and glossLevels["45"] and glossLevels["18"]
+    and glossLevels["45"] ~= glossLevels["18"], "L18 must have its own matte geometry")
+
+local closingTag = "</library_materials>"
+local closingStart = assert(glossDae:find(closingTag, 1, true))
+local padding = (256 - 19 - (closingStart - 1)) % 256
+local splitDae = glossDae:sub(1, closingStart - 1) .. string.rep(" ", padding) .. glossDae:sub(closingStart)
+local boundary = closingStart + padding + 18
+assert(boundary % 256 == 0 and splitDae:sub(boundary - 18, boundary) == "</library_materials"
+    and splitDae:sub(boundary + 1, boundary + 1) == ">")
+materialObjects[glossName] = nil
+local boundaryCache, boundaryCalls = setupBake(heights, parts, customCatalog)
+files[customPath] = splitDae
+bake.update(0, nil, false)
+assert(boundaryCache.default == customPath and materialObjects[glossName] and boundaryCalls.captured == 0,
+    "a 19/1 split in the material library closing tag must restore the cached shape")
+
+for _, entry in ipairs({ { customCatalog, customPath }, { {}, fallbackPath } }) do
+    bake.reset()
+    materialObjects[glossName] = nil -- Simulate a new game session with the on-disk cache still present.
+    local restored, restoredCalls = setupBake(heights, parts, entry[1])
+    files[entry[2]] = glossDae
+    local previousCreates = cloneCreates
+    beforeRegister = function(name)
+        assert(name == glossName and next(restored) == nil, "restore before publishing a cached shape")
+    end
+    bake.update(0, nil, false)
+    beforeRegister = nil
+    local restoredClone = assert(materialObjects[glossName])
+    assert(restored.default == entry[2] and restoredCalls.captured == 0 and cloneCreates == previousCreates + 1)
+    bake.reset()
+    local reusedGloss = bake.setCatalog(entry[1])
+    bake.update(0, nil, false)
+    assert(reusedGloss.default == entry[2] and materialObjects[glossName] == restoredClone
+        and cloneCreates == previousCreates + 1, "reset must reuse the live clone")
+end
+
+for _, entry in ipairs({ { customCatalog, customPath }, { {}, fallbackPath } }) do
+    materialObjects[paintName], materialObjects[glossName] = nil, nil
+    local cachedShapes, cachedCalls = setupBake(heights, parts, entry[1])
+    files[entry[2]] = glossDae
+    for _ = 1, 8 do bake.update(1, playerPosition, true) end
+    local fallbackClone = assert(materialObjects[glossName], "missing shared paint must get a cache fallback")
+    assert(fallbackClone.fields.version == "1.5" and fallbackClone.fields.instanceDiffuse == "1"
+        and fallbackClone.fields.mapTo == glossName and fallbackClone.fields.dynamicCubemap == "0")
+    assert(cachedShapes.default == entry[2] and cachedCalls.captured == 0 and files[entry[2]] == glossDae)
+end
+
+mockPaint(paintName, paint)
+materialObjects[glossName] = nil
+rejectRegistration = true
+local deletedBefore = cloneDeletes
+local rejectedDae = runBake(heights, { { "body", paintName, 1, 2, 3 } }, customCatalog, customPath)
+assert(not materialObjects[glossName] and cloneDeletes == deletedBefore + 1)
+assert(rejectedDae:find('<triangles material="' .. paintName .. '"', 1, true))
+assert(not rejectedDae:find(glossName, 1, true), "failed registration must retain the original binding")
+local rejectedCache, rejectedCalls = setupBake(heights, parts, {})
+files[fallbackPath] = glossDae
+for _ = 1, 8 do bake.update(1, playerPosition, true) end
+assert(not rejectedCache.default and rejectedCalls.captured == 0 and cloneDeletes == deletedBefore + 2)
+assert(files[fallbackPath] == glossDae, "a registration failure must leave a valid cache intact")
+rejectRegistration = nil
+
+mockPaint(paintName, setmetatable({ activeLayers = "2" }, { __index = paint }))
+local staleCache, staleCalls = setupBake(heights, { { "body", paintName, 1, 2, 3 } }, customCatalog)
+files[customPath] = glossDae
+for _ = 1, 8 do bake.update(1, playerPosition, true) end
+assert(staleCache.default == customPath and staleCalls.captured == 1 and not files[customPath]:find(glossName, 1, true),
+    "a cache referencing paint that is no longer eligible must be repaired once")
+mockPaint(paintName, paint)
+
+local collisionDae = runBake(heights, { { "body", paintName, 1, 2, 3 }, { "body", glossName, 1, 2, 3 } },
+    customCatalog, customPath)
+assert(not materialObjects[glossName] and select(2, collisionDae:gsub('<material id="' .. glossName .. '"', "")) == 1)
+local collisionCache, collisionCalls = setupBake(heights, parts, customCatalog)
+files[customPath] = collisionDae
+bake.update(0, nil, false)
+assert(collisionCache.default == customPath and collisionCalls.captured == 0 and not materialObjects[glossName],
+    "a source slot ending in the clone suffix must remain a source slot on cache hits")
+
+local oversizedCache, oversizedCalls = setupBake(heights, parts, customCatalog)
+files[customPath] = "<COLLADA><library_materials>" .. string.rep(" ", 128 * 1024) .. "</library_materials></COLLADA>"
+cacheReadBytes = 0
+bake.update(0, nil, false)
+assert(cacheReadBytes == 64 * 1024 + 256 + 64, "material lookup must stop at its byte limit")
+assert(not oversizedCache.default and oversizedCalls.captured == 0)
+
 local mixedCatalog = { catalog[1], customCatalog[1], { model = "simple_traffic", config = "other" } }
-local otherPath = directory .. "simple.traffic_other_v6.dae"
+local otherPath = directory .. "simple.traffic_other_v7.dae"
 local materialLoads = {}
 FS.findFiles = function(_, path) return { path .. "main.materials.json" } end
 loadJsonMaterialsFile = function(path) materialLoads[#materialLoads + 1] = path end
