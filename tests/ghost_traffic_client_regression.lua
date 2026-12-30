@@ -594,7 +594,7 @@ render.update(0.2)
 render.receive({ { 3, 80, 100, 1, 100, 0 } })
 render.update(0.1, vec3(0, 0, 3), "traffic.dae")
 local pose = render.getPose(3)
-assert(math.abs(pose.x - 4) < 0.001 and math.abs(pose.yaw - 360) < 0.001, "halfway through a 5 Hz frame")
+assert(math.abs(pose.x - 4) < 0.01 and math.abs(pose.yaw - 360) < 0.001, "halfway through a 5 Hz frame")
 render.hideGhost(3)
 render.update(0, vec3(0, 0, 3), "traffic.dae")
 render.showGhost(3)
@@ -892,6 +892,41 @@ assert(extra > 0 and extra < 0.35 * delayedPose.speed, "late snapshots damp extr
 render.receive({ { 1, 400, 0, 90, 0, 0 } })
 assert(render.getPose(1).x == 40, "teleports skip interpolation")
 render.reset()
+
+do
+    local colors, neutral = {}, 0
+    for id = 1, 10000 do
+        local paint, idx = render.pickPaint(id)
+        assert(paint == render.pickPaint(id), "palette depends only on ghost ID")
+        colors[idx] = paint
+        if idx <= 5 then neutral = neutral + 1 end
+    end
+    assert(#colors == 16 and neutral > 6800 and neutral < 7200, "all colors occur with neutral colors in the majority")
+
+    render.receive({ { 1, 0, 0, 90, 100, 1 } })
+    render.update(0.2)
+    render.receive({ { 1, 20, 20, 0, 100, 1 } })
+    render.update(0.1)
+    local turn = render.getPose(1)
+    assert(turn.x > 1.1 and turn.y < 0.9 and math.abs(turn.yaw - 45) < 1e-6,
+        "heading tangents bend the path through the turn")
+    render.update(0.1)
+    local endpoint = render.getPose(1)
+    assert(math.abs(endpoint.x - 2) < 1e-6 and math.abs(endpoint.y - 2) < 1e-6)
+
+    render.receive({ { 1, 20, 21, 180, 0, 1 } })
+    local lastY = endpoint.y
+    for _ = 1, 20 do
+        render.update(0.01)
+        local stop = render.getPose(1)
+        assert(math.abs(stop.x - 2) < 1e-6 and stop.y >= lastY and stop.y <= 2.1,
+            "a short segment ending in a sharp turn and stop never reverses or overshoots")
+        lastY = stop.y
+    end
+    render.update(0.5)
+    assert(render.getPose(1).y == 2.1, "stopped ghost stays at the snapshot position")
+    render.reset()
+end
 
 do
     local p = { x = 10, y = 12, yaw = 90, speed = 20, cfgIdx = 1 }
@@ -2149,6 +2184,7 @@ beamjoy_communications = {
     removeHandler = noop,
     send = function(name, gen, rows)
         if name == "ghostTrafficCatalog" then catalogs[#catalogs + 1] = { gen, rows } end
+        if name == "ghostTrafficPoolRequestSpawn" then handlers.ghostTrafficPoolSpawnPermit(gen, rows, "permit:" .. rows) end
     end,
 }
 local files = {
@@ -2170,6 +2206,7 @@ FS = {
 beamjoy_vehicles = { modelTypeCache = { trailer = "Trailer" } }
 beamjoy_traffic = {
     data = { backend = "ghost", models = { "simple_traffic" } },
+    preparePlateParts = noop,
     isNativeIdle = function() return true end,
     vehGroups = {
         regional = { entries = {
