@@ -341,6 +341,16 @@ sim.advance(0.15)
 cars = states()
 assert(cars[2][2] - cars[1][2] >= 60, "a fast follower cannot close the same-edge gap below six metres")
 
+sim.restore({ { 1, -160, 0, 90, 100, 0 }, { 2, -120, 0, 90, 0, 0 } })
+sim.advance(0.15)
+assert(states()[1][2] == -160 and states()[1][5] == 0, "an overlapping follower stops without rolling back")
+
+-- A crossing beyond 20 m still limits a fast approach without immediately braking at 1 g.
+sim.restore({ { 1, -310, 0, 90, 140, 0 }, { 2, 0, -40, 0, 0, 0 } })
+sim.advance(0.15)
+local crossingSpeed = states()[1][5]
+assert(crossingSpeed > 125 and crossingSpeed < 140, "a fast ghost yields smoothly at braking distance")
+
 nodes = {
     a = { pos = vec3(240, 0, 3), links = { b = { inNode = "a", oneWay = true } } },
     b = { pos = vec3(250, 0, 3) },
@@ -391,12 +401,28 @@ nodes = {
 }
 assert(roads.build())
 sim.reset()
-sim.setObstacles({ { x = 3, y = 6, hx = 1, hy = 0, speed = 0 } })
+sim.setObstacles({ { x = 3, y = 3.5, hx = 1, hy = 0, speed = 0 } })
 sim.restore({ { 1, -200, 0, 90, 100, 0 } })
 for _ = 1, 50 do sim.advance(0.15) end
 cars = states()
 assert(cars[1][5] == 0 and cars[1][2] <= -60, "yield before entering an occupied junction")
 sim.setObstacles({})
+
+do
+    local function runApproach(obstacle)
+        sim.restore({ { 1, -200, 0, 90, 100, 0 } })
+        sim.setObstacles({ obstacle })
+        for _ = 1, 50 do sim.advance(0.15) end
+        return states()[1]
+    end
+    for _, vy in ipairs({ 0, -3, 1.6 }) do
+        local row = runApproach({ x = 0, y = -8, hx = 0, hy = vy < 0 and -1 or 1, vx = 0, vy = vy })
+        assert(row[2] > 0 or row[3] > 0, "side-road traffic outside the core cannot block without an imminent crossing")
+    end
+    local row = runApproach({ x = 0, y = -8, hx = 0, hy = 1, vx = 0, vy = 3 })
+    assert(row[5] == 0 and row[2] <= -60, "a real vehicle approaching the conflict in four seconds still gets priority")
+    sim.setObstacles({})
+end
 
 -- Traffic signal red light stops the ghost before the stop line.
 sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
@@ -405,6 +431,34 @@ for _ = 1, 50 do sim.advance(0.15) end
 cars = states()
 assert(cars[1][5] == 0 and cars[1][2] <= -80, "stop at a red traffic signal")
 sim.setSignals(nil)
+
+do
+    local signal = { action = 1, pos = vec3(-5, 0, 3) }
+    local mapSignals = { a = { b = { signal } } }
+    sim.setSignals(mapSignals)
+    -- 20 m is within the comfortable yellow commit distance but outside the red dilemma zone.
+    sim.restore({ { 1, -285, 0, 90, 140, 0 } })
+    sim.advance(0.15)
+    signal.action = 2
+    local startX = states()[1][2]
+    for _ = 1, 12 do sim.advance(0.15) end
+    assert(startX < -85 and states()[1][2] > -85 and states()[1][5] > 0, "red honors a committed yellow")
+
+    -- A newly red light at the stop line cannot slam a moving ghost to zero.
+    sim.restore({ { 1, -85, 0, 90, 140, 0 } })
+    sim.advance(0.15)
+    assert(states()[1][2] > -85 and states()[1][5] > 125, "red too close to brake safely allows the ghost to continue")
+
+    signal.action = 1
+    sim.restore({ { 1, -285, 0, 90, 140, 0 } })
+    sim.advance(0.15)
+    sim.setSignals(nil)
+    signal.action = 2
+    sim.setSignals(mapSignals)
+    for _ = 1, 50 do sim.advance(0.15) end
+    assert(states()[1][5] == 0 and states()[1][2] <= -85, "clearing the signals drops the earlier yellow commitment")
+    sim.setSignals(nil)
+end
 
 -- Spawn ring keeps new ghosts in [140, 340] m and despawns past 420 m.
 nodes = {
@@ -1097,13 +1151,44 @@ for _ = 1, 30 do sim.advance(0.15) end
 cars = states()
 assert(cars[1] and cars[1][2] > -20 and cars[1][5] > 0, "ghost proceeds past STOP sign after wait")
 
+do
+    local sign = { action = 3, pos = vec3(-5, 0, 3) }
+    sim.setSignals({ a = { b = { sign } } })
+    sim.restore({ { 1, -165, 0, 90, 0, 0 } })
+    sim.setObstacles({ { x = -9, y = 0 } })
+    for _ = 1, 20 do sim.advance(0.15) end
+    -- Move the stop line to the stationary ghost after it has spent time eight metres back.
+    sign.pos = vec3(-13, 0, 3)
+    sim.setObstacles({})
+    for _ = 1, 6 do sim.advance(0.15) end
+    assert(states()[1][2] == -165, "time spent in a queue eight metres back does not count at the stop line")
+
+    sign.pos = vec3(-5, 0, 3)
+    sim.setObstacles({ { x = -9, y = 0 } })
+    sim.advance(0.15)
+    assert(states()[1][2] == -165, "the car stays still while the stop line is out of range")
+    sign.pos = vec3(-13, 0, 3)
+    sim.setObstacles({})
+    for _ = 1, 8 do sim.advance(0.15) end
+    assert(states()[1][2] == -165, "an interrupted hold must restart the full STOP wait")
+    for _ = 1, 5 do sim.advance(0.15) end
+    assert(states()[1][2] > -165, "the car releases after the continuous STOP wait")
+end
+
 -- Red light does not trigger stuck auto-removal; dead-end/stuck outside red light removes after > 45 s.
 sim.reset()
 sim.setSignals({ a = { b = { { action = 2, pos = vec3(-5, 0, 3) } } } })
-sim.restore({ { 1, -150, 0, 90, 0, 0 } })
+sim.setFoci({ { 1, 200, 0 } })
+local queue = { { 1, -85, 0, 90, 0, 0 }, { 2, -150, 0, 90, 0, 0 }, { 3, -215, 0, 90, 0, 0 } }
+sim.restore(queue)
 for _ = 1, 320 do sim.advance(0.15) end
-assert(states()[1] ~= nil, "ghost waiting at red signal is not removed as stuck")
+assert(#sim.snapshot() == 3 and states()[3][5] == 0, "a red-light queue survives a long stop outside KEEP")
 sim.setSignals(nil)
+sim.setObstacles({ { x = -1, y = 0 } })
+sim.restore(queue)
+for _ = 1, 320 do sim.advance(0.15) end
+assert(#sim.snapshot() == 3 and states()[3][5] == 0, "a queue behind a real car survives a long stop outside KEEP")
+sim.setObstacles({})
 
 -- BeamNG's core_trafficSignals returns sd.pos as a vec3 (LuaJIT cdata), not a table.
 do
@@ -1201,8 +1286,45 @@ do
     sim.setSignals(nil)
 end
 sim.restore({ { 1, 399, 0, 90, 0, 0 } })
+sim.setFoci({ { 1, 40, 0 } })
 for _ = 1, 320 do sim.advance(0.15) end
-assert(states()[1] == nil, "stuck ghost outside red signal is removed after 45 s")
+assert(states()[1] ~= nil, "a stuck ghost stays visible near a focus")
+sim.setFoci({ { 1, 200, 0 } })
+sim.advance(0.15)
+assert(states()[1] == nil, "after 45 s a stuck ghost outside KEEP is removed")
+sim.setFoci({})
+
+do
+    nodes = {
+        a = { pos = vec3(-50, -2, 3), links = { b = { inNode = "a", oneWay = true } } },
+        b = { pos = vec3(50, -2, 3) },
+        c = { pos = vec3(2, -50, 3), links = { d = { inNode = "c", oneWay = true } } },
+        d = { pos = vec3(2, 50, 3) },
+        e = { pos = vec3(50, 2, 3), links = { f = { inNode = "e", oneWay = true } } },
+        f = { pos = vec3(-50, 2, 3) },
+        g = { pos = vec3(-2, 50, 3), links = { h = { inNode = "g", oneWay = true } } },
+        h = { pos = vec3(-2, -50, 3) },
+    }
+    assert(roads.build())
+    sim.restore({ { 1, -40, -20, 90, 0, 0 }, { 2, 20, -40, 0, 0, 0 },
+        { 3, 40, 20, 270, 0, 0 }, { 4, -20, 40, 180, 0, 0 } })
+    for _ = 1, 65 do sim.advance(0.15) end
+    for _, row in ipairs(sim.snapshot()) do assert(row[5] == 0, "the four ghosts mutually yield before the timeout") end
+    local released = 0
+    for _ = 1, 13 do
+        sim.advance(0.15)
+        released = 0
+        for _, row in ipairs(sim.snapshot()) do
+            if row[5] > 0 then released = released + 1 end
+        end
+        if released > 0 then break end
+    end
+    assert(released == 1, "the yield timeout releases only one ghost from a four-car deadlock")
+    for _ = 1, 70 do sim.advance(0.15) end
+    cars = states()
+    assert(cars[1][2] > 40 and cars[2][3] > 40 and cars[3][2] < -40 and cars[4][3] < -40,
+        "all four ghosts eventually clear after the temporary release")
+end
 
 -- Exact centerline C1 derivative |dB_center/ds| == 1 on ++ -> + (90 deg) and short 0.6 m edge (+ -> ++).
 local function yawDelta(a, b)
