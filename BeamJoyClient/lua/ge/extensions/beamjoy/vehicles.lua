@@ -77,6 +77,17 @@ end
 
 local function onInit()
     InitPreloadedDependencies(M)
+    -- Settings > Vehicle > "Always take the driver's seat" : see ensureOwnVehicleDriver. The whole
+    -- vehicle section is sent back to the settings page by beamjoy_particles.sendToUI, which has to
+    -- send it whole because the page merges with a shallow Object.assign
+    M.forceDriverSeat = localStorage.get(localStorage.GLOBAL_VALUES.FORCE_DRIVER_SEAT) == true
+    beamjoy_communications_ui.addHandler("BJUserSettings", function(newSettings)
+        local force = type(newSettings) == "table" and type(newSettings.vehicle) == "table" and
+            newSettings.vehicle.forceDriverSeat
+        if type(force) ~= "boolean" or force == M.forceDriverSeat then return end
+        M.forceDriverSeat = force
+        localStorage.set(localStorage.GLOBAL_VALUES.FORCE_DRIVER_SEAT, force)
+    end)
     beamjoy_communications.addHandler("deleteVehicle", M.delete)
     beamjoy_communications.addHandler("explodeVehicle", M.explode)
     beamjoy_communications.addHandler("launchVehicle", M.launch)
@@ -138,8 +149,8 @@ local function registerVehicle(vid, callback)
         -- The game object can be deleted while this job sleeps (e.g. the Ghost Traffic pool
         -- shrinks), and reading a field of a deleted object raises an engine error.
         -- Re-read it after every sleep and drop the registration cleanly when it is gone.
-        local function gone(current)
-            if not current or current.isDeleted then
+        local function gone(currentVeh, currentMpVeh)
+            if not currentVeh or currentVeh.isDeleted or not currentMpVeh or currentMpVeh.isDeleted then
                 M.vehicles[vid] = nil
                 M.forcedAiVids[vid] = nil
                 return true
@@ -156,8 +167,8 @@ local function registerVehicle(vid, callback)
             mpVeh = findMpVeh()
             job.sleep(.01)
             veh = be:getObjectByID(vid)
-            if not veh or (mpVeh and mpVeh.isDeleted) then
-                gone(nil)
+            if not veh or veh.isDeleted or (mpVeh and mpVeh.isDeleted) then
+                gone(nil, nil)
                 return
             end
         until mpVeh and mpVeh.jbeam == veh.jbeam
@@ -171,11 +182,11 @@ local function registerVehicle(vid, callback)
                 job.sleep(.25)
                 veh = be:getObjectByID(vid)
                 mpVeh = veh and findMpVeh()
-                if gone(veh and mpVeh) then return end
+                if gone(veh, mpVeh) then return end
             end
         end
         veh = be:getObjectByID(vid)
-        if gone(veh and mpVeh) then return end
+        if gone(veh, mpVeh) then return end
         local vtype = M.getType(veh.jbeam)
         local aiVeh = isAi(veh.jbeam) or M.forcedAiVids[vid] == true
         M.forcedAiVids[vid] = nil -- consumed; see M.forcedAiVids' own doc for why this must not linger
@@ -184,6 +195,14 @@ local function registerVehicle(vid, callback)
             veh.uiState = 0
         elseif not mpVeh.isLocal and veh.jbeam == M.WALKING then
             veh.playerUsable = false
+        end
+        -- another player's car : no seat figures. The game only seats this game's own players, and
+        -- BeamMP doesn't pass seats on, so a figure in it was this player's own, seated by looking at
+        -- it (focusVehicle / BeamMP's switching is be:enterVehicle) ; reported : "when leaving a car
+        -- to enter walk mode, on other players screen, your unicycle appears but the occupant still
+        -- remains in the vehicle"
+        if not mpVeh.isLocal and gameplay_seatOccupants and gameplay_seatOccupants.setVehicleOccupantsEnabledOverride then
+            pcall(gameplay_seatOccupants.setVehicleOccupantsEnabledOverride, vid, false)
         end
         M.vehicles[vid] = {
             vid = vid,
@@ -211,7 +230,7 @@ local function registerVehicle(vid, callback)
         -- other already-tracked vehicle got when the reversal first turned on. Its own ghost
         -- flag never changes just because it spawned, so nothing else would ever apply this
         if M.soloGhostVisualReversed then
-            veh:setMeshAlpha(M.computeDisplayAlpha(vid, veh.ghost == "1"), "")
+            M.applyDisplayAlpha(veh)
         end
 
         -- consume any ghost broadcast that arrived for this vehicle before it finished syncing in
@@ -311,7 +330,22 @@ local function onVehicleSwitched(previousVID, newVID)
         -- recomputed on BOTH sides of the switch now, not just when v.veh.ghost == "1" : under
         -- M.soloGhostVisualReversed, a non-ghosted OTHER vehicle also needs to show translucent,
         -- so "is this vehicle itself ghosted" alone isn't enough to decide anymore either
-        v.veh:setMeshAlpha(M.computeDisplayAlpha(v.vid, v.veh.ghost == "1"), "")
+        M.applyDisplayAlpha(v.veh)
+    end
+    -- and the car being switched TO, which the previous side alone never covered. Under
+    -- M.soloGhostVisualReversed the solid one is whichever car this client is actually driving
+    -- (computeDisplayAlpha reads be:getPlayerVehicle(0) live), so a swap at the grid, a rejoin in
+    -- another car or spectating someone mid-race left the new one translucent and the whole field
+    -- translucent with it - exactly the "it's still me who looks ghosted" a collisions-off race
+    -- was reported to show. Its own ghost flag doesn't change just because the camera moved, so
+    -- nothing else was ever going to re-apply it
+    local newVeh = newVID ~= -1 and M.vehicles[newVID] or nil
+    if newVeh and newVeh.veh then M.applyDisplayAlpha(newVeh.veh) end
+    -- and once more a moment later, for the whole field at once : this hook comes from the engine,
+    -- and whether be:getPlayerVehicle(0) already answers the NEW car by the time it runs isn't
+    -- ours to rely on. Only under the reversal, where that answer is what decides the look
+    if M.soloGhostVisualReversed then
+        async.delayTask(function() M.reapplyDisplayAlpha() end, 50, "bjGhostVisualAfterSwitch")
     end
     if newVID ~= -1 then
         local timeout = GetCurrentTimeMillis() + 2000
@@ -339,8 +373,11 @@ local function onVehicleSwitched(previousVID, newVID)
             end
             -- same re-assert as the previousVID side above
             if v then
-                v.veh:setMeshAlpha(M.computeDisplayAlpha(v.vid, v.veh.ghost == "1"), "")
+                M.applyDisplayAlpha(v.veh)
             end
+            -- the game claims a seat for this player in the hook above ; by now that claim (and
+            -- the permission mode it fell back to) is in place to be checked
+            M.ensureOwnVehicleDriver()
         end)
     else
         beamjoy_communications.send("updateCurrentVehicle")
@@ -392,6 +429,10 @@ end
 -- GE side to know it needs re-sending ; re-sending it every tick self-heals from that instead.
 local function pushResetPreserveFlags(v)
     local fr = beamjoy_config.data.Freeroam or {}
+    -- a race with pits keeps it too, whatever the server's setting : the tanks are the pits' to fill
+    -- (beamjoy_racePits.keepsFuel)
+    local keep = fr.PreserveFuelOnReset == true or
+        (beamjoy_racePits ~= nil and beamjoy_racePits.keepsFuel() == true)
     v.veh:queueLuaCommand(string.var([[
 if not _bjResetPreserveInstalled then
     _bjResetPreserveInstalled = true
@@ -415,7 +456,14 @@ if not _bjResetPreserveInstalled then
     end
 end
 _bjPreserveFuelOnReset={1}
-]], { tostring(fr.PreserveFuelOnReset == true) }))
+]], { tostring(keep) }))
+end
+
+--- the reset-preserve flags sent now, not at the next tick (a race's countdown, before its first reset)
+local function refreshResetPreserveFlags()
+    M.vehicles:filter(function(v)
+        return v.isLocal and not v.isAi and v.isVehicle
+    end):forEach(pushResetPreserveFlags)
 end
 
 local function onVehicleDestroyed(vid)
@@ -424,7 +472,19 @@ local function onVehicleDestroyed(vid)
     M.vehicles[vid] = nil
     M.ghostReasons[vid] = nil
     M.forcedAiVids[vid] = nil
+    M.ghostRecoverForce[vid] = nil
+    M.occupantMeshAlphas[vid] = nil
 end
+
+--- forward declaration : the queue's drain is defined far below (with the rest of the
+--- snapshot resolver), but the end of onSlowUpdate below is what calls it. Without this the
+--- call compiles as a global read, which is nil at runtime, and the error unwinds out of the
+--- whole onSlowUpdate hook - BeamNG calls extension hooks unprotected, so everything after
+--- it, in this module and in every module hooked after it, is skipped.
+local drainSnapshotQueue
+
+--- so a pre-warm that fails is one line in the log, not four a second for the session
+local snapshotDrainFailed = false
 
 local lastShut = {}
 local function onSlowUpdate()
@@ -461,6 +521,40 @@ local function onSlowUpdate()
             lastShut[v.vid] = nil
         end
     end)
+
+    -- a passenger presence in this player's own car takes their controls away with no way back
+    -- (see ensureOwnVehicleDriver) : checked here so it can never outlast a second, whichever of
+    -- the game's fallbacks produced it
+    M.ensureOwnVehicleDriver()
+
+    -- and the seat figures of that same car, against whatever outside this mod last wrote their
+    -- mesh alphas (see verifyOccupantMeshes)
+    M.verifyOccupantMeshes()
+
+    -- LAST, and protected, deliberately : a couple of queued snapshot resolves
+    -- (queueSnapshotResolve), so the frame that actually needs one has it cached already. Nothing
+    -- above depends on this having run - it only pre-fills a cache - and it is the one piece of
+    -- this tick with no deadline, so it goes after the work that has one.
+    --
+    -- It used to be the first statement here, unprotected, and when the call turned out to be nil
+    -- the whole tick died with it four times a second : speed and damage polling, the
+    -- reset-preserve flags, the engine-shut pass, and - because BeamNG runs extension hooks
+    -- without a protected call of its own - the slow update of every module hooked after this one
+    -- too, which is nearly all of them. Being last saves this module's own tick ; the xpcall is
+    -- what keeps the throw from leaving `extensions.hook` and taking the others with it. The worst
+    -- this can now cost is the resolve it meant to do early being paid at a start gate instead.
+    --
+    -- Logged once, not swallowed, and not repeated : a throw out of here is a fault in the code
+    -- (the resolve's own failures are caught and warned about inside resolveParts), so it would
+    -- otherwise say the same thing every 250 ms for the rest of the session - which is exactly how
+    -- the nil call read in the log that reported it.
+    local ok, err = xpcall(drainSnapshotQueue, debug.traceback)
+    if not ok and not snapshotDrainFailed then
+        snapshotDrainFailed = true
+        LogError(string.format(
+            "beamjoy_vehicles: the snapshot pre-warm failed, so a restricted race's own check pays "
+            .. "for its resolve. Reported once : %s", tostring(err)))
+    end
 end
 
 local lastCollisionsMode = nil
@@ -474,11 +568,6 @@ local function inGame()
     end
     return false
 end
-
--- TODO (2.0 port) : the active vehicle pools are contributed by each runner through its own
--- onBJActiveVehiclePools hook (consumed by beamjoy/vehicleBuilds.lua, not here). escortRunner.lua
--- carries cargo/delivery/interception pools in session.settings but does not implement that hook
--- yet, so Escort's pools are not shown in the vehicle selector as a hidden shared build.
 
 --- true while Freeroam.GhostNonRacers ghosts this player's cars (not in a game) : every car then
 --- looks solid here, as with CollisionsMode "disabled" (a ghost hits nothing, so the see-through
@@ -509,7 +598,7 @@ local function onServerTick(ctxt)
         lastCollisionsMode = collisionsMode
         if wasDisabled ~= isDisabled then
             M.vehicles:forEach(function(mpVeh)
-                mpVeh.veh:setMeshAlpha(M.computeDisplayAlpha(mpVeh.vid, mpVeh.veh.ghost == "1"), "")
+                M.applyDisplayAlpha(mpVeh.veh)
             end)
         end
     end
@@ -561,7 +650,13 @@ end
 
 local function onVehicleResetted(vid)
     local mpVeh = M.vehicles[vid]
-    if not mpVeh or not mpVeh.isLocal or mpVeh.isAi then return end
+    if not mpVeh then return end
+    -- a reset hands the car's meshes back at full alpha. Under the reversal (see
+    -- M.soloGhostVisualReversed) ANOTHER player's car has to go see-through again, and its own
+    -- ghost flag didn't change across the reset, so setGhost's early-return means nothing else
+    -- would ever re-apply it : the others would quietly turn solid one by one as they respawned
+    if M.soloGhostVisualReversed and mpVeh.veh then M.applyDisplayAlpha(mpVeh.veh) end
+    if not mpVeh.isLocal or mpVeh.isAi then return end
     if mpVeh.veh.froze then
         M.setFreeze(vid, false)
     end
@@ -581,9 +676,28 @@ end
 ---@param req RequestAuthorization
 ---@param model string
 ---@param config string?
+--- the two spawn permissions this hook asks about, answered at most once a frame.
+---
+--- The vehicle selector calls the hook once per GRID TILE (ui_vehicleSelector_general.passesFilters,
+--- wrapped in beamjoy/../vehicleSelector.lua) : 1572 tiles on a stock install, so one grid build or
+--- one keystroke in its search box used to run 3144 permission evaluations, and hasAllPermissions
+--- is not a lookup - each call reads the nickname, resolves the player's group, allocates a
+--- varargs Table plus a closure for :every(), and linear-scans that group's permission list. The
+--- profiler measured 23.6 ms of hook time in the single frame that builds the grid.
+---
+--- Both answers are the same for every tile, and neither can change within a frame, so they are
+--- read once and reused. The cache is keyed on the millisecond clock rather than held
+--- indefinitely, so a rank change still reaches the selector on its next rebuild ; the server
+--- enforces spawn permissions independently on the actual spawn either way.
+local permsCacheMs, cachedCanSpawnTrailers, cachedCanSpawnProps = -1, false, false
 local function onBJRequestCanSpawnVehicle(req, model, config)
-    local canSpawnTrailers = beamjoy_permissions.hasAllPermissions(nil, BJ_PERMISSIONS.SpawnTrailers)
-    local canSpawnProps = beamjoy_permissions.hasAllPermissions(nil, BJ_PERMISSIONS.SpawnProps)
+    local nowMs = GetCurrentTimeMillis()
+    if nowMs ~= permsCacheMs then
+        permsCacheMs = nowMs
+        cachedCanSpawnTrailers = beamjoy_permissions.hasAllPermissions(nil, BJ_PERMISSIONS.SpawnTrailers)
+        cachedCanSpawnProps = beamjoy_permissions.hasAllPermissions(nil, BJ_PERMISSIONS.SpawnProps)
+    end
+    local canSpawnTrailers, canSpawnProps = cachedCanSpawnTrailers, cachedCanSpawnProps
     if not M.allVehicleConfigs then
         M.getAllVehicleConfigs()
     end
@@ -649,11 +763,28 @@ end
 ---@return BJVehicle?
 local function getVehicle(vid, light)
     local v = M.vehicles[vid]
-    if M.vehicles[vid] and not light then
-        v.position, v.rotation = M.getVehiclePositionRotation(v.veh)
-        v.spectators = beamjoy_context.get().players
-            :filter(function(p) return p.currentVehicle == v.remoteVID end)
-            :map(function() return true end)
+    if v and not light then
+        -- position and rotation stay fresh vectors on purpose : callers keep hold of them
+        -- (derbyRunner's own stuck check holds a position from tick to tick as its anchor), so
+        -- writing them in place would quietly turn a snapshot into a live reference
+        v.position = M.writeVehiclePosition(v.veh, vec3())
+        v.rotation = v.veh:getDirectionVector()
+        -- the spectator set rebuilt inside the table this vehicle already carries. Filtering and
+        -- mapping the player list into two new ones instead (each with a metatable of its own,
+        -- each player run through a pcall'd closure twice) was the biggest per-frame allocator
+        -- left in the mod : nametags.lua asks for this, refreshed, for every car it draws
+        local specs = v.spectators
+        if type(specs) ~= "table" then
+            specs = Table()
+            v.spectators = specs
+        end
+        table.clear(specs)
+        local players = beamjoy_context.get().players
+        if type(players) == "table" then
+            for playerName, p in pairs(players) do
+                if p.currentVehicle == v.remoteVID then specs[playerName] = true end
+            end
+        end
     end
     return v
 end
@@ -669,12 +800,35 @@ local function getVehicleByRemoteID(remoteVID, withPosition)
     end
 end
 
+--- getVehiclePositionRotation's position alone, written into a vector the caller already has
+--- instead of returning fresh ones. For a caller that asks every rendered frame and keeps no
+--- reference to the answer (raceRunner.lua's own gate-crossing test), where the five vectors the
+--- expression below builds were pure per-frame garbage.
+---@param veh NGVehicle
+---@param out vec3 written in place
+---@param up vec3? the vehicle's up vector, when the caller already has it
+---@return vec3 out
+local function writeVehiclePosition(veh, out, up)
+    local ux, uy, uz
+    if up then
+        ux, uy, uz = up.x, up.y, up.z
+    else
+        -- three numbers, not a vector : a caller that asks every frame shouldn't be handed one
+        -- more throwaway vec3 just to read its three fields and drop it again
+        ux, uy, uz = veh:getDirectionVectorUpXYZ()
+    end
+    local half = veh:getInitialHeight() / 2
+    local x, y, z = be:getObjectOOBBCenterXYZ(veh:getID())
+    out:set(x - ux * half, y - uy * half, z - uz * half)
+    return out
+end
+
 ---@param veh NGVehicle
 ---@return vec3 pos, vec3 dir, vec3 up
 local function getVehiclePositionRotation(veh)
-    return vec3(be:getObjectOOBBCenterXYZ(veh:getID())) -
-        veh:getDirectionVectorUp() * veh:getInitialHeight() / 2,
-        veh:getDirectionVector(), veh:getDirectionVectorUp()
+    -- one piece of math for both (see writeVehiclePosition), same vectors out as always
+    local up = veh:getDirectionVectorUp()
+    return writeVehiclePosition(veh, vec3(), up), veh:getDirectionVector(), up
 end
 
 ---@param veh NGVehicle
@@ -1020,13 +1174,25 @@ local function delete(vid)
     if veh then veh:delete() end
 end
 
+--- the vehicle selector's own "remove" on a car that isn't this player's (vehicleSelector.lua's
+--- removeCurrent, behind its confirm) : asked of the server, the way the player list's own Delete
+--- action asks, and NOT deleted here.
+---
+--- BeamMP only tells the server about a vehicle its client destroys when that vehicle is the local
+--- player's own : MPVehicleGE's onVehicleDestroyed sends the 'Od' packet inside `if
+--- vehicle.isLocal`, and for anyone else's car it just marks its own record isDeleted and returns.
+--- So a local delete of another player's car takes it off THIS screen and nowhere else -- it goes
+--- on living on the server, in its owner's game and on every other client, and nothing ever sends
+--- it here again. Reported from a race as "a car that isn't on the client's screen but is on
+--- everyone else's", and the car this is aimed at is exactly the one a spectator is looking at.
+---
+--- Through the server instead, the owner's own game does the deleting, so BeamMP tells everyone.
 local function deleteCurrentOthersVehicle()
     ---@type NGVehicle?
     local current = be:getPlayerVehicle(0)
-    if current and M.vehicles[current:getID()] and
-        not M.vehicles[current:getID()].isLocal then
-        M.delete(current:getID())
-    end
+    local v = current and M.vehicles[current:getID()]
+    if not v or v.isLocal or not v.ownerName or not v.remoteVID then return end
+    beamjoy_communications.send("deleteVehicle", v.ownerName, v.remoteVID)
 end
 
 local function deleteCurrentOwnVehicle()
@@ -1119,6 +1285,162 @@ local function focusVehicle(vid)
         if camera.getCamera() == camera.CAMERAS.FREE then
             camera.toggleFreeCam()
         end
+    end
+end
+
+--- 0.40's seat occupants : what a player may do in the car they're in comes from their "presence"
+--- (the game's own gameplay/seatOccupants.lua) -- a seat claim plus a permission mode of "driver",
+--- "passenger" or "unrestricted". A passenger's driving inputs are masked out of the game's action
+--- maps altogether (syncDrivingForPlayer -> applyDrivingActionMapMask), their driver camera is
+--- hidden (syncPresenceCameras) and their figure sits in whichever seat was claimed.
+---
+--- Three of the game's own fallbacks land on "passenger", and all three were reported here ("I
+--- can't steer or anything using my wheel or keyboard controls", "my occupant was in the passenger
+--- seat for some reason", "not being able to switch to your own driver cam") :
+---   * an UNSEATED presence -- the car's seat data isn't readable yet (every activity here spawns a
+---     car and be:enterVehicle's it in the same tick), or the car has no occupant slots at all --
+---     takes vehiclePresencePolicy.defaultUnseatedMode, which is "unrestricted" ONLY in gamestate
+---     "freeroam". BeamMP sets the gamestate to "multiplayer" (MPCoreNetwork :
+---     core_gamestate.setGameState('multiplayer', 'beammp', 'multiplayer')), so in a BeamMP session
+---     every unseated presence is a PASSENGER instead.
+---   * a seat claim whose slot can't be read back (getSeatPermissionMode's own fallback) is a
+---     passenger too, even when the seat it claimed IS the driver's : the figure and the cameras
+---     look right and the controls are simply dead.
+---   * the driver's seat held by someone else -- a dummy occupant from the vehicle config's own
+---     Occupants page, a claim left over -- hands the player a passenger seat instead
+---     (selectAvailableSeat).
+--- None of them has a way back : the game only recomputes a presence when it changes, and
+--- re-entering the same car is a no-op (occupyPlayerVehicle returns early), so the car stays
+--- undrivable until it's replaced.
+---
+--- Nobody else can drive this player's car here : BeamMP never hands another player the controls
+--- and nothing in this mod seats an AI driver. A passenger mode in a car of this player's OWN is
+--- therefore only ever one of the fallbacks above, so it's put back to "unrestricted", and a
+--- passenger seat with the driver's seat free (or held by a dummy) is swapped for the driver's.
+--- Another player's car is never touched : riding along in one as a passenger is exactly right.
+---
+--- Two more things this got wrong, both in the same live report ("right hand drive cars spawn
+--- occupant + driver camera in back left seat") :
+---   * requestEnterSeat refuses every seat SWITCH while the player can't leave their seat, and
+---     canPlayerLeaveSeat is gameplay_walk.canSetWalkingMode -- false whenever "toggleWalkingMode"
+---     is blocked in the action filter, which every game mode here does for its whole duration
+---     (raceRunner, derbyRunner, hunterRunner, infectedRunner, busRun, delivery, playerPursuit).
+---     In a race -- the one place that spawns a car and seats the player in the same tick -- the
+---     swap could therefore never happen at all, and the player sat wherever the game's own claim
+---     had landed. setOccupied is the primitive underneath requestEnterSeat, with no walking check
+---     : it clears the player's other seats in that car, sets the presence (permissionOverride and
+---     all), re-applies the meshes, re-syncs the driving action maps and moves the camera, which is
+---     the whole job here.
+---   * the mode was then put to "unrestricted" whether or not the seat had actually moved, and the
+---     next run bailed on `permissionMode ~= "passenger"`. One failed attempt and the wrong seat
+---     was permanent. The seat is now checked on its own, whatever the mode says, and only a mode
+---     that's really wrong is written.
+---
+--- the seat the game itself calls this car's driver's, read the way gameplay/seatOccupants.lua's
+--- own getDriverSeatId reads it : the slot that declares the mode, else the side the driver camera
+--- sits on (which is what makes a right-hand-drive car's "FR" its driver's seat). Straight from the
+--- vehicle's data rather than through getSeats, which rebuilds the whole parts tree and copies
+--- every seat's action maps : this is asked once a second, in a car that's almost always fine.
+--- nil when the car has no seat system at all, or when the camera's side names a seat this car
+--- doesn't have : nothing to put right either way
+---@param vid integer
+---@return string?
+local function ownDriverSeat(vid)
+    local data = core_vehicle_manager and core_vehicle_manager.getVehicleData(vid)
+    local slots = data and data.vdata and data.vdata.occupantSlotsById
+    if type(slots) ~= "table" or not next(slots) then return end
+    for seatId, slot in pairs(slots) do
+        if type(slot) == "table" and slot.defaultPermissionMode == "driver" then return seatId end
+    end
+    local okCam, _, rightHandDrive = pcall(core_camera.getDriverDataById, vid)
+    local side = (okCam and rightHandDrive) and "FR" or "FL"
+    return slots[side] and side or nil
+end
+
+--- the last state logged below, so a correction that can't be made doesn't say so every second
+local lastDriverFix
+--- Settings > Vehicle > "Always take the driver's seat", off by default (FORCE_DRIVER_SEAT).
+---
+--- 0.40's occupant system lets a player sit anywhere, and walking up to a particular door and
+--- pressing enter seats them at THAT door on purpose. Running this every slow update overrode that
+--- choice a quarter of a second later, in their own car, whether or not they meant it -- so it is
+--- now something a player opts into rather than something done to them.
+---
+--- Off, a passenger claim in your own car is still awkward inside a game mode : a passenger
+--- presence takes the driving action maps away, and seat switching is refused for as long as
+--- `toggleWalkingMode` is blocked in the action filter, which every mode here does for its whole
+--- duration. That is a trap of our own making and wants fixing on its own terms (let the player
+--- change seats inside their car while still being unable to walk away from it) rather than by
+--- overriding every claim ; this toggle is the stopgap until then.
+local function ensureOwnVehicleDriver()
+    if not M.forceDriverSeat then return end
+    local seats = gameplay_seatOccupants
+    if not seats or not seats.getPlayerPresence or not seats.setPlayerPermissionMode then return end
+    local own = M.getCurrentOwn()
+    if not own or own.isAi or own.jbeam == M.WALKING then return end
+    local ok, presence = pcall(seats.getPlayerPresence, 0)
+    if not ok or type(presence) ~= "table" or presence.vehicleId ~= own.vid then return end
+
+    local driverSeatId = ownDriverSeat(own.vid)
+    -- seated, but not where this player's own car has to seat them. Checked whatever the permission
+    -- mode says : a claim that landed on another seat with a mode that still drives (the rear-seat
+    -- report above) was invisible here before. An unseated presence has no seat to be wrong
+    local wrongSeat = driverSeatId ~= nil and presence.seatId ~= nil and presence.seatId ~= driverSeatId
+    local wrongMode = presence.permissionMode == "passenger"
+    if not wrongSeat and not wrongMode then
+        lastDriverFix = nil
+        return
+    end
+
+    -- only now, and only for the one seat : who holds it decides whether it can be taken at all
+    local heldByDummy, heldByOther = false, false
+    if wrongSeat and seats.getSeats then
+        local okSeats, list = pcall(seats.getSeats, own.vid)
+        for _, seat in ipairs(okSeats and type(list) == "table" and list or {}) do
+            if seat.seatId == driverSeatId then
+                heldByDummy = seat.occupied and seat.occupantType == "dummy" or false
+                heldByOther = seat.occupied and not heldByDummy and seat.player ~= nil and
+                    seat.player ~= 0 or false
+                break
+            end
+        end
+    end
+    if heldByOther then wrongSeat = false end -- another local player's (split screen) : left as it is
+
+    local moved = false
+    if wrongSeat then
+        if heldByDummy and seats.clearOccupied then
+            pcall(seats.clearOccupied, own.vid, driverSeatId)
+        end
+        if seats.setOccupied then
+            local okSet, done = pcall(seats.setOccupied, own.vid, driverSeatId, 0, nil, "unrestricted")
+            moved = okSet and done == true
+        end
+        if not moved and seats.requestEnterSeat then
+            -- the game's own path, for whatever setOccupied refuses (a seat claimed between the
+            -- read above and here) : it works wherever the player may leave their seat
+            local okReq, done = pcall(seats.requestEnterSeat, own.vid, driverSeatId, 0)
+            moved = okReq and done == true
+        end
+    end
+    -- after the seat, not before : taking a seat sets the mode from that seat's own slot, which is
+    -- the fallback this is here to undo. permissionOverride sticks with it, so a later claim in
+    -- this same car can't quietly go back to being a passenger either. A seat that moved carried
+    -- the override with it, so this is only for a mode that's wrong on its own
+    if wrongMode and not moved then
+        pcall(seats.setPlayerPermissionMode, 0, "unrestricted")
+    end
+
+    local state = string.format("%d/%s/%s/%s", own.vid, tostring(presence.seatId),
+        tostring(presence.permissionMode), tostring(moved))
+    if lastDriverFix ~= state then
+        lastDriverFix = state
+        LogDebug(string.format(
+            "beamjoy_vehicles : own vehicle %d, seat %s, mode %s : %s",
+            own.vid, tostring(presence.seatId), tostring(presence.permissionMode),
+            wrongSeat and (moved and ("moved to the driver's seat " .. tostring(driverSeatId)) or
+                ("could NOT take the driver's seat " .. tostring(driverSeatId)))
+            or "driving restored"))
     end
 end
 
@@ -1227,6 +1549,14 @@ end
 --- reason is still active).
 ---@type table<integer, table<string, true>> vid -> set of active ghost reasons
 M.ghostReasons = {}
+--- vid -> true while a pending ghostRecover retry for that vehicle was scheduled with
+--- `force`. setGhost is re-entered from onServerTick several times a second (its own
+--- "nonRacer"/"zone"/"collisionsDisabled" reasons), always with force=nil, and each of
+--- those used to REPLACE the pending retry task with a non-forced one -- so
+--- applyRespawnProtection's timeout+3s force fallback was wiped within a tick of arming
+--- itself and the vehicle went back to waiting on the full RespawnGhostDistance buffer
+--- forever. Sticky per vehicle instead, cleared once it actually un-ghosts
+M.ghostRecoverForce = {}
 
 --- true while this client should render its OWN vehicle normally and every OTHER vehicle
 --- translucent instead, reversed specifically for a solo race's full-duration ghost (see
@@ -1234,6 +1564,7 @@ M.ghostReasons = {}
 --- whole race), per direct request : a solo racer doesn't want to stare at their own half-
 --- invisible car for an entire race, and every OTHER vehicle nearby genuinely can't stop them
 --- (that's the whole point of the ghost), so flagging THOSE as the visually-odd ones reads better.
+--- Same for a race with collisions off, whatever its size (see setGhostReason's "noCollisionRace").
 --- Purely a local rendering choice. The real ghost/collision flag and its cross-client sync are
 --- completely unaffected ; every OTHER client still sees this player's own vehicle as the
 --- (correctly, per the real synced ghost flag) translucent one, exactly as before.
@@ -1243,12 +1574,23 @@ M.soloGhostVisualReversed = false
 ---@type integer?
 M.photoVID = nil
 
+--- cars a game mode hides from this client outright : not drawn at all, rather than the ghost's
+--- translucency (raceRunner.lua's hideOthers, a qualifying phase on an empty track). A rule, not
+--- a look, so it beats every visual exemption in computeDisplayAlpha below, Settings > Visual's
+--- "disable ghost transparency" included. Nothing here touches collisions : the mode that hides a
+--- car is responsible for ghosting whoever can't see it
+---@type table<integer, true>
+M.hiddenVids = {}
+
 ---@param vid integer
 ---@param isGhosted boolean the vehicle's own real ghost/collision state, as already known by the
 ---caller (M.ghostReasons only ever tracks reasons for locally-owned vehicles, never a remote
 ---vehicle's ghost state, so this can't just be re-derived from it in general)
 ---@return number
 local function computeDisplayAlpha(vid, isGhosted)
+    -- hidden by a game mode (M.hiddenVids) : first, and with no exemption of its own. Every case
+    -- below is about how a ghost should LOOK ; this one is the mode saying the car isn't there
+    if M.hiddenVids[vid] then return 0 end
     -- Settings > Visual > Disable ghost transparency : everything solid, only the look changes
     if beamjoy_markerSettings and beamjoy_markerSettings.opaqueGhosts then return 1 end
     -- a car having its build photo taken : solid for the shot (see setPhotoSubject)
@@ -1276,6 +1618,117 @@ local function computeDisplayAlpha(vid, isGhosted)
     return isGhosted and 0.5 or 1
 end
 
+-- the game's seat occupant figures (gameplay/seatOccupants.lua's setOccupantMeshes)
+local OCCUPANT_MESHES = { character_torso = true, character_head = true }
+
+--- vid -> occupant mesh name -> the alpha applyDisplayAlpha last gave it : what the figures in a
+--- car are SUPPOSED to look like, so a write by anything else can be noticed. Pruned by
+--- onVehicleDestroyed, which is why it lives on M (see verifyOccupantMeshes)
+---@type table<integer, table<string, number>>
+M.occupantMeshAlphas = {}
+
+--- sets a vehicle's transparency (computeDisplayAlpha), its seat occupants kept as the game has
+--- them. Real bug (reported : "vehicle presets sometimes fill every slot with occupants") :
+--- setMeshAlpha(alpha, "") reaches every mesh of the car, and the game hides an empty seat's
+--- occupant figure by its alpha (0), so every ghost change or vehicle switch showed a figure in
+--- every seat. The empty seats' figures are hidden again, the occupied ones follow the car's alpha ;
+--- a car without the game's seats (no seat data, or not loaded yet) has every figure hidden, and
+--- another player's car never shows one (registerVehicle : the game only seats this game's players)
+---@param veh NGVehicle
+---@param isGhosted boolean? the vehicle's ghost state, its "ghost" field when omitted
+local function applyDisplayAlpha(veh, isGhosted)
+    if isGhosted == nil then isGhosted = veh.ghost == "1" end
+    local vid = veh:getID()
+    local alpha = computeDisplayAlpha(vid, isGhosted)
+    veh:setMeshAlpha(alpha, "")
+    -- the figures can't be managed at all, or this car's part data isn't readable yet : whatever
+    -- was expected of them is dropped rather than left to read as a drift forever
+    if not gameplay_seatOccupants or not core_vehicle_manager then
+        M.occupantMeshAlphas[vid] = nil
+        return
+    end
+    local vehData = core_vehicle_manager.getVehicleData(vid)
+    local vdata = vehData and vehData.vdata
+    if not vdata then
+        M.occupantMeshAlphas[vid] = nil
+        return
+    end
+    local mpVeh = M.vehicles[vid]
+    local figuresShown = settings.getValue("enableSeatOccupants", true) and not (mpVeh and mpVeh.isLocal == false)
+    -- occupant part path -> whether its figure shows ; any other occupant figure : hidden
+    local shown = {}
+    for _, seat in ipairs(gameplay_seatOccupants.getSeats(vid) or {}) do
+        if seat.partPath then shown[seat.partPath] = figuresShown and seat.occupied == true end
+    end
+    local written
+    local function apply(meshData)
+        if meshData.mesh and OCCUPANT_MESHES[meshData.originalMesh or meshData.mesh] then
+            local meshAlpha = shown[meshData.partPath] and alpha or 0
+            veh:setMeshAlpha(meshAlpha, meshData.mesh)
+            written = written or {}
+            written[meshData.mesh] = meshAlpha
+        end
+    end
+    for _, flexbody in pairs(vdata.flexbodies or {}) do apply(flexbody) end
+    for _, prop in pairs(vdata.props or {}) do apply(prop) end
+    M.occupantMeshAlphas[vid] = written
+end
+
+--- the figures in this player's own car, put back when something outside this mod has moved them.
+---
+--- Real bug, reported twice over ("vehicle presets sometimes fill every slot with occupants", then
+--- "when I spawn traffic, my vehicle fills with occupants") : an empty seat's figure is hidden by
+--- nothing but its mesh alpha (setOccupantMeshes), and the game has several places that write a
+--- blanket alpha over every mesh a car has, none of which puts the figures back afterwards - the
+--- game's own occupant pass (applyVehicle) only ever runs on a spawn, a reset, a switch or a seat
+--- change. Each of those writes therefore seats a person in every seat at once, and takes a
+--- ghost's transparency with it :
+---   * the traffic table, on both sides (gameplay/traffic/vehicle.lua's C:init, "force vehicle to
+---     be visible", and traffic.lua's removeTraffic). This player's own car is taken in : traffic's
+---     startup walks the scene for the player-driven cars (checkPlayer, "the player vehicle should
+---     ideally be included in the traffic table at all times"), and does it again on every switch
+---     and reset while traffic runs. Caught the instant it happens by the hooks below as well.
+---   * the in-place vehicle editor (core/vehicle/inplaceEdit.lua), which the game's own parts and
+---     preset UI drives : it hides every mesh to highlight a part, and leaving the mode ends on a
+---     flat setMeshAlpha(1, ''). No hook, and no way to know a player went in there.
+---   * the parts selector's x-ray fade (core/vehicle/partmgmt.lua's clearXrayState), and the
+---     police and vehicle-pooling fades, which do the same to any car they reach.
+---
+--- Rather than chase each one (the list isn't ours, and can grow with any game update), the figures
+--- are compared against what this mod last gave them and put back when they don't match. Only this
+--- player's own car : every writer above either reaches nothing else, or fires a hook that already
+--- covers it. One native read per occupant mesh of that one car per second, against the game's own
+--- alphas, so a drift can never outlast a second whatever caused it.
+local function verifyOccupantMeshes()
+    local own = be:getPlayerVehicle(0)
+    local expected = own and M.occupantMeshAlphas[own:getID()]
+    if not expected then return end
+    for mesh, meshAlpha in pairs(expected) do
+        local ok, actual = pcall(own.getMeshAlpha, own, mesh)
+        if ok and type(actual) == "number" and math.abs(actual - meshAlpha) > .01 then
+            applyDisplayAlpha(own)
+            return
+        end
+    end
+end
+
+--- the look of a car the game's traffic system just took into, or let go of, its traffic table :
+--- both sides of it write a blanket mesh alpha over the car, which is one of the writers
+--- verifyOccupantMeshes exists for (see its own doc for what that does to the seat figures and to
+--- a ghost). Unlike the others this one has a hook, and it fires straight AFTER the write, so the
+--- look is simply re-applied on the spot instead of waiting for the next check a second later.
+---
+--- Any car, not only this player's own : beamjoy_playerPursuit hands the traffic table other
+--- players' cars too. It may not be tracked yet (registerVehicle waits on BeamMP's own list, and a
+--- freshly spawned traffic car reaches the traffic table first), so the scene object is used when
+--- it isn't ; applyDisplayAlpha reads that car's ghost state off the object either way.
+---@param vid integer
+local function onTrafficVehicleAdded(vid)
+    local mpVeh = M.vehicles[vid]
+    local veh = mpVeh and mpVeh.veh or be:getObjectByID(vid)
+    if veh then applyDisplayAlpha(veh) end
+end
+
 ---@param state boolean
 local function setSoloGhostVisualReversed(state)
     if M.soloGhostVisualReversed == state then return end
@@ -1291,9 +1744,33 @@ end
 local function reapplyDisplayAlpha()
     M.vehicles:forEach(function(mpVeh)
         if mpVeh.veh then
-            mpVeh.veh:setMeshAlpha(computeDisplayAlpha(mpVeh.vid, mpVeh.veh.ghost == "1"), "")
+            applyDisplayAlpha(mpVeh.veh)
         end
     end)
+end
+
+--- hides a car from this client entirely, or shows it again (M.hiddenVids). Idempotent : the
+--- mode setting it can call this every tick without churning mesh alphas
+---@param vid integer
+---@param hidden boolean
+local function setHidden(vid, hidden)
+    hidden = hidden == true
+    if (M.hiddenVids[vid] == true) == hidden then return end
+    M.hiddenVids[vid] = hidden or nil
+    local mpVeh = M.vehicles[vid]
+    if mpVeh and mpVeh.veh then applyDisplayAlpha(mpVeh.veh) end
+end
+
+--- shows every car this client was hiding (a race ending, a leave). Safe to call when none are
+local function clearHidden()
+    if not next(M.hiddenVids) then return end
+    local vids = {}
+    for vid in pairs(M.hiddenVids) do table.insert(vids, vid) end
+    M.hiddenVids = {}
+    for _, vid in ipairs(vids) do
+        local mpVeh = M.vehicles[vid]
+        if mpVeh and mpVeh.veh then applyDisplayAlpha(mpVeh.veh) end
+    end
 end
 
 --- the car whose build photo is being taken (vehicleBuilds.takePhoto) : shown solid while it is,
@@ -1306,7 +1783,7 @@ local function setPhotoSubject(vid)
     local function apply(id)
         local veh = id and be:getObjectByID(id)
         if veh then
-            veh:setMeshAlpha(computeDisplayAlpha(id, veh.ghost == "1"), "")
+            applyDisplayAlpha(veh)
         end
     end
     if previous ~= vid then apply(previous) end
@@ -1320,13 +1797,12 @@ end
 ---being cleared is what actually brings the vehicle to fully un-ghosted (no-op if some OTHER
 ---reason is still keeping it ghosted, or if `active` is true). See applyRespawnProtection's own
 ---bounded-timeout fallback for why this exists
----@param checkGhostedBystanders boolean? passed straight through to setGhost. See its own doc
-local function setGhostReason(vid, reason, active, force, checkGhostedBystanders)
+local function setGhostReason(vid, reason, active, force)
     local mpVeh = M.vehicles[vid]
     if not mpVeh then return end
     M.ghostReasons[vid] = M.ghostReasons[vid] or {}
     M.ghostReasons[vid][reason] = active or nil
-    M.setGhost(mpVeh.veh, next(M.ghostReasons[vid]) ~= nil, force, checkGhostedBystanders)
+    M.setGhost(mpVeh.veh, next(M.ghostReasons[vid]) ~= nil, force)
 
     -- scoped to reason == "race" specifically (not respawn/zone/disabled ghosting, which can
     -- affect multiple unrelated vehicles at once and has no single "the racer" to treat
@@ -1334,9 +1810,14 @@ local function setGhostReason(vid, reason, active, force, checkGhostedBystanders
     -- COUNTDOWN grid-ghost is unaffected. Every "race"-reason call already always targets the
     -- local player's own vehicle (raceRunner.lua never calls this for anyone else's), but checked
     -- explicitly anyway rather than assumed.
-    if reason == "race" and mpVeh.isLocal then
+    -- A race with collisions off ("noCollisionRace") too, per direct request ("everyone else should
+    -- have the ghost effect applied rather than you on your own screen") : nothing on track can
+    -- touch you for the whole race, so it's the others that look ghosted, your own car solid
+    if (reason == "race" or reason == "noCollisionRace") and mpVeh.isLocal then
+        local reasons = M.ghostReasons[vid]
         local session = beamjoy_raceRunner and beamjoy_raceRunner.session
-        M.setSoloGhostVisualReversed(active and session ~= nil and #session.participants <= 1)
+        M.setSoloGhostVisualReversed(reasons.noCollisionRace == true or
+            (reasons.race == true and session ~= nil and #session.participants <= 1))
     end
 end
 
@@ -1385,6 +1866,62 @@ local function applyRespawnProtection(vid)
     end, timeoutSec * 1000 + 3000, forceTaskName)
 end
 
+--- whether this vehicle is coupled to any other one, in EITHER direction.
+---
+--- Real, confirmed bug : setGhost's trailer exemption below used to ask
+--- getAttachedTrailers(vid) > 0, which is one-directional. The game's own
+--- generateAttachedVehiclesTree only ever descends through a node that carries a `couplerTag`,
+--- and that is the ACTIVE half of a hitch -- the truck's ball/fifth wheel. Every bundled
+--- trailer's own tongue node is the passive half, tagged `tag = "tow_hitch"` with no couplerTag
+--- at all (checked in boxutility, caravan, cargotrailer and tsfb). So the walk finds the trailer
+--- from the truck and finds NOTHING from the trailer : the towing vehicle was exempt from the
+--- un-ghost distance check and the thing it was towing never was.
+---
+--- Which is the reported symptom exactly ("own trailer is getting ghosted after respawning and
+--- does not become unghosted when attached") : a reset re-arms respawn protection on the trailer
+--- too, and when its timer tries to clear, the truck it is hitched to sits well inside
+--- r1 + r2 of it, so the 200ms retry below never once succeeds and the trailer stays see-through
+--- and non-colliding for good.
+---
+--- core_vehicles.vehsCouplings is the symmetric form of the same fact -- the game's own
+--- `[vid] = {[otherVid] = true}` adjacency, written from both sides in onCouplerAttached and
+--- cleared from both in onCouplerDetached, with no couplerTag reading involved. Direct
+--- neighbours only, which is all this needs: every vehicle in a coupled chain has at least one.
+---@param vid integer
+---@return boolean
+local function isCoupled(vid)
+    local all = core_vehicles and core_vehicles.vehsCouplings
+    local couplings = all and all[vid]
+    if couplings then return next(couplings) ~= nil end
+    -- no entry for this vehicle (core_vehicles reloaded after it spawned, so its onPreVehicleSpawned
+    -- never ran) : fall back to the directional walk, which at least still covers the towing side
+    return #M.getAttachedTrailers(vid) > 0
+end
+
+--- Do two cars actually intersect, or do they just have close centres ? Their own spawn
+--- bounding boxes, oriented, tested against each other with the engine's own OBB overlap (the
+--- same pair the game uses to decide a crash happened, see the installed game's
+--- freeroam/crashCamMode.lua and core/cameraModes/crash.lua).
+---
+--- setGhost below used to answer this with half-length circles alone, which is far too coarse
+--- to be the only gate : half a car length each puts two cars in NEIGHBOURING starting slots,
+--- or two side by side down a straight, inside one another as far as that test is concerned.
+--- It stays as the cheap first pass, and this decides the ones it flags.
+---@param v1 NGVehicle
+---@param v2 NGVehicle
+---@return boolean
+local function bodiesOverlap(v1, v2)
+    -- no boxes to ask about : keep the circle's own answer, which is what this used to be
+    if not v1.getSpawnWorldOOBB or not v2.getSpawnWorldOOBB or not overlapsOBB_OBB then
+        return true
+    end
+    local b1, b2 = v1:getSpawnWorldOOBB(), v2:getSpawnWorldOOBB()
+    if not b1 or not b2 then return true end
+    local c1, x1, y1, z1 = b1:getCenterHalfExtentAxes()
+    local c2, x2, y2, z2 = b2:getCenterHalfExtentAxes()
+    return overlapsOBB_OBB(c1, x1, y1, z1, c2, x2, y2, z2) == true
+end
+
 ---@param veh NGVehicle
 ---@param state boolean
 ---@param force boolean? real, confirmed bug fixed here (live report : ghosting could disable
@@ -1401,32 +1938,40 @@ end
 ---straight through it launches two solid bodies that are still literally superimposed, which is a
 ---collision explosion, not a minor bump. Same underlying mechanism, very different odds of actually
 ---triggering it, which is why this only ever showed up as a race problem in practice. Fixed once,
----for both : `force` now only ever skips the extra CONFIGURABLE buffer above the two vehicles' own
----real bounding radii. Literal radius-to-radius contact still blocks un-ghosting unconditionally,
+---for both : `force` now only ever skips the extra CONFIGURABLE buffer above the two vehicles'
+---own bodies. A real body overlap (bodiesOverlap above) still blocks un-ghosting unconditionally,
 ---so this can never launch two vehicles that are still genuinely inside each other, only skip past
 ---an overly generous EXTRA safety margin once the caller's own timeout says it's waited long enough.
----@param checkGhostedBystanders boolean? default true : a bystander vehicle that's currently
----ghosted itself is normally skipped by the overlap check below (a ghost-ghost overlap can't
----collide, so it's harmless to ignore). Pass false to check real distance against EVERY nearby
----vehicle regardless of its own ghost flag. Needed specifically for the race-start un-ghost (see
----raceRunner.lua's RACE transition) : every participant transitions to solid together, so each
----client's own locally-known ghost flag for a fellow racer can be a few ms stale (their own
----un-ghost sync hasn't arrived yet). Both sides could otherwise perceive each other as "still
----ghosted, safe to ignore" and clear simultaneously while actually overlapping.
-local function setGhost(veh, state, force, checkGhostedBystanders)
-    if checkGhostedBystanders == nil then checkGhostedBystanders = true end
+--- The overlap check below counts a bystander that is itself ghosted, which it used to skip on
+--- the grounds that a ghost-ghost overlap cannot collide. It cannot, but both sides are usually
+--- trying to un-ghost at the same moment, so skipping each other is how two cars inside each
+--- other BOTH go solid. A race start is the plain case : the whole grid lifts together, each
+--- client's flag for a fellow racer can be milliseconds stale, and two stacked starting slots
+--- made it happen every time (direct report, twice). It was a per-call opt-out before, which
+--- every activity's own lift passed, and that was not enough : the reason is deleted from
+--- ghostReasons before setGhost runs, so the very next ordinary pass over the vehicle (the
+--- "nonRacer"/"zone"/"collisionsDisabled" reasons re-applied in onSlowUpdate above, four times
+--- a second) recomputed the same false and performed the un-ghost itself, with the leniency
+--- back on. That is what dropped the grid ghost under a second after the green light. So it is
+--- not optional any more : no path can un-ghost a car that is inside another one.
+local function setGhost(veh, state, force)
     if (veh.ghost == "1") == state then return end
     local mpVeh = M.vehicles[veh:getID()]
     local processName = "ghostRecover-" .. tostring(veh:getID())
-    -- per direct request : a trailer attached to the local vehicle skips this whole distance/
-    -- contact safety check entirely, un-ghosting immediately regardless of what's nearby (not
-    -- even a literal-contact exemption, the full check is bypassed). A trailer's own separate
-    -- bounding length routinely overlaps whatever it's hitched to and anything else nearby in a
-    -- busy spawn/pits area, which could otherwise strand a towing vehicle ghosted indefinitely,
-    -- the exact same "retries forever" failure mode the timer-fallback fix above exists to guard
-    -- against, just triggered by trailer geometry instead of a crowded area.
-    local hasTrailer = mpVeh and mpVeh.isLocal and #M.getAttachedTrailers(veh:getID()) > 0
-    if mpVeh and mpVeh.isLocal and not state and not hasTrailer then
+    -- per direct request : a vehicle hitched to another one skips this whole distance/contact
+    -- safety check entirely, un-ghosting immediately regardless of what's nearby (not even a
+    -- literal-contact exemption, the full check is bypassed). A trailer's own separate bounding
+    -- length routinely overlaps whatever it's hitched to and anything else nearby in a busy
+    -- spawn/pits area, which could otherwise strand it (or the thing towing it) ghosted
+    -- indefinitely, the exact same "retries forever" failure mode the timer-fallback fix above
+    -- exists to guard against, just triggered by trailer geometry instead of a crowded area.
+    -- Both ends of the hitch, not just the towing one : see isCoupled above for why asking for
+    -- "attached trailers" alone left every trailer itself permanently ghosted.
+    local coupled = mpVeh and mpVeh.isLocal and isCoupled(veh:getID())
+    if not state then
+        force = force or M.ghostRecoverForce[veh:getID()] or nil
+    end
+    if mpVeh and mpVeh.isLocal and not state and not coupled then
         local p1 = M.getVehiclePositionRotation(veh)
         local r1 = veh:getInitialLength() / 2
         -- configurable buffer on top of the two vehicles' own bounding radii (Freeroam.
@@ -1438,17 +1983,23 @@ local function setGhost(veh, state, force, checkGhostedBystanders)
             ((beamjoy_config.data.Freeroam and beamjoy_config.data.Freeroam.RespawnGhostDistance) or 0)
         if M.vehicles:any(function(v)
                 if v.vid == veh:getID() then return false end
-                if checkGhostedBystanders and v.veh.ghost == "1" then return false end
                 local p2 = M.getVehiclePositionRotation(v.veh)
                 local r2 = v.veh:getInitialLength() / 2
-                return p1:distance(p2) < r1 + r2 + distanceBuffer
+                -- cheap first pass : centres too far apart for any part of either car to reach
+                if p1:distance(p2) >= r1 + r2 + distanceBuffer then return false end
+                -- a configured margin blocks on the circles alone, which is what it is for
+                if distanceBuffer > 0 then return true end
+                -- otherwise only a real overlap blocks, never mere proximity
+                return bodiesOverlap(veh, v.veh)
             end) then
             async.removeTask(processName)
-            async.delayTask(function() setGhost(veh, false, force, checkGhostedBystanders) end, 200, processName)
+            M.ghostRecoverForce[veh:getID()] = force or nil
+            async.delayTask(function() setGhost(veh, false, force) end, 200, processName)
             return
         end
     end
     async.removeTask(processName)
+    M.ghostRecoverForce[veh:getID()] = nil
     veh:queueLuaCommand("obj:setGhostEnabled(" .. tostring(state) .. ")")
     veh:setDynDataFieldbyName("ghost", 0, state and "1" or "0")
     -- translucency on the vehicle itself, always, including the one currently being driven,
@@ -1462,7 +2013,7 @@ local function setGhost(veh, state, force, checkGhostedBystanders)
     -- gameplay/traffic/vehicle.lua, both already using it for exactly this kind of fade) sets a
     -- vehicle's actual mesh transparency directly, unconditionally, regardless of any parts-
     -- selection state. The reliable primitive this should have used from the start.
-    veh:setMeshAlpha(M.computeDisplayAlpha(veh:getID(), state), "")
+    M.applyDisplayAlpha(veh, state)
     if mpVeh and mpVeh.isLocal then
         -- remoteVID, not vid. See the "updateVehicleGhost" handler's own comment above (onInit)
         -- for why vid alone doesn't identify this vehicle correctly on any OTHER client
@@ -1548,6 +2099,153 @@ local function getFullConfig(veh)
         vars = rawConfig.config.vars or {},
         paints = rawConfig.config.paints or {},
     }
+end
+
+--- parts table (a stored snapshot's OWN table) -> the mainPartName it was resolved with -> what
+--- this game builds from it, or false when it can't build it at all. Weak keys : a preset entry
+--- the server replaces on its next push is collected along with it, so nothing in here ever
+--- outlives the data it describes, and no key has to be built (hashing a 600-part map on every
+--- comparison would cost more than the comparison).
+---@type table<table, table<string, table<string, string>|false>>
+local resolvedSnapshots = setmetatable({}, { __mode = "k" })
+
+--- snapshots waiting to be resolved away from a hot path : {model, parts, mainPartName}
+local snapshotQueue = {}
+local SNAPSHOT_QUEUE_MAX = 64
+--- per slow update : warming must never cost a frame itself
+local SNAPSHOTS_PER_TICK = 2
+
+--- What this game actually BUILDS from a stored parts snapshot, which is not always the snapshot
+--- itself. Real, reported break (a vehicle preset refusing the very car it had just handed out,
+--- every time) : while loading a configuration the game silently resets any chosen part that no
+--- longer fits its slot, drops a slot that no longer exists, and fills a slot the snapshot never
+--- had with that slot's own default. BeamNG 0.40 did all three to the racing seats alone -- one
+--- shared `seat_race_gray` per colour replaced `race_seat_FL`, its `skin_race_seat_FL` colour slot
+--- is gone (baked into the part), and the new seat brings a `seat_occupant` child slot defaulting
+--- to `occupant_generic` -- and it narrowed the marker-bulb slots to the 5W part. The game says so
+--- itself, three lines before the mod used to refuse the car :
+---     E|GELua.slotSystem| Chosen part has wrong slot type. Required is nil provided by part
+---     race_seat_FL is "race_seat_FL". Resetting to default
+--- So a snapshot taken on an older game can never equal the tree that game builds from it, and
+--- comparing the two directly broke every preset captured before the update.
+---
+--- Resolving the snapshot through the game's own loader is the comparison that survives this and
+--- every future version of it, with no list of renamed parts to maintain : loadJbeamOnlyConfig is
+--- the game's own "same as loadJbeam, but only returns the vehicle config", and it calls the very
+--- same jbeam/slotSystem.findParts, with the very same {model directory, /vehicles/common/} pair,
+--- that a real spawn uses (jbeam/loader.lua's own loadJbeam, and its vehicleDirectories). Its
+--- partsTree IS what spawning this snapshot produces.
+---
+--- Mods are included exactly as they are at spawn time, for the same reason : /vehicles/<model>/ is
+--- a virtual path, so a packed mod, an unpacked one and BeamMP's own mods/multiplayer all project
+--- into it. A model this game doesn't have resolves to nil (no main part) and simply never matches,
+--- which is correct -- you can't be sitting in a car you don't have. A mod PART this client is
+--- missing resolves to its slot's default on both sides at once, so the player's own car still
+--- matches, which is the point.
+---@param model string
+---@param parts table<string, string> the snapshot's own table, never modified
+---@param mainPartName string? the snapshot's own main part, when it stored one (a shared build
+---does ; a plain preset entry doesn't, and the model's own main part is then right)
+---@return table<string, string>? nil when this game can't build it
+local function resolveParts(model, parts, mainPartName)
+    if type(model) ~= "string" or model == "" or type(parts) ~= "table" then return nil end
+    local mainKey = type(mainPartName) == "string" and mainPartName or ""
+    local byMain = resolvedSnapshots[parts]
+    if byMain and byMain[mainKey] ~= nil then
+        local hit = byMain[mainKey]
+        return hit ~= false and hit or nil
+    end
+
+    local resolved = false
+    -- a FRESH wrapper table every time : loadJbeamOnlyConfig writes model/mainPartName/partsTree
+    -- into the config it is handed and clears its `parts`. The snapshot's own parts table is only
+    -- ever READ from there (slotSystem.lua's fillSlots_rec reads vehicleConfig.parts[slot] and
+    -- nothing writes it), so the preset's data is never touched -- checked, because corrupting a
+    -- server-owned preset here would be far worse than the bug this fixes
+    local ok, out = pcall(function()
+        return require("jbeam/loader").loadJbeamOnlyConfig({
+            string.var("/vehicles/{1}/", { model }), "/vehicles/common/",
+        }, { parts = parts, mainPartName = mainPartName })
+    end)
+    if ok and type(out) == "table" and type(out.partsTree) == "table" then
+        -- flattened with the mod's OWN convertPartsTree, the one getFullConfig uses on the live
+        -- tree : the game's partsTreeToPartsMap keys a slot-id collision by full path instead, and
+        -- two sides flattened by different rules would never compare equal however right they are
+        resolved = convertPartsTree(out.partsTree)
+    elseif not ok then
+        LogWarn(string.format("could not resolve a %s snapshot : %s", tostring(model), tostring(out)))
+    end
+
+    byMain = byMain or {}
+    byMain[mainKey] = resolved
+    resolvedSnapshots[parts] = byMain
+    return resolved ~= false and resolved or nil
+end
+
+--- Does the live configuration match a stored model+parts snapshot, allowing for the parts the
+--- game itself had to substitute while building it (resolveParts above) ?
+---
+--- Tries the snapshot as stored FIRST : anything captured on this game version matches there, and
+--- nothing is ever resolved, so a preset that isn't stale costs exactly what it cost before.
+---@param full ClientVehicleConfig? the live configuration (getFullConfig)
+---@param model string? the snapshot's model
+---@param parts table<string, string>? the snapshot's parts. nil never matches : an entry captured
+---before parts were stored at all falls through as "not this one", as it always has, rather than
+---erroring or matching everything
+---@param mainPartName string?
+---@return boolean
+local function configMatchesSnapshot(full, model, parts, mainPartName)
+    if type(full) ~= "table" or type(model) ~= "string" or type(parts) ~= "table" then return false end
+    if full.model ~= model then return false end
+    local live = full.parts or {}
+    if table.deepcompare(live, parts) then return true end
+    local resolved = resolveParts(model, parts, mainPartName)
+    return resolved ~= nil and table.deepcompare(live, resolved)
+end
+
+--- Resolve this snapshot soon, on a slow update, instead of on the frame that needs the answer.
+--- Nothing depends on it having happened : it only ever pre-fills the cache configMatchesSnapshot
+--- reads, so a queue that never drains costs a comparison its resolve, not its correctness.
+---@param model string?
+---@param parts table<string, string>?
+---@param mainPartName string?
+local function queueSnapshotResolve(model, parts, mainPartName)
+    if type(model) ~= "string" or type(parts) ~= "table" then return end
+    local mainKey = type(mainPartName) == "string" and mainPartName or ""
+    local byMain = resolvedSnapshots[parts]
+    if byMain and byMain[mainKey] ~= nil then return end
+    if #snapshotQueue >= SNAPSHOT_QUEUE_MAX then return end
+    for _, q in ipairs(snapshotQueue) do
+        if q.parts == parts and (q.mainPartName or "") == mainKey then return end
+    end
+    table.insert(snapshotQueue, { model = model, parts = parts, mainPartName = mainPartName })
+end
+
+--- drains a few of the queue per slow update (onSlowUpdate above)
+---
+--- An empty queue is the whole "is there anything to warm for" test, and it needs no reference to
+--- the races at all : raceFreeroam's warmRestrictions is the only thing that ever fills this, it
+--- only runs when the set of nearby freeroam start gates CHANGES, and that set is empty unless
+--- this player takes part in passive races and is free to start one (its own onSlowUpdate's
+--- `car and enabled() and (M.run or free())`). So with passive races off, or simply none nearby,
+--- nothing is ever queued and this returns on the first line - rather than asking another module
+--- about its state and duplicating a condition the producer already enforces.
+function drainSnapshotQueue()
+    if #snapshotQueue == 0 then return end
+    for _ = 1, SNAPSHOTS_PER_TICK do
+        local q = table.remove(snapshotQueue, 1)
+        if not q then return end
+        resolveParts(q.model, q.parts, q.mainPartName)
+    end
+end
+
+--- A mod mounting or unmounting changes what this game can build, and the game drops its own jbeam
+--- directory cache at exactly this moment (jbeam/io.lua's own onFileChanged), so every resolved
+--- snapshot is stale. Fires once per changed file, so this only ever replaces two tables and never
+--- iterates anything.
+local function onFileChanged()
+    resolvedSnapshots = setmetatable({}, { __mode = "k" })
+    snapshotQueue = {}
 end
 
 --- human-readable "Model - Config" (or "Model (custom)" once the live setup no longer matches any
@@ -1638,6 +2336,27 @@ local function serverKey(mpVeh)
     return string.format("%s-%s", tostring(mpVeh.ownerID), vid)
 end
 
+--- the vehicle a player is driving : the one whose remoteVID they reported AND which is actually
+--- theirs.
+---
+--- Real bug, found while working out why a staff teleport sometimes did nothing. remoteVID alone
+--- isn't an identity - it's the car's id in its OWNER's game, and two games loading the same map
+--- hand out nearly the same ids, so another player's car often shares its number with one of yours
+--- (serverKey's own note just above says exactly this). Every caller used to match on it alone and
+--- take the first hit out of a pairs() walk, so the answer could be an unrelated car - one of your
+--- own among them. A teleport then moved you to where you already were, which from the button is
+--- indistinguishable from it being ignored, and a spectate focused your own car instead of theirs.
+--- Pinning the owner as well can't do that : serverVID + ownerID is what serverKey itself is built
+--- out of
+---@param player table? an entry of beamjoy_players.players
+---@return BJVehicle?
+local function getPlayerCurrent(player)
+    if not player or player.currentVehicle == nil or player.playerID == nil then return nil end
+    return M.vehicles:find(function(v)
+        return v.remoteVID == player.currentVehicle and v.ownerID == player.playerID
+    end)
+end
+
 ---@param key string?
 ---@return BJVehicle?
 local function getByServerKey(key)
@@ -1698,12 +2417,16 @@ M.onServerTick = onServerTick
 M.onVehicleResetted = onVehicleResetted
 M.onBJRequestCanSpawnVehicle = onBJRequestCanSpawnVehicle
 M.onBJVehicleModChanged = onBJVehicleModChanged
+M.onTrafficVehicleAdded = onTrafficVehicleAdded
+-- removeTraffic's own setMeshAlpha(1, '') : the same wipe, on the way back out
+M.onTrafficVehicleRemoved = onTrafficVehicleAdded
 
 M.getVehicle = getVehicle
 M.getType = getType
 M.markVehicleAsAi = markVehicleAsAi
 M.getVehicleByRemoteID = getVehicleByRemoteID
 M.getVehiclePositionRotation = getVehiclePositionRotation
+M.writeVehiclePosition = writeVehiclePosition
 M.setVehiclePositionRotation = setVehiclePositionRotation
 M.getAllVehicleConfigs = getAllVehicleConfigs
 M.getAllVehicleLabels = getAllVehicleLabels
@@ -1714,6 +2437,7 @@ M.getCurrentConfigDisplayLabel = getCurrentConfigDisplayLabel
 M.getCurrentConfigIdentity = getCurrentConfigIdentity
 M.isConfigShareable = isConfigShareable
 M.getCurrent = getCurrent
+M.getPlayerCurrent = getPlayerCurrent
 M.getCurrentOwn = getCurrentOwn
 M.getCurrentModel = getCurrentModel
 M.delete = delete
@@ -1724,6 +2448,7 @@ M.setFreeze = setFreeze
 M.setEngine = setEngine
 M.setLights = setLights
 M.focusVehicle = focusVehicle
+M.ensureOwnVehicleDriver = ensureOwnVehicleDriver
 M.getLabelByModel = getLabelByModel
 M.waitForSpawn = waitForSpawn
 M.updateVehAttribute = updateVehAttribute
@@ -1732,13 +2457,22 @@ M.launch = launch
 M.switchToNextVehicle = switchToNextVehicle
 M.setGhost = setGhost
 M.setGhostReason = setGhostReason
+M.refreshResetPreserveFlags = refreshResetPreserveFlags
 M.applyRespawnProtection = applyRespawnProtection
 M.computeDisplayAlpha = computeDisplayAlpha
+M.applyDisplayAlpha = applyDisplayAlpha
+M.verifyOccupantMeshes = verifyOccupantMeshes
+M.setHidden = setHidden
+M.clearHidden = clearHidden
 M.setSoloGhostVisualReversed = setSoloGhostVisualReversed
 M.reapplyDisplayAlpha = reapplyDisplayAlpha
 M.setPhotoSubject = setPhotoSubject
 M.getAttachedTrailers = getAttachedTrailers
 M.getFullConfig = getFullConfig
+M.resolveParts = resolveParts
+M.configMatchesSnapshot = configMatchesSnapshot
+M.queueSnapshotResolve = queueSnapshotResolve
+M.onFileChanged = onFileChanged
 M.isPolice = isPolice
 M.serverKey = serverKey
 M.getByServerKey = getByServerKey

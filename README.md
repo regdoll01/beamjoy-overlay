@@ -37,7 +37,7 @@
 
 ## Установка
 
-1. Установите **BeamJoy-Revived v2.0.1** на сервер BeamMP. Оверлей рассчитан именно на эту базовую версию.
+1. Установите **BeamJoy-Revived v2.3.0** на сервер BeamMP. Оверлей рассчитан именно на эту базовую версию.
 2. На странице [релизов BeamJoy Overlay](https://github.com/regdoll01/beamjoy-overlay/releases) скачайте `BeamJoy-Overlay.zip` из последней сборки (при желании — и `BeamJoy-Overlay.manifest.json`, чтобы сверить SHA-256 архива). Распакуйте `BeamJoy-Overlay.zip` в отдельную временную папку.
 3. Остановите сервер. Сохраните резервные копии трёх текущих компонентов из `Resources`: `Client/BJ.zip`, `Server/BeamJoyServer/` и `Server/BeamJoyServerHooks/`. Держите копии вне папки сервера.
 4. Скопируйте из распакованного архива в `Resources` ровно эти три компонента с заменой: `Client/BJ.zip`, `Server/BeamJoyServer/`, `Server/BeamJoyServerHooks/`.

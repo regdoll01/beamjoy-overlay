@@ -20,8 +20,8 @@ $overlayHex = 'a1b2c3d4e5f6' + ('0' * 52)
 $overlayPrefix = $overlayHex.Substring(0, 12)
 $altOverlayHex = 'f6e5d4c3b2a1' + ('9' * 52)
 $altOverlayPrefix = $altOverlayHex.Substring(0, 12)
-$clientBuild = '2793'
-$serverBuild = '2511'
+$clientBuild = '2801'
+$serverBuild = '2513'
 
 function Assert-True([bool] $Condition, [string] $Message) {
     if (-not $Condition) { throw $Message }

@@ -40,7 +40,7 @@ Upstream commit/URL/SHA и schema/status неизменны. `confirmed` нуж�
 $manifest = 'scripts/upstream-compatibility.json'
 $compat = Get-Content $manifest -Raw | ConvertFrom-Json
 $sha = $compat.compatible_overlay_commit
-$out = 'artifacts/v2.0.1'
+$out = 'artifacts/v2.3.0'
 ```
 Общая команда (не смешивай параметры):
 ```powershell
