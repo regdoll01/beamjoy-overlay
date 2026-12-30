@@ -4,6 +4,7 @@ local roads = require("ge/extensions/beamjoy/ghostTrafficRoads")
 local KEEP, SPAWN_MIN, SPAWN, DESPAWN = 120, 140, 340, 420
 local MIN_DIST, AGGRESSION = 0, 0.30
 local overtakeShare, playerReaction = 0.30, false
+local greenWave, laneOffset, mainRoadPriority = true, true, true
 local MANUAL_TRIM_PER_FILL = 4
 local CELL, LOOK_AHEAD, MAX_LOOK_AHEAD = 25, 36, 72
 local STOP_GAP_REAL, STOP_GAP_GHOST, MIN_GAP_GHOST = 7.5, 6.5, 6.0
@@ -80,6 +81,7 @@ local function targetLat(ghost, lane)
     local edge = ghost.edge
     lane = lane or ghost.lane
     local center = edgeLaneLat(edge, ghost.s, lane)
+    if not laneOffset then return center end
     local widths = edge._microWidths
     if not widths then widths = {}; edge._microWidths = widths end
     local width = widths[lane]
@@ -189,8 +191,13 @@ local function pickNext(edge)
     for _, candidate in ipairs(edge.next or {}) do
         if candidate ~= edge.rev and candidate.to ~= edge.from then
             local alignment = edge.dx * candidate.dx + edge.dy * candidate.dy
-            local roadClass = math.min(1, candidate.speed / edge.speed)
-            local weight = alignment * 0.65 + roadClass * 0.65 + math.random() * 1.5
+            local weight
+            if mainRoadPriority then
+                local roadClass = math.min(1, candidate.speed / edge.speed)
+                weight = alignment * 0.65 + roadClass * 0.65 + math.random() * 1.5
+            else
+                weight = alignment + math.random() * 1.4
+            end
             if not score or weight > score then best, score = candidate, weight end
         end
     end
@@ -851,7 +858,7 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions, reser
     if sigD then
         considerConstraint(state, sigD, 0, true, 0, 0)
         ghost.greenWait = nil
-    elseif ghost.stoppedForRed and v < 0.3 then
+    elseif greenWave and ghost.stoppedForRed and v < 0.3 then
         local stoppedLeader = (leader and leader.speed < 0.3) or (state.otherGhost and state.leaderSpeed < 0.3)
         ghost.greenWait = ghost.reactionTime + (stoppedLeader and 0.20 or 0)
     end
@@ -1258,6 +1265,9 @@ M.setSettings = function(settings)
     local share = s.ghostOvertake
     overtakeShare = type(share) == "number" and share == share and math.max(0, math.min(1, share)) or 0.30
     playerReaction = s.ghostPlayerReaction == true
+    greenWave = s.ghostGreenWave ~= false
+    laneOffset = s.ghostLaneOffset ~= false
+    mainRoadPriority = s.ghostMainRoadPriority ~= false
 end
 M.setObstacles = function(list) obstacles = list or {} end
 M.setSignals = function(mapSignals)

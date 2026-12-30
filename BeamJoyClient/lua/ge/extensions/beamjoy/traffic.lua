@@ -21,6 +21,14 @@ local M = {
         ghostLampScale = 25,
         ghostLampDist = 100,
         ghostAllowServices = true,
+        ghostGreenWave = true,
+        ghostLaneOffset = true,
+        ghostMainRoadPriority = true,
+        ghostEmissiveLights = false,
+        ghostBodyMotion = false,
+        ghostPlayerReaction = false,
+        ghostNightDensityPct = 100,
+        ghostCatalogCap = 8,
         amount = 0,
         total = 20,
         maxPerPlayer = 10,
@@ -927,6 +935,14 @@ local function saveAndSend(payload)
             ghostLampScale = newData.ghostLampScale,
             ghostLampDist = newData.ghostLampDist,
             ghostAllowServices = newData.ghostAllowServices,
+            ghostGreenWave = newData.ghostGreenWave,
+            ghostLaneOffset = newData.ghostLaneOffset,
+            ghostMainRoadPriority = newData.ghostMainRoadPriority,
+            ghostEmissiveLights = newData.ghostEmissiveLights,
+            ghostBodyMotion = newData.ghostBodyMotion,
+            ghostPlayerReaction = newData.ghostPlayerReaction,
+            ghostNightDensityPct = newData.ghostNightDensityPct,
+            ghostCatalogCap = newData.ghostCatalogCap,
             enabled = newData.enabled,
             amount = newData.total,
             maxPerPlayer = newData.maxPerPlayer,
@@ -971,6 +987,14 @@ local function sendSettingsToUI()
                 ghostLampScale = M.data.ghostLampScale,
                 ghostLampDist = M.data.ghostLampDist,
                 ghostAllowServices = M.data.ghostAllowServices,
+                ghostGreenWave = M.data.ghostGreenWave,
+                ghostLaneOffset = M.data.ghostLaneOffset,
+                ghostMainRoadPriority = M.data.ghostMainRoadPriority,
+                ghostEmissiveLights = M.data.ghostEmissiveLights,
+                ghostBodyMotion = M.data.ghostBodyMotion,
+                ghostPlayerReaction = M.data.ghostPlayerReaction,
+                ghostNightDensityPct = M.data.ghostNightDensityPct,
+                ghostCatalogCap = M.data.ghostCatalogCap,
                 enabled = M.data.enabled,
                 amount = M.data.total,
                 maxPerPlayer = M.data.maxPerPlayer,
@@ -1270,6 +1294,14 @@ local function retrieveCache(cache)
     if cache.ghostLampScale == nil then cache.ghostLampScale = 25 end
     if cache.ghostLampDist == nil then cache.ghostLampDist = 100 end
     if cache.ghostAllowServices == nil then cache.ghostAllowServices = true end
+    if cache.ghostGreenWave == nil then cache.ghostGreenWave = true end
+    if cache.ghostLaneOffset == nil then cache.ghostLaneOffset = true end
+    if cache.ghostMainRoadPriority == nil then cache.ghostMainRoadPriority = true end
+    if cache.ghostEmissiveLights == nil then cache.ghostEmissiveLights = false end
+    if cache.ghostBodyMotion == nil then cache.ghostBodyMotion = false end
+    if cache.ghostPlayerReaction == nil then cache.ghostPlayerReaction = false end
+    if cache.ghostNightDensityPct == nil then cache.ghostNightDensityPct = 100 end
+    if cache.ghostCatalogCap == nil then cache.ghostCatalogCap = 8 end
     if cache.backend == "ghost" then
         cache.amount, cache.parkedAmount = 0, 0
     end
