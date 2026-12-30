@@ -2,7 +2,7 @@
 local M = {}
 local TEMP_NAME = "BJGhostTrafficBakeSource"
 local DIRECTORY = "/settings/beamjoy/ghostTraffic"
-local CACHE_SUFFIX = "_v6.dae"
+local CACHE_SUFFIX = "_v7.dae"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local IDENTITY = "<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>"
 local LOD_SIZES = { 110, 45, 18 }
@@ -25,6 +25,87 @@ local retryAt, retryClock, attempts, cursor = 0, 0, 0, 1
 local catalogDefaultReady, fallbackQueued = false, false
 local MAX_ATTEMPTS, RETRY_COOLDOWN = 5, 2
 local ffi, restoreSpawnHook
+local GLOSS_SUFFIX = "_bjgt_gloss"
+local GLOSS_FACTORS = { clearCoatFactor = "1", clearCoatRoughnessFactor = "0.05",
+    metallicFactor = "0.4", roughnessFactor = "0.35" }
+local FINISH_MAPS = { "roughnessMap", "metallicMap", "clearCoatMap" }
+local MATERIAL_FIELDS = { "version", "activeLayers", "alphaTest", "alphaRef", "doubleSided",
+    "translucent", "translucentBlendOp", "translucentZWrite", "castShadows" }
+local LAYER_FIELDS = { "instanceDiffuse", "diffuseColor", "colorMap", "baseColorFactor", "opacityFactor",
+    "paletteBaseColor", "paletteMetallic", "paletteRoughness", "paletteClearCoat", "paletteClearCoatRoughness",
+    "emissiveFactor", "emissiveIntensity", "detailScale", "detailNormalMapStrength",
+    "roughnessFactor", "metallicFactor", "clearCoatFactor", "clearCoatRoughnessFactor" }
+local TEXTURE_FIELDS = { "baseColorMap", "colorPaletteMap", "opacityMap", "normalMap", "ambientOcclusionMap",
+    "emissiveMap", "roughnessMap", "metallicMap", "clearCoatMap", "clearCoatRoughnessMap",
+    "detailMap", "detailNormalMap", "opacityDetailMap" }
+
+local function isMattePaint(material)
+    local instance = material:getField("instanceDiffuse", 0)
+    if instance ~= "1" and instance ~= "true" and instance ~= true and instance ~= 1 then return false end
+    local roughness = tonumber(material:getField("roughnessFactor", 0)) or 0
+    local coatRoughness = tonumber(material:getField("clearCoatRoughnessFactor", 0))
+    if coatRoughness and coatRoughness <= 0.062 and tonumber(material:getField("clearCoatFactor", 0)) ~= 0 then
+        return false
+    end
+    if roughness < 0.9 and (coatRoughness or 0) < 0.9 then return false end
+    for _, name in ipairs(FINISH_MAPS) do
+        local path = material:getField(name, 0)
+        if path and path ~= "" then return false end
+    end
+    return true
+end
+
+local function restoreGlossy(name)
+    if not scenetree or not scenetree.findObject then return end
+    local cloneName = name .. GLOSS_SUFFIX
+    if scenetree.findObject(cloneName) then return cloneName end
+    local source = scenetree.findObject(name)
+    if not source or not isMattePaint(source) or type(createObject) ~= "function" then return end
+    local clone = createObject("Material")
+    if not clone then return end
+    local function copyField(key, layer)
+        local value = source:getField(key, layer)
+        if value ~= nil and value ~= "" then clone:setField(key, layer, tostring(value)) end
+    end
+    for _, key in ipairs(MATERIAL_FIELDS) do copyField(key, 0) end
+    local layers = tonumber(source:getField("activeLayers", 0)) or 1
+    for layer = 0, math.max(1, math.min(4, layers)) - 1 do
+        for _, key in ipairs(LAYER_FIELDS) do copyField(key, layer) end
+        for _, key in ipairs(TEXTURE_FIELDS) do
+            copyField(key, layer)
+            copyField(key .. "UseUV", layer)
+        end
+    end
+    for key, value in pairs(GLOSS_FACTORS) do clone:setField(key, 0, value) end
+    clone:setField("dynamicCubemap", 0, "0")
+    clone:setField("mapTo", 0, cloneName)
+    if clone:registerObject(cloneName) ~= false then return cloneName end
+end
+
+local function restoreCacheMaterials(path)
+    local opened, file = pcall(io.open, path, "rb")
+    if not opened or not file then return false end
+    local restored, ready = pcall(function()
+        -- Only scan through the material library, before the large mesh arrays.
+        local prefix, closing = "", "</library_materials>"
+        while true do
+            local chunk = file:read(256)
+            if not chunk or chunk == "" then return true end
+            local from = math.max(1, #prefix - #"<library_geometries>" + 2)
+            prefix = prefix .. chunk
+            local last = prefix:find(closing, from, true)
+            if last then
+                for name in prefix:sub(1, last - 1):gmatch('<material id="([%w_.%-]+)' .. GLOSS_SUFFIX .. '"') do
+                    if not restoreGlossy(name) then return false end
+                end
+                return true
+            end
+            if prefix:find("<library_geometries>", from, true) then return false end
+        end
+    end)
+    pcall(function() file:close() end)
+    return restored and ready
+end
 
 local function matches(value, patterns)
     for _, pattern in ipairs(patterns) do
@@ -59,38 +140,51 @@ local function collada(groups)
     local materialNames = {}
     for material in pairs(groups) do materialNames[#materialNames + 1] = material end
     table.sort(materialNames)
-    local number = 0
-    for _, material in ipairs(materialNames) do
+    local function declareMaterial(material)
         local effectId = "effect" .. (#effects + 1)
         materials[#materials + 1] = string.format(
             '<material id="%s" name="%s"><instance_effect url="#%s"/></material>', material, material, effectId)
         effects[#effects + 1] = string.format('<effect id="%s"><profile_COMMON><technique sid="common">' ..
             '<lambert/></technique></profile_COMMON></effect>', effectId)
+    end
+    local function addGeometry(id, mesh, material)
+        geometries[#geometries + 1] = table.concat({
+            string.format('<geometry id="%s-g"><mesh>', id),
+            source(id, "p", mesh.positions, 3, { "X", "Y", "Z" }),
+            source(id, "n", mesh.normals, 3, { "X", "Y", "Z" }),
+            source(id, "t", mesh.uvs, 2, { "S", "T" }),
+            string.format('<vertices id="%s-v"><input semantic="POSITION" source="#%sp"/></vertices>', id, id),
+            string.format('<triangles material="%s" count="%d">', material, #mesh.indices / 3),
+            string.format('<input semantic="VERTEX" source="#%s-v" offset="0"/>', id),
+            string.format('<input semantic="NORMAL" source="#%sn" offset="0"/>', id),
+            string.format('<input semantic="TEXCOORD" source="#%st" offset="0" set="0"/>', id),
+            '<p>', table.concat(mesh.indices, " "), '</p></triangles></mesh></geometry>',
+        })
+    end
+    local number = 0
+    for _, material in ipairs(materialNames) do
+        declareMaterial(material)
+        -- Fresh bakes register the material while choosing the mesh bindings.
+        local glossy = restoreGlossy(material)
+        if glossy then declareMaterial(glossy) end
         for lod = 1, #LOD_SIZES do
             local mesh = groups[material][lod]
             if mesh and #mesh.indices > 0 then
                 number = number + 1
                 local id = "ghost" .. number
-                geometries[#geometries + 1] = table.concat({
-                    string.format('<geometry id="%s-g"><mesh>', id),
-                    source(id, "p", mesh.positions, 3, { "X", "Y", "Z" }),
-                    source(id, "n", mesh.normals, 3, { "X", "Y", "Z" }),
-                    source(id, "t", mesh.uvs, 2, { "S", "T" }),
-                    string.format('<vertices id="%s-v"><input semantic="POSITION" source="#%sp"/></vertices>', id, id),
-                    string.format('<triangles material="%s" count="%d">', material, #mesh.indices / 3),
-                    string.format('<input semantic="VERTEX" source="#%s-v" offset="0"/>', id),
-                    string.format('<input semantic="NORMAL" source="#%sn" offset="0"/>', id),
-                    string.format('<input semantic="TEXCOORD" source="#%st" offset="0" set="0"/>', id),
-                    '<p>', table.concat(mesh.indices, " "), '</p></triangles></mesh></geometry>',
-                })
+                addGeometry(id, mesh, glossy or material)
+                if glossy and lod == 3 then addGeometry(id .. "-far", mesh, material) end
                 for level = 1, lod do
+                    local far = glossy and level == 3
+                    local geometry = far and id .. "-far" or id
+                    local target = not far and glossy or material
                     local name = id .. "_L" .. LOD_SIZES[level]
                     nodes[#nodes + 1] = string.format('<node id="%s" name="%s" type="NODE">%s' ..
                         '<instance_geometry url="#%s-g"><bind_material><technique_common>' ..
                         '<instance_material symbol="%s" target="#%s">' ..
                         '<bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/>' ..
                         '</instance_material></technique_common></bind_material></instance_geometry></node>',
-                        name, name, IDENTITY, id, material, material)
+                        name, name, IDENTITY, geometry, target, target)
                 end
             end
         end
@@ -325,7 +419,7 @@ local function prepareQueue()
         local safeModel = entry.model:gsub("_", ".")
         local safeConfig = entry.config:gsub("/", "~")
         local path = DIRECTORY .. "/" .. safeModel .. "_" .. safeConfig .. CACHE_SUFFIX
-        if isValidCache(path) then
+        if isValidCache(path) and restoreCacheMaterials(path) then
             readyShape(index, path)
         else
             queue[#queue + 1] = { index = index, entry = entry, path = path }
@@ -337,7 +431,7 @@ local function prepareQueue()
         local fallbackPath = DIRECTORY .. "/simple.traffic_vivace_base" .. CACHE_SUFFIX
         if isValidCache(fallbackPath) then
             loadMaterials(DEFAULT_CATALOG[1].model)
-            shapes.default = fallbackPath
+            if restoreCacheMaterials(fallbackPath) then readyShape(nil, fallbackPath) end
         end
     end
     prepareIndex = nil

@@ -48,10 +48,31 @@ end
 
 local bake = dofile("BeamJoyClient/lua/ge/extensions/beamjoy/ghostTrafficBake.lua")
 local directory = "/settings/beamjoy/ghostTraffic/"
-local configPath = directory .. "simple.traffic_etkc_eu_kc4_v6.dae"
-local fallbackPath = directory .. "simple.traffic_vivace_base_v6.dae"
+local configPath = directory .. "simple.traffic_etkc_eu_kc4_v7.dae"
+local fallbackPath = directory .. "simple.traffic_vivace_base_v7.dae"
 local catalog = { { model = "simple_traffic", config = "etkc_eu_kc4" } }
 local files, checkedPaths
+local materialObjects, cloneCreates = {}, 0
+local beforeRegister
+scenetree = { findObject = function(name) return materialObjects[name] end }
+function createObject(class)
+    assert(class == "Material")
+    cloneCreates = cloneCreates + 1
+    local object = { fields = {} }
+    function object:getField(name) return self.fields[name] end
+    function object:setField(name, _, value)
+        assert(not self.registered, "clone fields must be set before registration")
+        self.fields[name] = value
+    end
+    function object:registerObject(name)
+        assert(not materialObjects[name], "duplicate material object")
+        if beforeRegister then beforeRegister(name) end
+        self.registered = true
+        materialObjects[name] = self
+        return true
+    end
+    return object
+end
 local originalHook = function() end
 local playerPosition = vec3(0, 0, 0)
 extensions = { MPVehicleGE = { onVehicleSpawned = originalHook } }
@@ -59,7 +80,7 @@ function quat() return {} end
 function jsonReadFile() return { parts = {} } end
 FS = {
     fileExists = function(_, path)
-        assert(path:match("_v6%.dae$"), "unexpected cache lookup: " .. path)
+        assert(path:match("_v7%.dae$"), "unexpected cache lookup: " .. path)
         checkedPaths[#checkedPaths + 1] = path
         return files[path] ~= nil
     end,
@@ -209,9 +230,9 @@ assertZRange(dae, "traffic_paint", 0, 1)
 bake.setCatalog(catalog)
 bake.update(0, nil, false)
 local cached = bake.update(0, nil, false)
-assert(cached.default == fallbackPath and cached[1] == nil, "v6 fallback cache is reused")
+assert(cached.default == fallbackPath and cached[1] == nil, "v7 fallback cache is reused")
 
-local customPath = directory .. "agent.traffic_eu2_am5panda_base_v6.dae"
+local customPath = directory .. "agent.traffic_eu2_am5panda_base_v7.dae"
 local customCatalog = { { model = "agent_traffic", config = "eu2_am5panda_base" } }
 dae = runBake({ 0, 0.35, 1.2 }, {
     { "body", "am5eunew1", 1, 2, 3 },
@@ -242,8 +263,81 @@ for _, material in ipairs({
 end
 assert(levels.traffic_main == " 110 45", "traffic_main expected L110/L45, got " .. tostring(levels.traffic_main))
 
+local paintName, glossName = "am5eunew1", "am5eunew1_bjgt_gloss"
+local paint = { version = "1.5", instanceDiffuse = "1", roughnessFactor = "1", clearCoatFactor = "1",
+    clearCoatRoughnessFactor = "1", metallicFactor = "1", dynamicCubemap = "1", mapTo = paintName,
+    baseColorFactor = "0.8 0.7 0.6 1", baseColorMap = "/test/paint.color.png",
+    colorPaletteMap = "/test/palette.color.png", colorPaletteMapUseUV = "1", opacityMap = "/test/mask.data.png" }
+local function mockPaint(name, fields)
+    materialObjects[name] = {
+        getField = function(_, key) return fields[key] end,
+        setField = function() error("must not edit shared paint") end,
+    }
+end
+mockPaint(paintName, paint)
+mockPaint("traffic_paint", { version = "1.5", instanceDiffuse = "true", roughnessFactor = "1",
+    clearCoatFactor = "1", clearCoatRoughnessFactor = "0.062" })
+mockPaint("mapped_paint", { version = "1.5", instanceDiffuse = "1", roughnessFactor = "1",
+    clearCoatRoughnessFactor = "1", roughnessMap = "/test/roughness.data.png" })
+mockPaint("matte_trim", { version = "1.5", instanceDiffuse = "0", roughnessFactor = "1",
+    clearCoatRoughnessFactor = "1" })
+local glossDae = runBake(heights, {
+    { "body", paintName, 1, 2, 3 },
+    { "mirror", paintName, 1, 2, 3 },
+    { "body", "traffic_paint", 1, 2, 3 },
+    { "body", "mapped_paint", 1, 2, 3 },
+    { "body", "matte_trim", 1, 2, 3 },
+}, customCatalog, customPath)
+local clone = assert(materialObjects[glossName])
+local overrides = { clearCoatFactor = "1", clearCoatRoughnessFactor = "0.05", metallicFactor = "0.4",
+    roughnessFactor = "0.35", dynamicCubemap = "0", mapTo = glossName }
+for key, value in pairs(paint) do assert(clone.fields[key] == (overrides[key] or value), key) end
+assert(cloneCreates == 1, "only untextured matte paint with instance color should be cloned")
+assert(paint.roughnessFactor == "1" and paint.clearCoatRoughnessFactor == "1"
+    and paint.metallicFactor == "1" and paint.dynamicCubemap == "1" and paint.mapTo == paintName)
+assert(glossDae:sub(1, 256):match("^<%?xml.-%?><COLLADA[%s>]"))
+assert(glossDae:sub(-64):match("</COLLADA>$") and not glossDae:find("[\r\n]"))
+assert(select(2, glossDae:gsub('<material id="' .. glossName .. '"', "")) == 1)
+local geometryMaterials, glossLevels = {}, {}
+for geometry in glossDae:gmatch("<geometry .-</geometry>") do
+    geometryMaterials[geometry:match('<geometry id="([^"]+)"')] = geometry:match('<triangles material="([^"]+)"')
+end
+for node in glossDae:gmatch('<node id="ghost%d+_L%d+"[^>]+>.-</node>') do
+    local lod = node:match('<node id="ghost%d+_L(%d+)"')
+    local geometry = node:match('<instance_geometry url="#([^"]+)"')
+    local symbol, target = node:match('<instance_material symbol="([^"]+)" target="#([^"]+)"')
+    assert(symbol == target and geometryMaterials[geometry] == target, "triangle and node bindings must agree")
+    if target == paintName or target == glossName then
+        local expected = lod == "18" and paintName or glossName
+        assert(target == expected, "wrong finish at L" .. lod)
+        glossLevels[lod] = geometry
+    end
+end
+assert(glossLevels["110"] and glossLevels["45"] and glossLevels["18"]
+    and glossLevels["45"] ~= glossLevels["18"], "L18 must have its own matte geometry")
+
+for _, entry in ipairs({ { customCatalog, customPath }, { {}, fallbackPath } }) do
+    bake.reset()
+    materialObjects[glossName] = nil -- Simulate a new game session with the on-disk cache still present.
+    local restored, restoredCalls = setupBake(heights, parts, entry[1])
+    files[entry[2]] = glossDae
+    local previousCreates = cloneCreates
+    beforeRegister = function(name)
+        assert(name == glossName and next(restored) == nil, "restore before publishing a cached shape")
+    end
+    bake.update(0, nil, false)
+    beforeRegister = nil
+    local restoredClone = assert(materialObjects[glossName])
+    assert(restored.default == entry[2] and restoredCalls.captured == 0 and cloneCreates == previousCreates + 1)
+    bake.reset()
+    local reusedGloss = bake.setCatalog(entry[1])
+    bake.update(0, nil, false)
+    assert(reusedGloss.default == entry[2] and materialObjects[glossName] == restoredClone
+        and cloneCreates == previousCreates + 1, "reset must reuse the live clone")
+end
+
 local mixedCatalog = { catalog[1], customCatalog[1], { model = "simple_traffic", config = "other" } }
-local otherPath = directory .. "simple.traffic_other_v6.dae"
+local otherPath = directory .. "simple.traffic_other_v7.dae"
 local materialLoads = {}
 FS.findFiles = function(_, path) return { path .. "main.materials.json" } end
 loadJsonMaterialsFile = function(path) materialLoads[#materialLoads + 1] = path end

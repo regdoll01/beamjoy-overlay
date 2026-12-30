@@ -133,7 +133,7 @@ beamjoy_communications_ui = { addHandler = function() end, send = function() end
 FS = { fileExists = function() return true end }
 local originalOpen = io.open
 io.open = function(path, mode)
-    if not path:match("^/settings/beamjoy/ghostTraffic/.*_v6%.dae$") then return originalOpen(path, mode) end
+    if not path:match("^/settings/beamjoy/ghostTraffic/.*_v7%.dae$") then return originalOpen(path, mode) end
     local data, position = "<COLLADA></COLLADA>", 0
     return {
         read = function(_, count)
