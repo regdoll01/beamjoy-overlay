@@ -89,7 +89,7 @@ end
 assert(svc.validateSettings({ backend = "ghost", ghostMaxGhosts = 0, ghostMaxRealVehicles = 1 }))
 assert(svc.validateSettings({ ghostMaxRealVehicles = 1, ghostRealPoolSize = 1 }).ghostRealPoolSize == 1)
 local maxSettings = { ghostMaxGhosts = 1000, ghostGhostsPerPlayer = 1000, ghostMaxRealVehicles = 50,
-    ghostRealPoolSize = 50, ghostRealPerPlayer = 50, ghostAutoDistribute = true }
+    ghostRealPoolSize = 100, ghostRealPerPlayer = 50, ghostAutoDistribute = true }
 local validatedMax = svc.validateSettings(maxSettings)
 for key, value in pairs(maxSettings) do assert(validatedMax[key] == value, key) end
 local ranges = {
@@ -138,7 +138,7 @@ do
         "old minDist does not block an unrelated settings change")
     stored.ghostMinDist = nil
 end
-for _, poolSize in ipairs({ 0, 1, 9, 10.5, 51, "16" }) do
+for _, poolSize in ipairs({ 0, 1, 9, 10.5, 101, "16" }) do
     local config, reason = svc.validateSettings({ ghostRealPoolSize = poolSize })
     assert(config == nil and reason == "beamjoy.ghostTraffic.invalidSettings")
 end

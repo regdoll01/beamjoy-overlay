@@ -609,12 +609,12 @@ do
     services_ghostTraffic.settingsChanged()
     ready(1)
     local generation = gen()
-    assert(last("ghostTrafficPoolQuota", 1)[4] == 3, "a sole owner cannot use spare slots above their quota")
-    for vid = 1, 3 do
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 5, "a sole focused owner fills the sleeping pool reserve up to poolLimit")
+    for vid = 1, 5 do
         assert(spawnPool(1, vid))
         register(1, vid)
     end
-    assert(not spawnPool(1, 4))
+    assert(not spawnPool(1, 6))
 
     raw[1][0] = at(0, 0)
     clock = clock + 100
@@ -632,11 +632,12 @@ do
 
     traffic.ghostMaxGhosts, traffic.ghostRealPerPlayer = 0, 1
     services_ghostTraffic.settingsChanged()
-    assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 1)
+    assert(gen() == generation and last("ghostTrafficPoolQuota", 1)[4] == 5,
+        "changing per-player active limit does not shrink the sleeping reserve quota")
     snapshot({}, clock + 1)
     assert(ghosts()[201].mode == "REAL", "the lease survives even when the new ghost budget is zero")
-    for vid = 1, 3 do if vid ~= busyVID then delete(1, vid) end end
-    assert(services_ghostTrafficPool.ownsVehicle(1, busyVID) and not spawnPool(1, 4))
+    for vid = 1, 5 do if vid ~= busyVID then delete(1, vid) end end
+    assert(services_ghostTrafficPool.ownsVehicle(1, busyVID))
     available(0)
     raw[1][busyVID] = at(86, 0)
     services_ghostTrafficPool.slowUpdate({ [1] = { 0, 0 } })
@@ -749,5 +750,82 @@ do
     advance(1)
     assert(last("ghostTrafficPoolQuota", 2)[4] == 1 and ghosts()[row[1]].mode == "REAL",
         "returning focus restores quota for the existing busy slot")
+    delete(2, busyVID)
+    delete(4, 1)
+end
+do
+    -- Issue #233: sleeping pool reserve can grow past ghostRealPerPlayer up to ghostRealPoolSize
+    -- while ghostRealPerPlayer caps only active promoted vehicles near each player.
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxGhosts = 100
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize, traffic.ghostRealPerPlayer = 10, 24, 10
+    traffic.ghostPromoteDist = 95
+    services_ghostTraffic.settingsChanged()
+    raw[4][0] = nil
+    ready(4, true)
+    raw[1][0] = at(0, 0)
+    ready(1)
+    local generation = gen()
+    assert(last("ghostTrafficPoolQuota", 4)[4] == 0 and not spawnPool(4, 1),
+        "observer without focus still gets zero reserve quota")
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 24,
+        "a single focused player gets the full 24-slot sleeping reserve quota")
+    for vid = 1, 24 do
+        assert(spawnPool(1, vid))
+        register(1, vid)
+    end
+    assert(not spawnPool(1, 25))
+
+    local rows = {}
+    for i = 1, 12 do
+        rows[i] = { 400 + i, 100 + i * 10, 0, 90, 50, 1 }
+    end
+    clock = clock + 100
+    snapshot(rows, clock)
+    for i = 1, 10 do
+        rx.ghostTrafficPromote(context(1), generation, 400 + i)
+        assert(ghosts()[400 + i].mode == "PROMOTING")
+    end
+    rx.ghostTrafficPromote(context(1), generation, 411)
+    assert(ghosts()[411].mode == "GHOST", "11th active promotion is blocked by maxReal/perPlayer = 10")
+
+    -- Test perPlayer < activeLimit: player 1 cannot exceed perPlayer even when global activeLimit allows more.
+    for vid = 1, 24 do delete(1, vid) end
+    services_ghostTraffic.onMapChanged()
+    traffic.ghostMaxRealVehicles, traffic.ghostRealPoolSize, traffic.ghostRealPerPlayer = 4, 12, 2
+    services_ghostTraffic.settingsChanged()
+    raw[1][0] = at(0, 0)
+    raw[2][0] = nil
+    ready(1)
+    generation = gen()
+    assert(last("ghostTrafficPoolQuota", 1)[4] == 12)
+    for vid = 1, 12 do
+        assert(spawnPool(1, vid))
+        register(1, vid)
+    end
+    clock = clock + 100
+    local fourRows = {
+        { 501, 100, 0, 90, 50, 1 },
+        { 502, 120, 0, 90, 50, 1 },
+        { 503, 140, 0, 90, 50, 1 },
+        { 504, 160, 0, 90, 50, 1 },
+    }
+    snapshot(fourRows, clock)
+    rx.ghostTrafficPromote(context(1), generation, 501)
+    rx.ghostTrafficPromote(context(1), generation, 502)
+    assert(ghosts()[501].mode == "PROMOTING" and ghosts()[502].mode == "PROMOTING")
+    rx.ghostTrafficPromote(context(1), generation, 503)
+    assert(ghosts()[503].mode == "GHOST", "player 1 is capped at ghostRealPerPlayer = 2 active cars")
+
+    -- Player 2 can borrow player 1's idle reserve slots up to their own perPlayerLimit (and global activeLimit = 4).
+    raw[2][0] = at(10, 0)
+    ready(2)
+    rx.ghostTrafficPromote(context(2), generation, 503)
+    rx.ghostTrafficPromote(context(2), generation, 504)
+    assert(ghosts()[503].mode == "PROMOTING" and ghosts()[504].mode == "PROMOTING")
+
+    -- Pool size validation bounds: 100 accepted, 101 rejected.
+    assert(services_ghostTraffic.validateSettings({ ghostRealPoolSize = 100 }).ghostRealPoolSize == 100)
+    assert(services_ghostTraffic.validateSettings({ ghostRealPoolSize = 101 }) == nil)
 end
 print("ghost traffic pool server regression PASS")

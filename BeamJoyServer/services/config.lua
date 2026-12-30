@@ -321,7 +321,7 @@ local function onInit()
         end
         if t.ghostRealPoolSize ~= nil then
             local v = t.ghostRealPoolSize
-            if type(v) ~= "number" or v ~= v or math.abs(v) == math.huge or v < 1 or v > 50 or v % 1 ~= 0 then
+            if type(v) ~= "number" or v ~= v or math.abs(v) == math.huge or v < 1 or v > 100 or v % 1 ~= 0 then
                 t.ghostRealPoolSize = math.max(t.ghostMaxRealVehicles, 16)
             end
         end
@@ -579,7 +579,7 @@ local function sanitizeConfigValue(key, value)
             ghostMaxGhosts = { 0, 1000 },
             ghostGhostsPerPlayer = { 0, 1000 },
             ghostMaxRealVehicles = { 1, 50 },
-            ghostRealPoolSize = { 1, 50 },
+            ghostRealPoolSize = { 1, 100 },
             ghostRealPerPlayer = { 1, 50 },
             ghostSpawnRadius = { 200, 600 },
             ghostPromoteDist = { 45, 180 },
