@@ -6,12 +6,15 @@ local MIN_DIST, AGGRESSION = 0, 0.30
 local MANUAL_TRIM_PER_FILL = 4
 local CELL, LOOK_AHEAD, MAX_LOOK_AHEAD = 25, 36, 72
 local STOP_GAP_REAL, STOP_GAP_GHOST, MIN_GAP_GHOST = 7.5, 6.5, 6.0
+local DEFAULT_LENGTH, MICRO_OFFSET = 4.6, 0.18
+local MIN_REV_OFFSET = 1.3 -- Same centerline margin as ghostTrafficRoads.
 local A_MAX, B_COMF, T_HEAD = 2.5, 3.0, 1.1
 local LAT_ACC = 3.0
 local STOP_SIGN_WAIT, STUCK_TIME = 1.2, 45
 local YIELD_TIMEOUT, FORCE_GO_TIME = 10, 3
 local ghosts, foci, obstacles, signals, nextId = {}, {}, {}, nil, 0
 local configWeights, totalWeight = { 1 }, 1
+local configLengths, maxLength = {}, DEFAULT_LENGTH
 local cycleGrid, cyclePositions, cycleOccupancy, cycleBuckets
 local moveState = { gap = math.huge, leaderSpeed = 0, isReal = false, stopGap = STOP_GAP_GHOST, minGap = MIN_GAP_GHOST }
 
@@ -21,12 +24,26 @@ end
 
 local function setCatalog(catalog)
     configWeights, totalWeight = {}, 0
+    configLengths, maxLength = {}, DEFAULT_LENGTH
     for i, entry in ipairs(catalog or {}) do
         local weight = entry.weight
         totalWeight = totalWeight + ((type(weight) == "number" and weight > 0 and weight < math.huge) and weight or 1)
         configWeights[i] = totalWeight
+        local length = entry.length
+        if type(length) == "number" and length > 0 and length < math.huge then
+            configLengths[i] = length
+            maxLength = math.max(maxLength, length)
+        end
     end
     if totalWeight == 0 then configWeights, totalWeight = { 1 }, 1 end
+end
+
+local function vehicleLength(ghost)
+    return configLengths[ghost.cfgIdx] or DEFAULT_LENGTH
+end
+
+local function extraGap(length, otherLength)
+    return math.max(0, length * 0.5 + otherLength * 0.5 - DEFAULT_LENGTH)
 end
 
 local function chooseConfig(id)
@@ -56,6 +73,30 @@ local function edgeLaneLat(edge, distance, lane)
     return edge.lanes[idx]
 end
 
+local function targetLat(ghost)
+    local edge, lane = ghost.edge, ghost.lane
+    local center = edgeLaneLat(edge, ghost.s, lane)
+    local widths = edge._microWidths
+    if not widths then widths = {}; edge._microWidths = widths end
+    local width = widths[lane]
+    if not width then
+        -- Use the narrow end, where edge.lanes is sampled, to bound the offset along the whole edge.
+        local lanes = edge.lanes
+        local halfRoad = math.min(edge.rA or 3.5, edge.rB or edge.rA or 3.5)
+        width = math.max(0, math.min(MICRO_OFFSET, halfRoad - math.abs(lanes[lane])))
+        if lanes[lane - 1] then width = math.min(width, (lanes[lane - 1] - lanes[lane]) * 0.5) end
+        if lanes[lane + 1] then width = math.min(width, (lanes[lane] - lanes[lane + 1]) * 0.5) end
+        widths[lane] = width
+    end
+    local offset = math.max(-width, math.min(width, ghost.microOffset))
+    if edge.rev then
+        -- Keep the side chosen by ghostTrafficRoads, including lanes already clamped to the centerline margin.
+        if center >= 0 then return math.max(MIN_REV_OFFSET, center + offset) end
+        return math.min(-MIN_REV_OFFSET, center + offset)
+    end
+    return center + offset
+end
+
 local function actualLat(edge, s, lane, x, y)
     local cx, cy = edgePointLat(edge, s, 0)
     local lat = (x - cx) * edge.dy - (y - cy) * edge.dx
@@ -64,13 +105,14 @@ local function actualLat(edge, s, lane, x, y)
 end
 
 local function applyDriverProfile(id, ghost)
-    ghost.v0mul = 0.85 + hash01(id, 1) * 0.30
+    ghost.v0mul = 0.80 + hash01(id, 1) * 0.40
     ghost.s0 = STOP_GAP_GHOST * (0.85 + hash01(id, 2) * 0.35)
     ghost.tHead = T_HEAD * (0.80 + hash01(id, 3) * 0.50)
     ghost.aMax = A_MAX * (0.78 + hash01(id, 4) * 0.44)
+    ghost.microOffset = (2 * hash01(id, 5) - 1) * MICRO_OFFSET
+    ghost.reactionTime = 0.20 + hash01(id, 6) * 0.35
     ghost.stillT = 0
     ghost.edgeVisit = 0
-    ghost.lat = edgeLaneLat(ghost.edge, ghost.s, ghost.lane)
     ghost.latV = 0
     return ghost
 end
@@ -96,7 +138,6 @@ local function project(id, x, y, yaw, speed, cfgIdx, radius)
         local ghost = applyDriverProfile(id, { edge = edge, s = s, lane = lane, speed = speed / 10,
             cfgIdx = cfgIdx and cfgIdx >= 1 and cfgIdx or 1, plan = {} })
         ghost.lat = actualLat(edge, s, lane, px, py)
-        ghost.latV = 0
         return ghost
     end
 end
@@ -135,11 +176,13 @@ local function pickNext(edge)
     local best, score
     for _, candidate in ipairs(edge.next or {}) do
         if candidate ~= edge.rev and candidate.to ~= edge.from then
-            local weight = edge.dx * candidate.dx + edge.dy * candidate.dy + math.random() * 1.4
+            local alignment = edge.dx * candidate.dx + edge.dy * candidate.dy
+            local roadClass = math.min(1, candidate.speed / edge.speed)
+            local weight = alignment * 0.65 + roadClass * 0.65 + math.random() * 1.5
             if not score or weight > score then best, score = candidate, weight end
         end
     end
-    return best or (edge.next and edge.next[1]) or nil
+    return best
 end
 
 local function turnAngle(e, n)
@@ -326,6 +369,12 @@ local function considerConstraint(state, gap, leaderSpeed, isReal, stopGap, minG
     end
 end
 
+local function considerGhostConstraint(state, gap, leaderSpeed, ghost, other, yielding)
+    local extra = maxLength > DEFAULT_LENGTH and extraGap(vehicleLength(ghost), vehicleLength(other)) or 0
+    considerConstraint(state, gap, leaderSpeed, false, STOP_GAP_GHOST + extra, MIN_GAP_GHOST + extra, other, yielding)
+    return MIN_GAP_GHOST + extra
+end
+
 local function readXY(p)
     return p.x, p.y
 end
@@ -375,21 +424,21 @@ local function signalStop(ghost, nextEdge, dt)
                         if d > -1.5 then
                             if action == 3 then
                                 if not sameSignal(ghost.signDone, sd, pe, visit) then
-                                    if ghost.speed >= 0.3 or d >= 3 then return math.max(0, d) end
+                                    if ghost.speed >= 0.3 or d >= 3 then return math.max(0, d), "stop" end
                                     if not sameSignal(waiting, sd, pe, visit) then
                                         waiting = { sign = sd, edge = pe, visit = visit, elapsed = 0 }
                                     end
                                     if waiting.elapsed + 1e-9 < STOP_SIGN_WAIT then
                                         waiting.elapsed = waiting.elapsed + dt
                                         ghost.signWaiting = waiting
-                                        return math.max(0, d)
+                                        return math.max(0, d), "stop"
                                     end
                                     ghost.signDone = waiting
                                 end
                             elseif not sameSignal(ghost.sigGo, sd, pe, visit) then
                                 local braking = action == 1 and B_COMF * 1.3 or 6
                                 if ghost.speed < 0.3 or d >= ghost.speed ^ 2 / (2 * braking) then
-                                    return math.max(0, d)
+                                    return math.max(0, d), action == 2 and "red" or "yellow"
                                 end
                                 ghost.sigGo = { sign = sd, edge = pe, visit = visit }
                             end
@@ -427,8 +476,7 @@ local function trafficLimit(grid, position, reach, state, cachedPositions, ghost
                             if not isReal and ahead > -1.0 and ahead <= 0.5 then
                                 local lateral = math.abs(dx * hy - dy * hx)
                                 if lateral < 2.0 and other.id < position.id and not forceGo then
-                                    considerConstraint(state, math.max(0, ahead), 0, false,
-                                        STOP_GAP_GHOST, MIN_GAP_GHOST, ghosts[other.id], true)
+                                    considerGhostConstraint(state, math.max(0, ahead), 0, ghost, ghosts[other.id], true)
                                 end
                             elseif ahead > 0 and ahead < reach then
                                 local lateral = math.abs(dx * hy - dy * hx)
@@ -453,18 +501,22 @@ local function trafficLimit(grid, position, reach, state, cachedPositions, ghost
                                     end
                                 end
                                 if crossing and (isReal or not forceGo) and mustYield(position, other, dx, dy) then
-                                    considerConstraint(state, ahead, 0, isReal,
-                                        isReal and STOP_GAP_REAL or STOP_GAP_GHOST,
-                                        isReal and STOP_GAP_REAL or MIN_GAP_GHOST, ghosts[other.id], true)
+                                    if isReal then
+                                        considerConstraint(state, ahead, 0, true, STOP_GAP_REAL, STOP_GAP_REAL, nil, true)
+                                    else
+                                        considerGhostConstraint(state, ahead, 0, ghost, ghosts[other.id], true)
+                                    end
                                 end
                                 -- A stopped crossing ghost still follows the intersection priority.
                                 local latLim = isReal and lateralLimit(hx, hy, other, 1.4) or 2.4
                                 if lateral < latLim and not (crossing and other.id)
                                     and (isReal or not dot or dot > 0.35 or (other.speed and other.speed < 1.5)) then
                                     local leadSpeed = otherForwardSpeed(hx, hy, other)
-                                    considerConstraint(state, ahead, leadSpeed, isReal,
-                                        isReal and STOP_GAP_REAL or STOP_GAP_GHOST,
-                                        isReal and STOP_GAP_REAL or MIN_GAP_GHOST, ghosts[other.id])
+                                    if isReal then
+                                        considerConstraint(state, ahead, leadSpeed, true, STOP_GAP_REAL, STOP_GAP_REAL)
+                                    else
+                                        considerGhostConstraint(state, ahead, leadSpeed, ghost, ghosts[other.id])
+                                    end
                                 end
                             end
                         end
@@ -495,7 +547,7 @@ local function nextEdgeLimit(ghost, occupancy, grid, position, reach, state, cac
         end
         if nextLeader and nextLeader ~= ghost then
             local gap = toEnd + nextLeader.s
-            considerConstraint(state, gap, nextLeader.speed, false, STOP_GAP_GHOST, MIN_GAP_GHOST, nextLeader)
+            considerGhostConstraint(state, gap, nextLeader.speed, ghost, nextLeader)
         end
         local nextReach = reach - toEnd
         local ax, ay = roads.point(nextEdge, 0, nextLane)
@@ -592,16 +644,27 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions)
         end
     end
     local leader = ghost.leader
-    local leaderS
+    local leaderS, leaderMinGap
     if leader then
         -- A leader that just crossed the boundary has an s measured on its new edge.
         leaderS = cachedPositions and leader.edge ~= ghost.edge and cachedPositions[leader].s or leader.s
-        considerConstraint(state, leaderS - ghost.s, leader.speed, false, STOP_GAP_GHOST, MIN_GAP_GHOST, leader)
+        leaderMinGap = considerGhostConstraint(state, leaderS - ghost.s, leader.speed, ghost, leader)
     end
-    local sigD = signalStop(ghost, nextEdge, dt)
+    local sigD, sigKind = signalStop(ghost, nextEdge, dt)
     if sigD then
         considerConstraint(state, sigD, 0, true, 0, 0)
+        ghost.greenWait = nil
+    elseif ghost.stoppedForRed and v < 0.3 then
+        local stoppedLeader = (leader and leader.speed < 0.3) or (state.otherGhost and state.leaderSpeed < 0.3)
+        ghost.greenWait = ghost.reactionTime + (stoppedLeader and 0.20 or 0)
     end
+    local reacting = ghost.greenWait ~= nil
+    if reacting then
+        desired = 0
+        ghost.greenWait = ghost.greenWait - dt
+        if ghost.greenWait <= 0 then ghost.greenWait = nil end
+    end
+    local stopGap = state.isReal and state.stopGap or (ghost.s0 + (state.stopGap - STOP_GAP_GHOST))
 
     local aMax = ghost.aMax or A_MAX
     local tHead = ghost.tHead or T_HEAD
@@ -616,7 +679,6 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions)
             accel = aMax * (1 - (v / targetV) ^ 4)
         else
             local dv = v - state.leaderSpeed
-            local stopGap = state.isReal and state.stopGap or (ghost.s0 or state.stopGap)
             local sStar = stopGap + math.max(0, v * tHead + v * dv / (2 * math.sqrt(aMax * B_COMF)))
             local clearance = math.max(0.1, state.gap)
             accel = aMax * (1 - (v / targetV) ^ 4 - (sStar / clearance) ^ 2)
@@ -632,7 +694,7 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions)
         end
         accel = math.max(minAccel, math.min(aMax, accel))
         nextSpeed = math.max(0, v + accel * dt)
-        if state.gap < math.huge and state.gap <= (state.isReal and state.stopGap or (ghost.s0 or state.stopGap)) and nextSpeed > desired then
+        if state.gap < math.huge and state.gap <= stopGap and nextSpeed > desired then
             nextSpeed = math.max(0, v - 12 * dt)
         end
     end
@@ -640,7 +702,7 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions)
         nextSpeed = 0
     end
     local step = math.min(nextSpeed * dt, math.max(0, state.gap - state.minGap))
-    if leaderS then step = math.max(0, math.min(step, leaderS - MIN_GAP_GHOST - ghost.s)) end
+    if leaderS then step = math.max(0, math.min(step, leaderS - leaderMinGap - ghost.s)) end
     if dt > 0 then ghost.speed = step / dt else ghost.speed = nextSpeed end
     ghost.s = ghost.s + step
     while ghost.s >= ghost.edge.length do
@@ -664,14 +726,15 @@ local function move(ghost, dt, grid, position, occupancy, cachedPositions)
     end
     if ghost.speed >= 0.3 then ghost.signWaiting = nil end
     local blocker = state.otherGhost
-    ghost.waitOk = state.isReal or (not state.yielding and blocker and blocker.waitOk)
+    ghost.stoppedForRed = sigKind == "red" and ghost.speed < 0.3
+    ghost.waitOk = reacting or state.isReal or (not state.yielding and blocker and blocker.waitOk)
     ghost.stillT = ghost.speed < 0.3 and not ghost.waitOk and ((ghost.stillT or 0) + dt) or 0
     ghost.yieldTo = ghost.stillT > 0 and state.yielding and blocker or nil
     if ghost.forceGo then
         ghost.forceGo = ghost.forceGo - dt
         if ghost.forceGo <= 0 then ghost.forceGo = nil end
     end
-    local tgt = edgeLaneLat(ghost.edge, ghost.s, ghost.lane)
+    local tgt = targetLat(ghost)
     local curLat = ghost.lat ~= nil and ghost.lat or tgt
     local vmax = math.min(1.8, 0.12 * ghost.speed)
     local want = math.max(-vmax, math.min(vmax, (tgt - curLat) / 0.8))
@@ -810,17 +873,18 @@ local function fill(limit, perPlayer, autoDistribute)
     end
     if not hasFreeQuota then return spawned end
 
-    local spawnSpacing, spawnGrid = 6, {}
-    local function addSpawnPoint(x, y)
-        local ix, iy = math.floor(x / spawnSpacing), math.floor(y / spawnSpacing)
+    -- The largest possible gap makes a 3x3 cell search sufficient for every pair.
+    local spawnCell, spawnGrid = MIN_GAP_GHOST + extraGap(maxLength, maxLength), {}
+    local function addSpawnPoint(x, y, length)
+        local ix, iy = math.floor(x / spawnCell), math.floor(y / spawnCell)
         local column = spawnGrid[ix] or {}
         spawnGrid[ix] = column
         local cell = column[iy] or {}
         column[iy] = cell
-        cell[#cell + 1] = { x = x, y = y }
+        cell[#cell + 1] = { x = x, y = y, length = length }
     end
-    local function hasSpawnSpace(x, y)
-        local ix, iy = math.floor(x / spawnSpacing), math.floor(y / spawnSpacing)
+    local function hasSpawnSpace(x, y, length)
+        local ix, iy = math.floor(x / spawnCell), math.floor(y / spawnCell)
         for cx = ix - 1, ix + 1 do
             local column = spawnGrid[cx]
             if column then
@@ -828,6 +892,7 @@ local function fill(limit, perPlayer, autoDistribute)
                     local cell = column[cy]
                     if cell then
                         for _, point in ipairs(cell) do
+                            local spawnSpacing = MIN_GAP_GHOST + extraGap(length, point.length)
                             if (x - point.x) ^ 2 + (y - point.y) ^ 2 < spawnSpacing ^ 2 then return false end
                         end
                     end
@@ -837,7 +902,8 @@ local function fill(limit, perPlayer, autoDistribute)
         return true
     end
     for _, entry in ipairs(unpaused) do
-        if ghosts[entry.id] then addSpawnPoint(entry.x, entry.y) end
+        local ghost = ghosts[entry.id]
+        if ghost then addSpawnPoint(entry.x, entry.y, vehicleLength(ghost)) end
     end
 
     local keepDist = math.max(KEEP, MIN_DIST)
@@ -861,10 +927,13 @@ local function fill(limit, perPlayer, autoDistribute)
         if #list > 0 and (counts[index] or 0) < quotas[index] then
             local edge = list[math.random(#list)]
             local s, lane = math.random() * edge.length, math.random(#edge.lanes)
+            local id = nextId + 1
             local candidate = {
                 edge = edge, s = s, lane = lane, speed = edge.speed, plan = {},
-                lat = edgeLaneLat(edge, s, lane), latV = 0,
+                cfgIdx = chooseConfig(id),
             }
+            applyDriverProfile(id, candidate)
+            candidate.lat = targetLat(candidate)
             ensureNextEdge(candidate)
             local x, y = ghostPose(candidate)
             local closestFocus, d2 = nearest(x, y)
@@ -875,11 +944,11 @@ local function fill(limit, perPlayer, autoDistribute)
                     if (x - obstacle.x) ^ 2 + (y - obstacle.y) ^ 2 < 15 ^ 2 then clear = false; break end
                 end
             end
-            if clear and hasSpawnSpace(x, y) then
-                nextId = nextId + 1
-                candidate.cfgIdx = chooseConfig(nextId)
-                ghosts[nextId] = applyDriverProfile(nextId, candidate)
-                addSpawnPoint(x, y)
+            local length = vehicleLength(candidate)
+            if clear and hasSpawnSpace(x, y, length) then
+                nextId = id
+                ghosts[id] = candidate
+                addSpawnPoint(x, y, length)
                 spawned[#spawned + 1] = nextId
                 total = total + 1
                 counts[closestFocus] = (counts[closestFocus] or 0) + 1
