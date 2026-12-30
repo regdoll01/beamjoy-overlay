@@ -149,8 +149,8 @@ local function registerVehicle(vid, callback)
         -- The game object can be deleted while this job sleeps (e.g. the Ghost Traffic pool
         -- shrinks), and reading a field of a deleted object raises an engine error.
         -- Re-read it after every sleep and drop the registration cleanly when it is gone.
-        local function gone(current)
-            if not current or current.isDeleted then
+        local function gone(currentVeh, currentMpVeh)
+            if not currentVeh or currentVeh.isDeleted or not currentMpVeh or currentMpVeh.isDeleted then
                 M.vehicles[vid] = nil
                 M.forcedAiVids[vid] = nil
                 return true
@@ -167,8 +167,8 @@ local function registerVehicle(vid, callback)
             mpVeh = findMpVeh()
             job.sleep(.01)
             veh = be:getObjectByID(vid)
-            if not veh or (mpVeh and mpVeh.isDeleted) then
-                gone(nil)
+            if not veh or veh.isDeleted or (mpVeh and mpVeh.isDeleted) then
+                gone(nil, nil)
                 return
             end
         until mpVeh and mpVeh.jbeam == veh.jbeam
@@ -182,11 +182,11 @@ local function registerVehicle(vid, callback)
                 job.sleep(.25)
                 veh = be:getObjectByID(vid)
                 mpVeh = veh and findMpVeh()
-                if gone(veh and mpVeh) then return end
+                if gone(veh, mpVeh) then return end
             end
         end
         veh = be:getObjectByID(vid)
-        if gone(veh and mpVeh) then return end
+        if gone(veh, mpVeh) then return end
         local vtype = M.getType(veh.jbeam)
         local aiVeh = isAi(veh.jbeam) or M.forcedAiVids[vid] == true
         M.forcedAiVids[vid] = nil -- consumed; see M.forcedAiVids' own doc for why this must not linger
