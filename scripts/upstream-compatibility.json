@@ -4,9 +4,9 @@
   "upstream_commit": "e4dee2d90e65fca9e7c30addc1709fcc6f3c5397",
   "archive_url": "https://github.com/foodcache3/BeamJoy-Revived/archive/e4dee2d90e65fca9e7c30addc1709fcc6f3c5397.zip",
   "archive_sha256": "f118b5f8bd03481b222cfa13834397fb1a5acc66f44937f889e1bb79eaa27afa",
-  "compatible_overlay_commit": "c6aef441113dcc517fac215ed9602153db7476d1a429a9427a4491f89fea22c8",
+  "compatible_overlay_commit": "7b7d988b6ca35e3381db234877b592158628fb5f4a06a729f20783b08c05e55b",
   "compatibility_status": "confirmed",
-  "evidence_url": "https://github.com/regdoll01/beamjoy-overlay/blob/c6aef441113dcc517fac215ed9602153db7476d1a429a9427a4491f89fea22c8/docs/COMPATIBILITY.md",
+  "evidence_url": "https://github.com/regdoll01/beamjoy-overlay/blob/7b7d988b6ca35e3381db234877b592158628fb5f4a06a729f20783b08c05e55b/docs/COMPATIBILITY.md",
   "confirmed_by": "regdoll01",
-  "confirmed_at": "2026-12-29"
+  "confirmed_at": "2026-12-30"
 }
