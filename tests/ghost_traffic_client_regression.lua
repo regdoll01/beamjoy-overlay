@@ -1029,7 +1029,9 @@ do
         and math.abs(position.z - cachedZ - behindX * 0.1) < 1e-6
         and lastTransform[1].z == cachedPitch, "behind-camera motion uses cached height, grade and pitch without rays")
     draw(0.05)
-    assert(transformed == before + 1 and probes == cachedProbes, "behind-camera transform skips the staggered frame")
+    local handoffX = render.getHandoffPose(2)
+    assert(transformed == before + 1 and probes == cachedProbes and handoffX == behindX,
+        "the staggered frame keeps the visible pose available for handoff without raycasts")
     draw(0.05)
     assert(transformed == before + 2 and probes == cachedProbes and position.x > behindX,
         "behind-camera motion resumes on the next frame without rays")

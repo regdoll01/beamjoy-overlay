@@ -300,7 +300,8 @@ local function update(dt, camera, shapes)
                 release(id)
                 return
             end
-            skipTransform = slot and slot.shape == shape and (frameNo + id) % 2 == 1
+            skipTransform = slot and slot.shape == shape and (slot.speed == nil) == (speed == nil)
+                and (frameNo + id) % 2 == 1
             if z == nil then
                 local advance = (x - track.zX) * track.zHx + (y - track.zY) * track.zHy
                 z = track.z + track.pitch * advance
@@ -374,8 +375,8 @@ local function update(dt, camera, shapes)
         else
             place(slot.object, x, y, z, hx, hy, pt, rt)
             slot.x, slot.y, slot.z, slot.hx, slot.hy = x, y, z, hx, hy
-            slot.speed, slot.frame = speed, frameNo
         end
+        slot.speed, slot.frame = speed, frameNo
         if slot.hidden ~= false then
             slot.object:setHidden(false)
             slot.hidden = false

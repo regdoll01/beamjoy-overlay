@@ -478,9 +478,11 @@ local function onRealState(gen, state)
             local pose = state.pose and poseFromRow(state.pose)
             local veh = entry and not entry.parked and be:getObjectByID(entry.id)
             local live, dir
-            if veh then
+            if isVehicleActive(veh) and not parkingVehicles[entry.id]
+                and not (previous and previous.launch and not previous.shown) then
                 live, dir = veh:getPosition(), veh:getDirectionVector()
             end
+            if pose and not (pose.speed >= 0 and pose.speed < math.huge) then pose.speed = 0 end
             if live and dir and live.z > -200 then
                 local vel = veh:getVelocity()
                 local speed = vel and vel:length()
@@ -785,6 +787,7 @@ local function revealReal(state, veh)
 end
 
 local function wakeObserver(state, veh, dt)
+    if type(state.ghostId) ~= "number" then return end
     local p, z, hx, hy, slope, visibleZ = handoffPose(state, dt, math.huge)
     if not p then return end
     local paintIdx = state.ghostId % #PAINTS + 1
@@ -947,47 +950,23 @@ local function updateObserver(state, veh, dt)
     local realZ = p and p.z - restHeight(nil, veh)
     local handoff = state.handoff
     if not handoff then
-        if not p then return end
-        local x, y, z
-        if render.getHandoffPose then x, y, z = render.getHandoffPose(state.ghostId) end
-        if x and nearObserverShell(p, realZ, x, y, z) then
-            revealReal(state, veh)
-        elseif not state.meshHidden then
-            veh:setMeshAlpha(0, "")
-            state.meshHidden, state.meshHiddenId = veh, veh:getID()
-        end
-        return
-    end
-    if handoff.fallback then
-        local x, y, z = handoff.lastX, handoff.lastY, handoff.lastZ
-        if p and nearObserverShell(p, realZ, x, y, z) then
-            revealReal(state, veh)
-        else
-            local fresh = render.getPose and render.getPose(state.ghostId)
-            if not fresh then return end
-            local angle = math.rad(fresh.yaw)
-            local hx, hy = math.sin(angle), math.cos(angle)
-            local dx, dy = fresh.x - x, fresh.y - y
-            local distance = math.sqrt(dx * dx + dy * dy)
-            local fraction = math.min(1, math.min(1, 8 * dt) / math.max(0.001, distance))
-            x, y = x + dx * fraction, y + dy * fraction
-            local ground = surface(x, y, hx, hy, 25, false)
-            if not ground then return end
-            local climb = math.min(0.15, 3 * dt)
-            handoff.hx, handoff.hy = hx, hy
-            setShell(state, x, y, z + math.max(-climb, math.min(climb, ground - z)))
-        end
+        if p then revealReal(state, veh) end
         return
     end
     if time >= handoff.at then
+        local x, y, z = handoff.lastX, handoff.lastY, handoff.lastZ
         if not p then
             clearVisual(state)
             state.handoff = nil
-        elseif nearObserverShell(p, realZ, handoff.lastX, handoff.lastY, handoff.lastZ) then
+        elseif time >= handoff.at + OBSERVER_HANDOFF_LIMIT or nearObserverShell(p, realZ, x, y, z) then
             revealReal(state, veh)
         else
-            -- Rejoin the current track from the last visible shell, leaving BeamMP in control of physics.
-            handoff.fallback = true
+            -- The ghost track can be frozen at promotion. Follow BeamMP with the shell for a short grace period.
+            local dx, dy = p.x - x, p.y - y
+            local distance = math.sqrt(dx * dx + dy * dy)
+            local fraction = math.min(1, math.min(1, 8 * dt) / math.max(0.001, distance))
+            local climb = math.min(0.15, 3 * dt)
+            setShell(state, x + dx * fraction, y + dy * fraction, z + math.max(-climb, math.min(climb, realZ - z)))
         end
         return
     end

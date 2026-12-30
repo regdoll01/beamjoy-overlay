@@ -389,6 +389,7 @@ tick(0.04)
 assert(inserted == 0 and not last("ghostTrafficPromoteAck") and owner.speed.x == 0 and owner.alpha == 0 and ghostHides == oldHide)
 rx.ghostTrafficRealState(5, { ghostId = 101, serverVID = "1-0", active = false, pose = row2 })
 assert(owner.alpha == 1 and owner.speed.x == 0 and owner.pos.z == -490 and owner:getActive() == true)
+assert(render.getPose(101).speed == row2[5] / 10, "demotion during launch keeps the snapshot speed instead of the reset velocity")
 tick(0.11)
 assert(owner:getActive() == false and inserted == 0 and not last("ghostTrafficPromoteAck"), "early demote cancels phase two")
 
@@ -2040,35 +2041,51 @@ do
     assert(paints == 1 and car.alpha == 0, "observer paints once before revealing the car at 95 m")
     local baseline = statics[1].pos
     trace = {}
-    car.pos = vec3(115, 20, 10)
-    step(0.26)
-    assert(car.alpha == 0 and car.pos.x == 115 and #trace == 0 and statics[1].pos.x == baseline.x,
-        "a horizontal mismatch at the deadline keeps the last shell and leaves physics untouched")
-    car.pos = vec3(95, 20, 14)
-    render.receive({ { ghostId, 970, 200, 90, 0, 1 } })
-    step(0.05)
-    step(0.05)
+    car.pos = vec3(115, 20, 14)
+    step(0.24)
+    assert(car.alpha == 0 and statics[1].pos.x == baseline.x)
+    render.receive({ row }) -- The server keeps sending the pre-promotion position.
+    step(0.02)
     local fallback = statics[1].pos
-    assert(car.alpha == 0 and car.pos.z == 14 and #trace == 0 and fallback.x > baseline.x
-        and fallback.x - baseline.x <= 0.800001,
-        "a height mismatch keeps physics hidden while the shell moves toward the fresh track at a bounded rate")
-    car.pos = vec3(fallback.x, fallback.y, fallback.z)
+    assert(car.alpha == 0 and car.pos.x == 115 and car.pos.z == 14 and #trace == 0
+        and fallback.x > baseline.x and fallback.x - baseline.x <= 0.160001
+        and fallback.z > baseline.z and fallback.z - baseline.z <= 0.060001,
+        "a mismatch starts a short, bounded shell correction without moving the remote physics")
+    render.receive({ row })
+    step(0.23)
+    assert(car.alpha == 0 and render.getPose(ghostId).x == 95, "the server track stays locked throughout the grace period")
+    step(0.02)
+    assert(car.alpha == 1 and statics[1].hidden and car.pos.x == 115 and car.pos.z == 14
+        and #trace == 1 and trace[1] == "show" and paints == 1,
+        "the observer reveals at the final deadline even when the real car still disagrees with the locked track")
+
+    lease(false, 1)
+    car.pos = vec3(0, 0, 0) -- Network transform not yet available at wake.
+    render.receive({ row })
+    lease(true, 2)
     step(0.01)
-    assert(car.alpha == 1 and #trace == 1 and trace[1] == "show" and statics[1].hidden and paints == 1,
-        "the observer reveals only after the network position matches the shell, without resetting or repainting")
+    assert(car.alpha == 0)
+    step(0.26)
+    assert(car.alpha == 1 and render.getHandoffPose(ghostId), "an unresolved pose releases the shell and restores alpha")
+    trace = {}
+    car.pos = vec3(115, 20, 14)
+    step(0.01)
+    assert(car.alpha == 1 and statics[1].hidden and car.pos.x == 115 and car.pos.z == 14
+        and #trace == 1 and trace[1] == "show",
+        "a late mismatched network pose stays visible after the handoff was cleared")
 
     row[5] = 200
     owner.ping = 50
-    lease(false, 1)
+    lease(false, 2)
     assert(math.abs(render.getPose(ghostId).x - 96) < 1e-6, "observer demotion converts reported ping from milliseconds")
     owner.ping = 800
-    lease(false, 1)
+    lease(false, 2)
     assert(math.abs(render.getPose(ghostId).x - 101) < 1e-6, "observer demotion caps ping lead at 300 ms")
     owner.ping = -1
-    lease(false, 1)
+    lease(false, 2)
     assert(math.abs(render.getPose(ghostId).x - 95) < 1e-6, "unknown ping adds no lead")
 
-    lease(true, 2)
+    lease(true, 3)
     step(0.01)
     assert(paints == 1, "the same observer object and palette reuse the paint across leases")
     car = makeVehicle(id, vec3(95, 20, 10))
