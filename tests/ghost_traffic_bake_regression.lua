@@ -345,6 +345,20 @@ end
 assert(glossLevels["110"] and glossLevels["45"] and glossLevels["18"]
     and glossLevels["45"] ~= glossLevels["18"], "L18 must have its own matte geometry")
 
+local closingTag = "</library_materials>"
+local closingStart = assert(glossDae:find(closingTag, 1, true))
+local padding = (256 - 19 - (closingStart - 1)) % 256
+local splitDae = glossDae:sub(1, closingStart - 1) .. string.rep(" ", padding) .. glossDae:sub(closingStart)
+local boundary = closingStart + padding + 18
+assert(boundary % 256 == 0 and splitDae:sub(boundary - 18, boundary) == "</library_materials"
+    and splitDae:sub(boundary + 1, boundary + 1) == ">")
+materialObjects[glossName] = nil
+local boundaryCache, boundaryCalls = setupBake(heights, parts, customCatalog)
+files[customPath] = splitDae
+bake.update(0, nil, false)
+assert(boundaryCache.default == customPath and materialObjects[glossName] and boundaryCalls.captured == 0,
+    "a 19/1 split in the material library closing tag must restore the cached shape")
+
 for _, entry in ipairs({ { customCatalog, customPath }, { {}, fallbackPath } }) do
     bake.reset()
     materialObjects[glossName] = nil -- Simulate a new game session with the on-disk cache still present.

@@ -125,7 +125,7 @@ local function restoreCacheMaterials(path)
                 end
                 return true
             end
-            overlap = window:sub(2 - #MATERIAL_LIBRARY_END)
+            overlap = window:sub(1 - #MATERIAL_LIBRARY_END)
         end
         return false
     end)
