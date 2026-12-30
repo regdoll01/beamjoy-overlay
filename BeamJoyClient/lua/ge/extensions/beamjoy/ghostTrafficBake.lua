@@ -2,7 +2,7 @@
 local M = {}
 local TEMP_NAME = "BJGhostTrafficBakeSource"
 local DIRECTORY = "/settings/beamjoy/ghostTraffic"
-local CACHE_SUFFIX = "_v6.dae"
+local CACHE_SUFFIX = "_v7.dae"
 local DEFAULT_CATALOG = { { model = "simple_traffic", config = "vivace_base" } }
 local IDENTITY = "<matrix>1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1</matrix>"
 local LOD_SIZES = { 110, 45, 18 }
@@ -25,6 +25,113 @@ local retryAt, retryClock, attempts, cursor = 0, 0, 0, 1
 local catalogDefaultReady, fallbackQueued = false, false
 local MAX_ATTEMPTS, RETRY_COOLDOWN = 5, 2
 local ffi, restoreSpawnHook
+local GLOSS_SUFFIX = "_bjgt_gloss"
+local MATERIAL_HEADER_LIMIT = 64 * 1024
+local MATERIAL_LIBRARY_END = "</library_materials>"
+local GLOSS_FACTORS = { clearCoatFactor = "1", clearCoatRoughnessFactor = "0.05",
+    metallicFactor = "0.4", roughnessFactor = "0.35" }
+local FINISH_MAPS = { "roughnessMap", "metallicMap", "clearCoatMap", "clearCoatRoughnessMap", "emissiveMap" }
+local MATERIAL_FIELDS = { "version", "activeLayers", "alphaTest", "alphaRef", "doubleSided",
+    "translucent", "translucentBlendOp", "translucentZWrite", "castShadows" }
+local LAYER_FIELDS = { "instanceDiffuse", "diffuseColor", "colorMap", "baseColorFactor", "opacityFactor",
+    "paletteBaseColor", "paletteMetallic", "paletteRoughness", "paletteClearCoat", "paletteClearCoatRoughness",
+    "emissiveFactor", "emissiveIntensity", "detailScale", "normalMapStrength", "detailNormalMapStrength" }
+local TEXTURE_FIELDS = { "baseColorMap", "colorPaletteMap", "opacityMap", "normalMap", "ambientOcclusionMap",
+    "emissiveMap", "roughnessMap", "metallicMap", "clearCoatMap", "clearCoatRoughnessMap",
+    "detailMap", "detailNormalMap", "opacityDetailMap" }
+
+local function fieldEnabled(material, name)
+    local value = tostring(material:getField(name, 0)):lower()
+    return value == "true" or tonumber(value) == 1
+end
+
+local function isMattePaint(material)
+    if tonumber(material:getField("version", 0)) ~= 1.5
+        or (tonumber(material:getField("activeLayers", 0)) or 1) > 1
+        or not fieldEnabled(material, "instanceDiffuse")
+        or fieldEnabled(material, "translucent") or fieldEnabled(material, "alphaTest") then
+        return false
+    end
+    local roughness = tonumber(material:getField("roughnessFactor", 0)) or 0
+    local coated = (tonumber(material:getField("clearCoatFactor", 0)) or 0) > 0
+    local coatRoughness = tonumber(material:getField("clearCoatRoughnessFactor", 0)) or 0
+    if (coated and coatRoughness < 0.9) or (not coated and roughness < 0.9) then return false end
+    for _, name in ipairs(FINISH_MAPS) do
+        local path = material:getField(name, 0)
+        if path and path ~= "" then return false end
+    end
+    return true
+end
+
+local function restoreGlossy(name, cached)
+    if not scenetree or not scenetree.findObject then return end
+    local cloneName = name .. GLOSS_SUFFIX
+    if scenetree.findObject(cloneName) then return cloneName end
+    local source = scenetree.findObject(name)
+    if source and not isMattePaint(source) then return nil, true end
+    if (not source and not cached) or type(createObject) ~= "function" then return end
+    local clone = createObject("Material")
+    if not clone then return end
+    if source then
+        local function copyField(key)
+            local value = source:getField(key, 0)
+            if value ~= nil and value ~= "" then clone:setField(key, 0, tostring(value)) end
+        end
+        for _, key in ipairs(MATERIAL_FIELDS) do copyField(key) end
+        for _, key in ipairs(LAYER_FIELDS) do copyField(key) end
+        for _, key in ipairs(TEXTURE_FIELDS) do
+            copyField(key)
+            copyField(key .. "UseUV")
+        end
+    else
+        -- A shared vehicle material may be unavailable until a real vehicle loads it.
+        clone:setField("version", 0, "1.5")
+        clone:setField("instanceDiffuse", 0, "1")
+        clone:setField("baseColorFactor", 0, "1 1 1 1")
+    end
+    for key, value in pairs(GLOSS_FACTORS) do clone:setField(key, 0, value) end
+    clone:setField("dynamicCubemap", 0, "0")
+    clone:setField("mapTo", 0, cloneName)
+    if clone:registerObject(cloneName) ~= false then return cloneName end
+    clone:delete()
+end
+
+local function restoreCacheMaterials(path)
+    local opened, file = pcall(io.open, path, "rb")
+    if not opened or not file then return false end
+    local restored, ready, rebuild = pcall(function()
+        -- Only scan through the material library, before the large mesh arrays.
+        local chunks, overlap = {}, ""
+        for _ = 1, MATERIAL_HEADER_LIMIT / 256 do
+            local chunk = file:read(256)
+            if not chunk or chunk == "" then
+                local incomplete = table.concat(chunks):find("<library_materials>", 1, true) ~= nil
+                return not incomplete, incomplete
+            end
+            chunks[#chunks + 1] = chunk
+            local window = overlap .. chunk
+            if window:find(MATERIAL_LIBRARY_END, 1, true) then
+                local header = table.concat(chunks)
+                local library = header:match("<library_materials>(.-)</library_materials>")
+                if not library then return false, true end
+                local legacyHeader = header:find("<library_effects>", 1, true)
+                legacyHeader = legacyHeader and legacyHeader < header:find("<library_materials>", 1, true)
+                for id, effect in library:gmatch('<material id="([%w_.%-]+)"[^>]*><instance_effect url="#([^"]+)"') do
+                    local name = id:match("^(.+)" .. GLOSS_SUFFIX .. "$")
+                    if name and (legacyHeader or effect:match("^effect%-gloss%d+$")) then
+                        local clone, stale = restoreGlossy(name, true)
+                        if not clone then return false, stale end
+                    end
+                end
+                return true
+            end
+            overlap = window:sub(1 - #MATERIAL_LIBRARY_END)
+        end
+        return false
+    end)
+    pcall(function() file:close() end)
+    return restored and ready, rebuild
+end
 
 local function matches(value, patterns)
     for _, pattern in ipairs(patterns) do
@@ -59,38 +166,52 @@ local function collada(groups)
     local materialNames = {}
     for material in pairs(groups) do materialNames[#materialNames + 1] = material end
     table.sort(materialNames)
-    local number = 0
-    for _, material in ipairs(materialNames) do
-        local effectId = "effect" .. (#effects + 1)
+    local function declareMaterial(material, glossy)
+        local effectId = (glossy and "effect-gloss" or "effect") .. (#effects + 1)
         materials[#materials + 1] = string.format(
             '<material id="%s" name="%s"><instance_effect url="#%s"/></material>', material, material, effectId)
         effects[#effects + 1] = string.format('<effect id="%s"><profile_COMMON><technique sid="common">' ..
             '<lambert/></technique></profile_COMMON></effect>', effectId)
+    end
+    local function addGeometry(id, mesh, material)
+        geometries[#geometries + 1] = table.concat({
+            string.format('<geometry id="%s-g"><mesh>', id),
+            source(id, "p", mesh.positions, 3, { "X", "Y", "Z" }),
+            source(id, "n", mesh.normals, 3, { "X", "Y", "Z" }),
+            source(id, "t", mesh.uvs, 2, { "S", "T" }),
+            string.format('<vertices id="%s-v"><input semantic="POSITION" source="#%sp"/></vertices>', id, id),
+            string.format('<triangles material="%s" count="%d">', material, #mesh.indices / 3),
+            string.format('<input semantic="VERTEX" source="#%s-v" offset="0"/>', id),
+            string.format('<input semantic="NORMAL" source="#%sn" offset="0"/>', id),
+            string.format('<input semantic="TEXCOORD" source="#%st" offset="0" set="0"/>', id),
+            '<p>', table.concat(mesh.indices, " "), '</p></triangles></mesh></geometry>',
+        })
+    end
+    local number = 0
+    for _, material in ipairs(materialNames) do
+        declareMaterial(material)
+        -- Fresh bakes register the material while choosing the mesh bindings.
+        local glossy
+        if not groups[material .. GLOSS_SUFFIX] then glossy = restoreGlossy(material) end
+        if glossy then declareMaterial(glossy, true) end
         for lod = 1, #LOD_SIZES do
             local mesh = groups[material][lod]
             if mesh and #mesh.indices > 0 then
                 number = number + 1
                 local id = "ghost" .. number
-                geometries[#geometries + 1] = table.concat({
-                    string.format('<geometry id="%s-g"><mesh>', id),
-                    source(id, "p", mesh.positions, 3, { "X", "Y", "Z" }),
-                    source(id, "n", mesh.normals, 3, { "X", "Y", "Z" }),
-                    source(id, "t", mesh.uvs, 2, { "S", "T" }),
-                    string.format('<vertices id="%s-v"><input semantic="POSITION" source="#%sp"/></vertices>', id, id),
-                    string.format('<triangles material="%s" count="%d">', material, #mesh.indices / 3),
-                    string.format('<input semantic="VERTEX" source="#%s-v" offset="0"/>', id),
-                    string.format('<input semantic="NORMAL" source="#%sn" offset="0"/>', id),
-                    string.format('<input semantic="TEXCOORD" source="#%st" offset="0" set="0"/>', id),
-                    '<p>', table.concat(mesh.indices, " "), '</p></triangles></mesh></geometry>',
-                })
+                addGeometry(id, mesh, glossy or material)
+                if glossy and lod == 3 then addGeometry(id .. "-far", mesh, material) end
                 for level = 1, lod do
+                    local far = glossy and level == 3
+                    local geometry = far and id .. "-far" or id
+                    local target = not far and glossy or material
                     local name = id .. "_L" .. LOD_SIZES[level]
                     nodes[#nodes + 1] = string.format('<node id="%s" name="%s" type="NODE">%s' ..
                         '<instance_geometry url="#%s-g"><bind_material><technique_common>' ..
                         '<instance_material symbol="%s" target="#%s">' ..
                         '<bind_vertex_input semantic="UVMap" input_semantic="TEXCOORD" input_set="0"/>' ..
                         '</instance_material></technique_common></bind_material></instance_geometry></node>',
-                        name, name, IDENTITY, id, material, material)
+                        name, name, IDENTITY, geometry, target, target)
                 end
             end
         end
@@ -99,8 +220,8 @@ local function collada(groups)
     return table.concat({
         '<?xml version="1.0" encoding="UTF-8"?><COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">',
         '<asset><unit name="meter" meter="1"/><up_axis>Z_UP</up_axis></asset>',
-        '<library_effects>', table.concat(effects), '</library_effects>',
         '<library_materials>', table.concat(materials), '</library_materials>',
+        '<library_effects>', table.concat(effects), '</library_effects>',
         '<library_geometries>', table.concat(geometries), '</library_geometries>',
         '<library_visual_scenes><visual_scene id="Scene" name="Scene"><node id="base00" name="base00" type="NODE">', IDENTITY,
         '<node id="start01" name="start01" type="NODE">', IDENTITY, table.concat(nodes), '</node>',
@@ -151,7 +272,8 @@ local function capture(mesh, veh)
                 local primitive = primitives[i]
                 local material = names[primitive.materialId + 1]
                 local materialLower = material and material:lower()
-                if material and material:match("^[%w_.%-]+$") and not matches(materialLower, SKIP_MAT) then
+                if primitive.indexCount ~= 0 and material and material:match("^[%w_.%-]+$")
+                    and not matches(materialLower, SKIP_MAT) then
                     local isTyre = isWheel or matches(materialLower, WHEEL_MAT)
                     local lod = lastLOD(name, materialLower)
                     local byLOD = groups[material] or {}
@@ -316,6 +438,17 @@ local function isValidCache(path, expectedSize)
     return checked and valid
 end
 
+local function useCachedShape(index, path)
+    local ready, rebuild = restoreCacheMaterials(path)
+    if ready then
+        readyShape(index, path)
+    elseif not rebuild and log then
+        log("W", "BeamJoy Ghost Traffic", "Could not restore cached materials for " .. path)
+    end
+    -- Broken bindings need a new bake. A temporary restoration failure leaves the cache intact.
+    return not rebuild
+end
+
 local function prepareQueue()
     local index = prepareIndex
     local entry = catalog[index]
@@ -325,9 +458,7 @@ local function prepareQueue()
         local safeModel = entry.model:gsub("_", ".")
         local safeConfig = entry.config:gsub("/", "~")
         local path = DIRECTORY .. "/" .. safeModel .. "_" .. safeConfig .. CACHE_SUFFIX
-        if isValidCache(path) then
-            readyShape(index, path)
-        else
+        if not isValidCache(path) or not useCachedShape(index, path) then
             queue[#queue + 1] = { index = index, entry = entry, path = path }
         end
         prepareIndex = index + 1
@@ -337,7 +468,7 @@ local function prepareQueue()
         local fallbackPath = DIRECTORY .. "/simple.traffic_vivace_base" .. CACHE_SUFFIX
         if isValidCache(fallbackPath) then
             loadMaterials(DEFAULT_CATALOG[1].model)
-            shapes.default = fallbackPath
+            fallbackQueued = useCachedShape(nil, fallbackPath)
         end
     end
     prepareIndex = nil
