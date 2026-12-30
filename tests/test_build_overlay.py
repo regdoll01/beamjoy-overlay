@@ -37,12 +37,12 @@ class BuildOverlayTests(unittest.TestCase):
         self._seed(self.source / "LICENSE", "GPL-3.0 test license\n")
         self._seed(self.source / "NOTICE.md", "upstream authors\n")
 
-        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/buildversion", "2793\n")
+        self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/buildversion", "2801\n")
         self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/unchanged.lua", "overlay-client\n")
         self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/footballRunner.lua", "football\n")
         self._seed(self.overlay / "BeamJoyClient/lua/ge/extensions/beamjoy/escortRunner.lua", "escort\n")
         self._seed(self.overlay / "BeamJoyClient/art/overlay.bin", "overlay-art\n")
-        self._seed(self.overlay / "BeamJoyServer/buildversion", "2511\n")
+        self._seed(self.overlay / "BeamJoyServer/buildversion", "2513\n")
         self._seed(self.overlay / "BeamJoyServer/BeamJoyServer.lua", "overlay entry\n")
         self._seed(self.overlay / "BeamJoyServer/services/newMode.lua", "new service\n")
 
@@ -165,7 +165,7 @@ class BuildOverlayTests(unittest.TestCase):
         logical_files.sort(key=lambda item: item[0])
         canonical = json.dumps(logical_files, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.assertEqual(hashlib.sha256(canonical).hexdigest(), server_marker)
-        self.assertEqual(manifest["buildversions"], {"client": "2793", "server": "2511"})
+        self.assertEqual(manifest["buildversions"], {"client": "2801", "server": "2513"})
         self.assertEqual(manifest["upstream_file_count"], manifest["preserved_upstream_file_count"])
         changes = {item["path"]: item["status"] for item in manifest["overlay_changes"]}
         self.assertEqual(changes["BeamJoyServer/services/newMode.lua"], "added")
@@ -189,7 +189,7 @@ class BuildOverlayTests(unittest.TestCase):
 
         newer = {**self.compatibility, "upstream_commit": "c" * 40}
         manifest_path.write_text(json.dumps(newer), encoding="utf-8")
-        with self.assertRaisesRegex(build_overlay.BuildError, "pinned to BeamJoy-Revived v2.0.1"):
+        with self.assertRaisesRegex(build_overlay.BuildError, "pinned to BeamJoy-Revived v2.3.0"):
             build_overlay.validate_compatibility(manifest_path, self.archive_sha, self.overlay_commit, None)
 
     def test_content_id_covers_all_packaged_bytes_and_excludes_only_generated_markers(self):

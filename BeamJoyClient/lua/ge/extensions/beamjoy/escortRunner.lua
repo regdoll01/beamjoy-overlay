@@ -636,7 +636,7 @@ local function updateRespawnLock()
         M.respawnSecondsLeft = nil
         if myVeh then
             releaseEscortFreeze(myVeh.vid)
-            beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false, false, false)
+            beamjoy_vehicles.setGhostReason(myVeh.vid, "escortRespawn", false, false)
             -- the generic "respawn" ghost can also be applied around a reset : clear it as well so
             -- the player is never left intangible after the penalty window ends
             beamjoy_vehicles.setGhostReason(myVeh.vid, "respawn", false)
@@ -984,7 +984,7 @@ local function onSessionUpdate(session)
             end
             local vid = currVeh and currVeh.vid or (myVeh and myVeh.vid)
             if not vid then return end
-            beamjoy_vehicles.setGhostReason(vid, "escort", false, false, false)
+            beamjoy_vehicles.setGhostReason(vid, "escort", false, false)
             local forceTaskName = "ghostEscortStartForce-" .. vid
             async.removeTask(forceTaskName)
             async.delayTask(function()

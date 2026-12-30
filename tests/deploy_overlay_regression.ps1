@@ -86,7 +86,7 @@ function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [st
     $inner = [IO.Compression.ZipFile]::Open($innerPath, [IO.Compression.ZipArchiveMode]::Create)
     try {
         foreach ($entry in @{
-            'lua/ge/extensions/beamjoy/buildversion' = '2793'
+            'lua/ge/extensions/beamjoy/buildversion' = '2801'
             'lua/ge/extensions/beamjoy/overlaybuild' = $ClientMarker
             'art/fixture.bin' = 'test asset'
             'footballRunner.lua' = 'football'
@@ -113,7 +113,7 @@ function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [st
         }
     } finally { $inner.Dispose() }
 
-    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/buildversion') '2511'
+    Write-Fixture (Join-Path $packageRoot 'Server/BeamJoyServer/buildversion') '2513'
     $serverMarkerPath = Join-Path $packageRoot 'Server/BeamJoyServer/overlaybuild'
     if ($null -ne $ServerMarkerBytes) {
         [IO.Directory]::CreateDirectory((Split-Path -Parent $serverMarkerPath)) | Out-Null
@@ -158,7 +158,7 @@ function New-TestPackage([bool] $Malicious = $false, [string] $ClientMarker, [st
         overlay_commit = ('b' * 64)
         overlay_tree = ('c' * 64)
         overlay_content_sha256 = $fixtureOverlayId
-        buildversions = @{ client = '2793'; server = '2511' }
+        buildversions = @{ client = '2801'; server = '2513' }
         package_files = $files
     }
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $manifestPath -Encoding UTF8

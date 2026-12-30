@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 
 
 UPSTREAM_REPOSITORY = "foodcache3/BeamJoy-Revived"
-PINNED_UPSTREAM_COMMIT = "e4dee2d90e65fca9e7c30addc1709fcc6f3c5397"
+PINNED_UPSTREAM_COMMIT = "5d59f1290d98548fd32f711e04a0059ef8a9c6e3"
 MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 MAX_COMPRESSED_BYTES = 256 * 1024 * 1024
 MAX_FILE_BYTES = 256 * 1024 * 1024
@@ -241,7 +241,7 @@ def validate_compatibility(
     if not re.fullmatch(r"[0-9a-f]{40}", str(commit)):
         raise BuildError("The compatibility manifest must pin a full upstream commit SHA")
     if commit != PINNED_UPSTREAM_COMMIT:
-        raise BuildError(f"This task is pinned to BeamJoy-Revived v2.0.1 ({PINNED_UPSTREAM_COMMIT}); other upstream revisions are not accepted")
+        raise BuildError(f"This task is pinned to BeamJoy-Revived v2.3.0 ({PINNED_UPSTREAM_COMMIT}); other upstream revisions are not accepted")
     if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", str(overlay_commit)):
         raise BuildError("The overlay commit must be a full 40- or 64-character SHA")
     if data.get("compatible_overlay_commit") != overlay_commit:

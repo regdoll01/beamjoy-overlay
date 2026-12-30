@@ -37,7 +37,7 @@ See [CHANGELOG.md](CHANGELOG.md) for release changes and [GitHub Issues](https:/
 
 ## Install
 
-1. Install **BeamJoy-Revived v2.0.1** on your BeamMP server. This overlay targets that upstream version.
+1. Install **BeamJoy-Revived v2.3.0** on your BeamMP server. This overlay targets that upstream version.
 2. Download `BeamJoy-Overlay.zip` from the latest release on the [BeamJoy Overlay releases](https://github.com/regdoll01/beamjoy-overlay/releases) page (optionally also `BeamJoy-Overlay.manifest.json` to verify the archive SHA-256). Extract `BeamJoy-Overlay.zip` to a temporary directory.
 3. Stop the server. Back up these three existing components under its `Resources` directory: `Client/BJ.zip`, `Server/BeamJoyServer/`, and `Server/BeamJoyServerHooks/`. Keep the backup outside the server directory.
 4. Copy exactly those three components from the extracted archive into `Resources`, replacing the existing ones: `Client/BJ.zip`, `Server/BeamJoyServer/`, and `Server/BeamJoyServerHooks/`.

@@ -1937,7 +1937,7 @@ local function updateRespawnLock()
         M.respawnVid = nil
         M.lastRespawnSeconds = nil
         if vid then
-            beamjoy_vehicles.setGhostReason(vid, "footballRespawn", false, false, false)
+            beamjoy_vehicles.setGhostReason(vid, "footballRespawn", false, false)
             clearSharedRespawnProtection(vid)
             async.removeTask("ghostFootballRespawnForce-" .. vid)
             async.delayTask(function()

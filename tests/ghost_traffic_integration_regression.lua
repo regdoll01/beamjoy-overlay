@@ -25,7 +25,10 @@ do
     local rx = {}
     local saved
     setfenv(configChunk, setmetatable({
+        Table = function(t) return setmetatable(t or {}, { __index = { insert = table.insert } }) end,
         dao_config = { get = function() return stored end, save = function(d) saved = d end },
+        dao_whitelist = { read = function() return '{"Enabled":false,"PlayerNames":[]}' end, save = function() end },
+        utils_json = { parse = function() return { Enabled = false, PlayerNames = {} } end },
         services_lang = { langs = { ["en-US"] = true } },
         services_consoleCommands = { register = function() end },
         communications_rx = { addHandler = function(name, fn) rx[name] = fn end },
@@ -40,6 +43,7 @@ do
             forEach = function(values, fn) for key, value in pairs(values) do fn(value, key) end end,
             length = function(values) return #values end,
             filter = function(values) return values end,
+            compare = function(a, b) return #a == #b end,
         }, { __index = table }),
     }, { __index = _G }))
     local cfg = configChunk()
